@@ -522,7 +522,7 @@ func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 	report.State = protocol.StateRunning
 	report.Proxies[1].Status = "running"
 	send("na", later.Add(-time.Hour), report)
-	read("offline")
+	read("waiting")          // the process is up, but the old revision does not prove A is running
 	readUnchanged("running") // rollback retains old proxy; only B recovers
 
 	setSync("synced", 2, 2)

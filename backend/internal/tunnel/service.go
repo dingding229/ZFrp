@@ -71,8 +71,10 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				if !changed {
 					return invalid("body", "至少填写一个要修改的字段")
 				}
-				if err := cleanEditedSecrets(previous, &t, *p); err != nil {
-					return err
+				if !p.disablesOnly() {
+					if err := cleanEditedSecrets(previous, &t, *p); err != nil {
+						return err
+					}
 				}
 				if p.Options.set && t.Options.Plugin != nil && previous.Options.Plugin == nil && !p.LocalIP.set {
 					t.LocalIP = ""
@@ -89,7 +91,7 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 			if _, err := tx.ExecContext(ctx, `DELETE FROM tunnels WHERE id=?`, t.ID); err != nil {
 				return err
 			}
-		} else {
+		} else if !p.disablesOnly() {
 			s, err := m.Servers.Get(ctx, tx, t.FrpsID)
 			if err != nil {
 				return err
@@ -124,11 +126,13 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 					return err
 				}
 			}
+		}
+		if action != "tunnel.delete" {
 			if err := m.persistMutation(ctx, tx, previous, &t, create, toDeploy, changedIDs); err != nil {
 				return err
 			}
-
 		}
+
 		changedIDs[t.ID] = true
 		return m.commitEffects(ctx, tx, action, "tunnel", t.ID, t.Name, t.Type, t.FrpcID, toDeploy)
 	})

@@ -60,6 +60,13 @@ func reportedStatus(report protocol.InstanceReport, p *protocol.ProxyStatus) (st
 	}
 }
 
+func matchingProxy(proxies map[string]protocol.ProxyStatus, t tunnelRow) *protocol.ProxyStatus {
+	if p, ok := proxies[t.ID]; ok && p.Type == t.Type {
+		return &p
+	}
+	return nil
+}
+
 // instanceSnapshot is O2's transactional read, including any pending deploy request.
 // Keep it narrow so S2 may be compiled against the interfaces-only baseline.
 type instanceSnapshot interface {
@@ -119,7 +126,7 @@ func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.Inst
 					return err
 				}
 				current = inst.Sync
-				if report.AppliedRevision <= 0 || current.AppliedRevision != report.AppliedRevision {
+				if report.AppliedRevision < 0 || current.AppliedRevision != report.AppliedRevision {
 					continue
 				}
 			}
@@ -133,21 +140,26 @@ func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.Inst
 				return err
 			}
 			for _, t := range ts {
+				st, msg := "waiting", ""
 				if report.State == protocol.StateRunning && report.AppliedRevision <= t.RevisionFloor {
 					// A queued edit can render the already-applied config (no new revision).
 					// Once O2 confirms that, this proven revision remains usable even during
 					// a later unrelated deployment failure on the same instance.
-					if current.Status != "synced" || current.LatestRevision != report.AppliedRevision || t.RevisionFloor != report.AppliedRevision {
+					confirmed := report.AppliedRevision > 0 && current.Status == "synced" && current.LatestRevision == report.AppliedRevision && t.RevisionFloor == report.AppliedRevision
+					if confirmed {
+						t.RevisionFloor = report.AppliedRevision - 1
+					} else if t.Status != "offline" {
 						continue
 					}
-					t.RevisionFloor = report.AppliedRevision - 1
+					// A running instance with an unproven revision is no longer offline,
+					// but its old proxy result must not say this tunnel is running or failed.
+					if confirmed {
+						st, msg = reportedStatus(report, matchingProxy(proxies, t))
+					}
+				} else {
+					st, msg = reportedStatus(report, matchingProxy(proxies, t))
 				}
 
-				var proxy *protocol.ProxyStatus
-				if p, ok := proxies[t.ID]; ok && p.Type == t.Type {
-					proxy = &p
-				}
-				st, msg := reportedStatus(report, proxy)
 				res, err := tx.ExecContext(ctx, `UPDATE tunnels SET runtime_status=?,runtime_error=?,runtime_at=?,runtime_revision_floor=? WHERE id=?`, st, msg, nowMillis(), t.RevisionFloor, t.ID)
 
 				if err != nil {

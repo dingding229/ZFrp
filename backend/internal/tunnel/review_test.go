@@ -535,3 +535,53 @@ func TestCheckPatchUsesEffectiveDraftAndPrioritizesExternalConflict(t *testing.T
 	}
 	checkIDs(cs, map[string]string{external.ID: "domain_conflict"})
 }
+
+func TestDisableOnlyBypassesExistingTunnelConflicts(t *testing.T) {
+	f := newFixture(t)
+	tcp := create(t, f, request("a", "tcp", "Existing port", ptr(9100)))
+	web := create(t, f, request("b", "http", "Existing domain", nil))
+	proposed := f.server
+	proposed.AllowPorts = []frps.PortRange{{Start: 9200, End: 9300}}
+	proposed.SubdomainHost = "example.test"
+	f.Servers = fakeServers{server: proposed}
+
+	// A patch that also changes a configuration field still validates the port.
+	mixed := tunnelPatch{Enabled: set(false), Name: set("Changed name")}
+	_, err := f.tunnelMutation(f.ctx, "tunnel.update", tcp.ID, nil, &mixed)
+	expectCode(t, err, "port_not_allowed")
+
+	r := httptest.NewRequest(http.MethodPatch, "/tunnels/"+tcp.ID, bytes.NewBufferString(`{"enabled":false}`))
+	r.SetPathValue("id", tcp.ID)
+	if err := f.patchTunnel(httptest.NewRecorder(), r); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(batchRequest{Action: "disable", IDs: []string{web.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if err := f.batchTunnels(w, httptest.NewRequest(http.MethodPost, "/tunnels/batch", bytes.NewReader(payload))); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Succeeded []string
+		Failed    []batchFailure
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got.Succeeded, []string{web.ID}) || len(got.Failed) != 0 {
+		t.Fatalf("batch disable result: %s, %v", w.Body, err)
+	}
+
+	reenable := tunnelPatch{Enabled: set(true)}
+	for _, case_ := range []struct{ id, code string }{{tcp.ID, "port_not_allowed"}, {web.ID, "domain_not_allowed"}} {
+		_, err := f.tunnelMutation(f.ctx, "tunnel.update", case_.id, nil, &reenable)
+		expectCode(t, err, case_.code)
+		disabled, err := getTunnel(f.ctx, f.DB, case_.id)
+		if err != nil || disabled.Enabled {
+			t.Fatalf("tunnel %s must remain disabled: %v", case_.id, err)
+		}
+	}
+	var registered int
+	if err := f.DB.QueryRowContext(f.ctx, `SELECT count(*) FROM test_deploys WHERE reason IN ('tunnel.update','tunnel.disable')`).Scan(&registered); err != nil || registered != 2 {
+		t.Fatalf("wanted deploy for both disables, got %d: %v", registered, err)
+	}
+}

@@ -135,6 +135,14 @@ type tunnelPatch struct {
 	Secrets           fieldPatch[secretPatch] `json:"secrets"`
 }
 
+// A stop-only patch can withdraw a proxy even when its saved route is no
+// longer valid. Concurrency guards are not configuration edits.
+func (p *tunnelPatch) disablesOnly() bool {
+	return p != nil && p.Enabled.set && !p.Enabled.value && !p.ApplyToGroup.value &&
+		!p.Name.set && !p.LocalIP.set && !p.LocalPort.set && !p.RemotePort.set && !p.CustomDomains.set &&
+		!p.Subdomain.set && !p.LBGroup.set && !p.Remark.set && !p.Options.set && !p.Secrets.set
+}
+
 func (p secretPatch) apply(s *secrets) error {
 	p.SecretKey.apply(&s.SecretKey)
 	p.HTTPPassword.apply(&s.HTTPPassword)
