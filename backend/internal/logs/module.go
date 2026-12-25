@@ -1,33 +1,233 @@
-// Package logs 按需从 agent 读取 frp 日志并实时转发。日志保存在设备上，面板没有对应数据表。
+// Package logs queries agent-local logs and multiplexes transient device streams.
 package logs
 
 import (
-	"context"
-	"log/slog"
+ "context"
+ "encoding/json"
+ "errors"
+ "log/slog"
+ "net/http"
+ "strconv"
+ "sync"
+ "time"
+ "unicode/utf8"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
-	"github.com/dingding229/ZFrp/backend/internal/httpapi"
-	"github.com/dingding229/ZFrp/backend/internal/instance"
-	"github.com/dingding229/ZFrp/backend/internal/node"
-	"github.com/dingding229/ZFrp/backend/internal/realtime"
+ "github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+ "github.com/dingding229/ZFrp/backend/internal/apierr"
+ "github.com/dingding229/ZFrp/backend/internal/httpapi"
+ "github.com/dingding229/ZFrp/backend/internal/id"
+ "github.com/dingding229/ZFrp/backend/internal/instance"
+ "github.com/dingding229/ZFrp/backend/internal/node"
+ "github.com/dingding229/ZFrp/backend/internal/realtime"
 )
 
-type Deps struct {
-	Log       *slog.Logger
-	Instances instance.Service
-	Gateway   node.Gateway
+type InstanceLookup interface { Get(context.Context,string)(instance.Instance,error) }
+type Gateway interface {
+ Call(context.Context,string,protocol.Type,any)(protocol.Envelope,error)
+ Handle(protocol.Type,node.MessageHandler)
+ OnConnect(node.ConnectHandler)
+}
+type Deps struct { Log *slog.Logger; Instances InstanceLookup; Gateway Gateway }
+
+type Module struct {
+ Deps
+ mu sync.Mutex
+ wired bool
+ running int
+ history chan struct{}
+ active map[string]*stream
+ byID map[string]*stream
 }
 
-type Module struct{ Deps }
+const (
+ maxStreams=128
+ callTimeout=5*time.Second
+ maxChunkBytes=256<<10
+ maxPendingBytes=maxChunkBytes
+ maxPendingChunks=16
+)
 
-var _ realtime.LogStreamer = (*Module)(nil)
-
-func New(d Deps) *Module { return &Module{d} }
-
-func (m *Module) StreamLogs(context.Context, string, func(any)) (func(), error) {
-	return nil, apierr.NotImplemented("logs.stream")
+type stream struct {
+ node,instance,id string
+ epoch uint64
+ ready,closed bool
+ wake chan struct{}
+ listeners map[*listener]struct{}
+ pending []json.RawMessage
+ pendingBytes int
+ lost int
 }
 
-func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /instances/{id}/logs", httpapi.Admin, httpapi.Todo("logs.query"))
+type listener struct { notify func(realtime.LogNotice) }
+
+var _ realtime.LogStreamer=(*Module)(nil)
+func New(d Deps)*Module { return &Module{Deps:d,history:make(chan struct{},16),active:make(map[string]*stream),byID:make(map[string]*stream)} }
+
+// WireGateway is called once by app before starting gateway or HTTP handling.
+// O1 OnConnect must run once per new, registered connection; it must not hold up
+// reception of the asynchronous Call result.
+func (m *Module) WireGateway() error {
+ if m.Gateway==nil { return apierr.NotImplemented("logs.gateway") }
+ if m.wired { return nil }
+ m.Gateway.Handle(protocol.TypeLogChunk,m.onChunk)
+ m.Gateway.OnConnect(m.onConnect)
+ m.wired=true
+ return nil
+}
+
+func(m *Module) Routes(r httpapi.Router) { r.Handle("GET /instances/{id}/logs",httpapi.Admin,m.query) }
+
+type publicLine struct { ID string `json:"id"`; Time *time.Time `json:"time"`; Level string `json:"level"`; Text string `json:"text"` }
+func publicLines(lines []protocol.LogLine) []publicLine {
+ out:=make([]publicLine,len(lines))
+ for i,l:=range lines { out[i]=publicLine{l.ID,l.Time,l.Level,l.Text} }
+ return out
+}
+type publicChunk struct { Lines []publicLine `json:"lines"`; Dropped int `json:"dropped"` }
+
+func (m *Module) locate(ctx context.Context,instanceID string)(instance.Instance,error){
+ if !m.wired || m.Instances==nil { return instance.Instance{},apierr.NotImplemented("logs.gateway") }
+ return m.Instances.Get(ctx,instanceID)
+}
+func (m *Module) call(ctx context.Context,nodeID string,t protocol.Type,p any)(protocol.Envelope,error){
+ ctx,cancel:=context.WithTimeout(ctx,callTimeout); defer cancel()
+ e,err:=m.Gateway.Call(ctx,nodeID,t,p)
+ if err!=nil { return e,agentError(err) }; if e.Error!=nil { return e,agentError(e.Error) }; return e,nil
+}
+func agentError(err error) error {
+ var pe *protocol.Error
+ if errors.As(err,&pe) {
+  switch pe.Code {
+  case protocol.ErrInstanceNotFound: return apierr.NotFound("实例")
+  case protocol.ErrInvalid: return apierr.Validation()
+  case protocol.ErrUnsupported: return apierr.New(502,"unsupported","节点不支持读取日志")
+  default: return apierr.New(502,"agent_error","节点未能读取日志")
+  }
+ }
+ // Never expose the upstream error detail on an asynchronous subscription.
+ var ae *apierr.Error
+ if errors.As(err,&ae) {
+  switch ae.Code {
+  case "node_offline": return apierr.Conflict("node_offline","节点离线")
+  case "node_timeout": return apierr.New(504,"node_timeout","节点没有及时响应")
+  }
+ }
+ if errors.Is(err,context.DeadlineExceeded) { return apierr.New(504,"node_timeout","节点没有及时响应") }
+ return apierr.New(502,"agent_error","节点未能读取日志")
+}
+func validLevel(s string)bool { switch s { case "","trace","debug","info","warn","error":return true };return false }
+func (m *Module) query(w http.ResponseWriter,r *http.Request) error {
+ q,err:=parseQuery(r);if err!=nil {return err}
+ select { case m.history<-struct{}{}:defer func(){<-m.history}();default:return apierr.New(429,"rate_limited","查询过多") }
+ in,err:=m.locate(r.Context(),q.InstanceID);if err!=nil{return err}
+ e,err:=m.call(r.Context(),in.NodeID,protocol.TypeLogsQuery,q);if err!=nil{return err}
+ result,err:=protocol.Decode[protocol.LogsResult](e)
+ if err!=nil || len(result.Lines)>q.Limit || len(result.NextCursor)>256 || !validLines(result.Lines) { return apierr.New(502,"agent_error","节点返回无效日志") }
+ var cursor *string
+ if result.NextCursor!="" {cursor=&result.NextCursor}
+ return httpapi.WriteJSON(w,200,struct { Lines []publicLine `json:"lines"`; Next *string `json:"next_cursor"` }{publicLines(result.Lines),cursor})
+}
+func parseQuery(r *http.Request)(protocol.LogsQuery,error){
+ q:=protocol.LogsQuery{InstanceID:r.PathValue("id"),Limit:200}
+ v,err:=r.URL.Query(),error(nil)
+ for _,key:=range []string{"limit","cursor","level","q"} { if len(v[key])>1 {return q,apierr.Validation(apierr.FieldError{Field:key,Code:"duplicate",Message:"只能指定一次"})} }
+ if v.Has("limit") { q.Limit,err=strconv.Atoi(v.Get("limit"));if err!=nil||q.Limit<1||q.Limit>1000 {return q,apierr.Validation(apierr.FieldError{Field:"limit",Code:"out_of_range",Message:"取值范围为 1 至 1000"})} }
+ q.Cursor,q.Level,q.Contains=v.Get("cursor"),v.Get("level"),v.Get("q")
+ if !validLevel(q.Level)||!utf8.ValidString(q.Contains)||utf8.RuneCountInString(q.Contains)>200||len(q.Cursor)>256 {return q,apierr.Validation()}
+ return q,nil
+}
+func validLines(lines []protocol.LogLine)bool {
+ for _,l:=range lines { if len(l.ID)==0||len(l.ID)>128||len(l.Text)>8192||!validLevel(l.Level) {return false} }
+ return true
+}
+
+func(m *Module) StreamLogs(ctx context.Context,instanceID string,notify func(realtime.LogNotice))(func(),error){
+ in,err:=m.locate(ctx,instanceID);if err!=nil{return nil,err}
+ m.mu.Lock();defer m.mu.Unlock()
+ s:=m.active[instanceID]
+ if s==nil {
+  if m.running>=maxStreams {return nil,apierr.New(429,"rate_limited","设备日志订阅过多")}
+  s=&stream{node:in.NodeID,instance:instanceID,wake:make(chan struct{},1),listeners:make(map[*listener]struct{})}
+  m.active[instanceID]=s;m.running++
+  go m.run(s)
+ }
+ l:=&listener{notify:notify};s.listeners[l]=struct{}{}
+ if s.ready { notify(realtime.LogNotice{Ready:true}) }
+ return func(){
+  m.mu.Lock(); defer m.mu.Unlock()
+  delete(s.listeners,l)
+  if len(s.listeners)==0 { m.close(s) }
+ },nil
+}
+
+func(m *Module) close(s *stream){
+ if s.closed {return}
+ s.closed=true
+ delete(m.active,s.instance);delete(m.byID,s.id)
+ s.pending=nil;s.pendingBytes=0;s.lost=0
+ signal(s.wake)
+}
+func signal(c chan struct{}){select{case c<-struct{}{}:default:}}
+
+func(m *Module) onConnect(_ context.Context,nodeID string,_ protocol.Hello) error {
+ m.mu.Lock();defer m.mu.Unlock()
+ for _,s:=range m.active{
+  if s.node!=nodeID {continue}
+  s.epoch++
+  s.ready=false;delete(m.byID,s.id);s.pending=nil;s.pendingBytes=0;s.lost=0
+  signal(s.wake)
+ }
+ return nil
+}
+
+func(m *Module) run(s *stream){
+ defer func(){m.mu.Lock();m.running--;m.mu.Unlock()}()
+ for {
+  m.mu.Lock()
+  if s.closed {m.mu.Unlock();return}
+  epoch:=s.epoch
+  subID:=id.New("sub")
+  s.id=subID;m.byID[subID]=s
+  m.mu.Unlock()
+  _,err:=m.call(context.Background(),s.node,protocol.TypeLogsSubscribe,protocol.LogsSubscribe{InstanceID:s.instance,SubscriptionID:subID})
+  m.mu.Lock()
+  if !s.closed && s.epoch==epoch {
+   if err!=nil {
+    for l:=range s.listeners {l.notify(realtime.LogNotice{Err:err})}
+    clear(s.listeners);m.close(s)
+   } else {
+    s.ready=true
+    for l:=range s.listeners {l.notify(realtime.LogNotice{Ready:true})}
+    for _,payload:=range s.pending {s.broadcast(payload)}
+    if s.lost>0 {payload,_:=json.Marshal(publicChunk{Lines:[]publicLine{},Dropped:s.lost});s.broadcast(payload)}
+    s.pending=nil;s.pendingBytes=0;s.lost=0
+   }
+  }
+  for !s.closed && s.epoch==epoch {
+   m.mu.Unlock();<-s.wake;m.mu.Lock()
+  }
+  closed:=s.closed
+  m.mu.Unlock()
+  // If the epoch changed, the previous device session no longer exists.
+  // Otherwise clean up even after a timeout: the device may have subscribed.
+  if closed { _,_=m.call(context.Background(),s.node,protocol.TypeLogsUnsubscribe,protocol.LogsUnsubscribe{SubscriptionID:subID});return }
+ }
+}
+
+func(s *stream) broadcast(payload json.RawMessage){ for l:=range s.listeners {l.notify(realtime.LogNotice{Chunk:payload})} }
+
+func(m *Module) onChunk(_ context.Context,nodeID string,e protocol.Envelope) error {
+ if len(e.Payload)>maxChunkBytes { return nil }
+ c,err:=protocol.Decode[protocol.LogChunk](e)
+ if err!=nil||len(c.Lines)>200||c.Dropped<0|| !validLines(c.Lines) { return nil }
+ p,err:=json.Marshal(publicChunk{publicLines(c.Lines),c.Dropped});if err!=nil||len(p)>maxChunkBytes{return nil}
+ m.mu.Lock();defer m.mu.Unlock()
+ s:=m.byID[c.SubscriptionID];if s==nil||s.node!=nodeID{return nil}
+ if s.ready {s.broadcast(p)} else if len(s.pending)<maxPendingChunks && len(p)<=maxPendingBytes-s.pendingBytes && s.lost==0 {
+  s.pending=append(s.pending,p);s.pendingBytes+=len(p)
+ } else {
+  s.lost+=min(c.Dropped,1<<29)+len(c.Lines)
+  s.lost=min(s.lost,1<<30)
+ }
+ return nil
 }
