@@ -32,7 +32,11 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 		create := in != nil
 		var previous tunnelRow
 		if create {
-			t = tunnelRow{ID: id.New(id.Tunnel), FrpcID: in.FrpcID, Type: in.Type, fields: in.fields, Secrets: in.Secrets, Status: "waiting", CreatedAt: nowMillis()}
+			t = tunnelRow{ID: id.New(id.Tunnel), FrpcID: in.FrpcID, Type: in.Type, fields: in.fields, Status: "waiting", CreatedAt: nowMillis()}
+			if err := in.Secrets.apply(&t.Secrets); err != nil {
+				return err
+			}
+
 			if t.FrpcID == "" {
 				return invalid("frpc_id", "请选择 frpc")
 			}
@@ -54,19 +58,13 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				return err
 			}
 			t = previous
-			if p != nil && !p.apply(&t) {
-				return invalid("body", "至少填写一个要修改的字段")
-			}
-			if p != nil && p.Options.set {
-				// The client sees names only; omitted write-only maps preserve their values.
-				if t.Options.RequestHeaders == nil {
-					t.Options.RequestHeaders = previous.Options.RequestHeaders
+			if p != nil {
+				changed, err := p.apply(&t)
+				if err != nil {
+					return err
 				}
-				if t.Options.ResponseHeaders == nil {
-					t.Options.ResponseHeaders = previous.Options.ResponseHeaders
-				}
-				if t.Options.Plugin != nil && previous.Options.Plugin != nil && t.Options.Plugin.Type == previous.Options.Plugin.Type && t.Options.Plugin.RequestHeaders == nil {
-					t.Options.Plugin.RequestHeaders = previous.Options.Plugin.RequestHeaders
+				if !changed {
+					return invalid("body", "至少填写一个要修改的字段")
 				}
 			}
 
@@ -76,10 +74,8 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 		}
 		toDeploy := map[string]bool{}
 		if action == "tunnel.delete" {
-			if t.Enabled {
-				toDeploy[t.FrpcID] = true
-			}
-			if err := m.dependentVisitors(ctx, tx, t.ID, t.Enabled, toDeploy, changedIDs); err != nil {
+			toDeploy[t.FrpcID] = true
+			if err := m.dependentVisitors(ctx, tx, t.ID, true, toDeploy, changedIDs); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM tunnels WHERE id=?`, t.ID); err != nil {
@@ -110,7 +106,8 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 			if isPort(t.Type) && t.RemotePort == nil {
 				t.RemotePort = port
 			}
-			if proxyChanged(previous, t) {
+			renderChanged := proxyChanged(previous, t)
+			if renderChanged {
 				toDeploy[t.FrpcID] = true
 				t.Status = "waiting"
 				t.StatusError = ""
@@ -119,8 +116,8 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				t.Status = "unknown"
 				t.StatusError = ""
 			}
-			if !create && (previous.Enabled != t.Enabled || t.Enabled && previous.Secrets.SecretKey != t.Secrets.SecretKey) {
-				if err := m.dependentVisitors(ctx, tx, t.ID, true, toDeploy, changedIDs); err != nil {
+			if !create && (renderChanged || previous.Name != t.Name) {
+				if err := m.dependentVisitors(ctx, tx, t.ID, renderChanged, toDeploy, changedIDs); err != nil {
 					return err
 				}
 			}
@@ -156,7 +153,7 @@ func (m *Module) dependentVisitors(ctx context.Context, q store.Querier, target 
 	}
 	for _, v := range vs {
 		changed[v.ID] = true
-		if v.Enabled && deploy {
+		if deploy {
 			toDeploy[v.FrpcID] = true
 		}
 	}

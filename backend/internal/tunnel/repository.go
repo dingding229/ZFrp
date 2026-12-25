@@ -73,15 +73,6 @@ func getVisitor(ctx context.Context, q store.Querier, id string) (visitorRow, er
 	return v, err
 }
 
-// protectedFields stores credentials and write-only HTTP header values together.
-// The envelope encoding remains compatible with previously stored credentials.
-type protectedFields struct {
-	secrets
-	RequestHeaders       map[string]string `json:"request_headers,omitempty"`
-	ResponseHeaders      map[string]string `json:"response_headers,omitempty"`
-	PluginRequestHeaders map[string]string `json:"plugin_request_headers,omitempty"`
-}
-
 func (m *Module) open(t *tunnelRow) error {
 	if len(t.sealed) == 0 {
 		return nil
@@ -90,36 +81,17 @@ func (m *Module) open(t *tunnelRow) error {
 	if err != nil {
 		return err
 	}
-	var protected protectedFields
-	if err := json.Unmarshal(p, &protected); err != nil {
-		return err
-	}
-	t.Secrets = protected.secrets
-	t.Options.RequestHeaders = protected.RequestHeaders
-	t.Options.ResponseHeaders = protected.ResponseHeaders
-	if t.Options.Plugin != nil {
-		t.Options.Plugin.RequestHeaders = protected.PluginRequestHeaders
-	}
-	return nil
+	return json.Unmarshal(p, &t.Secrets)
 }
 func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t tunnelRow, create bool) error {
-	public := t.Options
-	protected := protectedFields{secrets: t.Secrets, RequestHeaders: public.RequestHeaders, ResponseHeaders: public.ResponseHeaders}
-	public.RequestHeaders = nil
-	public.ResponseHeaders = nil
-	if public.Plugin != nil {
-		plugin := *public.Plugin
-		protected.PluginRequestHeaders = plugin.RequestHeaders
-		plugin.RequestHeaders = nil
-		public.Plugin = &plugin
-	}
-	opt, err := json.Marshal(public)
+	opt, err := json.Marshal(t.Options)
 	if err != nil {
 		return err
 	}
 	var sealed []byte
-	if t.Secrets != (secrets{}) || len(protected.RequestHeaders)+len(protected.ResponseHeaders)+len(protected.PluginRequestHeaders) > 0 {
-		p, err := json.Marshal(protected)
+	s := t.Secrets
+	if len(s.names())+len(s.RequestHeaders)+len(s.ResponseHeaders)+len(s.PluginRequestHeaders) > 0 {
+		p, err := json.Marshal(s)
 		if err != nil {
 			return err
 		}

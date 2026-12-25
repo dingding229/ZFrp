@@ -27,18 +27,6 @@ func invalid(field, msg string) error {
 var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 var headerNameRE = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
-func validHeaders(headers map[string]string) bool {
-	seen := map[string]bool{}
-	for k, v := range headers {
-		key := strings.ToLower(k)
-		if !headerNameRE.MatchString(k) || seen[key] || strings.ContainsAny(v, "\x00\r\n") {
-			return false
-		}
-		seen[key] = true
-	}
-	return true
-}
-
 var bandwidthRE = regexp.MustCompile(`^\d+(\.\d+)?(KB|MB)$`)
 
 func domainName(s string) string {
@@ -106,7 +94,7 @@ func checkShape(t *tunnelRow, preflight bool) error {
 		return invalid("custom_domains", "仅 HTTP、HTTPS、TCPMux 支持域名")
 	}
 	o := t.Options
-	if t.Type != "http" && (len(o.Locations) > 0 || o.HostHeaderRewrite != "" || len(o.RequestHeaders) > 0 || len(o.ResponseHeaders) > 0) {
+	if t.Type != "http" && (len(o.Locations) > 0 || o.HostHeaderRewrite != "" || len(t.Secrets.RequestHeaders) > 0 || len(t.Secrets.ResponseHeaders) > 0) {
 		return invalid("options", "路径和 HTTP 头设置仅适用于 HTTP")
 	}
 	if t.Type != "http" && t.Type != "tcpmux" && (o.HTTPUser != "" || o.RouteByHTTPUser != "" || t.Secrets.HTTPPassword != "") {
@@ -128,10 +116,6 @@ func checkShape(t *tunnelRow, preflight bool) error {
 		}
 		locs[p] = true
 	}
-	if !validHeaders(o.RequestHeaders) || !validHeaders(o.ResponseHeaders) || o.Plugin != nil && !validHeaders(o.Plugin.RequestHeaders) {
-		return invalid("options", "HTTP 头名称或值无效，名称须唯一（不区分大小写）")
-	}
-
 	if preflight {
 		return nil
 	}
@@ -159,6 +143,9 @@ func checkShape(t *tunnelRow, preflight bool) error {
 		if t.LocalPort == nil || !validPort(*t.LocalPort) {
 			return invalid("local_port", "本地端口须为 1 至 65535，或改用客户端插件")
 		}
+		if len(t.Secrets.PluginRequestHeaders) > 0 {
+			return invalid("secrets.plugin_request_headers", "未指定客户端插件")
+		}
 		if t.Secrets.PluginPassword != "" {
 			return invalid("secrets.plugin_password", "未指定客户端插件")
 		}
@@ -166,7 +153,7 @@ func checkShape(t *tunnelRow, preflight bool) error {
 		if t.LocalPort != nil || t.LocalIP != "" {
 			return invalid("local_port", "使用插件时不能指定本地地址或端口")
 		}
-		if err := checkPlugin(*o.Plugin, t.Secrets.PluginPassword); err != nil {
+		if err := checkPlugin(*o.Plugin, t.Secrets.PluginPassword, t.Secrets.PluginRequestHeaders); err != nil {
 			return err
 		}
 	}
@@ -180,8 +167,8 @@ func positive(vs ...*int) bool {
 	}
 	return true
 }
-func checkPlugin(p pluginOptions, password string) error {
-	o := pluginObject(p, password)
+func checkPlugin(p pluginOptions, password string, headers map[string]string) error {
+	o := pluginObject(p, password, headers)
 	var allowed, required []string
 	switch p.Type {
 	case "http_proxy":

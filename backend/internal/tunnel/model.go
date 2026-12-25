@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -16,38 +18,38 @@ type healthCheck struct {
 	Path            string `json:"path,omitempty"`
 }
 type pluginOptions struct {
-	Type              string            `json:"type"`
-	LocalAddr         string            `json:"local_addr,omitempty"`
-	LocalPath         string            `json:"local_path,omitempty"`
-	StripPrefix       string            `json:"strip_prefix,omitempty"`
-	UnixPath          string            `json:"unix_path,omitempty"`
-	Username          string            `json:"username,omitempty"`
-	HostHeaderRewrite string            `json:"host_header_rewrite,omitempty"`
-	RequestHeaders    map[string]string `json:"request_headers,omitempty"`
-	EnableHTTP2       *bool             `json:"enable_http2,omitempty"`
-	CRTPath           string            `json:"crt_path,omitempty"`
-	KeyPath           string            `json:"key_path,omitempty"`
+	Type              string `json:"type"`
+	LocalAddr         string `json:"local_addr,omitempty"`
+	LocalPath         string `json:"local_path,omitempty"`
+	StripPrefix       string `json:"strip_prefix,omitempty"`
+	UnixPath          string `json:"unix_path,omitempty"`
+	Username          string `json:"username,omitempty"`
+	HostHeaderRewrite string `json:"host_header_rewrite,omitempty"`
+	EnableHTTP2       *bool  `json:"enable_http2,omitempty"`
+	CRTPath           string `json:"crt_path,omitempty"`
+	KeyPath           string `json:"key_path,omitempty"`
 }
 type options struct {
-	UseEncryption        bool              `json:"use_encryption,omitempty"`
-	UseCompression       bool              `json:"use_compression,omitempty"`
-	BandwidthLimit       string            `json:"bandwidth_limit,omitempty"`
-	BandwidthLimitMode   string            `json:"bandwidth_limit_mode,omitempty"`
-	ProxyProtocolVersion string            `json:"proxy_protocol_version,omitempty"`
-	HealthCheck          *healthCheck      `json:"health_check,omitempty"`
-	Locations            []string          `json:"locations,omitempty"`
-	HTTPUser             string            `json:"http_user,omitempty"`
-	HostHeaderRewrite    string            `json:"host_header_rewrite,omitempty"`
-	RequestHeaders       map[string]string `json:"request_headers,omitempty"`
-	ResponseHeaders      map[string]string `json:"response_headers,omitempty"`
-	RouteByHTTPUser      string            `json:"route_by_http_user,omitempty"`
-	Plugin               *pluginOptions    `json:"plugin,omitempty"`
+	UseEncryption        bool           `json:"use_encryption,omitempty"`
+	UseCompression       bool           `json:"use_compression,omitempty"`
+	BandwidthLimit       string         `json:"bandwidth_limit,omitempty"`
+	BandwidthLimitMode   string         `json:"bandwidth_limit_mode,omitempty"`
+	ProxyProtocolVersion string         `json:"proxy_protocol_version,omitempty"`
+	HealthCheck          *healthCheck   `json:"health_check,omitempty"`
+	Locations            []string       `json:"locations,omitempty"`
+	HTTPUser             string         `json:"http_user,omitempty"`
+	HostHeaderRewrite    string         `json:"host_header_rewrite,omitempty"`
+	RouteByHTTPUser      string         `json:"route_by_http_user,omitempty"`
+	Plugin               *pluginOptions `json:"plugin,omitempty"`
 }
 type secrets struct {
-	SecretKey      string `json:"secret_key,omitempty"`
-	HTTPPassword   string `json:"http_password,omitempty"`
-	LBGroupKey     string `json:"lb_group_key,omitempty"`
-	PluginPassword string `json:"plugin_password,omitempty"`
+	SecretKey            string            `json:"secret_key,omitempty"`
+	HTTPPassword         string            `json:"http_password,omitempty"`
+	LBGroupKey           string            `json:"lb_group_key,omitempty"`
+	PluginPassword       string            `json:"plugin_password,omitempty"`
+	RequestHeaders       map[string]string `json:"request_headers,omitempty"`
+	ResponseHeaders      map[string]string `json:"response_headers,omitempty"`
+	PluginRequestHeaders map[string]string `json:"plugin_request_headers,omitempty"`
 }
 
 func (s secrets) names() []string {
@@ -76,9 +78,9 @@ type fields struct {
 }
 type tunnelInput struct {
 	fields
-	FrpcID  string  `json:"frpc_id"`
-	Type    string  `json:"type"`
-	Secrets secrets `json:"secrets"`
+	FrpcID  string      `json:"frpc_id"`
+	Type    string      `json:"type"`
+	Secrets secretPatch `json:"secrets"`
 }
 
 // fieldPatch distinguishes omission from explicit null on nullable fields, and
@@ -109,10 +111,13 @@ func (p fieldPatch[T]) apply(v *T) bool {
 }
 
 type secretPatch struct {
-	SecretKey      fieldPatch[string] `json:"secret_key"`
-	HTTPPassword   fieldPatch[string] `json:"http_password"`
-	LBGroupKey     fieldPatch[string] `json:"lb_group_key"`
-	PluginPassword fieldPatch[string] `json:"plugin_password"`
+	SecretKey            fieldPatch[string]             `json:"secret_key"`
+	HTTPPassword         fieldPatch[string]             `json:"http_password"`
+	LBGroupKey           fieldPatch[string]             `json:"lb_group_key"`
+	PluginPassword       fieldPatch[string]             `json:"plugin_password"`
+	RequestHeaders       fieldPatch[map[string]*string] `json:"request_headers"`
+	ResponseHeaders      fieldPatch[map[string]*string] `json:"response_headers"`
+	PluginRequestHeaders fieldPatch[map[string]*string] `json:"plugin_request_headers"`
 }
 type tunnelPatch struct {
 	Name          fieldPatch[string]      `json:"name"`
@@ -128,12 +133,48 @@ type tunnelPatch struct {
 	Secrets       fieldPatch[secretPatch] `json:"secrets"`
 }
 
-func (p tunnelPatch) apply(t *tunnelRow) bool {
-	changed := false
-	for _, v := range []bool{p.Name.apply(&t.Name), p.Enabled.apply(&t.Enabled), p.LocalIP.apply(&t.LocalIP), p.LocalPort.apply(&t.LocalPort), p.RemotePort.apply(&t.RemotePort), p.CustomDomains.apply(&t.CustomDomains), p.Subdomain.apply(&t.Subdomain), p.LBGroup.apply(&t.LBGroup), p.Remark.apply(&t.Remark), p.Options.apply(&t.Options), p.Secrets.value.SecretKey.apply(&t.Secrets.SecretKey), p.Secrets.value.HTTPPassword.apply(&t.Secrets.HTTPPassword), p.Secrets.value.LBGroupKey.apply(&t.Secrets.LBGroupKey), p.Secrets.value.PluginPassword.apply(&t.Secrets.PluginPassword)} {
+func (p secretPatch) apply(s *secrets) error {
+	p.SecretKey.apply(&s.SecretKey)
+	p.HTTPPassword.apply(&s.HTTPPassword)
+	p.LBGroupKey.apply(&s.LBGroupKey)
+	p.PluginPassword.apply(&s.PluginPassword)
+	for _, x := range []struct {
+		name    string
+		dst     *map[string]string
+		changes fieldPatch[map[string]*string]
+	}{
+		{"request_headers", &s.RequestHeaders, p.RequestHeaders},
+		{"response_headers", &s.ResponseHeaders, p.ResponseHeaders},
+		{"plugin_request_headers", &s.PluginRequestHeaders, p.PluginRequestHeaders},
+	} {
+		if !x.changes.set {
+			continue
+		}
+		merged := make(map[string]string, len(*x.dst)+len(x.changes.value))
+		maps.Copy(merged, *x.dst)
+		seen := map[string]bool{}
+		for raw, value := range x.changes.value {
+			name := http.CanonicalHeaderKey(raw)
+			if !headerNameRE.MatchString(raw) || seen[name] || value != nil && strings.ContainsAny(*value, "\x00\r\n") {
+				return invalid("secrets."+x.name, "HTTP 头名称或值无效，名称须唯一（不区分大小写）")
+			}
+			seen[name] = true
+			if value == nil {
+				delete(merged, name)
+			} else {
+				merged[name] = *value
+			}
+		}
+		*x.dst = merged
+	}
+	return nil
+}
+func (p tunnelPatch) apply(t *tunnelRow) (bool, error) {
+	changed := p.Secrets.set
+	for _, v := range []bool{p.Name.apply(&t.Name), p.Enabled.apply(&t.Enabled), p.LocalIP.apply(&t.LocalIP), p.LocalPort.apply(&t.LocalPort), p.RemotePort.apply(&t.RemotePort), p.CustomDomains.apply(&t.CustomDomains), p.Subdomain.apply(&t.Subdomain), p.LBGroup.apply(&t.LBGroup), p.Remark.apply(&t.Remark), p.Options.apply(&t.Options)} {
 		changed = changed || v
 	}
-	return changed || p.Secrets.set
+	return changed, p.Secrets.value.apply(&t.Secrets)
 }
 
 type tunnelRow struct {
@@ -154,35 +195,19 @@ type trafficAmount struct {
 	In  int64 `json:"bytes_in"`
 	Out int64 `json:"bytes_out"`
 }
-type pluginView struct {
-	pluginOptions
-	RequestHeaderNames []string `json:"request_header_names,omitempty"`
-}
-type optionsView struct {
-	options
-	Plugin              *pluginView `json:"plugin,omitempty"`
-	RequestHeaderNames  []string    `json:"request_header_names,omitempty"`
-	ResponseHeaderNames []string    `json:"response_header_names,omitempty"`
+type headerNames struct {
+	Request       []string `json:"request_headers"`
+	Response      []string `json:"response_headers"`
+	PluginRequest []string `json:"plugin_request_headers"`
 }
 
-func safeOptions(o options) optionsView {
-	v := optionsView{RequestHeaderNames: slices.Sorted(maps.Keys(o.RequestHeaders)), ResponseHeaderNames: slices.Sorted(maps.Keys(o.ResponseHeaders))}
-	o.RequestHeaders = nil
-	o.ResponseHeaders = nil
-	if o.Plugin != nil {
-		copy := *o.Plugin
-		names := slices.Sorted(maps.Keys(copy.RequestHeaders))
-		copy.RequestHeaders = nil
-		v.Plugin = &pluginView{pluginOptions: copy, RequestHeaderNames: names}
-		o.Plugin = nil
-	}
-	v.options = o
-	return v
+func (s secrets) headerNames() headerNames {
+	keys := func(h map[string]string) []string { return append([]string{}, slices.Sorted(maps.Keys(h))...) }
+	return headerNames{keys(s.RequestHeaders), keys(s.ResponseHeaders), keys(s.PluginRequestHeaders)}
 }
 
 type tunnelView struct {
 	fields
-	Options         optionsView     `json:"options"`
 	ID              string          `json:"id"`
 	FrpcID          string          `json:"frpc_id"`
 	FrpsID          string          `json:"frps_id"`
@@ -191,6 +216,7 @@ type tunnelView struct {
 	FrpsName        string          `json:"frps_name"`
 	NodeName        string          `json:"node_name"`
 	Type            string          `json:"type"`
+	HeaderNames     headerNames     `json:"header_names"`
 	SecretsSet      []string        `json:"secrets_set"`
 	AccessAddresses []string        `json:"access_addresses"`
 	Status          string          `json:"status"`

@@ -110,17 +110,23 @@ func TestOfficialFRPCVerify(t *testing.T) {
 				in.Options.Locations = []string{"/example"}
 				in.Options.HTTPUser = "example"
 				in.Options.RouteByHTTPUser = "tenant"
-				in.Options.RequestHeaders = map[string]string{"X-Example": "request"}
-				in.Options.ResponseHeaders = map[string]string{"X-Test": "response"}
+				in.Secrets.RequestHeaders = fieldPatch[map[string]*string]{true, map[string]*string{"X-Example": ptr("request")}}
+				in.Secrets.ResponseHeaders = fieldPatch[map[string]*string]{true, map[string]*string{"X-Test": ptr("response")}}
 				in.Options.HealthCheck = &healthCheck{Type: "http", Path: "/health", IntervalSeconds: ptr(5)}
-				in.Secrets.HTTPPassword = "example-password"
+				in.Secrets.HTTPPassword = fieldPatch[string]{true, "example-password"}
 			}
+			if typ == "https" {
+				in.LocalPort = nil
+				in.Options.Plugin = &pluginOptions{Type: "http2http", LocalAddr: "127.0.0.1:9010"}
+				in.Secrets.PluginRequestHeaders = fieldPatch[map[string]*string]{true, map[string]*string{"X-Plugin": ptr("example")}}
+			}
+
 			if typ == "tcp" {
 				in.LocalPort = nil
 				in.Options.Plugin = &pluginOptions{Type: "socks5", Username: "example"}
-				in.Secrets.PluginPassword = "example-password"
+				in.Secrets.PluginPassword = fieldPatch[string]{true, "example-password"}
 				in.LBGroup = "example"
-				in.Secrets.LBGroupKey = "example-group-key"
+				in.Secrets.LBGroupKey = fieldPatch[string]{true, "example-group-key"}
 			}
 			row := create(t, f, in)
 			if isPrivate(typ) {

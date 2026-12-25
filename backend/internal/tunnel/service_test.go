@@ -204,7 +204,7 @@ func TestConflictCodesAndGrouping(t *testing.T) {
 	create(t, f, request("a", "udp", "不同协议可共用", ptr(7000)))
 	a := request("a", "tcp", "组一", ptr(9990))
 	a.LBGroup = "one"
-	a.Secrets.LBGroupKey = "same-key"
+	a.Secrets.LBGroupKey = fieldPatch[string]{true, "same-key"}
 	a.Enabled = false
 	row := create(t, f, a)
 	b := request("b", "tcp", "组二", nil)
@@ -214,7 +214,7 @@ func TestConflictCodesAndGrouping(t *testing.T) {
 		t.Fatalf("group did not reuse port: %+v", got)
 	}
 	b.Name = "组二改密钥"
-	b.Secrets.LBGroupKey = "wrong"
+	b.Secrets.LBGroupKey = fieldPatch[string]{true, "wrong"}
 	_, err := f.tunnelMutation(f.ctx, "tunnel.create", "", &b, nil)
 	expectCode(t, err, "port_conflict")
 	b.Secrets = a.Secrets
@@ -251,7 +251,7 @@ func TestConflictCodesAndGrouping(t *testing.T) {
 func TestRenameSecretsVisitorCascadeAndAtomicRollback(t *testing.T) {
 	f := newFixture(t)
 	in := request("a", "stcp", "原名称", nil)
-	in.Secrets.SecretKey = "test-private-key"
+	in.Secrets.SecretKey = fieldPatch[string]{true, "test-private-key"}
 	original := create(t, f, in)
 	vi := visitorInput{FrpcID: "b", TunnelID: original.ID, visitorFields: visitorFields{Name: "访问端", Enabled: true, BindPort: 9200}}
 	v, err := f.visitorMutation(f.ctx, "visitor.create", "", &vi, nil)
@@ -277,6 +277,14 @@ func TestRenameSecretsVisitorCascadeAndAtomicRollback(t *testing.T) {
 	if err = f.DB.QueryRowContext(f.ctx, `SELECT count(*) FROM test_deploys WHERE reason='tunnel.update'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("rename requested deployment: %d %v", n, err)
 	}
+	changeBackend := tunnelPatch{LocalPort: fieldPatch[*int]{true, ptr(9020)}}
+	if _, err = f.tunnelMutation(f.ctx, "tunnel.update", original.ID, nil, &changeBackend); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.DB.QueryRowContext(f.ctx, `SELECT count(DISTINCT instance_id) FROM test_deploys WHERE reason='tunnel.update' AND instance_id IN ('a','b')`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("update did not register deployment for both frpc: %d %v", n, err)
+	}
+
 	sub := *f.Module
 	sub.Audit = fakeAudit{fail: true}
 	if _, err = sub.tunnelMutation(f.ctx, "tunnel.delete", original.ID, nil, nil); err == nil {
@@ -324,10 +332,10 @@ func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
 		t.Fatal(check.Body.String())
 	}
 	create(t, f, request("a", "tcp", "端口未被保留", ptr(9100)))
-	w := send("/tunnels", `{"frpc_id":"a","type":"http","name":"HTTP","local_port":9010,"custom_domains":["example.test"],"options":{"request_headers":{"Authorization":"secret-header-value"},"response_headers":{"X-Token":"secret-response-value"}}}`, f.createTunnel)
+	w := send("/tunnels", `{"frpc_id":"a","type":"http","name":"HTTP","local_port":9010,"custom_domains":["example.test"],"secrets":{"request_headers":{"Authorization":"secret-header-value","X-Delete":"secret-delete-value"},"response_headers":{"X-Token":"secret-response-value"}}}`, f.createTunnel)
 	var view struct {
-		ID      string                     `json:"id"`
-		Options map[string]json.RawMessage `json:"options"`
+		ID          string      `json:"id"`
+		HeaderNames headerNames `json:"header_names"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
@@ -351,6 +359,44 @@ func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
 	if !bytes.Contains(cfgJSON, []byte("secret-header-value")) {
 		t.Fatal("authorized frpc config did not receive header")
 	}
+	if !reflect.DeepEqual(view.HeaderNames.Request, []string{"Authorization", "X-Delete"}) || !reflect.DeepEqual(view.HeaderNames.Response, []string{"X-Token"}) || view.HeaderNames.PluginRequest == nil {
+		t.Fatalf("wrong header_names: %+v", view.HeaderNames)
+	}
+	patch := func(body string) (tunnelView, error) {
+		r := httptest.NewRequest(http.MethodPatch, "/tunnels/"+view.ID, strings.NewReader(body))
+		r.SetPathValue("id", view.ID)
+		out := httptest.NewRecorder()
+		err := f.patchTunnel(out, r)
+		var response tunnelView
+		if err == nil {
+			if err = json.Unmarshal(out.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return response, err
+	}
+	_, err = patch(`{"options":{"request_headers":{"X-Bad":"legacy"}}}`)
+	expectCode(t, err, "bad_request")
+	_, err = patch(`{"secrets":{"request_headers":{"x-dupe":"one","X-Dupe":"two"}}}`)
+	expectCode(t, err, "bad_request")
+	patched, err := patch(`{"secrets":{"request_headers":{"x-delete":null,"x-new":"secret-added"}}}`)
+	if err != nil || !reflect.DeepEqual(patched.HeaderNames.Request, []string{"Authorization", "X-New"}) || !reflect.DeepEqual(patched.HeaderNames.Response, []string{"X-Token"}) {
+		t.Fatalf("per-header patch: %+v, %v", patched.HeaderNames, err)
+	}
+	cfg, err = f.ProxiesFor(f.ctx, f.DB, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON, _ = json.Marshal(cfg)
+	for _, value := range []string{"secret-added", "secret-header-value", "secret-response-value"} {
+		if !bytes.Contains(cfgJSON, []byte(value)) {
+			t.Fatalf("expected configured value %q", value)
+		}
+	}
+	if bytes.Contains(cfgJSON, []byte("secret-delete-value")) {
+		t.Fatal("null did not remove the header")
+	}
+
 }
 
 func TestReportsScopedAndOutOfOrder(t *testing.T) {

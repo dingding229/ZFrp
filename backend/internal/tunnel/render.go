@@ -35,7 +35,7 @@ func proxyObject(t tunnelRow) object {
 	p := object{"name": t.ID, "type": t.Type}
 	o, s := t.Options, t.Secrets
 	if o.Plugin != nil {
-		p["plugin"] = pluginObject(*o.Plugin, s.PluginPassword)
+		p["plugin"] = pluginObject(*o.Plugin, s.PluginPassword, s.PluginRequestHeaders)
 	} else {
 		p.str("localIP", t.LocalIP)
 		p.integer("localPort", t.LocalPort)
@@ -87,8 +87,8 @@ func proxyObject(t tunnelRow) object {
 			p["locations"] = o.Locations
 		}
 		p.str("hostHeaderRewrite", o.HostHeaderRewrite)
-		p.headers("requestHeaders", o.RequestHeaders)
-		p.headers("responseHeaders", o.ResponseHeaders)
+		p.headers("requestHeaders", s.RequestHeaders)
+		p.headers("responseHeaders", s.ResponseHeaders)
 	}
 	if t.Type == "tcpmux" {
 		p["multiplexer"] = "httpconnect"
@@ -98,7 +98,7 @@ func proxyObject(t tunnelRow) object {
 	}
 	return p
 }
-func pluginObject(o pluginOptions, password string) object {
+func pluginObject(o pluginOptions, password string, headers map[string]string) object {
 	p := object{"type": o.Type}
 	switch o.Type {
 	case "http_proxy", "static_file":
@@ -113,7 +113,7 @@ func pluginObject(o pluginOptions, password string) object {
 	p.str("stripPrefix", o.StripPrefix)
 	p.str("unixPath", o.UnixPath)
 	p.str("hostHeaderRewrite", o.HostHeaderRewrite)
-	p.headers("requestHeaders", o.RequestHeaders)
+	p.headers("requestHeaders", headers)
 	p.flag("enableHTTP2", o.EnableHTTP2)
 	p.str("crtPath", o.CRTPath)
 	p.str("keyPath", o.KeyPath)
