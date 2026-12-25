@@ -26,7 +26,7 @@ D=(docker compose -f compose.yml)
 # Waiting in the parent is interruptible, so another signal only records it.
 shield() {
   trap '' TERM INT
-  timeout --foreground --signal=KILL "$@" &
+  setsid timeout --signal=KILL "$@" &
   local pid=$! rc
   trap 'interrupted=1' TERM INT
   while :; do
