@@ -28,15 +28,10 @@ type state struct {
 	Digest          string                `json:"digest"`
 	Version         string                `json:"version"`
 	HighestRevision int64                 `json:"highest_revision"`
-	Pending         *pending              `json:"pending,omitempty"`
+	HighestSeq      int64                 `json:"highest_seq"`
+	CommandID       string                `json:"command_id"` // HighestSeq 对应的命令；重发同一命令时据此继续
 	Switching       *switching            `json:"switching,omitempty"`
 	Last            *lastResult           `json:"last,omitempty"`
-}
-
-// pending 是已接受、尚无结果的下发。agent 在切换前重启时，面板会重发同一命令，据此允许重新执行。
-type pending struct {
-	Revision int64  `json:"revision"`
-	Digest   string `json:"digest"`
 }
 
 // switching 存在即表示目录与进程正在切换，启动时需要恢复。
@@ -51,6 +46,19 @@ type lastResult struct {
 	CommandID string          `json:"command_id"`
 	Method    string          `json:"method"`
 	Error     *protocol.Error `json:"error,omitempty"`
+}
+
+// tombstone 记录已移除的实例，使迟到的旧命令不会让它复活。不自动清理。
+type tombstone struct {
+	Kind      protocol.Kind `json:"kind,omitempty"` // 本机从未有过该实例时为空
+	Seq       int64         `json:"seq"`
+	Revision  int64         `json:"revision"`
+	CommandID string        `json:"command_id"`
+}
+
+func (t tombstone) report(id string) protocol.InstanceReport {
+	return protocol.InstanceReport{InstanceID: id, Kind: t.Kind, State: protocol.StateStopped, DesiredState: protocol.DesiredStopped,
+		HighestRevision: t.Revision, HighestSeq: t.Seq}
 }
 
 func readJSON(p string, v any) error {

@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -54,7 +56,8 @@ type Supervisor struct {
 
 	mu        sync.Mutex
 	instances map[string]*instance
-	runCtx    context.Context // Run 开始后非空
+	graves    map[string]tombstone // tombstones.json 的内容
+	runCtx    context.Context      // Run 开始后非空
 	wg        sync.WaitGroup
 
 	// fault 只在测试中设置，用于在切换的各个位置模拟断电。
@@ -74,7 +77,10 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
-		instances: map[string]*instance{}, fault: func(string) {}}
+		instances: map[string]*instance{}, graves: map[string]tombstone{}, fault: func(string) {}}
+	if err := readJSON(s.gravesPath(), &s.graves); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("读取墓碑: %w", err)
+	}
 	if err := os.MkdirAll(s.root(), 0o700); err != nil {
 		return nil, err
 	}
@@ -93,6 +99,15 @@ func New(o Options) (*Supervisor, error) {
 			continue
 		}
 		i := s.newInstance(e.Name())
+		if t, ok := s.graves[i.id]; ok {
+			var st state
+			if err := readJSON(i.path("state.json"), &st); err != nil || st.HighestSeq <= t.Seq { // 移除到一半
+				if err := os.RemoveAll(i.dir); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		if err := i.load(); err != nil {
 			// 单个实例损坏不影响其他实例；面板发现缺少它后会重新下发。
 			o.Log.Error("本地状态无法读取，已跳过该实例", "instance", e.Name(), "error", err)
@@ -101,6 +116,53 @@ func New(o Options) (*Supervisor, error) {
 		s.instances[i.id] = i
 	}
 	return s, nil
+}
+
+func (s *Supervisor) gravesPath() string { return filepath.Join(s.Dir, "tombstones.json") }
+
+// bury 写入墓碑。seen 是实例当前的最大序号等，实例不存在时为零值。同一命令重复执行直接返回已有的墓碑。
+func (s *Supervisor) bury(id, cmdID string, seq int64, seen tombstone) (tombstone, *protocol.Error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buryLocked(id, cmdID, seq, seen)
+}
+
+func (s *Supervisor) buryLocked(id, cmdID string, seq int64, seen tombstone) (tombstone, *protocol.Error) {
+	old, buried := s.graves[id]
+	if buried && old.CommandID == cmdID && old.Seq == seq {
+		return old, nil
+	}
+	if highest := max(old.Seq, seen.Seq); seq <= highest {
+		return old, stale("命令序号", seq, highest)
+	}
+	if seen.Kind == "" {
+		seen.Kind = old.Kind
+	}
+	t := tombstone{Kind: seen.Kind, Seq: seq, Revision: max(old.Revision, seen.Revision), CommandID: cmdID}
+	s.graves[id] = t
+	if err := writeJSON(s.gravesPath(), s.graves); err != nil {
+		if delete(s.graves, id); buried {
+			s.graves[id] = old
+		}
+		return old, internal("写入墓碑", err)
+	}
+	return t, nil
+}
+
+// removeAbsent 处理本机没有的实例：同样留下墓碑，并清除可能存在的损坏目录。
+func (s *Supervisor) removeAbsent(id, cmdID string, seq int64) (any, *protocol.Error, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.instances[id] != nil {
+		return nil, nil, false
+	}
+	t, e := s.buryLocked(id, cmdID, seq, tombstone{})
+	if e == nil {
+		if err := os.RemoveAll(filepath.Join(s.root(), id)); err != nil {
+			e = internal("删除实例", err)
+		}
+	}
+	return t.report(id), e, true
 }
 
 func (s *Supervisor) root() string { return filepath.Join(s.Dir, "instances") }
@@ -152,23 +214,30 @@ func (s *Supervisor) Execute(ctx context.Context, commandID string, t protocol.T
 			if err := checkApply(p); err != nil {
 				return nil, err
 			}
-			return s.withInstance(p.InstanceID, true, func(i *instance) (any, *protocol.Error) {
+			return s.withInstance(p.InstanceID, p.Seq, &p, func(i *instance) (any, *protocol.Error) {
 				return i.apply(ctx, commandID, p, progress)
 			})
 		})
 	case protocol.TypeInstanceControl:
 		result, e = decode(payload, func(p protocol.InstanceControl) (any, *protocol.Error) {
-			return s.withInstance(p.InstanceID, false, func(i *instance) (any, *protocol.Error) {
-				return i.control(ctx, p.Action)
+			if err := checkTarget(p.InstanceID, p.Seq); err != nil {
+				return nil, err
+			}
+			return s.withInstance(p.InstanceID, p.Seq, nil, func(i *instance) (any, *protocol.Error) {
+				return i.control(ctx, commandID, p)
 			})
 		})
 	case protocol.TypeInstanceRemove:
 		result, e = decode(payload, func(p protocol.InstanceRemove) (any, *protocol.Error) {
-			r, err := s.withInstance(p.InstanceID, false, func(i *instance) (any, *protocol.Error) { return p, i.remove() })
-			if err != nil && err.Code == protocol.ErrInstanceNotFound {
-				return p, nil // 不存在也算成功
+			if err := checkTarget(p.InstanceID, p.Seq); err != nil {
+				return nil, err
 			}
-			return r, err
+			if r, e, done := s.removeAbsent(p.InstanceID, commandID, p.Seq); done {
+				return r, e
+			}
+			return s.withInstance(p.InstanceID, p.Seq, nil, func(i *instance) (any, *protocol.Error) {
+				return i.remove(commandID, p.Seq)
+			})
 		})
 	default:
 		return nil, &protocol.Error{Code: protocol.ErrUnsupported, Message: "不支持的命令 " + string(t)}
@@ -188,10 +257,21 @@ func decode[T any](raw json.RawMessage, fn func(T) (any, *protocol.Error)) (any,
 	return fn(v)
 }
 
-func checkApply(p protocol.InstanceApply) *protocol.Error {
-	switch {
-	case !idPattern.MatchString(p.InstanceID):
+func checkTarget(id string, seq int64) *protocol.Error {
+	if !idPattern.MatchString(id) {
 		return invalid("实例 ID 无效")
+	}
+	if seq <= 0 {
+		return invalid("命令序号无效")
+	}
+	return nil
+}
+
+func checkApply(p protocol.InstanceApply) *protocol.Error {
+	if err := checkTarget(p.InstanceID, p.Seq); err != nil {
+		return err
+	}
+	switch {
 	case p.Kind != protocol.KindFRPS && p.Kind != protocol.KindFRPC:
 		return invalid("实例类型无效")
 	case p.Revision <= 0:
@@ -208,18 +288,31 @@ func checkApply(p protocol.InstanceApply) *protocol.Error {
 	return nil
 }
 
-// withInstance 取得实例并独占执行 fn。create 为真时不存在则新建。
-func (s *Supervisor) withInstance(id string, create bool, fn func(*instance) (any, *protocol.Error)) (any, *protocol.Error) {
+// withInstance 取得实例并独占执行 fn。create 非空时不存在则新建，除非它比墓碑更旧。
+func (s *Supervisor) withInstance(id string, seq int64, create *protocol.InstanceApply, fn func(*instance) (any, *protocol.Error)) (any, *protocol.Error) {
 	for {
 		s.mu.Lock()
 		i := s.instances[id]
 		if i == nil {
-			if !create {
+			t := s.graves[id]
+			var e *protocol.Error
+			switch {
+			case seq <= t.Seq:
+				e = stale("命令序号", seq, t.Seq)
+			case create == nil:
+				e = &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例不存在"}
+			case create.Revision <= t.Revision:
+				e = stale("修订号", create.Revision, t.Revision)
+			}
+			if e != nil {
 				s.mu.Unlock()
-				return nil, &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例不存在"}
+				if create != nil {
+					return protocol.ApplyResult{Report: t.report(id), Method: "none"}, e
+				}
+				return t.report(id), e
 			}
 			i = s.newInstance(id)
-			if err := i.create(); err != nil {
+			if err := i.create(t); err != nil {
 				s.mu.Unlock()
 				return nil, internal("创建实例目录", err)
 			}

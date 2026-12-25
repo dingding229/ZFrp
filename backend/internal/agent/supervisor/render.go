@@ -173,7 +173,7 @@ func (s source) clean(text string) string {
 	}
 	hide(s.AuthToken)
 	if cfg, err := parseConfig(s.Config); err == nil {
-		walkSecrets(cfg, hide)
+		walkSecrets(cfg, false, hide)
 	}
 	text = strings.TrimSpace(text)
 	if r := []rune(text); len(r) > 800 {
@@ -182,19 +182,24 @@ func (s source) clean(text string) string {
 	return text
 }
 
-func walkSecrets(v any, found func(string)) {
+// walkSecrets 找出敏感值。请求头、响应头的值也可能是凭证；过短的不替换，以免把错误信息改得无法阅读。
+func walkSecrets(v any, header bool, found func(string)) {
 	switch v := v.(type) {
 	case map[string]any:
 		for k, x := range v {
 			if s, ok := x.(string); ok && secretKey.MatchString(k) {
 				found(s)
 			} else {
-				walkSecrets(x, found)
+				walkSecrets(x, header || k == "requestHeaders" || k == "responseHeaders", found)
 			}
 		}
 	case []any:
 		for _, x := range v {
-			walkSecrets(x, found)
+			walkSecrets(x, header, found)
+		}
+	case string:
+		if header && len(v) >= 4 {
+			found(v)
 		}
 	}
 }

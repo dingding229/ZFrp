@@ -57,15 +57,15 @@ func (i *instance) logPath() string { return i.path("logs", "frp.log") }
 
 func (i *instance) save() error { return writeJSON(i.path("state.json"), i.st) }
 
-// create 建立全新的目录，清除同名的残留。
-func (i *instance) create() error {
+// create 建立全新的目录，清除同名的残留。曾被移除的实例沿用墓碑中的最大序号与修订号。
+func (i *instance) create(t tombstone) error {
 	if err := os.RemoveAll(i.dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(i.path("logs"), 0o700); err != nil {
 		return err
 	}
-	i.st.DesiredState = protocol.DesiredStopped
+	i.st = state{DesiredState: protocol.DesiredStopped, HighestSeq: t.Seq, HighestRevision: t.Revision}
 	if err := i.save(); err != nil {
 		return err
 	}
@@ -89,7 +89,7 @@ func (i *instance) load() error {
 		}
 		i.st.Last = &lastResult{CommandID: sw.CommandID, Error: &protocol.Error{
 			Code: protocol.ErrInterrupted, Message: "agent 在切换配置时重启，已恢复到切换前的状态"}}
-		i.st.Switching, i.st.Pending = nil, nil
+		i.st.Switching = nil
 		if err := i.save(); err != nil {
 			return err
 		}
@@ -166,7 +166,7 @@ func (i *instance) update(s protocol.State, lastError string) bool {
 	r := protocol.InstanceReport{
 		InstanceID: i.id, Kind: i.st.Kind, State: s, DesiredState: i.st.DesiredState,
 		FRPVersion: i.st.Version, AppliedRevision: i.st.Revision, AppliedDigest: i.st.Digest,
-		HighestRevision: i.st.HighestRevision, LastError: lastError,
+		HighestRevision: i.st.HighestRevision, HighestSeq: i.st.HighestSeq, LastError: lastError,
 	}
 	var admin endpoint
 	if i.proc != nil {
@@ -417,6 +417,31 @@ func (i *instance) startChecked(ctx context.Context, needLogin bool) error {
 
 // ---------- 命令 ----------
 
+// begin 检查命令顺序，并在执行前把序号与命令 ID 写盘。change 与它们在同一次写入中生效。
+// resumed 为真表示上次已开始执行该命令，但没有留下结果。
+func (i *instance) begin(cmdID string, seq int64, change func()) (resumed bool, e *protocol.Error) {
+	switch {
+	case seq == i.st.HighestSeq && cmdID == i.st.CommandID:
+		resumed = true
+	case seq <= i.st.HighestSeq:
+		return false, stale("命令序号", seq, i.st.HighestSeq)
+	}
+	old := i.st
+	i.st.HighestSeq, i.st.CommandID = seq, cmdID
+	change()
+	if err := i.save(); err != nil {
+		i.st = old
+		return false, internal("保存状态", err)
+	}
+	i.republish()
+	i.s.fault("begun")
+	return resumed, nil
+}
+
+func stale(what string, got, highest int64) *protocol.Error {
+	return &protocol.Error{Code: protocol.ErrStaleRevision, Message: fmt.Sprintf("%s %d 不大于已见过的 %d", what, got, highest)}
+}
+
 func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceApply, progress func(string)) (any, *protocol.Error) {
 	defer i.flush()
 	if last := i.st.Last; last != nil && last.CommandID == cmdID {
@@ -425,20 +450,19 @@ func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceA
 	if i.st.Kind != "" && i.st.Kind != a.Kind {
 		return i.result("none"), invalid("实例类型与本机记录不一致")
 	}
+	highest := i.st.HighestRevision
+	resumed, e := i.begin(cmdID, a.Seq, func() {
+		i.st.Kind, i.st.HighestRevision = a.Kind, max(highest, a.Revision)
+	})
+	if e != nil {
+		return i.result("none"), e
+	}
 	if a.Revision == i.st.Revision && a.Digest == i.st.Digest {
 		return i.unchanged(ctx, cmdID, a)
 	}
-	resumed := i.st.Pending != nil && *i.st.Pending == pending{a.Revision, a.Digest}
-	if a.Revision <= i.st.HighestRevision && !resumed {
-		return i.result("none"), &protocol.Error{Code: protocol.ErrStaleRevision,
-			Message: fmt.Sprintf("修订号 %d 不大于已见过的 %d", a.Revision, i.st.HighestRevision)}
+	if a.Revision <= highest && !resumed {
+		return i.finish(ctx, cmdID, a, "none", stale("修订号", a.Revision, highest))
 	}
-	i.st.Kind, i.st.HighestRevision = a.Kind, a.Revision
-	i.st.Pending = &pending{a.Revision, a.Digest}
-	if err := i.save(); err != nil {
-		return i.result("none"), internal("保存状态", err)
-	}
-	i.republish()
 
 	if i.cur != nil && a.Digest == i.st.Digest { // 内容相同，只更新修订号
 		i.st.Revision = a.Revision
@@ -474,13 +498,13 @@ func (i *instance) finish(ctx context.Context, cmdID string, a protocol.Instance
 	if e != nil && ctx.Err() != nil {
 		return i.result(method), e
 	}
-	i.st.Pending, i.st.Switching = nil, nil
+	i.st.Switching = nil
 	i.st.Last = &lastResult{CommandID: cmdID, Method: method, Error: e}
 	if err := i.save(); err != nil {
 		return i.result(method), internal("保存状态", err)
 	}
 	i.republish()
-	if e != nil {
+	if e != nil && e.Code != protocol.ErrStaleRevision { // 过期的命令由面板自动重新下发
 		i.note(protocol.LevelError, "config."+string(e.Code), fmt.Sprintf("修订 %d 未生效：%s", a.Revision, e.Message))
 	}
 	i.s.fault("done")
@@ -686,27 +710,46 @@ func (i *instance) settle(ctx context.Context, desired protocol.DesiredState) *p
 	return nil
 }
 
-func (i *instance) control(ctx context.Context, action protocol.ControlAction) (any, *protocol.Error) {
+func (i *instance) control(ctx context.Context, cmdID string, c protocol.InstanceControl) (any, *protocol.Error) {
 	defer i.flush()
-	if i.cur == nil {
-		return i.snapshot(), &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例还没有可用的配置"}
-	}
 	desired := protocol.DesiredRunning
-	switch action {
+	switch c.Action {
 	case protocol.ActionStop:
 		desired = protocol.DesiredStopped
-	case protocol.ActionRestart:
-		i.stopProcess()
-	case protocol.ActionStart:
+	case protocol.ActionStart, protocol.ActionRestart:
 	default:
 		return i.snapshot(), invalid("不支持的操作")
 	}
-	e := i.settle(ctx, desired)
+	resumed, e := i.begin(cmdID, c.Seq, func() {
+		if i.cur != nil {
+			i.st.DesiredState = desired
+		}
+	})
+	if e != nil {
+		return i.snapshot(), e
+	}
+	if i.cur == nil {
+		return i.snapshot(), &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例还没有可用的配置"}
+	}
+	if c.Action == protocol.ActionRestart {
+		if resumed { // 上次执行到一半时 agent 重启，进程已随之重新拉起
+			return i.snapshot(), nil
+		}
+		i.stopProcess()
+	}
+	e = i.settle(ctx, desired)
 	i.poke()
 	return i.snapshot(), e
 }
 
-func (i *instance) remove() *protocol.Error {
+// remove 先写墓碑，再停止进程、删除文件。墓碑已写而目录还在，说明中途中断，由 New 继续。
+func (i *instance) remove(cmdID string, seq int64) (any, *protocol.Error) {
+	t, e := i.s.bury(i.id, cmdID, seq, tombstone{Kind: i.st.Kind, Seq: i.st.HighestSeq, Revision: i.st.HighestRevision, CommandID: i.st.CommandID})
+	if e != nil {
+		return i.snapshot(), e
+	}
+	i.s.fault("buried")
+	i.st.HighestSeq, i.st.CommandID, i.st.DesiredState = seq, cmdID, protocol.DesiredStopped
 	i.stopProcess()
 	// 先整体改名，中断后由 New 清理。
 	dst := filepath.Join(i.s.root(), trashPrefix+i.id)
@@ -715,7 +758,8 @@ func (i *instance) remove() *protocol.Error {
 		err = os.Rename(i.dir, dst)
 	}
 	if err != nil {
-		return internal("删除实例", err)
+		i.publish(protocol.StateFailed, "删除实例文件失败："+err.Error())
+		return i.snapshot(), internal("删除实例", err)
 	}
 	i.removed = true
 	i.s.mu.Lock()
@@ -725,5 +769,5 @@ func (i *instance) remove() *protocol.Error {
 	if err := errors.Join(syncDir(i.s.root()), os.RemoveAll(dst)); err != nil {
 		i.s.Log.Warn("删除实例文件未完成，下次启动时继续", "instance", i.id, "error", err)
 	}
-	return nil
+	return t.report(i.id), nil
 }

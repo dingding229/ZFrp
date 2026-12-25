@@ -97,3 +97,11 @@ func TestUsedPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanHidesHeaderValues(t *testing.T) {
+	s := source{AuthToken: "hush0", Config: `{"proxies":[{"name":"web","httpPassword":"hush1",
+		"requestHeaders":{"set":{"X-Auth":"hush2"}},"plugin":{"requestHeaders":{"set":{"Authorization":"hush3"}}}}]}`}
+	if got := s.clean("web hush0 hush1 hush2 hush3"); got != "web *** *** *** ***" {
+		t.Fatalf("实际 %q", got)
+	}
+}

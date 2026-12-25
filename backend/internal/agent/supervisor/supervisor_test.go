@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -27,10 +28,12 @@ const token = "测试 token {{ .Envs.HOME }} \"'\\ 0123456789"
 var testTiming = timing{poll: 100 * time.Millisecond, ready: 10 * time.Second, stable: 300 * time.Millisecond,
 	login: 4 * time.Second, verify: 10 * time.Second, backoff: 100 * time.Millisecond}
 
+// lastSeq 供全部测试分配命令序号；协议只要求同一实例内递增。
+var lastSeq atomic.Int64
+
 type agentUnderTest struct {
 	*Supervisor
 	t      testing.TB
-	seq    int
 	mu     sync.Mutex
 	events []protocol.Event
 	stop   func()
@@ -79,11 +82,19 @@ func (a *agentUnderTest) exec(id string, typ protocol.Type, payload any) (json.R
 
 func (a *agentUnderTest) apply(c protocol.InstanceApply) (protocol.ApplyResult, *protocol.Error) {
 	a.t.Helper()
-	a.seq++
-	raw, e := a.exec(fmt.Sprintf("cmd_%s_%d", c.InstanceID, a.seq), protocol.TypeInstanceApply, c)
+	c.Seq = lastSeq.Add(1)
+	raw, e := a.exec(fmt.Sprintf("cmd_%d", c.Seq), protocol.TypeInstanceApply, c)
 	var r protocol.ApplyResult
 	json.Unmarshal(raw, &r)
 	return r, e
+}
+
+func (a *agentUnderTest) control(id string, action protocol.ControlAction) {
+	a.t.Helper()
+	seq := lastSeq.Add(1)
+	if _, e := a.exec(fmt.Sprintf("cmd_%d", seq), protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: id, Seq: seq, Action: action}); e != nil {
+		a.t.Fatalf("%s %s: %v", action, id, e)
+	}
 }
 
 func (a *agentUnderTest) mustApply(c protocol.InstanceApply) protocol.ApplyResult {
@@ -124,7 +135,7 @@ type obj = map[string]any
 
 func command(id string, kind protocol.Kind, rev int64, asset protocol.Asset, cfg obj) protocol.InstanceApply {
 	raw, _ := json.Marshal(cfg)
-	return protocol.InstanceApply{InstanceID: id, Kind: kind, Revision: rev, DesiredState: protocol.DesiredRunning, Asset: asset,
+	return protocol.InstanceApply{InstanceID: id, Seq: lastSeq.Add(1), Kind: kind, Revision: rev, DesiredState: protocol.DesiredRunning, Asset: asset,
 		Config: string(raw), AuthToken: token, Digest: protocol.ConfigDigest(kind, asset.Version, string(raw), token)}
 }
 
@@ -276,17 +287,13 @@ func TestFailedSwitchRollsBack(t *testing.T) {
 func TestServerDownDoesNotRollBack(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
-	if _, e := l.exec("cmd_stop", protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "ins_s", Action: protocol.ActionStop}); e != nil {
-		t.Fatal(e)
-	}
+	l.control("ins_s", protocol.ActionStop)
 	b, remoteB := frptest.Echo(t, "B"), frptest.Port(t)
 	l.mustApply(l.frpc(2, func(c obj) {
 		c["log"] = obj{"level": "debug"} // 需要重启，但连接方式没变
 		c["proxies"] = []any{tcpProxy("tun_b", b, remoteB)}
 	}))
-	if _, e := l.exec("cmd_start", protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "ins_s", Action: protocol.ActionStart}); e != nil {
-		t.Fatal(e)
-	}
+	l.control("ins_s", protocol.ActionStart)
 	l.tunnelWorks("B", remoteB)
 }
 
@@ -336,10 +343,26 @@ func TestCommandIdempotency(t *testing.T) {
 	if _, e := l.apply(c); e != nil {
 		t.Fatalf("修订与摘要都相同应直接成功: %v", e)
 	}
+	// 修订号或命令序号过旧都拒绝，并附带已见过的最大值。
 	r, e := l.apply(l.frpc(1, nil))
 	wantCode(t, e, protocol.ErrStaleRevision)
-	if r.Report.HighestRevision != 2 {
-		t.Fatalf("应附带已见过的最大修订号: %+v", r.Report)
+	if r.Report.HighestRevision != 2 || r.Report.HighestSeq != lastSeqOf(l, "ins_c") {
+		t.Fatalf("应附带已见过的最大值: %+v", r.Report)
+	}
+	old, late := l.report("ins_c"), l.frpc(9, nil)
+	late.Seq = 1
+	raw, e2 := l.exec("cmd_late", protocol.TypeInstanceApply, late)
+	wantCode(t, e2, protocol.ErrStaleRevision)
+	json.Unmarshal(raw, &r)
+	if r.Report.HighestSeq != old.HighestSeq || r.Report.HighestRevision != 2 {
+		t.Fatalf("应附带已见过的最大值: %+v", r.Report)
+	}
+	raw, e = l.exec("cmd_late2", protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "ins_c", Seq: old.HighestSeq, Action: protocol.ActionStop})
+	wantCode(t, e, protocol.ErrStaleRevision)
+	var rep protocol.InstanceReport
+	json.Unmarshal(raw, &rep)
+	if rep.HighestSeq != old.HighestSeq || l.pid("ins_c") != after {
+		t.Fatalf("迟到的停止命令不应生效: %+v", rep)
 	}
 	c = l.frpc(3, nil)
 	c.Config += " "
@@ -423,18 +446,12 @@ func TestProcessCrashIsRestarted(t *testing.T) {
 func TestStopRestartAndRemove(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
-	control := func(id string, a protocol.ControlAction) {
-		t.Helper()
-		if _, e := l.exec("cmd_"+string(a), protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: id, Action: a}); e != nil {
-			t.Fatal(e)
-		}
-	}
 	pid := l.pid("ins_c")
-	control("ins_c", protocol.ActionRestart)
+	l.control("ins_c", protocol.ActionRestart)
 	if l.pid("ins_c") == pid {
 		t.Fatal("没有重启")
 	}
-	control("ins_c", protocol.ActionStop)
+	l.control("ins_c", protocol.ActionStop)
 	if r := l.report("ins_c"); r.State != protocol.StateStopped || r.DesiredState != protocol.DesiredStopped || l.pid("ins_c") != 0 {
 		t.Fatalf("没有停止: %+v", r)
 	}
@@ -451,19 +468,49 @@ func TestStopRestartAndRemove(t *testing.T) {
 	if l.pid("ins_c") != 0 {
 		t.Fatal("已停止的实例被启动")
 	}
-	control("ins_c", protocol.ActionStart)
+	l.control("ins_c", protocol.ActionStart)
 	l.tunnelWorks("A", l.remoteA)
 
+	late := l.frpc(9, nil) // 早于删除发出，删除之后才到达
+	remove := protocol.InstanceRemove{InstanceID: "ins_c", Seq: lastSeq.Add(1)}
 	for range 2 { // 重复删除也算成功
-		if _, e := l.exec("cmd_rm", protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "ins_c"}); e != nil {
-			t.Fatal(e)
+		raw, e := l.exec("cmd_rm", protocol.TypeInstanceRemove, remove)
+		var rep protocol.InstanceReport
+		if json.Unmarshal(raw, &rep); e != nil || rep.HighestSeq != remove.Seq || rep.HighestRevision != 2 || rep.Kind != protocol.KindFRPC {
+			t.Fatalf("删除: %+v %v", rep, e)
 		}
 	}
 	if left, _ := filepath.Glob(filepath.Join(l.Dir, "instances", "*")); len(left) != 1 || processes(l.Dir+"/instances/ins_c") != 0 {
 		t.Fatalf("实例没有删干净: %v", left)
 	}
-	_, e := l.exec("cmd_x", protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "ins_c", Action: protocol.ActionStart})
+	_, e := l.exec("cmd_x", protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "ins_c", Seq: lastSeq.Add(1), Action: protocol.ActionStart})
 	wantCode(t, e, protocol.ErrInstanceNotFound)
+	// 墓碑在 agent 重启后仍然有效。
+	l.stop()
+	l.agentUnderTest = startAgent(t, l.Dir)
+	raw, e := l.exec("cmd_late", protocol.TypeInstanceApply, late)
+	wantCode(t, e, protocol.ErrStaleRevision)
+	var stale protocol.ApplyResult
+	json.Unmarshal(raw, &stale)
+	if stale.Report.HighestSeq != remove.Seq || stale.Report.HighestRevision != 2 || l.report("ins_c").InstanceID != "" {
+		t.Fatalf("迟到的下发不应让实例复活: %+v", stale)
+	}
+	_, e = l.apply(l.frpc(2, nil)) // 序号更大但修订号过旧
+	wantCode(t, e, protocol.ErrStaleRevision)
+	l.mustApply(l.frpc(3, nil)) // 面板确实需要时，用更大的序号与修订号重新下发
+	l.tunnelWorks("A", l.remoteA)
+	l.stop()
+	l.agentUnderTest = startAgent(t, l.Dir) // 重建后的实例不会被旧墓碑误删
+	l.tunnelWorks("A", l.remoteA)
+
+	// 从未有过的实例同样留下墓碑。
+	ghost := l.frpc(1, nil)
+	ghost.InstanceID = "ins_ghost"
+	if _, e := l.exec("cmd_g", protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "ins_ghost", Seq: lastSeq.Add(1)}); e != nil {
+		t.Fatal(e)
+	}
+	_, e = l.exec("cmd_g2", protocol.TypeInstanceApply, ghost)
+	wantCode(t, e, protocol.ErrStaleRevision)
 	_, e = l.exec("cmd_y", protocol.TypeInstanceUpgrade, obj{})
 	wantCode(t, e, protocol.ErrUnsupported)
 }
@@ -478,6 +525,14 @@ func processes(text string) int {
 		}
 	}
 	return n
+}
+
+func lastSeqOf(l *lab, id string) int64 {
+	var st state
+	if err := readJSON(filepath.Join(l.Dir, "instances", id, "state.json"), &st); err != nil {
+		l.t.Fatal(err)
+	}
+	return st.HighestSeq
 }
 
 // ---------- 切换中途强制结束 ----------
@@ -495,10 +550,21 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+type plannedCommand struct {
+	ID      string
+	Type    protocol.Type
+	Payload json.RawMessage
+}
+
+func planned(id string, t protocol.Type, payload any) plannedCommand {
+	raw, _ := json.Marshal(payload)
+	return plannedCommand{id, t, raw}
+}
+
 // crashingAgent 是独立进程中的 agent：依次执行命令，执行最后一条时在指定位置杀死自己。
 func crashingAgent() {
 	raw, err := os.ReadFile(os.Getenv(envPlan))
-	var plan []protocol.InstanceApply
+	var plan []plannedCommand
 	s, err2 := New(Options{Dir: os.Getenv(envDir), Log: slog.New(slog.DiscardHandler)})
 	if err := errors.Join(err, json.Unmarshal(raw, &plan), err2); err != nil {
 		fmt.Println(err)
@@ -515,9 +581,8 @@ func crashingAgent() {
 				}
 			}
 		}
-		payload, _ := json.Marshal(c)
-		_, e := s.Execute(context.Background(), fmt.Sprintf("cmd_%d", c.Revision), protocol.TypeInstanceApply, payload, nil)
-		fmt.Println("结果", c.Revision, e)
+		_, e := s.Execute(context.Background(), c.ID, c.Type, c.Payload, nil)
+		fmt.Println("结果", c.ID, e)
 	}
 	os.Exit(4) // 没有到达指定位置
 }
@@ -540,12 +605,12 @@ func TestKilledDuringSwitch(t *testing.T) {
 		t.Run(c.change+"/"+c.point, func(t *testing.T) {
 			dir := t.TempDir()
 			next := l.frpc(2, change[c.change])
-			runUntilKilled(t, dir, c.point, first, next)
+			runUntilKilled(t, dir, c.point, planned("cmd_1", protocol.TypeInstanceApply, first), planned("cmd_2", protocol.TypeInstanceApply, next))
 
 			a := startAgent(t, dir)
 			frptest.Eventually(t, "旧隧道自动恢复", func() bool { return frptest.Read(remoteB) == "B" })
 			r := a.report("ins_c")
-			if r.AppliedRevision != 1 || r.AppliedDigest != first.Digest || r.HighestRevision != 2 {
+			if r.AppliedRevision != 1 || r.AppliedDigest != first.Digest || r.HighestRevision != 2 || r.HighestSeq != next.Seq {
 				t.Fatalf("状态不一致: %+v", r)
 			}
 			var src source
@@ -567,9 +632,58 @@ func TestKilledDuringSwitch(t *testing.T) {
 			}
 		})
 	}
+	// 切换开始之前中断：重发同一命令时继续执行。
+	t.Run("reload/begun", func(t *testing.T) {
+		dir := t.TempDir()
+		next := l.frpc(2, change["reload"])
+		runUntilKilled(t, dir, "begun", planned("cmd_1", protocol.TypeInstanceApply, first), planned("cmd_2", protocol.TypeInstanceApply, next))
+		a := startAgent(t, dir)
+		frptest.Eventually(t, "旧隧道自动恢复", func() bool { return frptest.Read(remoteB) == "B" })
+		if _, e := a.exec("cmd_2", protocol.TypeInstanceApply, next); e != nil {
+			t.Fatal(e)
+		}
+		frptest.Eventually(t, "继续执行后生效", func() bool { return frptest.Read(remoteC) == "B" })
+	})
+	// 切换完成、返回结果之前中断：重发时返回原结果，不重新执行。
+	t.Run("reload/done", func(t *testing.T) {
+		dir := t.TempDir()
+		next := l.frpc(2, change["reload"])
+		runUntilKilled(t, dir, "done", planned("cmd_1", protocol.TypeInstanceApply, first), planned("cmd_2", protocol.TypeInstanceApply, next))
+		a := startAgent(t, dir)
+		frptest.Eventually(t, "新隧道自动恢复", func() bool { return frptest.Read(remoteC) == "B" })
+		epoch := a.report("ins_c").Epoch
+		raw, e := a.exec("cmd_2", protocol.TypeInstanceApply, next)
+		var r protocol.ApplyResult
+		if json.Unmarshal(raw, &r); e != nil || r.Method != "reload" || r.Report.AppliedRevision != 2 || a.report("ins_c").Epoch != epoch {
+			t.Fatalf("应返回原结果: %+v %v", r, e)
+		}
+	})
+	t.Run("restart 命令", func(t *testing.T) {
+		dir := t.TempDir()
+		c := protocol.InstanceControl{InstanceID: "ins_c", Seq: lastSeq.Add(1), Action: protocol.ActionRestart}
+		runUntilKilled(t, dir, "begun", planned("cmd_1", protocol.TypeInstanceApply, first), planned("cmd_r", protocol.TypeInstanceControl, c))
+		a := startAgent(t, dir)
+		frptest.Eventually(t, "进程随 agent 恢复", func() bool { return frptest.Read(remoteB) == "B" })
+		epoch := a.report("ins_c").Epoch
+		if _, e := a.exec("cmd_r", protocol.TypeInstanceControl, c); e != nil || a.report("ins_c").Epoch != epoch {
+			t.Fatalf("重发的 restart 不应再次重启: %v", e)
+		}
+	})
+	t.Run("删除", func(t *testing.T) {
+		dir := t.TempDir()
+		c := protocol.InstanceRemove{InstanceID: "ins_c", Seq: lastSeq.Add(1)}
+		runUntilKilled(t, dir, "buried", planned("cmd_1", protocol.TypeInstanceApply, first), planned("cmd_rm", protocol.TypeInstanceRemove, c))
+		a := startAgent(t, dir)
+		if left, _ := filepath.Glob(filepath.Join(dir, "instances", "*")); len(left) != 0 || len(a.Reports()) != 0 {
+			t.Fatalf("重启后应继续删除: %v", left)
+		}
+		if _, e := a.exec("cmd_rm", protocol.TypeInstanceRemove, c); e != nil {
+			t.Fatal(e)
+		}
+	})
 	t.Run("首次安装", func(t *testing.T) {
 		dir := t.TempDir()
-		runUntilKilled(t, dir, "promoted", first)
+		runUntilKilled(t, dir, "promoted", planned("cmd_1", protocol.TypeInstanceApply, first))
 		a := startAgent(t, dir)
 		if r := a.report("ins_c"); r.AppliedRevision != 0 || r.State != protocol.StateStopped {
 			t.Fatalf("首次安装中断后状态不正确: %+v", r)
@@ -580,7 +694,7 @@ func TestKilledDuringSwitch(t *testing.T) {
 	})
 }
 
-func runUntilKilled(t *testing.T, dir, point string, plan ...protocol.InstanceApply) {
+func runUntilKilled(t *testing.T, dir, point string, plan ...plannedCommand) {
 	t.Helper()
 	raw, _ := json.Marshal(plan)
 	file := filepath.Join(t.TempDir(), "plan.json")
