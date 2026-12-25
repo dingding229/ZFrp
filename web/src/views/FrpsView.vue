@@ -1,7 +1,599 @@
 <script setup lang="ts">
-import PagePlaceholder from '@/components/PagePlaceholder.vue'
+import { ArrowRight, Edit3, Eye, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { NAlert, NButton, NIcon, NSpace, useMessage, type DataTableColumns } from 'naive-ui'
+import { computed, h, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api, unwrap, type Schemas } from '@/api/client'
+import { useRealtimeSubscription } from '@/api/realtime'
+import {
+  ConfirmDialog,
+  CopyButton,
+  EmptyState,
+  ErrorAlert,
+  PageHeader,
+  ResponsiveTable,
+  StatusBadge,
+} from '@/components'
+import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
+import FrpsFormModal from './frps/FrpsFormModal.vue'
+
+type Frps = Schemas['Frps']
+type NodeItem = Schemas['Node']
+
+const route = useRoute()
+const router = useRouter()
+const message = useMessage()
+
+const loading = ref(false)
+const loadError = ref<unknown>(null)
+const items = ref<Frps[]>([])
+const nodes = ref<NodeItem[]>([])
+
+const formOpen = ref(false)
+const editingFrps = ref<Frps | null>(null)
+
+const detailOpen = ref(false)
+const selectedFrpsId = ref<string | null>(null)
+
+const deleteTarget = ref<Frps | null>(null)
+const deleting = ref(false)
+const deleteError = ref<unknown>(null)
+
+const nextStepFrps = ref<Frps | null>(null)
+
+const nodeMap = computed(() => {
+  const map = new Map<string, NodeItem>()
+  for (const n of nodes.value) {
+    map.set(n.id, n)
+  }
+  return map
+})
+
+const selectedFrps = computed(
+  () => items.value.find((item) => item.id === selectedFrpsId.value) ?? null,
+)
+
+function getNodeInfo(nodeId: string): { name: string; online: boolean | null } {
+  const n = nodeMap.value.get(nodeId)
+  if (!n) return { name: nodeId, online: null }
+  return { name: n.name, online: n.online }
+}
+
+function formatPortsSummary(frps: Frps): string {
+  const parts: string[] = [`主:${frps.bind_port}`]
+  if (frps.vhost_http_port) parts.push(`HTTP:${frps.vhost_http_port}`)
+  if (frps.vhost_https_port) parts.push(`HTTPS:${frps.vhost_https_port}`)
+  if (frps.tcpmux_connect_port) parts.push(`MUX:${frps.tcpmux_connect_port}`)
+  return parts.join(' · ')
+}
+
+async function loadAll() {
+  loading.value = true
+  loadError.value = null
+  try {
+    const [frpsRes, nodesRes] = await Promise.all([
+      unwrap(api.GET('/frps')),
+      unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => ({
+        items: [] as NodeItem[],
+      })),
+    ])
+    items.value = frpsRes.items
+    nodes.value = nodesRes.items
+  } catch (err) {
+    loadError.value = err
+  } finally {
+    loading.value = false
+  }
+}
+
+function openCreate() {
+  editingFrps.value = null
+  formOpen.value = true
+}
+
+function openEdit(frps: Frps) {
+  editingFrps.value = frps
+  formOpen.value = true
+}
+
+function openDetail(frps: Frps) {
+  selectedFrpsId.value = frps.id
+  detailOpen.value = true
+}
+
+function openDelete(frps: Frps) {
+  deleteTarget.value = frps
+  deleteError.value = null
+}
+
+async function confirmDelete() {
+  if (!deleteTarget.value) return
+  deleting.value = true
+  deleteError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/frps/{id}', {
+        params: { path: { id: deleteTarget.value.id } },
+      }),
+    )
+    message.success(`已受理删除服务端「${deleteTarget.value.name}」`)
+    if (selectedFrpsId.value === deleteTarget.value.id) {
+      detailOpen.value = false
+      selectedFrpsId.value = null
+    }
+    deleteTarget.value = null
+    await loadAll()
+  } catch (err) {
+    deleteError.value = err
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function handleRedeploy(frps: Frps) {
+  try {
+    await unwrap(
+      api.POST('/instances/{id}/redeploy', {
+        params: { path: { id: frps.instance.id } },
+      }),
+    )
+    message.success(`已重新下发「${frps.name}」配置`)
+    await loadAll()
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '重新下发失败')
+  }
+}
+
+function handleSaved(saved: Frps, created: boolean) {
+  message.success(created ? `已创建服务端「${saved.name}」并排队下发` : `已更新「${saved.name}」，正在重启生效`)
+  if (created) {
+    nextStepFrps.value = saved
+  }
+  void loadAll()
+}
+
+function goConnectDevice(frps: Frps) {
+  void router.push({ name: 'devices', query: { action: 'connect', frps_id: frps.id } })
+}
+
+const columns = computed<DataTableColumns<Frps>>(() => [
+  {
+    title: '名称 / 节点',
+    key: 'name',
+    minWidth: 180,
+    render: (row) => {
+      const node = getNodeInfo(row.node_id)
+      return h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'cell-primary' }, row.name),
+        h('div', { class: 'cell-sub-row' }, [
+          h('span', { class: 'cell-sub' }, node.name),
+          node.online !== null
+            ? h(StatusBadge, { kind: 'online', value: node.online, size: 'small' })
+            : null,
+        ]),
+      ])
+    },
+  },
+  {
+    title: '公网地址与端口',
+    key: 'public_host',
+    minWidth: 220,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('div', { class: 'cell-inline' }, [
+          h('span', { class: 'mono' }, `${row.public_host}:${row.bind_port}`),
+          h(CopyButton, {
+            text: `${row.public_host}:${row.bind_port}`,
+            iconOnly: true,
+            quaternary: true,
+            size: 'tiny',
+          }),
+        ]),
+        h('span', { class: 'cell-sub mono' }, formatPortsSummary(row)),
+      ]),
+  },
+  {
+    title: '子域名 / 端口范围',
+    key: 'subdomain_host',
+    minWidth: 180,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'mono' }, row.subdomain_host || '未设置子域名'),
+        h(
+          'span',
+          { class: 'cell-sub mono' },
+          (row.allow_ports?.length ?? 0) > 0
+            ? `允许：${(row.allow_ports ?? []).map((p) => `${p.start}-${p.end}`).join(', ')}`
+            : '允许端口：不限制',
+        ),
+      ]),
+  },
+  {
+    title: '连接 / 隧道',
+    key: 'counts',
+    width: 120,
+    render: (row) =>
+      h('span', { class: 'mono' }, `${row.frpc_count} 设备 / ${row.tunnel_count} 隧道`),
+  },
+  {
+    title: '进程与下发状态',
+    key: 'status',
+    minWidth: 210,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('div', { class: 'cell-badges' }, [
+          h(StatusBadge, { kind: 'instance', value: row.instance.state }),
+          h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+        ]),
+        row.instance.sync.status === 'failed' && row.instance.sync.error
+          ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
+          : h(
+              'span',
+              { class: 'cell-sub mono' },
+              `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+            ),
+      ]),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 240,
+    render: (row) =>
+      h(NSpace, { size: 6, wrap: true }, () => [
+        h(
+          NButton,
+          {
+            size: 'small',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openDetail(row)
+            },
+          },
+          { default: () => '详情' },
+        ),
+        h(
+          NButton,
+          {
+            size: 'small',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openEdit(row)
+            },
+          },
+          { default: () => '编辑' },
+        ),
+        row.instance.sync.status === 'failed'
+          ? h(
+              NButton,
+              {
+                size: 'small',
+                type: 'warning',
+                secondary: true,
+                onClick: (e: MouseEvent) => {
+                  e.stopPropagation()
+                  void handleRedeploy(row)
+                },
+              },
+              { default: () => '重试下发' },
+            )
+          : null,
+        h(
+          NButton,
+          {
+            size: 'small',
+            type: 'error',
+            quaternary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openDelete(row)
+            },
+          },
+          { default: () => '删除' },
+        ),
+      ]),
+  },
+])
+
+watch(
+  () => route.query.action,
+  (action) => {
+    if (action === 'create') {
+      openCreate()
+    }
+  },
+  { immediate: true },
+)
+
+useRealtimeSubscription(['instance.changed', 'revision.changed', 'node.changed'], {
+  onEvent: () => {
+    void loadAll()
+  },
+  onResync: () => {
+    void loadAll()
+  },
+})
+
+onMounted(() => {
+  void loadAll()
+})
 </script>
 
 <template>
-  <PagePlaceholder />
+  <div class="frps-page">
+    <PageHeader
+      title="服务端（frps）"
+      subtitle="管理公网节点上的 frps 实例、端口范围与配置下发状态"
+    >
+      <template #actions>
+        <NButton secondary :loading="loading" @click="loadAll">
+          <template #icon>
+            <NIcon :component="RefreshCw" aria-hidden="true" />
+          </template>
+          刷新
+        </NButton>
+        <NButton type="primary" @click="openCreate">
+          <template #icon>
+            <NIcon :component="Plus" aria-hidden="true" />
+          </template>
+          新建 frps
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <NAlert
+      v-if="nextStepFrps"
+      type="success"
+      title="服务端已创建，下一步：连接内网设备"
+      closable
+      @close="nextStepFrps = null"
+    >
+      <div class="next-banner">
+        <span>
+          服务端「{{ nextStepFrps.name }}」已保存并开始下发。现在可以前往「设备」页面，为内网设备创建到这台
+          frps 的连接。
+        </span>
+        <NButton size="small" type="primary" @click="goConnectDevice(nextStepFrps)">
+          去连接设备
+          <template #icon>
+            <NIcon :component="ArrowRight" />
+          </template>
+        </NButton>
+      </div>
+    </NAlert>
+
+    <ErrorAlert :error="loadError" retryable @retry="loadAll" />
+
+    <ResponsiveTable
+      :columns="columns"
+      :data="items"
+      :row-key="(row) => row.id"
+      :loading="loading"
+      :scroll-x="1040"
+      empty-title="暂无 frps 服务端"
+      empty-description="先接入一台公网节点（角色为 frps 或 hybrid），再在此新建 frps 实例。"
+      @row-click="openDetail"
+    >
+      <template #empty>
+        <EmptyState
+          title="暂无 frps 服务端"
+          description="先在「设备」页面接入一台公网节点，再新建 frps 服务端。"
+        >
+          <template #actions>
+            <NButton type="primary" @click="openCreate">新建 frps</NButton>
+            <NButton secondary @click="router.push({ name: 'devices', query: { action: 'enroll' } })">
+              接入节点
+            </NButton>
+          </template>
+        </EmptyState>
+      </template>
+
+      <template #card="{ item }">
+        <div class="mobile-frps-card">
+          <div class="mobile-card-head">
+            <div class="mobile-card-title-wrap">
+              <strong class="mobile-card-title">{{ item.name }}</strong>
+              <span class="cell-sub">{{ getNodeInfo(item.node_id).name }}</span>
+            </div>
+            <div class="cell-badges">
+              <StatusBadge kind="instance" :value="item.instance.state" />
+              <StatusBadge kind="sync" :value="item.instance.sync.status" />
+            </div>
+          </div>
+
+          <dl class="mobile-dl">
+            <div class="mobile-dl-row">
+              <dt>公网入口</dt>
+              <dd class="mono">{{ item.public_host }}:{{ item.bind_port }}</dd>
+            </div>
+            <div class="mobile-dl-row">
+              <dt>端口摘要</dt>
+              <dd class="mono">{{ formatPortsSummary(item) }}</dd>
+            </div>
+            <div class="mobile-dl-row">
+              <dt>子域名根</dt>
+              <dd class="mono">{{ item.subdomain_host || '未设置' }}</dd>
+            </div>
+            <div class="mobile-dl-row">
+              <dt>关联数</dt>
+              <dd class="mono">{{ item.frpc_count }} 设备 / {{ item.tunnel_count }} 隧道</dd>
+            </div>
+          </dl>
+
+          <NAlert
+            v-if="item.instance.sync.status === 'failed'"
+            type="error"
+            class="mobile-sync-err"
+            :title="item.instance.sync.error || '配置下发失败'"
+          >
+            设备仍运行修订 #{{ item.instance.sync.applied_revision }}，可点击详情查看原因或重新下发。
+          </NAlert>
+        </div>
+      </template>
+
+      <template #card-actions="{ item }">
+        <NButton size="small" secondary @click="openDetail(item)">
+          <template #icon>
+            <NIcon :component="Eye" />
+          </template>
+          详情
+        </NButton>
+        <NButton size="small" secondary @click="openEdit(item)">
+          <template #icon>
+            <NIcon :component="Edit3" />
+          </template>
+          编辑
+        </NButton>
+        <NButton
+          v-if="item.instance.sync.status === 'failed'"
+          size="small"
+          type="warning"
+          secondary
+          @click="handleRedeploy(item)"
+        >
+          重试下发
+        </NButton>
+        <NButton size="small" type="error" quaternary @click="openDelete(item)">
+          <template #icon>
+            <NIcon :component="Trash2" />
+          </template>
+          删除
+        </NButton>
+      </template>
+    </ResponsiveTable>
+
+    <FrpsFormModal
+      v-model:show="formOpen"
+      :editing="editingFrps"
+      :nodes="nodes"
+      @saved="handleSaved"
+    />
+
+    <FrpsDetailDrawer
+      v-model:show="detailOpen"
+      :frps="selectedFrps"
+      :node-name="selectedFrps ? getNodeInfo(selectedFrps.node_id).name : ''"
+      :node-online="selectedFrps ? getNodeInfo(selectedFrps.node_id).online : null"
+      @refresh="loadAll"
+    />
+
+    <ConfirmDialog
+      :show="deleteTarget !== null"
+      :title="`确认删除服务端「${deleteTarget?.name ?? ''}」？`"
+      :description="
+        deleteTarget
+          ? `删除后将通知节点移除该 frps 实例。若仍有 frpc 连接到它（当前 ${deleteTarget.frpc_count} 台），删除会被拒绝。`
+          : ''
+      "
+      confirm-text="确认删除"
+      danger
+      :loading="deleting"
+      :error="deleteError"
+      @update:show="(v) => !v && (deleteTarget = null)"
+      @confirm="confirmDelete"
+    />
+  </div>
 </template>
+
+<style scoped>
+.frps-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.next-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+:deep(.cell-stack) {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+:deep(.cell-primary) {
+  font-weight: 600;
+  color: var(--zfrp-text);
+}
+
+:deep(.cell-sub-row),
+:deep(.cell-inline),
+:deep(.cell-badges) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:deep(.cell-sub) {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+}
+
+:deep(.cell-error-text) {
+  font-size: 12px;
+  color: var(--zfrp-danger);
+  overflow-wrap: anywhere;
+}
+
+.mobile-frps-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mobile-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mobile-card-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mobile-card-title {
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.mobile-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-dl-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.mobile-dl-row dt {
+  color: var(--zfrp-text-muted);
+  flex-shrink: 0;
+}
+
+.mobile-dl-row dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.mobile-sync-err {
+  margin-top: 2px;
+}
+</style>
