@@ -40,7 +40,6 @@ type TransportOptions struct {
 // server 是数据库中的完整记录。
 type server struct {
 	Server
-	BindAddr  string
 	Options   Options
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -48,7 +47,10 @@ type server struct {
 
 // sync 把 frpc 必须一致的选项同步到 Server。
 func (s *server) sync() {
-	s.UDPPacketSize, s.TCPMux, s.TLSForce = 0, nil, false
+	s.UDPPacketSize, s.TCPMux, s.TLSForce, s.ProxyBindAddr = 0, nil, false, s.BindAddr
+	if a := s.Options.ProxyBindAddr; a != nil && *a != "" {
+		s.ProxyBindAddr = *a
+	}
 	if s.Options.UDPPacketSize != nil {
 		s.UDPPacketSize = *s.Options.UDPPacketSize
 	}
@@ -132,6 +134,23 @@ func (m *Module) List(ctx context.Context) ([]Server, error) {
 		out[i] = s.Server
 	}
 	return out, err
+}
+
+func (m *Module) ListByNode(ctx context.Context, q store.Querier, nodeID string) ([]Server, error) {
+	list, err := queryServers(ctx, q, "WHERE id IN (SELECT id FROM instances WHERE node_id = ?) ORDER BY created_at, id", nodeID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Server, len(list))
+	for i, s := range list {
+		ins, err := m.Instances.Lookup(ctx, q, s.ID)
+		if err != nil {
+			return nil, err
+		}
+		s.NodeID, s.Name = ins.NodeID, ins.Name
+		out[i] = s.Server
+	}
+	return out, nil
 }
 
 func (m *Module) listAll(ctx context.Context) ([]server, map[string]instance.Instance, error) {

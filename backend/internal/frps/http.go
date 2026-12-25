@@ -190,9 +190,7 @@ func (m *Module) checkPorts(ctx context.Context, q store.Querier, s server) erro
 func (s server) addr(name string) string {
 	switch name {
 	case "vhost_http_port", "vhost_https_port", "tcpmux_connect_port":
-		if s.Options.ProxyBindAddr != nil {
-			return *s.Options.ProxyBindAddr
-		}
+		return s.ProxyBindAddr
 	}
 	return s.BindAddr
 }
@@ -266,7 +264,7 @@ func (m *Module) handleCreate(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s := server{Server: Server{NodeID: n.ID}, BindAddr: "0.0.0.0"}
+	s := server{Server: Server{NodeID: n.ID, BindAddr: "0.0.0.0"}}
 	token := newToken()
 	var c instance.Checker
 	in.set(&s, &c)
@@ -375,7 +373,8 @@ func (m *Module) handleUpdate(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 		if m.tunnels != nil && (!reflect.DeepEqual(old.ReservedPorts(), next.ReservedPorts()) ||
-			!slices.Equal(old.AllowPorts, next.AllowPorts) || old.SubdomainHost != next.SubdomainHost) {
+			!slices.Equal(old.AllowPorts, next.AllowPorts) || old.SubdomainHost != next.SubdomainHost ||
+			old.BindAddr != next.BindAddr || old.ProxyBindAddr != next.ProxyBindAddr) {
 			if err := m.tunnels.CheckServerChange(ctx, tx, next.Server); err != nil {
 				return err
 			}

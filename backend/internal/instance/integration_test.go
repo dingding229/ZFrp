@@ -42,6 +42,7 @@ type obj = map[string]any
 
 // panel 是面板侧的真实模块；只有 node 网关、鉴权、审计与隧道来源是假的。
 type panel struct {
+	servers *frps.Module
 	t       *testing.T
 	db      *store.DB
 	h       http.Handler
@@ -69,6 +70,7 @@ func newPanel(t *testing.T, assets instance.AssetResolver) *panel {
 	log := slog.New(slog.NewJSONHandler(&lockedWriter{w: p.log}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	p.inst = instance.New(instance.Deps{Log: log, DB: db, Secrets: box, Bus: events.NewBus(), Audit: allow{}, Nodes: p.gw, Gateway: p.gw})
 	fs := frps.New(frps.Deps{Log: log, DB: db, Secrets: box, Audit: allow{}, Nodes: p.gw, Instances: p.inst})
+	p.servers = fs
 	fc := frpc.New(frpc.Deps{Log: log, DB: db, Audit: allow{}, Nodes: p.gw, Instances: p.inst, Servers: fs})
 	p.inst.RegisterRenderer(protocol.KindFRPS, fs)
 	p.inst.RegisterRenderer(protocol.KindFRPC, fc)
@@ -805,7 +807,19 @@ func TestInputValidation(t *testing.T) {
 		})
 	}
 	// TCP 与 UDP 可以使用相同端口号。
-	p.call("POST", "/frps", base(obj{"name": "b", "bind_port": 7001, "kcp_bind_port": 7001}), 201)
+	p.call("POST", "/frps", base(obj{"name": "b", "bind_port": 7001, "kcp_bind_port": 7001, "options": obj{"proxy_bind_addr": "127.0.0.1"}}), 201)
+	list, err := p.servers.ListByNode(t.Context(), p.db, server)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("应返回该节点的 2 台 frps: %+v %v", list, err)
+	}
+	a, b := list[0], list[1]
+	if a.ID != id || a.NodeID != server || a.Name != "a" || a.BindAddr != "0.0.0.0" || a.ProxyBindAddr != "0.0.0.0" ||
+		b.Name != "b" || b.BindAddr != "0.0.0.0" || b.ProxyBindAddr != "127.0.0.1" {
+		t.Fatalf("内容不正确: %+v", list)
+	}
+	if list, err := p.servers.ListByNode(t.Context(), p.db, device); err != nil || len(list) != 0 {
+		t.Fatalf("其他节点不应有 frps: %+v %v", list, err)
+	}
 	p.wantError("PATCH", "/frps/"+id, obj{}, 400, "bad_request")
 
 	c := p.call("POST", "/frpc", obj{"node_id": device, "frps_id": id}, 201)

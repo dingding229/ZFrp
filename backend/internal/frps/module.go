@@ -25,6 +25,8 @@ type Server struct {
 	NodeID            string
 	Name              string
 	PublicHost        string
+	BindAddr          string
+	ProxyBindAddr     string // TCP、UDP 隧道的实际监听地址，未单独设置时与 BindAddr 相同
 	BindPort          int
 	KCPBindPort       int
 	QUICBindPort      int
@@ -36,6 +38,11 @@ type Server struct {
 	UDPPacketSize     int         // 0 表示 frp 默认值；frpc 必须一致
 	TCPMux            *bool       // nil 表示 frp 默认值；frpc 必须一致
 	TLSForce          bool        // 只接受 TLS 连接，此时 wss 不可用
+}
+
+// ListenerAddresses 供 tunnel 以小接口取得监听地址，两个分支因此可以各自合并。
+func (s Server) ListenerAddresses() (bindAddr, proxyBindAddr string) {
+	return s.BindAddr, s.ProxyBindAddr
 }
 
 // ReservedPort 是 frps 自身监听的端口。
@@ -81,6 +88,8 @@ type Clients interface {
 type Service interface {
 	Get(ctx context.Context, q store.Querier, id string) (Server, error)
 	List(ctx context.Context) ([]Server, error)
+	// ListByNode 返回该节点上的全部 frps，含正在删除的：agent 确认移除前它们仍占用端口。可在事务中调用。
+	ListByNode(ctx context.Context, q store.Querier, nodeID string) ([]Server, error)
 	// AuthToken 返回明文，只供 frpc 渲染配置使用，不得写入日志或响应。
 	AuthToken(ctx context.Context, q store.Querier, id string) (string, error)
 
