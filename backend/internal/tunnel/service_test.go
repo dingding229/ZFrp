@@ -239,16 +239,16 @@ func TestConflictCodesAndGrouping(t *testing.T) {
 	h.CustomDomains = []string{"claimed.sub.example.test"}
 	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &h, nil)
 	expectCode(t, err, "domain_not_allowed")
- tls := request("a", "https", "HTTPS 组", nil)
- tls.LBGroup = "tls-group"
- tls.Secrets.LBGroupKey = fieldPatch[string]{true, "tls-key"}
- create(t, f, tls)
- tls.FrpcID = "b"
- create(t, f, tls)
- tls.Name = "HTTPS 组的第二域名"
- tls.CustomDomains = []string{"other.example.test"}
- _, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &tls, nil)
- expectCode(t, err, "domain_conflict")
+	tls := request("a", "https", "HTTPS 组", nil)
+	tls.LBGroup = "tls-group"
+	tls.Secrets.LBGroupKey = fieldPatch[string]{true, "tls-key"}
+	create(t, f, tls)
+	tls.FrpcID = "b"
+	create(t, f, tls)
+	tls.Name = "HTTPS 组的第二域名"
+	tls.CustomDomains = []string{"other.example.test"}
+	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &tls, nil)
+	expectCode(t, err, "domain_conflict")
 
 	proposed := f.server
 	proposed.AllowPorts = []frps.PortRange{{Start: 8000, End: 8100}}
