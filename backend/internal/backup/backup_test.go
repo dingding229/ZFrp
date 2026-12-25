@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,10 +30,16 @@ type memoryAudit struct{}
 
 func (memoryAudit) Record(context.Context, store.Querier, auth.AuditEntry) error { return nil }
 
-type confirmFunc func(http.ResponseWriter, *http.Request, string) error
+type auditFunc func(context.Context, store.Querier, auth.AuditEntry) error
 
-func (fn confirmFunc) ConfirmPassword(w http.ResponseWriter, r *http.Request, s string) error {
-	return fn(w, r, s)
+func (fn auditFunc) Record(ctx context.Context, q store.Querier, e auth.AuditEntry) error {
+	return fn(ctx, q, e)
+}
+
+type confirmFunc func(http.ResponseWriter, *http.Request, string, string, string, string, string) error
+
+func (fn confirmFunc) ConfirmSensitiveOperation(w http.ResponseWriter, r *http.Request, password, code, action, passwordField, codeField string) error {
+	return fn(w, r, password, code, action, passwordField, codeField)
 }
 
 func must(t *testing.T, err error) {
@@ -90,11 +97,18 @@ func TestPortableRestoreAndLocalUndo(t *testing.T) {
 	src, dst := fixture(t), fixture(t)
 	sqlExec(t, src.DB, `INSERT INTO settings VALUES ('from-source','1',1)`)
 	sqlExec(t, dst.DB, `INSERT INTO settings VALUES ('from-destination','2',1)`)
+	sqlExec(t, src.DB, `INSERT INTO admin (id,username,password_hash,password_changed_at,created_at,updated_at) VALUES (1,'restored-admin','hash-from-backup',1,1,1)`)
+	sqlExec(t, src.DB, `INSERT INTO admin_recovery_codes (code_hash) VALUES (x'feed')`)
+	sqlExec(t, dst.DB, `INSERT INTO admin (id,username,password_hash,password_changed_at,created_at,updated_at) VALUES (1,'current-admin','hash-before-restore',1,1,1)`)
+	sqlExec(t, dst.DB, `INSERT INTO sessions (id,token_hash,created_at,last_seen_at,expires_at) VALUES ('current-login',x'03',1,1,2)`)
 	sqlExec(t, src.DB, `INSERT INTO sessions (id,token_hash,created_at,last_seen_at,expires_at) VALUES ('previous-login',x'02',1,1,2)`)
 	sqlExec(t, src.DB, `INSERT INTO nodes (id,name,role,created_at,updated_at) VALUES ('node','device','frps',1,1)`)
-	sqlExec(t, src.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at) VALUES ('a','node',x'1234','active',1),('b','node',x'5678','pending',1)`)
+	sqlExec(t, src.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at,rotation_id) VALUES ('a','node',x'1234','active',1,NULL),('b','node',x'5678','pending',1,'c2')`)
 	sqlExec(t, src.DB, `INSERT INTO instances (id,node_id,kind,name,desired_version,latest_seq,latest_revision,created_at,updated_at) VALUES ('i','node','frps','server','0.72.1',91,12,1,1)`)
-	sqlExec(t, src.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('c1','node','instance.apply',x'01','pending',1,2),('c2','node','instance.apply',x'02','sent',1,2),('c3','node','instance.apply',x'03','succeeded',1,2)`)
+	sqlExec(t, src.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('c1','node','instance.apply',x'01','pending',1,2),('c2','node','credential.rotate',x'02','sent',1,2),('c3','node','instance.apply',x'03','succeeded',1,2)`)
+	sqlExec(t, src.DB, `INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('i','example.test',7000,x'01',1,1)`)
+	sqlExec(t, src.DB, `INSERT INTO traffic_streams (frps_id,stream_id,last_sequence,retired_at,updated_at) VALUES ('i','old-stream',419,2,2),('i','current-stream',77,NULL,3)`)
+	sqlExec(t, src.DB, `INSERT INTO traffic_cursors VALUES ('i','test-proxy','test-epoch','2026-01-01',128,512,3)`)
 	sqlExec(t, src.DB, `INSERT INTO enrollments (id,code_hash,node_name,role,expires_at,created_at) VALUES ('issued',x'02','new','frps',2,1)`)
 	sqlExec(t, src.DB, `INSERT INTO backup_schedule (id,enabled,time_of_day,interval_days,keep_count,passphrase_enc,updated_at) VALUES (1,1,'02:00',1,2,?,1)`, src.Secrets.Seal(scheduleContext, []byte(testPhrase)))
 	oldKey, err := secret.LoadOrCreateKey(dst.KeyPath, false)
@@ -109,11 +123,20 @@ func TestPortableRestoreAndLocalUndo(t *testing.T) {
 	dst.DB = db
 	scalar(t, db, `SELECT value FROM settings WHERE key='from-source'`, "1")
 	scalar(t, db, `SELECT count(*) FROM sessions`, 0)
+	scalar(t, db, `SELECT password_hash FROM admin WHERE id=1`, "hash-from-backup")
+	scalar(t, db, `SELECT hex(code_hash) FROM admin_recovery_codes WHERE used_at IS NULL`, "FEED")
 	scalar(t, db, `SELECT count(*) FROM enrollments`, 0)
 	scalar(t, db, `SELECT count(*) FROM node_commands WHERE status='expired' AND finished_at IS NOT NULL`, 2)
 	scalar(t, db, `SELECT status FROM node_commands WHERE id='c3'`, "succeeded")
 	scalar(t, db, `SELECT hex(secret_hash) FROM node_credentials WHERE status='active'`, "1234")
 	scalar(t, db, `SELECT count(*) FROM node_credentials WHERE status='revoked' AND revoked_at IS NOT NULL`, 1)
+	scalar(t, db, `SELECT c.status||':'||p.status||':'||(c.finished_at=p.revoked_at) FROM node_credentials p JOIN node_commands c ON c.id=p.rotation_id`, "expired:revoked:1")
+	scalar(t, db, `SELECT stream_id||':'||last_sequence FROM traffic_streams WHERE frps_id='i' AND retired_at IS NULL`, "current-stream:77")
+	scalar(t, db, `SELECT last_sequence||':'||retired_at FROM traffic_streams WHERE frps_id='i' AND stream_id='old-stream'`, "419:2")
+	scalar(t, db, `SELECT epoch||':'||last_in||':'||last_out FROM traffic_cursors WHERE frps_id='i'`, "test-epoch:128:512")
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO traffic_streams (frps_id,stream_id,last_sequence,updated_at) VALUES ('i','another-current',0,4)`); err == nil {
+		t.Fatal("restored database permitted two current streams")
+	}
 	scalar(t, db, `SELECT latest_seq FROM instances WHERE id='i'`, 91)
 	scalar(t, db, `SELECT latest_revision FROM instances WHERE id='i'`, 12)
 	newKey, err := secret.LoadOrCreateKey(dst.KeyPath, false)
@@ -143,6 +166,7 @@ func TestPortableRestoreAndLocalUndo(t *testing.T) {
 	must(t, err)
 	defer rolledBack.Close()
 	scalar(t, rolledBack, `SELECT value FROM settings WHERE key='from-destination'`, "2")
+	scalar(t, rolledBack, `SELECT count(*) FROM sessions`, 0)
 	rolledKey, err := secret.LoadOrCreateKey(dst.KeyPath, false)
 	must(t, err)
 	if !bytes.Equal(rolledKey, oldKey) {
@@ -199,7 +223,7 @@ func TestRejectInvalidBeforeSafetyCopy(t *testing.T) {
 	}
 }
 
-func upload(t *testing.T, archive []byte) *http.Request {
+func upload(t *testing.T, archive []byte, password, code string) *http.Request {
 	t.Helper()
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
@@ -207,7 +231,10 @@ func upload(t *testing.T, archive []byte) *http.Request {
 	must(t, err)
 	_, err = p.Write(archive)
 	must(t, err)
-	must(t, w.WriteField("admin_password", "current-password"))
+	must(t, w.WriteField("admin_password", password))
+	if code != "" {
+		must(t, w.WriteField("totp_code", code))
+	}
 	must(t, w.WriteField("passphrase", testPhrase))
 	must(t, w.Close())
 	r := httptest.NewRequest("POST", "/backups/restore", &b)
@@ -219,31 +246,67 @@ func TestRestoreAuthorizationAndWarning(t *testing.T) {
 	src, dst := fixture(t), fixture(t)
 	archive := portable(t, src)
 	w := httptest.NewRecorder()
-	if got := apierr.From(dst.restore(w, upload(t, archive))).Status; got != 501 {
+	if got := apierr.From(dst.restore(w, upload(t, archive, "current-password", ""))).Status; got != 501 {
 		t.Fatalf("without confirmer: %d", got)
 	}
-	refused := apierr.Unauthorized()
-	dst.PasswordConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string) error { return refused })
-	if err := dst.restore(w, upload(t, archive)); err != refused {
-		t.Fatalf("wrong password was not rejected: %v", err)
-	}
-	scalar(t, dst.DB, `SELECT count(*) FROM backups`, 0)
-	r := upload(t, nil)
-	r.ContentLength = maxBackupLen + 1
-	if got := apierr.From(dst.restore(w, r)).Status; got != 413 {
-		t.Fatalf("oversize: %d", got)
-	}
-	dst.PasswordConfirmer = confirmFunc(func(_ http.ResponseWriter, _ *http.Request, s string) error {
-		if s != "current-password" {
-			return refused
+	var audited []auth.AuditEntry
+	dst.Audit = auditFunc(func(_ context.Context, _ store.Querier, e auth.AuditEntry) error {
+		audited = append(audited, e)
+		return nil
+	})
+	validation := func(field, code string) error { return apierr.Validation(apierr.FieldError{Field: field, Code: code}) }
+	dst.SensitiveOperationConfirmer = confirmFunc(func(_ http.ResponseWriter, _ *http.Request, password, code, action, passwordField, codeField string) error {
+		if action != "backup.restore" || passwordField != "admin_password" || codeField != "totp_code" {
+			t.Fatalf("wrong confirmation purpose or fields: %q %q %q", action, passwordField, codeField)
+		}
+		if password != "current-password" {
+			return validation(passwordField, "invalid_credentials")
+		}
+		if code == "" {
+			return validation(codeField, "totp_required")
+		}
+		if code != "test-recovery-code" {
+			return validation(codeField, "invalid_totp")
 		}
 		return nil
 	})
 	restart := false
 	dst.Restart = func() { restart = true }
-	must(t, dst.restore(w, upload(t, archive)))
-	if !restart || w.Code != 202 || !strings.Contains(w.Body.String(), credentialWarning) {
+	for _, tc := range []struct{ password, code, field, errCode string }{
+		{"wrong", "test-recovery-code", "admin_password", "invalid_credentials"},
+		{"current-password", "", "totp_code", "totp_required"},
+		{"current-password", "wrong", "totp_code", "invalid_totp"},
+		{"", "test-recovery-code", "admin_password", "required"},
+	} {
+		err := dst.restore(w, upload(t, archive, tc.password, tc.code))
+		if err == nil {
+			t.Fatal("restore did not reject invalid confirmation")
+		}
+		e := apierr.From(err)
+		if e.Status != 422 || len(e.Fields) != 1 || e.Fields[0].Field != tc.field || e.Fields[0].Code != tc.errCode {
+			t.Fatalf("incorrect confirmation error: %+v", e)
+		}
+	}
+	scalar(t, dst.DB, `SELECT count(*) FROM backups`, 0)
+	if restart {
+		t.Fatal("restart requested after refused confirmation")
+	}
+	r := upload(t, nil, "current-password", "test-recovery-code")
+	r.ContentLength = maxBackupLen + 1
+	if got := apierr.From(dst.restore(w, r)).Status; got != 413 {
+		t.Fatalf("oversize: %d", got)
+	}
+	must(t, dst.restore(w, upload(t, archive, "current-password", "test-recovery-code")))
+	if !restart || w.Code != 202 || !strings.Contains(w.Body.String(), credentialWarning) || !strings.Contains(w.Body.String(), accountWarning) {
 		t.Fatalf("unexpected response: %d %s", w.Code, w.Body)
+	}
+	if len(audited) != 2 {
+		t.Fatalf("expected restore to be audited in live and candidate database: %+v", audited)
+	}
+	for _, entry := range audited {
+		if entry.Action != "backup.restore" || entry.Failed || entry.Actor != "admin" || len(entry.Detail) != 0 {
+			t.Fatalf("unexpected audit: %+v", entry)
+		}
 	}
 	files, err := os.ReadDir(dst.DataDir)
 	must(t, err)
@@ -251,6 +314,24 @@ func TestRestoreAuthorizationAndWarning(t *testing.T) {
 		if strings.HasPrefix(f.Name(), ".restore-upload-") {
 			t.Fatal("retained upload")
 		}
+	}
+}
+
+func TestRestoreDelegatesOptionalSecondFactor(t *testing.T) {
+	m := fixture(t)
+	archive := portable(t, m)
+	called := false
+	m.SensitiveOperationConfirmer = confirmFunc(func(_ http.ResponseWriter, _ *http.Request, password, code, action, passwordField, codeField string) error {
+		called = true
+		if password != "current-password" || code != "" {
+			t.Fatal("wrong confirmation inputs")
+		}
+		return nil // auth accepts password only when two-factor is disabled
+	})
+	w := httptest.NewRecorder()
+	must(t, m.restore(w, upload(t, archive, "current-password", "")))
+	if !called || w.Code != 202 {
+		t.Fatalf("password-only restore was not delegated: %d", w.Code)
 	}
 }
 
@@ -415,5 +496,50 @@ func TestScheduledBackupEncryptionAndRetention(t *testing.T) {
 	scalar(t, m.DB, `SELECT count(*) FROM backups WHERE trigger='scheduled' AND status='succeeded'`, 1)
 	if _, err := os.Stat(filepath.Join(m.Dir, first)); !os.IsNotExist(err) {
 		t.Fatal("old scheduled archive was not removed", err)
+	}
+}
+
+func TestInvalidateRestoreStateRollsBackAsOneUnit(t *testing.T) {
+	m := fixture(t)
+	sqlExec(t, m.DB, `INSERT INTO nodes (id,name,role,created_at,updated_at) VALUES ('node','device','frps',1,1)`)
+	if _, err := m.DB.ExecContext(t.Context(), `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at) VALUES ('pending','node',x'01','pending',1)`); err == nil {
+		t.Fatal("pending credential without rotation_id was accepted")
+	}
+	sqlExec(t, m.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('rotate','node','credential.rotate',x'01','sent',1,2)`)
+	sqlExec(t, m.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at,rotation_id) VALUES ('pending','node',x'01','pending',1,'rotate')`)
+	sqlExec(t, m.DB, `INSERT INTO sessions (id,token_hash,created_at,last_seen_at,expires_at) VALUES ('old',x'02',1,1,2)`)
+	// Fail late enough that credential revocation, command expiration and
+	// session invalidation must all be rolled back (not independent commits).
+	sqlExec(t, m.DB, `INSERT INTO enrollments (id,code_hash,node_name,role,expires_at,created_at) VALUES ('issued',x'02','new','frps',2,1)`)
+	sqlExec(t, m.DB, `CREATE TRIGGER fail_restore BEFORE DELETE ON enrollments BEGIN SELECT RAISE(ABORT, 'injected'); END`)
+	if err := invalidateRestoreState(t.Context(), m.DB, 10); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("expected injected failure: %v", err)
+	}
+	scalar(t, m.DB, `SELECT status FROM node_credentials WHERE id='pending'`, "pending")
+	scalar(t, m.DB, `SELECT status FROM node_commands WHERE id='rotate'`, "sent")
+	scalar(t, m.DB, `SELECT count(*) FROM sessions`, 1)
+}
+
+func TestRejectPreContractMigrationChecksums(t *testing.T) {
+	// Previous (pre-release) receipts are incompatible: the new migration
+	// body reuses each number. An old archive must not be silently upgraded.
+	for _, tc := range []struct {
+		id       int
+		checksum string
+	}{
+		{2, "16024d1166f17d8a94b9a3138d8f0d3eea82a0914246b6eb5dd1967c998e624e"},
+		{5, "0b6e42314cf0c94eb3ed042fad6d26f32ed53474fec2ba679b11ad89b24fbeb0"},
+	} {
+		t.Run(strconv.Itoa(tc.id), func(t *testing.T) {
+			src, dst := fixture(t), fixture(t)
+			sqlExec(t, src.DB, `UPDATE schema_migrations SET checksum=? WHERE version=?`, tc.checksum, tc.id)
+			if err := dst.stage(t.Context(), bytes.NewReader(portable(t, src)), []byte(testPhrase)); !errors.Is(err, errInvalidBackup) {
+				t.Fatalf("old receipt was not rejected: %v", err)
+			}
+			scalar(t, dst.DB, `SELECT count(*) FROM backups`, 0)
+			if _, err := os.Stat(filepath.Join(dst.DataDir, pendingDir)); !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

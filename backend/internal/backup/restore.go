@@ -27,6 +27,10 @@ const (
 	stagePrefix        = ".restore-stage-"
 	maxCredentialBytes = 4096
 	credentialWarning  = "备份后新接入或更换凭证的节点需要用新的注册码重新接入；设备上运行的实例不会被自动删除。"
+	accountWarning     = "恢复会使当前会话失效。备份时的管理员旧密码及备份时仍有效的两步验证恢复码会重新生效。"
+	restoreAction      = "backup.restore"
+	adminPasswordField = "admin_password"
+	totpCodeField      = "totp_code"
 )
 
 func syncDir(path string) error {
@@ -234,15 +238,26 @@ func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, err
 		db.Close()
 		return nil, err
 	}
-	if err := candidate.Tx(ctx, func(tx *sql.Tx) error {
-		now := store.Millis(time.Now())
+	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now())); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return candidate, nil
+}
+
+// A pending credential and its rotate command are one unit of recovery. Keep
+// rotation_id for history, but revoke the credential in the same transaction
+// that expires all in-flight commands. Preserve traffic flow history and
+// cursors; only agent reconciliation is allowed to switch the current flow.
+func invalidateRestoreState(ctx context.Context, db *store.DB, now int64) error {
+	return db.Tx(ctx, func(tx *sql.Tx) error {
 		stmts := []struct {
 			query string
 			args  []any
 		}{
 			{`DELETE FROM sessions`, nil},
-			{`UPDATE node_commands SET status='expired', error_code='restored', error_message='', finished_at=? WHERE status IN ('pending','sent')`, []any{now}},
 			{`UPDATE node_credentials SET status='revoked', revoked_at=? WHERE status='pending'`, []any{now}},
+			{`UPDATE node_commands SET status='expired', error_code='restored', error_message='', finished_at=? WHERE status IN ('pending','sent')`, []any{now}},
 			{`DELETE FROM enrollments`, nil},
 			{`UPDATE upgrade_job_items SET status='failed', error_code='restored', error_message='', updated_at=? WHERE status IN ('pending','downloading','verifying','switching','checking')`, []any{now}},
 			{`UPDATE upgrade_jobs SET status='failed', finished_at=? WHERE status IN ('pending','running')`, []any{now}},
@@ -254,11 +269,7 @@ func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, err
 			}
 		}
 		return nil
-	}); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return candidate, nil
+	})
 }
 
 // Migration receipts alone don't authenticate the SQL schema. Compare the
@@ -378,7 +389,7 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := m.copyInventory(ctx, candidate); err != nil {
 		return err
 	}
-	if err := m.audit(ctx, candidate, "backup.restore", before.ID, false); err != nil {
+	if err := m.audit(ctx, candidate, restoreAction, before.ID, false); err != nil {
 		return err
 	}
 	if err := candidate.Close(); err != nil {
@@ -396,7 +407,7 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err := m.audit(ctx, m.DB, "backup.restore", before.ID, false); err != nil {
+	if err := m.audit(ctx, m.DB, restoreAction, before.ID, false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -406,8 +417,8 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 }
 
 func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
-	if m.PasswordConfirmer == nil || m.Restart == nil {
-		return apierr.NotImplemented("backup.restore")
+	if m.SensitiveOperationConfirmer == nil || m.Restart == nil {
+		return apierr.NotImplemented(restoreAction)
 	}
 	if !m.tryLock() {
 		return busy()
@@ -433,8 +444,8 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	defer os.Remove(spool.Name())
 	defer spool.Close()
 	seen := map[string]bool{}
-	var passphrase, password []byte
-	defer func() { clear(passphrase); clear(password) }()
+	var passphrase, password, code []byte
+	defer func() { clear(passphrase); clear(password); clear(code) }()
 	for {
 		p, err := reader.NextRawPart()
 		if err == io.EOF {
@@ -453,19 +464,22 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 			if _, err := io.Copy(spool, p); err != nil {
 				return multipartError(err)
 			}
-		case "passphrase", "admin_password":
+		case "passphrase", adminPasswordField, totpCodeField:
 			v, err := io.ReadAll(io.LimitReader(p, maxCredentialBytes+1))
 			if err != nil {
 				return multipartError(err)
 			}
 			if len(v) > maxCredentialBytes {
 				clear(v)
-				return apierr.BadRequest("恢复凭证过长")
+				return apierr.Validation(apierr.FieldError{Field: name, Code: "invalid_length", Message: "恢复凭证过长"})
 			}
-			if name == "passphrase" {
+			switch name {
+			case "passphrase":
 				passphrase = v
-			} else {
+			case adminPasswordField:
 				password = v
+			case totpCodeField:
+				code = v
 			}
 		default:
 			return apierr.BadRequest("未知的恢复表单字段")
@@ -474,17 +488,27 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	if _, err := io.Copy(io.Discard, r.Body); err != nil {
 		return multipartError(err)
 	}
-	if !seen["file"] || !seen["passphrase"] || len(password) == 0 {
-		return apierr.BadRequest("缺少恢复表单字段")
+	var missing []apierr.FieldError
+	if !seen["file"] {
+		missing = append(missing, apierr.FieldError{Field: "file", Code: "required", Message: "请选择备份文件"})
 	}
-	if err := m.PasswordConfirmer.ConfirmPassword(w, r, string(password)); err != nil {
+	if !seen["passphrase"] {
+		missing = append(missing, apierr.FieldError{Field: "passphrase", Code: "required", Message: "请提供备份口令字段；本地安全归档留空"})
+	}
+	if len(password) == 0 {
+		missing = append(missing, apierr.FieldError{Field: adminPasswordField, Code: "required", Message: "请输入当前管理员密码"})
+	}
+	if len(missing) != 0 {
+		return apierr.Validation(missing...)
+	}
+	if err := m.SensitiveOperationConfirmer.ConfirmSensitiveOperation(w, r, string(password), string(code), restoreAction, adminPasswordField, totpCodeField); err != nil {
 		return err
 	}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	if err := m.stage(r.Context(), spool, passphrase); err != nil {
-		_ = m.audit(r.Context(), m.DB, "backup.restore", "", true)
+		_ = m.audit(r.Context(), m.DB, restoreAction, "", true)
 		if errors.Is(err, errInvalidBackup) {
 			return apierr.New(422, "invalid_backup", "备份口令错误、文件损坏或备份来自更新版本")
 		}

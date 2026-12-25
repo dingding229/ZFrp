@@ -429,5 +429,5 @@ func (m *Module) remove(ctx context.Context, b Backup, actor string) error {
 }
 
 func httpapiRestoreAccepted(w http.ResponseWriter) error {
-	return httpapi.WriteJSON(w, 202, map[string]string{"message": credentialWarning})
+	return httpapi.WriteJSON(w, 202, map[string]string{"message": accountWarning + credentialWarning})
 }

@@ -23,22 +23,24 @@ const (
 	maxBackupLen = 1 << 30
 )
 
-type PasswordConfirmer interface {
-	ConfirmPassword(http.ResponseWriter, *http.Request, string) error
+// SensitiveOperationConfirmer verifies the current session, password, and (if
+// enabled) its second factor using the auth module's unified policy.
+type SensitiveOperationConfirmer interface {
+	ConfirmSensitiveOperation(w http.ResponseWriter, r *http.Request, password, code, action, passwordField, codeField string) error
 }
 
 type Deps struct {
-	Log               *slog.Logger
-	DB                *store.DB
-	Secrets           *secret.Box
-	Bus               *events.Bus
-	Audit             auth.Auditor
-	Settings          settings.Service
-	DataDir           string
-	KeyPath           string
-	Dir               string
-	Restart           func() // 请求面板优雅重启，使待恢复的数据生效
-	PasswordConfirmer PasswordConfirmer
+	Log                         *slog.Logger
+	DB                          *store.DB
+	Secrets                     *secret.Box
+	Bus                         *events.Bus
+	Audit                       auth.Auditor
+	Settings                    settings.Service
+	DataDir                     string
+	KeyPath                     string
+	Dir                         string
+	Restart                     func() // 请求面板优雅重启，使待恢复的数据生效
+	SensitiveOperationConfirmer SensitiveOperationConfirmer
 }
 
 type Module struct {
