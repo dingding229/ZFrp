@@ -43,51 +43,68 @@ func (db *DB) migrateFS(ctx context.Context, fsys fs.FS) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT`); err != nil {
-		return 0, err
+	for n := 0; ; n++ {
+		done, err := db.migrateNext(ctx, all)
+		if err != nil || done {
+			return n, err
+		}
 	}
-	applied, err := db.appliedMigrations(ctx)
-	if err != nil {
-		return 0, err
-	}
+}
 
+// migrateNext 在一个写事务内读取已执行记录、校验，并执行下一个迁移；没有需要执行的则 done 为真。
+// 记录必须在取得写锁之后读取，否则并发启动的进程会按过期的记录重复执行。
+func (db *DB) migrateNext(ctx context.Context, all []migration) (done bool, err error) {
+	err = db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT`); err != nil {
+			return err
+		}
+		applied, err := appliedMigrations(ctx, tx)
+		if err != nil {
+			return err
+		}
+		m, err := nextMigration(all, applied)
+		if err != nil {
+			return err
+		}
+		if m == nil {
+			done = true
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("执行迁移 %04d_%s: %w", m.version, m.name, err)
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
+			m.version, m.name, m.checksum, Millis(time.Now()))
+		return err
+	})
+	return done, err
+}
+
+// nextMigration 核对已执行记录并返回编号最小的未执行迁移，没有则返回 nil。
+func nextMigration(all []migration, applied map[int]string) (*migration, error) {
+	var next *migration
 	known := make(map[int]bool, len(all))
-	for _, m := range all {
+	for i, m := range all {
 		known[m.version] = true
-		if sum, ok := applied[m.version]; ok && sum != m.checksum {
-			return 0, fmt.Errorf("迁移 %04d_%s 在执行后被修改过；请新增迁移而不是修改旧文件", m.version, m.name)
+		sum, ok := applied[m.version]
+		if ok && sum != m.checksum {
+			return nil, fmt.Errorf("迁移 %04d_%s 在执行后被修改过；请新增迁移而不是修改旧文件", m.version, m.name)
+		}
+		if !ok && next == nil {
+			next = &all[i]
 		}
 	}
 	for v := range applied {
 		if !known[v] {
-			return 0, fmt.Errorf("数据库包含未知迁移 %04d，可能由更新版本的面板创建，拒绝启动", v)
+			return nil, fmt.Errorf("数据库包含未知迁移 %04d，可能由更新版本的面板创建，拒绝启动", v)
 		}
 	}
-
-	n := 0
-	for _, m := range all {
-		if _, ok := applied[m.version]; ok {
-			continue
-		}
-		err := db.Tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
-				m.version, m.name, m.checksum, Millis(time.Now()))
-			return err
-		})
-		if err != nil {
-			return n, fmt.Errorf("执行迁移 %04d_%s: %w", m.version, m.name, err)
-		}
-		n++
-	}
-	return n, nil
+	return next, nil
 }
 
-func (db *DB) appliedMigrations(ctx context.Context) (map[int]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT version, checksum FROM schema_migrations`)
+func appliedMigrations(ctx context.Context, q Querier) (map[int]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT version, checksum FROM schema_migrations`)
 	if err != nil {
 		return nil, err
 	}
