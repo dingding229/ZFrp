@@ -10,7 +10,7 @@ umask 077
 mkdir -p artifacts
 E2E_RUNTIME=$(mktemp -d "$(pwd)/runtime.XXXXXXXX")
 export E2E_RUNTIME
-export COMPOSE_PROJECT_NAME="zfrp-e2e-$(basename "$E2E_RUNTIME" | tr '[:upper:].' '[:lower:]-')"
+export COMPOSE_PROJECT_NAME="zfrp-e2e-$(printf %s "$(basename "$E2E_RUNTIME")" | od -An -tx1 | tr -d ' \n')"
 ARTIFACTS="$(pwd)/artifacts/$COMPOSE_PROJECT_NAME"
 mkdir -m 700 "$ARTIFACTS"
 D=(docker compose -f compose.yml)
