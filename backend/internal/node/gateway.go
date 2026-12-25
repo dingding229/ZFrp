@@ -436,12 +436,15 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	if e.Error != nil {
 		status = "failed"
 	}
-	if err := m.finishCommand(c.ctx, e.ReplyTo, status, e.Error); err != nil {
+	if err := finishCommand(c.ctx, m.DB, e.ReplyTo, status, e.Error); err != nil {
 		return false, err
 	}
 	c.mu.Lock()
 	delete(c.sent, e.ReplyTo)
 	c.mu.Unlock()
+	if t == protocol.TypeInstanceUpgrade {
+		c.wakeSender()
+	}
 	return false, nil
 }
 
@@ -464,8 +467,7 @@ func (c *conn) handleRotateResult(e protocol.Envelope) (ack bool, err error) {
 		}
 		failure = &protocol.Error{Code: protocol.ErrInvalid, Message: err.Error()}
 	}
-	m.recordEvent(c.ctx, nodeID, protocol.LevelWarning, "node.credential_rotate_failed", "更换节点凭证失败，旧凭证继续有效："+failure.Message)
-	return false, m.finishCommand(c.ctx, e.ReplyTo, "failed", failure)
+	return false, m.failRotate(c.ctx, nodeID, e.ReplyTo, "failed", *failure)
 }
 
 // invoke 依次调用处理函数，返回是否有处理函数。
@@ -541,17 +543,22 @@ func (c *conn) flush() error {
 	case <-c.ctx.Done():
 		return nil
 	}
-	send, superseded, err := m.takeCommands(c.ctx, nodeID, c.wasSent)
+	b, err := m.takeCommands(c.ctx, nodeID, c.wasSent)
 	<-m.flushes
 	if err != nil {
 		return err
 	}
-	for _, cmd := range superseded {
-		if err := m.closeCommand(c.ctx, nodeID, cmd.id, "expired", protocol.Error{Code: protocol.ErrSuperseded, Message: "已被更新的修订取代"}); err != nil {
+	for _, cmdID := range b.expired {
+		if err := m.closeCommand(c.ctx, nodeID, cmdID, "expired", expiredError); err != nil {
 			return err
 		}
 	}
-	for _, cmd := range send {
+	for _, cmdID := range b.superseded {
+		if err := m.closeCommand(c.ctx, nodeID, cmdID, "expired", protocol.Error{Code: protocol.ErrSuperseded, Message: "已被更新的修订取代"}); err != nil {
+			return err
+		}
+	}
+	for _, cmd := range b.send {
 		if missing := c.missing(cmd.typ, cmd.payload); missing != "" {
 			if err := m.closeCommand(c.ctx, nodeID, cmd.id, "failed", protocol.Error{Code: protocol.ErrUnsupported, Message: "节点不支持该操作，请升级 agent（缺少 " + missing + "）"}); err != nil {
 				return err

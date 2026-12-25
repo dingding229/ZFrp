@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,30 +23,44 @@ const maxEvents = 1000
 
 // outbox 保存等待面板确认的事件与流量样本，每条一个文件，收到 ack 后删除。
 type outbox struct {
-	log  *slog.Logger
-	dir  string
-	wake chan struct{}
+	log     *slog.Logger
+	dir     string
+	streams string // streams.json 的路径
+	wake    chan struct{}
 
 	mu      sync.Mutex
 	items   []*outboxItem // 按 Seq 升序
 	seq     uint64
 	dropped int
+	last    map[string]stream // 实例 → 最后使用的序号
+}
+
+// stream 单独写盘：样本全部确认后，序号不能再由待发文件推算。
+type stream struct {
+	ID       string `json:"stream_id"`
+	Sequence int64  `json:"sequence"`
 }
 
 type outboxItem struct {
 	Seq      uint64            `json:"seq"`
 	Envelope protocol.Envelope `json:"envelope"`
-	// 仅流量样本：同一实例、日期与 epoch 只保留最新一份。
+	// 仅流量样本。Instance 用于保证同一实例逐个确认；同一 StatsKey 只保留最新一份。
+	Instance string `json:"instance,omitempty"`
 	StatsKey string `json:"stats_key,omitempty"`
 
 	sentAt time.Time
 }
 
-func openOutbox(dir string, log *slog.Logger) (*outbox, error) {
+func openOutbox(root state.Dir, log *slog.Logger) (*outbox, error) {
+	dir := root.Path("outbox")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	o := &outbox{log: log, dir: dir, wake: make(chan struct{}, 1)}
+	o := &outbox{log: log, dir: dir, streams: root.Path("streams.json"), wake: make(chan struct{}, 1), last: map[string]stream{}}
+	if _, err := state.ReadJSON(o.streams, &o.last); err != nil {
+		log.Warn("流量序号记录损坏，改用新的序列", "error", err) // 新的 stream_id 会让面板重新开始比较
+		o.last = map[string]stream{}
+	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -87,7 +102,7 @@ func (o *outbox) putEventLocked(e protocol.Event) error {
 	if err != nil {
 		return err
 	}
-	if err := o.add(env, ""); err != nil {
+	if err := o.add(&outboxItem{Envelope: env}); err != nil {
 		return err
 	}
 	events := 0
@@ -109,39 +124,57 @@ func (o *outbox) putEventLocked(e protocol.Event) error {
 }
 
 func (o *outbox) putStats(b protocol.StatsBatch) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st, ok := o.last[b.InstanceID]
+	if !ok {
+		st.ID = id.New("str")
+	}
+	st.Sequence++
+	streams := maps.Clone(o.last)
+	streams[b.InstanceID] = st
+	// 先保存序号再保存样本：中断时只会跳号，不会重复使用。
+	if err := state.WriteJSON(o.streams, streams); err != nil {
+		return err
+	}
+	o.last = streams
+
+	b.StreamID, b.Sequence = st.ID, st.Sequence
 	env, err := protocol.NewEnvelope(id.New("sts"), protocol.TypeStatsBatch, "", b)
 	if err != nil {
 		return err
 	}
-	key := b.InstanceID + "|" + b.ServerDay + "|" + b.Epoch
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if err := o.add(env, key); err != nil {
+	it := &outboxItem{Envelope: env, Instance: b.InstanceID, StatsKey: b.InstanceID + "|" + b.ServerDay + "|" + b.Epoch}
+	if err := o.add(it); err != nil {
 		return err
 	}
-	last := o.items[len(o.items)-1]
-	o.items = slices.DeleteFunc(o.items, func(it *outboxItem) bool {
-		if it.StatsKey != key || it == last {
+	o.items = slices.DeleteFunc(o.items, func(old *outboxItem) bool {
+		// 样本是当日累计值，新的包含旧的。已发出、等待确认的不动，否则新样本会抢在确认之前发送。
+		if old == it || old.StatsKey != it.StatsKey || !old.sentAt.IsZero() {
 			return false
 		}
-		o.remove(it) // 样本是当日累计值，新的包含旧的
+		o.remove(old)
 		return true
 	})
 	return nil
 }
 
-func (o *outbox) add(env protocol.Envelope, statsKey string) error {
+func (o *outbox) add(it *outboxItem) error {
 	o.seq++
-	it := &outboxItem{Seq: o.seq, Envelope: env, StatsKey: statsKey}
+	it.Seq = o.seq
 	if err := state.WriteJSON(o.path(it), it); err != nil {
 		return err
 	}
 	o.items = append(o.items, it)
+	o.notify()
+	return nil
+}
+
+func (o *outbox) notify() {
 	select {
 	case o.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 func (o *outbox) remove(it *outboxItem) {
@@ -158,6 +191,9 @@ func (o *outbox) ack(msgID string) {
 			return false
 		}
 		o.remove(it)
+		if it.Instance != "" {
+			o.notify() // 同一实例的下一份样本可以发送了
+		}
 		return true
 	})
 }
@@ -184,12 +220,20 @@ func (o *outbox) reconnected() {
 }
 
 // due 返回未发送或超过 resend 仍未确认的消息，并标记为已发送。
+// 同一实例的样本逐个确认：前一个处理失败而后一个成功，会让面板丢弃前一个。
 func (o *outbox) due(resend time.Duration) []protocol.Envelope {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := time.Now()
 	var out []protocol.Envelope
+	waiting := map[string]bool{}
 	for _, it := range o.items {
+		if it.Instance != "" {
+			if waiting[it.Instance] {
+				continue
+			}
+			waiting[it.Instance] = true
+		}
 		if it.sentAt.IsZero() || now.Sub(it.sentAt) >= resend {
 			it.sentAt = now
 			out = append(out, it.Envelope)

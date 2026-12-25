@@ -131,40 +131,110 @@ func TestDisconnectDuringCommand(t *testing.T) {
 	}
 }
 
-// 执行期间 agent 重启：不重复执行，回复 interrupted；排队中尚未开始的命令在重启后执行。
+// 执行期间 agent 重启：不擅自填写结果，重发后交回处理函数，由它给出最终结果且只保存这一次。
+// 排队中尚未开始的命令在重启后执行。
 func TestRestartDuringCommand(t *testing.T) {
 	t.Parallel()
 	p := nodetest.New(t, nil)
 	started := make(chan struct{}, 10)
-	var runs sync.Map
-	block := true
+	var first atomic.Value
+	var secondRuns, resumed atomic.Int32
+	restarted := false
 	d := newDevice(t, p.URL, p.Code("a", ""), nil)
 	d.cfg = func(l *Link) {
+		restarted := restarted
 		l.Handle(protocol.TypeInstanceControl, func(ctx context.Context, cmd protocol.Envelope, _ func(string)) (any, error) {
-			n, _ := runs.LoadOrStore(cmd.ID, new(atomic.Int32))
-			n.(*atomic.Int32).Add(1)
 			started <- struct{}{}
-			if block {
+			if !restarted {
+				first.Store(cmd.ID)
 				<-ctx.Done()
-				return nil, ctx.Err()
+				return nil, &protocol.Error{Code: protocol.ErrInternal, Message: "正在退出"} // 不是最终结果
 			}
+			if cmd.ID == first.Load() {
+				resumed.Add(1)
+				return nil, &protocol.Error{Code: protocol.ErrInterrupted, Message: "已恢复到切换前"}
+			}
+			secondRuns.Add(1)
 			return nil, nil
 		})
 	}
 	d.start().online(p)
-	first, second := enqueue(t, p, d.nodeID(), "i"), enqueue(t, p, d.nodeID(), "i")
+	a, b := enqueue(t, p, d.nodeID(), "i"), enqueue(t, p, d.nodeID(), "i")
 	<-started
-	eventually(t, "第二条已送达", func() bool { return commandStatus(t, p, second) == "sent" })
+	eventually(t, "第二条已送达", func() bool { return commandStatus(t, p, b) == "sent" })
 	d.stop()
-	block = false
+	if d.link.journal.result(a) != nil {
+		t.Fatal("退出时的错误不应作为最终结果保存")
+	}
+	restarted = true
 	d.start().online(p)
 	eventually(t, "两条都有结果", func() bool {
-		return commandStatus(t, p, first) == "failed/interrupted" && commandStatus(t, p, second) == "succeeded"
+		return commandStatus(t, p, a) == "failed/interrupted" && commandStatus(t, p, b) == "succeeded"
 	})
-	for _, cmdID := range []string{first, second} {
-		if n, _ := runs.Load(cmdID); n.(*atomic.Int32).Load() != 1 {
-			t.Errorf("%s 执行了 %d 次", cmdID, n.(*atomic.Int32).Load())
+	// 面板没有收到结果而再次重发时，返回保存的结果。
+	d.stop()
+	if _, err := p.DB.Exec(`UPDATE node_commands SET status = 'sent', error_code = '', finished_at = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	d.start().online(p)
+	eventually(t, "再次得到结果", func() bool {
+		return commandStatus(t, p, a) == "failed/interrupted" && commandStatus(t, p, b) == "succeeded"
+	})
+	if resumed.Load() != 1 || secondRuns.Load() != 1 {
+		t.Fatalf("恢复 %d 次，第二条执行 %d 次", resumed.Load(), secondRuns.Load())
+	}
+}
+
+// 结果写不进磁盘时不发送，恢复后再保存并发送，期间不重复执行。
+func TestResultSavedBeforeSent(t *testing.T) {
+	t.Parallel()
+	p := nodetest.New(t, nil)
+	var runs atomic.Int32
+	d := newDevice(t, p.URL, p.Code("a", ""), func(l *Link) {
+		l.Handle(protocol.TypeInstanceControl, func(context.Context, protocol.Envelope, func(string)) (any, error) {
+			runs.Add(1)
+			return nil, nil
+		})
+	}).start().online(p)
+	block := d.dir.Path("commands.json")
+	if err := os.MkdirAll(block+"/x", 0o700); err != nil { // 改名到非空目录必定失败
+		t.Fatal(err)
+	}
+	cmdID := enqueue(t, p, d.nodeID(), "i")
+	eventually(t, "已执行", func() bool { return runs.Load() == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if s := commandStatus(t, p, cmdID); s != "sent" {
+		t.Fatalf("结果未落盘就已发送: %s", s)
+	}
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "命令完成", func() bool { return commandStatus(t, p, cmdID) == "succeeded" })
+	if runs.Load() != 1 {
+		t.Fatalf("执行了 %d 次", runs.Load())
+	}
+}
+
+// 新密钥写盘后、结果保存前崩溃：重发必须得到同一哈希。
+func TestRotateSameCommandSameHash(t *testing.T) {
+	t.Parallel()
+	l := newLink(t, newDevice(t, "", "", nil).dir, "http://127.0.0.1:1", "")
+	rotate := func(cmdID string) any {
+		v, err := l.rotate(protocol.Envelope{ID: cmdID})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return v
+	}
+	first := rotate("a")
+	if err := l.loadIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	if rotate("a") != first {
+		t.Fatal("同一命令得到不同哈希")
+	}
+	if rotate("b") == first {
+		t.Fatal("新的命令应生成新密钥")
 	}
 }
 

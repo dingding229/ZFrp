@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/agent/state"
 	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 )
 
 func openTestOutbox(t *testing.T, dir string) *outbox {
 	t.Helper()
-	o, err := openOutbox(dir, slog.New(slog.DiscardHandler))
+	o, err := openOutbox(state.Dir(dir), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,38 +33,66 @@ func TestOutboxStats(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var ids []string
+	due := func(resend time.Duration) (got []string) {
+		t.Helper()
+		ids = nil
+		for _, e := range o.due(resend) {
+			v, err := protocol.Decode[protocol.StatsBatch](e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, e.ID)
+			got = append(got, fmt.Sprintf("%s%d#%d", v.InstanceID, v.Proxies[0].TodayIn, v.Sequence))
+		}
+		return got
+	}
+	expect := func(why string, got []string, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %v，期望 %v", why, got, want)
+		}
+	}
 	put("a", "d1", "e1", 1)
 	put("a", "d1", "e1", 2)
 	put("b", "d1", "e1", 3)
 	put("a", "d1", "e2", 4) // 重启前的最后一份保留
 	put("a", "d2", "e2", 5) // 跨日前的最后一份保留
 	put("a", "d2", "e2", 6)
-	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "outbox", "bad.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stream := o.last["a"].ID
 	o = openTestOutbox(t, dir) // 重启后仍在
-	var got []int64
-	due := o.due(time.Minute)
-	for _, e := range due {
-		v, err := protocol.Decode[protocol.StatsBatch](e)
-		if err != nil {
-			t.Fatal(err)
+
+	expect("每个实例只发最早一份", due(time.Minute), "a2#2", "b3#1")
+	expect("确认前不发后一份", due(time.Minute))
+	put("a", "d2", "e2", 7)
+	expect("未确认的重发", due(0), "a2#2", "b3#1")
+	for _, want := range []string{"a4#3", "a7#6"} {
+		for _, msgID := range ids {
+			o.ack(msgID)
 		}
-		got = append(got, v.Proxies[0].TodayIn)
+		expect("确认后发下一份", due(time.Minute), want)
 	}
-	if !slices.Equal(got, []int64{2, 3, 4, 6}) {
-		t.Fatalf("%v", got)
-	}
-	if len(o.due(time.Minute)) != 0 || len(o.due(0)) != 4 {
-		t.Fatal("未确认的消息应在间隔之后重发")
-	}
-	for _, e := range due {
-		o.ack(e.ID)
-	}
-	if files, _ := os.ReadDir(dir); len(files) != 0 {
+	put("a", "d2", "e2", 8) // 前一份已发出，不合并
+	expect("等待确认", due(time.Minute))
+	o.ack(ids0(o))
+	expect("确认后", due(time.Minute), "a8#7")
+	o.ack(ids[0])
+	if files, _ := os.ReadDir(filepath.Join(dir, "outbox")); len(files) != 0 {
 		t.Fatalf("确认后残留 %d 个文件", len(files))
 	}
+
+	o = openTestOutbox(t, dir)
+	put("a", "d2", "e2", 9)
+	expect("全部确认并重启后序号继续", due(time.Minute), "a9#8")
+	if o.last["a"].ID != stream || stream == "" || stream == o.last["b"].ID {
+		t.Fatal("stream_id 应按实例区分且重启不变")
+	}
 }
+
+func ids0(o *outbox) string { return o.items[0].Envelope.ID }
 
 func TestOutboxEventLimit(t *testing.T) {
 	t.Parallel()
@@ -115,27 +144,23 @@ func TestJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-journalAge - time.Hour)
-	for i := range journalKeep + 10 {
-		r := newResult(fmt.Sprint(i), nil, nil)
-		j.entries = append(j.entries, &journalEntry{ID: fmt.Sprint(i), StartedAt: old, Result: &r})
+	at := func(name string, age time.Duration) journalEntry {
+		return journalEntry{ID: name, FinishedAt: time.Now().Add(-age), Result: newResult(name, nil, nil)}
 	}
-	j.entries[0].Result = nil // 仍在执行的不清理
-	recent := newResult("recent", nil, nil)
-	j.entries[1] = &journalEntry{ID: "recent", StartedAt: time.Now(), Result: &recent} // 七天内的不清理
-	if err := j.begin("new"); err != nil {
+	const day = 24 * time.Hour
+	j.entries = []journalEntry{at("ancient", 38*day), at("reachable", 36*day)}
+	for i := range journalKeep {
+		j.entries = append(j.entries, at(fmt.Sprint(i), 38*day))
+	}
+	if err := j.save("new", newResult("new", nil, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if j.result("recent") == nil || j.find("0") == nil || j.find("2") != nil || j.find("11") == nil {
+	if j, err = openJournal(path); err != nil {
+		t.Fatal(err)
+	}
+	// 多出 3 条：删除其中超过 37 天的，仍可能重发的保留。
+	if j.result("ancient") != nil || j.result("reachable") == nil || j.result("0") != nil || j.result("1") == nil || j.result("new") == nil {
 		t.Fatal("清理范围不符")
-	}
-
-	j, err = openJournal(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := j.result("new"); r == nil || r.Error == nil || r.Error.Code != protocol.ErrInterrupted || r.ReplyTo != "new" {
-		t.Fatalf("%+v", r)
 	}
 	again, _ := openJournal(path)
 	if again.result("new").ID != j.result("new").ID {
@@ -150,11 +175,6 @@ func TestJournal(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".corrupt"); err != nil {
 		t.Fatal("应保留损坏的文件")
-	}
-	// 目录不可写时不能开始执行。
-	j = &journal{path: filepath.Join(path, "none", "x")}
-	if err := j.begin("a"); err == nil || j.find("a") != nil {
-		t.Fatal("写盘失败应拒绝开始")
 	}
 }
 

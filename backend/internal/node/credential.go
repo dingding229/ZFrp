@@ -187,6 +187,27 @@ func (m *Module) storePending(ctx context.Context, nodeID string, r protocol.Cre
 	})
 }
 
+// failRotate 结束一次没有成功的更换，同时作废待启用的凭证，不留下没有用处的有效凭证。
+func (m *Module) failRotate(ctx context.Context, nodeID, cmdID, status string, e protocol.Error) error {
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		// 新凭证可能刚好已在握手中启用，命令也随之结束，此时不得改动。
+		var open int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_commands WHERE id = ? AND status IN ('pending', 'sent')`, cmdID).Scan(&open); err != nil || open == 0 {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status = 'pending'`,
+			store.Millis(time.Now()), nodeID); err != nil {
+			return err
+		}
+		return finishCommand(ctx, tx, cmdID, status, &e)
+	})
+	if err != nil {
+		return err
+	}
+	m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.credential_rotate_failed", "更换节点凭证失败，旧凭证继续有效："+e.Message)
+	return nil
+}
+
 var errInvalidHash = errors.New("密钥哈希无效")
 
 func decodeHash(s string) ([]byte, error) {

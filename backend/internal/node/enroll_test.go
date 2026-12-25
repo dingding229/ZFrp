@@ -68,6 +68,15 @@ func TestEnrollRejected(t *testing.T) {
 	}
 	reject("过期的注册码", expired, fresh())
 
+	late, lateHash := p.Code("late", ""), fresh()
+	if status, _ := enroll(t, p, late, lateHash); status != 200 {
+		t.Fatal(status)
+	}
+	if _, err := p.DB.Exec(`UPDATE enrollments SET expires_at = ? WHERE node_name = 'late'`, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	reject("过期后重试相同内容", late, lateHash)
+
 	deleted := p.Code("deleted", "")
 	var list struct {
 		Items []struct {
@@ -77,7 +86,7 @@ func TestEnrollRejected(t *testing.T) {
 		}
 	}
 	p.Do("GET", "/enrollments", nil, &list)
-	want := map[string]string{"used": "used", "expired": "expired", "deleted": "pending"}
+	want := map[string]string{"used": "used", "expired": "expired", "deleted": "pending", "late": "used"}
 	for _, e := range list.Items {
 		if want[e.NodeName] != e.Status {
 			t.Errorf("%s 的状态为 %s", e.NodeName, e.Status)

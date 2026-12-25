@@ -95,12 +95,15 @@ func (l *Link) promote(secret string) error {
 
 // rotate 处理 credential.rotate：生成新密钥并写盘，只返回哈希。
 func (l *Link) rotate(cmd protocol.Envelope) (any, error) {
-	secret := protocol.NewSecret()
-	hash, err := protocol.HashSecret(secret)
-	if err != nil {
-		return nil, err
+	next := l.identity().Next
+	if next == nil || next.CommandID != cmd.ID { // 相同则是上次写盘后中断，须返回同一哈希
+		next = &nextSecret{Secret: protocol.NewSecret(), CommandID: cmd.ID}
+		if err := l.updateIdentity(func(i *identity) { i.Next = next }); err != nil {
+			return nil, err
+		}
 	}
-	if err := l.updateIdentity(func(i *identity) { i.Next = &nextSecret{Secret: secret, CommandID: cmd.ID} }); err != nil {
+	hash, err := protocol.HashSecret(next.Secret)
+	if err != nil {
 		return nil, err
 	}
 	return protocol.CredentialRotateResult{SecretSHA256: hex.EncodeToString(hash)}, nil

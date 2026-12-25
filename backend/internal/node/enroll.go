@@ -218,8 +218,12 @@ func (m *Module) enroll(ctx context.Context, tx *sql.Tx, in protocol.EnrollReque
 		return out, false, err
 	}
 
+	now := store.Millis(time.Now())
+	if now >= expires {
+		return out, false, errEnrollment
+	}
 	if usedAt.Valid {
-		// 响应丢失后的重试：同一密钥、凭证仍有效时返回相同结果，否则注册码视为已用。
+		// 响应丢失后的重试：同一密钥、注册码未过期且凭证仍有效时返回相同结果，否则注册码视为已用。
 		if !sameSecret || !usedNode.Valid {
 			return out, false, errEnrollment
 		}
@@ -231,10 +235,6 @@ func (m *Module) enroll(ctx context.Context, tx *sql.Tx, in protocol.EnrollReque
 		return out, false, err
 	}
 
-	now := store.Millis(time.Now())
-	if now >= expires {
-		return out, false, errEnrollment
-	}
 	var reused int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_credentials WHERE secret_hash = ?`, hash).Scan(&reused); err != nil {
 		return out, false, err

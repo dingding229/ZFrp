@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	commandTTL       = 30 * 24 * time.Hour // 离线超过这么久，命令作废
+	commandTTL       = 30 * 24 * time.Hour
+	restartTTL       = 10 * time.Minute // 避免节点离线很久后突然重启
 	commandRetention = 7 * 24 * time.Hour
 	// 给消息外层留出余量，保证整条消息不超过协议上限。
 	maxPayload = protocol.MaxMessageBytes - 4<<10
@@ -42,9 +43,19 @@ func (m *Module) Enqueue(ctx context.Context, q store.Querier, nodeID string, t 
 	if len(raw) > maxPayload {
 		return "", apierr.New(http.StatusUnprocessableEntity, "payload_too_large", "下发内容超过 4 MiB")
 	}
+	ttl := commandTTL
+	if t == protocol.TypeInstanceControl {
+		var v protocol.InstanceControl
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return "", err
+		}
+		if v.Action == protocol.ActionRestart {
+			ttl = restartTTL
+		}
+	}
 	cmdID, now := id.New(id.Command), time.Now()
 	if _, err := q.ExecContext(ctx, `INSERT INTO node_commands (id, node_id, type, payload_enc, status, created_at, expires_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-		cmdID, nodeID, t, m.Secrets.Seal(payloadContext(cmdID), raw), store.Millis(now), store.Millis(now.Add(commandTTL))); err != nil {
+		cmdID, nodeID, t, m.Secrets.Seal(payloadContext(cmdID), raw), store.Millis(now), store.Millis(now.Add(ttl))); err != nil {
 		return "", err
 	}
 	// 发送协程要先取得写锁，因此会等到调用方的事务结束：提交后才看得到命令，回滚则什么也不发。
@@ -54,9 +65,16 @@ func (m *Module) Enqueue(ctx context.Context, q store.Querier, nodeID string, t 
 	return cmdID, nil
 }
 
+// batch 是一次取出的命令。
+type batch struct {
+	send       []command
+	superseded []string // 已有同一实例更新的 apply，不必再发送
+	expired    []string
+}
+
 // takeCommands 取出本次连接尚未发送的命令，按创建顺序返回，并把要发送的标记为 sent。
-// superseded 是已被同一实例更新的 apply 取代、不必再发送的命令。
-func (m *Module) takeCommands(ctx context.Context, nodeID string, skip func(cmdID string) bool) (send, superseded []command, err error) {
+// 某实例的 upgrade 结束之前，其后的 apply 留在队列中。
+func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdID string) bool) (b batch, err error) {
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id, type, expires_at FROM node_commands WHERE node_id = ? AND status IN ('pending', 'sent') ORDER BY rowid`, nodeID)
 		if err != nil {
@@ -71,7 +89,7 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, skip func(cmdI
 				return err
 			}
 			c.expiresAt = store.FromMillis(expires)
-			if !skip(c.id) {
+			if !sent(c.id) || c.typ == protocol.TypeInstanceUpgrade {
 				open = append(open, c)
 			}
 		}
@@ -90,33 +108,50 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, skip func(cmdI
 			if c.payload, err = m.Secrets.Open(payloadContext(c.id), sealed); err != nil {
 				return fmt.Errorf("命令 %s: %w", c.id, err)
 			}
-			if c.typ == protocol.TypeInstanceApply {
-				var v struct {
-					InstanceID string `json:"instance_id"`
-				}
+			switch c.typ {
+			case protocol.TypeInstanceApply:
+				var v protocol.InstanceApply
 				if err := json.Unmarshal(c.payload, &v); err != nil {
 					return err
 				}
-				instances[i] = v.InstanceID
-				latest[v.InstanceID] = c.id
+				instances[i], latest[v.InstanceID] = v.InstanceID, c.id
+			case protocol.TypeInstanceUpgrade:
+				var v protocol.InstanceUpgrade
+				if err := json.Unmarshal(c.payload, &v); err != nil {
+					return err
+				}
+				instances[i] = v.Apply.InstanceID
 			}
 		}
 		now := time.Now()
+		upgrading := map[string]bool{}
 		for i, c := range open {
-			switch {
-			case !now.Before(c.expiresAt): // 由 sweep 处理
-			case instances[i] != "" && latest[instances[i]] != c.id:
-				superseded = append(superseded, c)
-			default:
-				if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'sent', sent_at = ? WHERE id = ?`, store.Millis(now), c.id); err != nil {
-					return err
-				}
-				send = append(send, c)
+			instance, isApply := instances[i], c.typ == protocol.TypeInstanceApply
+			if !now.Before(c.expiresAt) {
+				b.expired = append(b.expired, c.id)
+				continue
 			}
+			if c.typ == protocol.TypeInstanceUpgrade {
+				upgrading[instance] = true
+				if sent(c.id) {
+					continue
+				}
+			}
+			if isApply && latest[instance] != c.id {
+				b.superseded = append(b.superseded, c.id)
+				continue
+			}
+			if isApply && upgrading[instance] {
+				continue // upgrade 得到结果后会再次唤醒
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'sent', sent_at = ? WHERE id = ?`, store.Millis(now), c.id); err != nil {
+				return err
+			}
+			b.send = append(b.send, c)
 		}
 		return nil
 	})
-	return send, superseded, err
+	return b, err
 }
 
 // openCommand 返回节点自己的、尚未结束的命令类型；不存在、已结束或属于其他节点时返回空。
@@ -129,11 +164,11 @@ func (m *Module) openCommand(ctx context.Context, nodeID, cmdID string) (protoco
 	return t, err
 }
 
-func (m *Module) finishCommand(ctx context.Context, cmdID, status string, e *protocol.Error) error {
+func finishCommand(ctx context.Context, q store.Querier, cmdID, status string, e *protocol.Error) error {
 	if e == nil {
 		e = &protocol.Error{}
 	}
-	_, err := m.DB.ExecContext(ctx, `UPDATE node_commands SET status = ?, error_code = ?, error_message = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'sent')`,
+	_, err := q.ExecContext(ctx, `UPDATE node_commands SET status = ?, error_code = ?, error_message = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'sent')`,
 		status, clip(string(e.Code), 64), clip(e.Message, 2000), store.Millis(time.Now()), cmdID)
 	return err
 }
@@ -146,18 +181,28 @@ func (m *Module) closeCommand(ctx context.Context, nodeID, cmdID, status string,
 	if err != nil || t == "" {
 		return err
 	}
+	if t == protocol.TypeCredentialRotate {
+		return m.failRotate(ctx, nodeID, cmdID, status, e)
+	}
 	r, err := protocol.NewEnvelope(id.New("res"), protocol.TypeResult, cmdID, nil)
 	if err != nil {
 		return err
 	}
 	r.Error = &e
-	if t != protocol.TypeCredentialRotate {
-		if _, err := m.invoke(ctx, nodeID, r); err != nil {
-			return err
-		}
+	if _, err := m.invoke(ctx, nodeID, r); err != nil {
+		return err
 	}
-	return m.finishCommand(ctx, cmdID, status, &e)
+	if err := finishCommand(ctx, m.DB, cmdID, status, &e); err != nil {
+		return err
+	}
+	if c := m.current(nodeID); c != nil {
+		c.wakeSender() // 可能有 apply 在等待这条 upgrade 结束
+	}
+	return nil
 }
+
+// expiredError 如实说明：过期只表示没有收到结果，不代表没有执行过。
+var expiredError = protocol.Error{Code: protocol.ErrExpired, Message: "命令已过期，有效期内没有收到执行结果"}
 
 // sweep 处理过期命令并清理旧数据。
 func (m *Module) sweep(ctx context.Context) {
@@ -198,7 +243,7 @@ func (m *Module) expireCommands(ctx context.Context) error {
 		return err
 	}
 	for _, c := range expired {
-		err = errors.Join(err, m.closeCommand(ctx, c[1], c[0], "expired", protocol.Error{Code: protocol.ErrExpired, Message: "节点离线过久，命令已过期"}))
+		err = errors.Join(err, m.closeCommand(ctx, c[1], c[0], "expired", expiredError))
 	}
 	return err
 }

@@ -24,6 +24,9 @@ var ErrOffline = errors.New("未连接到面板")
 //
 // 返回 *protocol.Error 时错误码原样上报（可同时返回 payload）；其他错误只写入本地日志，对面板统一为 internal。
 // 持久命令的 ctx 在 agent 停止时取消，日志类命令的 ctx 在断线时取消。
+//
+// 持久命令执行中 agent 重启后，会以相同的命令 ID 再次调用处理函数，由它识别上次的进度，
+// 见 docs/agent-protocol.md 的“只执行一次”。ctx 取消后返回的错误不视为最终结果，不会保存。
 type CommandFunc func(ctx context.Context, cmd protocol.Envelope, progress func(stage string)) (any, error)
 
 type Options struct {
@@ -95,7 +98,7 @@ func New(o Options) (*Link, error) {
 	} else if err != nil {
 		l.log.Error("命令记录有问题，继续运行", "error", err)
 	}
-	if l.outbox, err = openOutbox(o.Dir.Path("outbox"), o.Log); err != nil {
+	if l.outbox, err = openOutbox(o.Dir, o.Log); err != nil {
 		return nil, err
 	}
 	l.Handle(protocol.TypeCredentialRotate, func(_ context.Context, cmd protocol.Envelope, _ func(string)) (any, error) {
@@ -128,7 +131,7 @@ func (l *Link) Emit(e protocol.Event) {
 	}
 }
 
-// ReportStats 可靠上报一份流量样本。
+// ReportStats 可靠上报一份流量样本，StreamID 与 Sequence 由这里分配。
 func (l *Link) ReportStats(b protocol.StatsBatch) {
 	if err := l.outbox.putStats(b); err != nil {
 		l.log.Error("保存流量样本失败", "instance_id", b.InstanceID, "error", err)
@@ -234,18 +237,20 @@ func (l *Link) execute(ctx context.Context, cmd protocol.Envelope) {
 		l.reply(*r)
 		return
 	}
-	// 记录不下来就不执行，否则重启后会重复执行。
-	if err := l.journal.begin(cmd.ID); err != nil {
-		l.log.Error("无法记录命令，已拒绝执行", "id", cmd.ID, "error", err)
-		l.reply(newResult(cmd.ID, nil, &protocol.Error{Code: protocol.ErrInternal, Message: "agent 无法写入本地状态，命令未执行"}))
-		return
-	}
 	r, err := l.call(ctx, cmd)
 	if err != nil && ctx.Err() != nil {
-		return // 被停止打断：保留“已开始”记录，重启后回复 interrupted
+		return // 被停止打断，不是最终结果；重启后面板会重发，由处理函数继续
 	}
-	if err := l.journal.finish(cmd.ID, r); err != nil {
-		l.log.Error("保存命令结果失败", "id", cmd.ID, "error", err)
+	// 写盘后才发送：先发送的话，若随后崩溃，重发的命令会被再次执行。
+	for {
+		err := l.journal.save(cmd.ID, r)
+		if err == nil {
+			break
+		}
+		l.log.Error("保存命令结果失败，稍后重试", "id", cmd.ID, "error", err)
+		if !sleep(ctx, l.timing.resend) {
+			return
+		}
 	}
 	l.reply(r)
 }

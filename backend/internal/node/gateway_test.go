@@ -196,6 +196,10 @@ func TestSupersededUnsupportedExpired(t *testing.T) {
 	frps := apply("i3", 1)
 	frps.Kind = protocol.KindFRPS
 	wrongKind := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, frps)
+	restart := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionRestart})
+	if _, err := p.DB.Exec(`UPDATE node_commands SET expires_at = expires_at - 600000 WHERE id = ?`, restart); err != nil {
+		t.Fatal(err) // 重启只有 10 分钟有效期，由发送时检查
+	}
 	expired := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1"})
 	if _, err := p.DB.Exec(`UPDATE node_commands SET expires_at = 1 WHERE id = ?`, expired); err != nil {
 		t.Fatal(err)
@@ -207,7 +211,7 @@ func TestSupersededUnsupportedExpired(t *testing.T) {
 		t.Fatalf("应按顺序只收到最新修订: %s %s", a.ID, b.ID)
 	}
 	want := map[string]string{old: "expired/superseded", other: "sent", latest: "sent",
-		upgrade: "failed/unsupported", wrongKind: "failed/unsupported", expired: "expired/expired"}
+		upgrade: "failed/unsupported", wrongKind: "failed/unsupported", expired: "expired/expired", restart: "expired/expired"}
 	eventually(t, "命令状态", func() bool {
 		for cmdID, s := range want {
 			if status(p, cmdID) != s {
@@ -222,12 +226,68 @@ func TestSupersededUnsupportedExpired(t *testing.T) {
 		got = append(got, e.ReplyTo+"/"+string(e.Error.Code))
 	}
 	slices.Sort(got)
-	expect := []string{old + "/superseded", upgrade + "/unsupported", wrongKind + "/unsupported", expired + "/expired"}
+	expect := []string{old + "/superseded", upgrade + "/unsupported", wrongKind + "/unsupported", expired + "/expired", restart + "/expired"}
 	slices.Sort(expect)
 	if !slices.Equal(got, expect) {
 		t.Fatalf("结果 %v\n期望 %v", got, expect)
 	}
 	conn.silent()
+}
+
+// 升级未结束时暂缓同一实例的 apply，其他实例不受影响；重连后仍然如此。
+func TestApplyWaitsForUpgrade(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	dialUp := func() *agent {
+		conn := open(t, p, c)
+		h := hello()
+		h.Capabilities = append(h.Capabilities, protocol.CapUpgrade)
+		conn.send(protocol.TypeHello, "", h)
+		conn.recv() // welcome
+		return conn
+	}
+	upgrade := enqueue(t, p, c.nodeID, protocol.TypeInstanceUpgrade, protocol.InstanceUpgrade{Apply: apply("i1", 1)})
+	held := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i1", 2))
+	other := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i2", 1))
+	for range 2 {
+		conn := dialUp()
+		if a, b := conn.recv(), conn.recv(); a.ID != upgrade || b.ID != other {
+			t.Fatalf("%s %s", a.ID, b.ID)
+		}
+		conn.silent()
+	}
+	conn := dialUp()
+	conn.recv()
+	conn.recv()
+	conn.send(protocol.TypeResult, upgrade, protocol.ApplyResult{})
+	if e := conn.recv(); e.ID != held {
+		t.Fatalf("升级结束后应发送 apply: %+v", e)
+	}
+}
+
+// 更换过期或失败时，待启用的凭证一并作废，旧凭证不受影响。
+func TestFailedRotateRevokesPending(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	conn := connect(t, p, c)
+	p.Do("POST", "/nodes/"+c.nodeID+"/credential/rotate", nil, nil)
+	e := conn.recv()
+	secret := protocol.NewSecret()
+	conn.send(protocol.TypeResult, e.ID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, secret)})
+	conn.recv() // ack
+	if _, err := p.DB.Exec(`UPDATE node_commands SET expires_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	p.Node.Sweep(t.Context())
+	if s := status(p, e.ID); s != "expired/expired" {
+		t.Fatal(s)
+	}
+	if _, s := dial(t, p, "Bearer "+c.nodeID+"."+secret); s != 401 {
+		t.Fatalf("待启用的凭证仍有效: %d", s)
+	}
+	connect(t, p, c)
 }
 
 func TestEnqueueRejects(t *testing.T) {
