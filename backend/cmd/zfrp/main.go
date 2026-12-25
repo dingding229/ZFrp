@@ -77,6 +77,10 @@ func runServer(ctx context.Context) error {
 	}
 }
 
+// The app integration owner sets this to instance.ResetAfterRestore once O2
+// merges. Until then the command must fail closed rather than skip the hook.
+var offlineRestoreHooks []backup.RestoreHook
+
 func runOfflineRestore(ctx context.Context, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
 		return errors.New("用法：zfrp restore-offline <归档> [口令文件]")
@@ -86,6 +90,20 @@ func runOfflineRestore(ctx context.Context, args []string) error {
 		return err
 	}
 	var input io.Reader = os.Stdin
+	if len(args) == 1 {
+		st, err := os.Stdin.Stat()
+		if err != nil {
+			return errors.New("无法读取标准输入")
+		}
+		if st.Mode()&os.ModeCharDevice != 0 {
+			null, err := os.Stat(os.DevNull)
+			if err != nil || !os.SameFile(st, null) {
+				return errors.New("离线恢复不从交互终端读取口令；请重定向私有口令文件，或为本机归档重定向空输入")
+			}
+		}
+		stop := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
+		defer stop()
+	}
 	if len(args) == 2 {
 		st, err := os.Lstat(args[1])
 		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
@@ -98,10 +116,10 @@ func runOfflineRestore(ctx context.Context, args []string) error {
 		defer f.Close()
 		input = f
 	}
-	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input); err != nil {
+	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input, offlineRestoreHooks...); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stdout, "已离线恢复。启动面板后重新登录并检查设备凭证及进行中的操作；若原库无法读取，节点需要重新注册。")
+	fmt.Fprintln(os.Stdout, "已离线恢复。启动面板后重新登录并检查设备凭证及进行中的操作；若原库无法读取，节点需要重新注册。确认后可停机清理数据目录中的 restore-previous-*。")
 	return nil
 }
 

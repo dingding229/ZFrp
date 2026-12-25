@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -163,24 +164,38 @@ func TestPreMigrationRollbackIgnoresProducerAndDoesNotNeedInventory(t *testing.T
 	must(t, RegisterArchives(t.Context(), m.DB, m.DataDir))
 	scalar(t, m.DB, `SELECT count(*) FROM backups WHERE trigger='pre_migration' AND status='succeeded'`, 1)
 	path := filepath.Join(m.Dir, before.FileName)
-	sqlExec(t, m.DB, `INSERT INTO schema_migrations (version,name,checksum,applied_at) VALUES (999999,'newer','future',1)`)
-	sqlExec(t, m.DB, `UPDATE settings SET value='2' WHERE key='old'`)
+	// SQLite commits each migration separately: apply one schema change with
+	// a receipt, then roll back actual SQL for the next failed migration.
+	must(t, m.DB.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TABLE future_state (id INTEGER PRIMARY KEY); INSERT INTO schema_migrations (version,name,checksum,applied_at) VALUES (999998,'first_new','future',1); UPDATE settings SET value='2' WHERE key='old'`)
+		return err
+	}))
+	if err := m.DB.Tx(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`CREATE TABLE partial_state (id INTEGER PRIMARY KEY)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO partial_state(no_such_column) VALUES (1)`)
+		return err
+	}); err == nil {
+		t.Fatal("expected second migration to fail")
+	}
+	scalar(t, m.DB, `SELECT count(*) FROM sqlite_schema WHERE name='partial_state'`, 0)
 	version.Version = "1.0.0" // older reader, same supported schema as the archive
 	must(t, m.DB.Close())
 	unlock, err := offlineLock(m.DataDir)
 	must(t, err)
-	if err := RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader("")); err == nil {
+	if err := RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), offlineTestHook); err == nil {
 		t.Fatal("offline recovery did not respect app lock")
 	}
 	must(t, unlock())
-	must(t, RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader("")))
+	must(t, RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), offlineTestHook))
 	db, err := store.Open(t.Context(), filepath.Join(m.DataDir, dbName))
 	must(t, err)
 	defer db.Close()
 	_, err = db.Migrate(t.Context())
 	must(t, err)
 	scalar(t, db, `SELECT value FROM settings WHERE key='old'`, "1")
-	kept, err := filepath.Glob(filepath.Join(m.DataDir, "restore-previous-*", "previous", dbName))
+	kept, err := filepath.Glob(filepath.Join(m.DataDir, "restore-previous-*", dbName))
 	must(t, err)
 	if len(kept) != 1 {
 		t.Fatalf("missing retained prior DB: %v", kept)
@@ -189,6 +204,8 @@ func TestPreMigrationRollbackIgnoresProducerAndDoesNotNeedInventory(t *testing.T
 	must(t, err)
 	defer last.Close()
 	scalar(t, last, `SELECT value FROM settings WHERE key='old'`, "2")
+	scalar(t, last, `SELECT count(*) FROM sqlite_schema WHERE name='future_state'`, 1)
+	scalar(t, db, `SELECT count(*) FROM sqlite_schema WHERE name='future_state'`, 0)
 }
 
 func TestRejectSQLiteCatalogAndDatabaseCorruption(t *testing.T) {
@@ -401,4 +418,186 @@ func TestRestoreWithRealS1Confirmation(t *testing.T) {
 	}
 	scalar(t, dst.DB, `SELECT count(*) FROM admin_recovery_codes WHERE used_at IS NOT NULL`, 1)
 	scalar(t, dst.DB, `SELECT count(*) FROM audit_logs WHERE action='backup.restore' AND result='success'`, 1)
+}
+
+func offlineTestHook(context.Context, store.Querier) error { return nil }
+
+func TestOfflineFromUnreadableDBRetainsRediscoveredScheduledBackups(t *testing.T) {
+	src, m := fixture(t), fixture(t)
+	sqlExec(t, src.DB, `INSERT INTO backup_schedule (id,enabled,time_of_day,interval_days,keep_count,passphrase_enc,updated_at) VALUES (1,1,'00:00',1,1,?,1)`, src.Secrets.Seal(scheduleContext, []byte(testPhrase)))
+	sqlExec(t, src.DB, `INSERT INTO nodes (id,name,role,created_at,updated_at) VALUES ('n','node','frps',1,1)`)
+	sqlExec(t, src.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at) VALUES ('c','n',x'01','active',1)`)
+	archive := filepath.Join(src.DataDir, "portable.zfrpbak")
+	must(t, os.WriteFile(archive, portable(t, src), 0o600))
+	var old []Backup
+	for i := 0; i < 2; i++ {
+		b, err := m.start(t.Context(), "scheduled", false)
+		must(t, err)
+		must(t, m.finish(t.Context(), &b, []byte(testPhrase), nil))
+		old = append(old, b)
+	}
+	must(t, m.DB.Close())
+	must(t, os.WriteFile(filepath.Join(m.DataDir, dbName), []byte("invalid sqlite"), 0o600))
+	// N3: recovering a portable archive must not require the corrupt old key.
+	must(t, os.WriteFile(m.KeyPath, []byte("invalid key"), 0o600))
+	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase)); !errors.Is(err, errOfflineHooks) {
+		t.Fatalf("accepted missing modules: %v", err)
+	}
+	failed := errors.New("fixture refuses restore")
+	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), func(context.Context, store.Querier) error { return failed }); err == nil {
+		t.Fatal("hook failure was ignored")
+	}
+	raw, err := os.ReadFile(filepath.Join(m.DataDir, dbName))
+	must(t, err)
+	if string(raw) != "invalid sqlite" {
+		t.Fatal("live DB changed on hook failure")
+	}
+	ran := 0
+	hook := func(ctx context.Context, q store.Querier) error {
+		ran++
+		var status string
+		if err := q.QueryRowContext(ctx, `SELECT status FROM node_credentials WHERE id='c'`).Scan(&status); err != nil {
+			return err
+		}
+		if status != "revoked" {
+			t.Fatalf("offline hook saw non-revoked credential: %s", status)
+		}
+		_, err := q.ExecContext(ctx, `INSERT INTO settings VALUES ('offline-hook','1',1)`)
+		return err
+	}
+	must(t, RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), hook))
+	if ran != 1 {
+		t.Fatalf("hook ran %d times", ran)
+	}
+	db, err := store.Open(t.Context(), filepath.Join(m.DataDir, dbName))
+	must(t, err)
+	defer db.Close()
+	m.DB = db
+	key, err := secret.LoadOrCreateKey(m.KeyPath, false)
+	must(t, err)
+	m.Secrets, err = secret.NewBox(key)
+	must(t, err)
+	m.Settings = fixedSettings{}
+	scalar(t, db, `SELECT status FROM node_credentials WHERE id='c'`, "revoked")
+	scalar(t, db, `SELECT count(*) FROM audit_logs WHERE action='backup.restore' AND actor='system' AND result='success'`, 1)
+	scalar(t, db, `SELECT value FROM settings WHERE key='offline-hook'`, "1")
+	must(t, m.cleanup(t.Context()))
+	scalar(t, db, `SELECT count(*) FROM backups WHERE trigger='scheduled' AND status='succeeded'`, 2)
+	scalar(t, db, `SELECT count(*) FROM backup_retention_managed`, 0)
+	must(t, m.tick(t.Context(), time.Now().UTC().AddDate(0, 0, 1)))
+	scalar(t, db, `SELECT count(*) FROM backups WHERE trigger='scheduled' AND status='succeeded'`, 3)
+	scalar(t, db, `SELECT count(*) FROM backup_retention_managed`, 1)
+	for _, b := range old {
+		_, err := os.Stat(filepath.Join(m.Dir, b.FileName))
+		must(t, err)
+	}
+	must(t, m.remove(t.Context(), old[0], "admin"))
+	if _, err := os.Stat(filepath.Join(m.Dir, old[0].FileName)); !os.IsNotExist(err) {
+		t.Fatalf("manual deletion not applied: %v", err)
+	}
+}
+
+func TestPreMigrationDeduplicatesOnlyUnchangedSnapshot(t *testing.T) {
+	m := fixture(t)
+	one, err := BeforeMigration(t.Context(), m.DB, m.DataDir)
+	must(t, err)
+	two, err := BeforeMigration(t.Context(), m.DB, m.DataDir)
+	must(t, err)
+	if two.ID != one.ID {
+		t.Fatalf("retry duplicated %s as %s", one.ID, two.ID)
+	}
+	sqlExec(t, m.DB, `INSERT INTO settings VALUES ('changed','1',1)`)
+	three, err := BeforeMigration(t.Context(), m.DB, m.DataDir)
+	must(t, err)
+	if three.ID == two.ID {
+		t.Fatal("a changed source reused an older archive")
+	}
+	names, err := filepath.Glob(filepath.Join(m.Dir, "*.zfrpbak"))
+	must(t, err)
+	if len(names) != 2 {
+		t.Fatalf("wrong number of unique snapshots: %d", len(names))
+	}
+}
+
+func TestUnavailableBackupRunnerRetriesWithoutStoppingPanel(t *testing.T) {
+	m := fixture(t)
+	m.ready.Store(false)
+	must(t, os.Mkdir(m.Dir, 0o755))
+	must(t, os.Chmod(m.Dir, 0o755))
+	m.recheckInterval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- m.Run(ctx) }()
+	until := func(check func() bool) {
+		t.Helper()
+		end := time.NewTimer(2 * time.Second)
+		defer end.Stop()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for !check() {
+			select {
+			case <-end.C:
+				t.Fatal("state did not change")
+			case err := <-finished:
+				t.Fatalf("backup runner exited: %v", err)
+			case <-tick.C:
+			}
+		}
+	}
+	until(func() bool { return m.failure.Load() != nil })
+	off := apierr.From(m.available(m.list)(httptest.NewRecorder(), httptest.NewRequest("GET", "/backups", nil)))
+	if off.Status != 503 || off.Code != "backup_unavailable" || !strings.Contains(off.Message, "backup_directory_permissions") {
+		t.Fatalf("wrong unavailable response: %+v", off)
+	}
+	log := slog.New(slog.DiscardHandler)
+	au := auth.New(auth.Deps{DB: m.DB, Secrets: m.Secrets, Log: log})
+	panel, err := httpapi.New(httpapi.Options{Log: log, AdminAuth: au, AgentAuth: noAgentAuth{}, Ready: m.DB.PingContext, Modules: []httpapi.Module{au, m}})
+	must(t, err)
+	public := httptest.NewRecorder()
+	panel.ServeHTTP(public, httptest.NewRequest("GET", httpapi.Prefix+"/auth/setup", nil))
+	if public.Code != 200 {
+		t.Fatalf("panel auth unavailable: %d", public.Code)
+	}
+	sqlExec(t, m.DB, `INSERT INTO settings VALUES ('panel-still-available','1',1)`)
+	must(t, os.Chmod(m.Dir, 0o700))
+	until(m.ready.Load)
+	w := httptest.NewRecorder()
+	must(t, m.available(m.list)(w, httptest.NewRequest("GET", "/backups", nil)))
+	if w.Code != 200 {
+		t.Fatalf("backup API remained disabled: %d", w.Code)
+	}
+	cancel()
+	must(t, <-finished)
+}
+
+func TestLatestOutcomeIgnoresRegistrationAndSurvivesDeletion(t *testing.T) {
+	src, m := fixture(t), fixture(t)
+	raw := portable(t, src)
+	must(t, m.ensureDir())
+	must(t, os.WriteFile(filepath.Join(m.Dir, "import.zfrpbak"), raw, 0o600))
+	must(t, m.cleanup(t.Context()))
+	if last, err := m.LatestOutcome(t.Context()); err != nil || last != nil {
+		t.Fatalf("rediscovered file produced an outcome: %+v %v", last, err)
+	}
+	one, err := m.start(t.Context(), "manual", true)
+	must(t, err)
+	must(t, m.finish(t.Context(), &one, []byte(testPhrase), nil))
+	first, err := m.LatestOutcome(t.Context())
+	must(t, err)
+	if first == nil || first.ID != one.ID || first.Status != "succeeded" || first.FinishedAt.IsZero() {
+		t.Fatalf("unexpected latest outcome: %+v", first)
+	}
+	two, err := m.start(t.Context(), "manual", true)
+	must(t, err)
+	earlier := first.FinishedAt.Add(-time.Hour)
+	two.Status, two.Finished = "failed", &earlier
+	must(t, m.saveResult(t.Context(), &two))
+	must(t, m.remove(t.Context(), two, "admin"))
+	must(t, m.cleanup(t.Context()))
+	last, err := m.LatestOutcome(t.Context())
+	must(t, err)
+	if last == nil || last.ID != two.ID || last.Status != "failed" || !last.FinishedAt.Equal(earlier) || last.Sequence <= first.Sequence {
+		t.Fatalf("incorrect persisted outcome after deletion/clock rollback: %+v", last)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"os"
 	"syscall"
 )
 
@@ -36,6 +37,7 @@ func durableTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err err
 }
 
 var (
+	errBackupDir   = errors.New("backup directory is not private")
 	errSpace       = errors.New("insufficient disk space")
 	errTooLarge    = errors.New("database exceeds archive limit")
 	errKey         = errors.New("backup key unavailable")
@@ -48,6 +50,10 @@ func failureCode(err error) string {
 		return "insufficient_space"
 	} // SQLITE_FULL
 	switch {
+	case errors.Is(err, errBackupDir):
+		return "backup_directory_permissions"
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
 	case errors.Is(err, errSpace), errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return "insufficient_space"
 	case errors.Is(err, errTooLarge):

@@ -90,7 +90,14 @@ func (m *Module) ensureDir() error {
 		return err
 	}
 	if !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
-		return errors.New("备份目录必须为私有普通目录")
+		return errBackupDir
+	}
+	dir, err := os.Open(m.Dir)
+	if err != nil {
+		return err
+	}
+	if err := dir.Close(); err != nil {
+		return err
 	}
 	return syncDir(filepath.Dir(m.Dir))
 }
@@ -144,6 +151,11 @@ func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Bac
 		if _, err := tx.ExecContext(ctx, insertBackup, b.values()...); err != nil {
 			return err
 		}
+		if trigger == "scheduled" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO backup_retention_managed (backup_id) VALUES (?)`, id); err != nil {
+				return err
+			}
+		}
 		if userAudit {
 			return m.audit(ctx, tx, "backup.create", id, false)
 		}
@@ -155,7 +167,7 @@ func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Bac
 	return b, err
 }
 
-func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []byte) (int64, string, error) {
+func (m *Module) artifact(ctx context.Context, b *Backup, passphrase, localKey []byte) (int64, string, error) {
 	if err := m.ensureDir(); err != nil {
 		return 0, "", err
 	}
@@ -171,7 +183,11 @@ func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []
 	if dbSize > limit {
 		return 0, "", errTooLarge
 	}
-	if err := requireSpace(m.Dir, 3*dbSize); err != nil {
+	need := 3 * dbSize
+	if b.Trigger == "pre_migration" {
+		need = dbSize
+	}
+	if err := requireSpace(m.Dir, need); err != nil {
 		return 0, "", err
 	}
 	master, err := secret.LoadOrCreateKey(m.KeyPath, false)
@@ -201,6 +217,29 @@ func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []
 		return 0, "", err
 	}
 	defer db.Close()
+	snapshotSum := ""
+	if b.Trigger == "pre_migration" {
+		snapshotHash := sha256.New()
+		size, err := io.Copy(snapshotHash, cancelReader{ctx, db})
+		if err != nil {
+			return 0, "", err
+		}
+		snapshotSum = hex.EncodeToString(snapshotHash.Sum(nil))
+		reused, err := m.findPreMigration(ctx, b.Schema, snapshotSum, master)
+		if err != nil {
+			return 0, "", err
+		}
+		if reused != nil {
+			*b = *reused
+			return b.Size, b.SHA256, nil
+		}
+		if err := requireSpace(m.Dir, 2*size); err != nil {
+			return 0, "", err
+		}
+		if _, err := db.Seek(0, io.SeekStart); err != nil {
+			return 0, "", err
+		}
+	}
 	out, err := os.OpenFile(filepath.Join(stage, "archive"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 0, "", err
@@ -226,7 +265,7 @@ func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []
 		return 0, "", err
 	}
 	sum := hex.EncodeToString(hash.Sum(nil))
-	if err := writeReceipt(stage, m.Dir, name, receipt{b.Trigger, b.Version, b.Schema, st.Size(), sum}); err != nil {
+	if err := writeReceipt(stage, m.Dir, name, receipt{Trigger: b.Trigger, Version: b.Version, Schema: b.Schema, Size: st.Size(), SHA256: sum, ModifiedNS: st.ModTime().UnixNano(), SnapshotSHA256: snapshotSum}); err != nil {
 		return 0, "", err
 	}
 	dst := filepath.Join(m.Dir, name)
@@ -240,7 +279,7 @@ func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []
 }
 
 func (m *Module) finish(ctx context.Context, b *Backup, passphrase, localKey []byte) error {
-	n, checksum, err := m.artifact(ctx, *b, passphrase, localKey)
+	n, checksum, err := m.artifact(ctx, b, passphrase, localKey)
 	b.Status, b.Size, b.SHA256 = "succeeded", n, checksum
 	if err != nil {
 		b.Status, b.Error = "failed", failureCode(err)
@@ -266,7 +305,7 @@ func (m *Module) saveResult(ctx context.Context, b *Backup) error {
 		if changed != 1 {
 			return errors.New("找不到进行中的备份记录")
 		}
-		return nil
+		return recordOutcome(commit, tx, b.ID, b.Status, *b.Finished)
 	}); err != nil {
 		return err
 	}
@@ -290,7 +329,7 @@ func (m *Module) CreatePreMigration(ctx context.Context) (Backup, error) {
 	if err != nil {
 		return b, err
 	}
-	b.Size, b.SHA256, err = m.artifact(ctx, b, nil, nil)
+	b.Size, b.SHA256, err = m.artifact(ctx, &b, nil, nil)
 	if err != nil {
 		return b, err
 	}
@@ -308,7 +347,27 @@ func BeforeMigration(ctx context.Context, db *store.DB, dataDir string) (Backup,
 }
 
 func (m *Module) copyInventory(ctx context.Context, destination *store.DB) error {
-	rows, err := m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE status<>'running'`)
+	last, err := m.LatestOutcome(ctx)
+	if err != nil {
+		return err
+	}
+	rows, err := m.DB.QueryContext(ctx, `SELECT backup_id FROM backup_retention_managed`)
+	if err != nil {
+		return err
+	}
+	managed := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		managed[id] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	rows, err = m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE status<>'running'`)
 	if err != nil {
 		return err
 	}
@@ -325,6 +384,18 @@ func (m *Module) copyInventory(ctx context.Context, destination *store.DB) error
 			if _, err := tx.ExecContext(ctx, insertBackup, b.values()...); err != nil {
 				return err
 			}
+			if managed[b.ID] {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO backup_retention_managed (backup_id) VALUES (?)`, b.ID); err != nil {
+					return err
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if last != nil {
+			_, err := tx.ExecContext(ctx, `INSERT INTO backup_last_outcome (slot,backup_id,status,finished_at,sequence) VALUES (1,?,?,?,?)`, last.ID, last.Status, store.Millis(last.FinishedAt), last.Sequence)
+			return err
 		}
 		return rows.Err()
 	})

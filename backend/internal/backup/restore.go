@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -27,7 +28,7 @@ const (
 	retiredDir         = ".restore-applied"
 	stagePrefix        = ".restore-stage-"
 	maxCredentialBytes = 4096
-	credentialWarning  = "备份后新接入或更换凭证的节点需要用新的注册码重新接入；设备上运行的实例不会被自动删除。"
+	credentialWarning  = "备份后新接入或更换凭证的节点需要用新的注册码重新接入；设备上运行的实例不会被自动删除。已从当前数据库删除的节点可能重新出现在备份里，请检查节点列表并吊销不再信任的凭证。"
 	accountWarning     = "恢复会使当前会话失效。备份时的管理员旧密码及当时仍有效的两步验证恢复码会重新生效，定时备份口令也会恢复为旧口令。"
 	restoreAction      = "backup.restore"
 	adminPasswordField = "admin_password"
@@ -98,7 +99,7 @@ func applyPending(dataDir string, check func(string) error) error {
 		if err != nil {
 			return err
 		}
-		if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 || st.Size() == 0 {
+		if !st.Mode().IsRegular() || name == keyName && st.Mode().Perm()&0o077 != 0 || st.Size() == 0 {
 			return errors.New("恢复日志文件无效")
 		}
 	}
@@ -226,6 +227,9 @@ func preserveBeforeSwitch(root, marker string) error {
 	if err := os.Mkdir(stage, 0o700); err != nil {
 		return err
 	}
+	if err := privateRestoreDirectory(stage, root); err != nil {
+		return err
+	}
 	for _, name := range []string{dbName, dbName + "-wal", dbName + "-journal", keyName} {
 		path := filepath.Join(root, name)
 		st, err := os.Lstat(path)
@@ -268,10 +272,15 @@ func retirePrevious(root, retired string) error {
 		if err := syncDir(root); err != nil {
 			return err
 		}
-		if err := os.Rename(previous, filepath.Join(retained, "previous")); err != nil {
+		// Move the already chowned private directory itself, not its contents
+		// into a directory that would be owned by the offline executor.
+		if err := os.Remove(retained); err != nil {
 			return err
 		}
-		if err := syncDir(retained); err != nil {
+		if err := os.Rename(previous, retained); err != nil {
+			return err
+		}
+		if err := syncDir(root); err != nil {
 			return err
 		}
 		if err := syncDir(retired); err != nil {
@@ -303,8 +312,6 @@ func writeKey(path string, key []byte) error {
 // never cross the restore boundary. Keep all instance sequences/revisions and
 // active node credential hashes; node hello reconciliation uses device maxima.
 func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
 	// Read-only immutable first pass: never attach sidecars named by the upload.
 	dsn := (&url.URL{Scheme: "file", Opaque: url.PathEscape(path), RawQuery: "mode=ro&immutable=1&_pragma=trusted_schema(OFF)"}).String()
 	raw, err := sql.Open("sqlite", dsn)
@@ -383,7 +390,8 @@ func invalidateRestoreState(ctx context.Context, db *store.DB, now int64, hooks 
 			{`DELETE FROM enrollments`, nil},
 			{`UPDATE upgrade_job_items SET status='failed', error_code='restored', error_message='', updated_at=? WHERE status IN ('pending','downloading','verifying','switching','checking')`, []any{now}},
 			{`UPDATE upgrade_jobs SET status='failed', finished_at=? WHERE status IN ('pending','running')`, []any{now}},
-			{`DELETE FROM backups`, nil}, // metadata for files that did not travel in this archive
+			{`DELETE FROM backup_last_outcome`, nil}, // foreign operation history doesn't apply to this panel
+			{`DELETE FROM backups`, nil},             // metadata for files that did not travel in this archive
 		}
 		for _, s := range stmts {
 			if _, err := tx.ExecContext(ctx, s.query, s.args...); err != nil {
@@ -496,7 +504,20 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := writeKey(filepath.Join(stage, keyName), key); err != nil {
 		return err
 	}
-	candidate, err := prepareDB(ctx, path, m.DB)
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	validateCtx, cancelValidation := context.WithTimeout(ctx, 2*time.Minute+time.Duration(info.Size()/(64<<20))*30*time.Second)
+	candidate, err := prepareDB(validateCtx, path, m.DB)
+	validationErr := validateCtx.Err()
+	cancelValidation()
+	if validationErr != nil {
+		if candidate != nil {
+			candidate.Close()
+		}
+		return validationErr
+	}
 	if err != nil {
 		return errInvalidBackup
 	} // don't log attacker-controlled SQLite details
@@ -515,6 +536,20 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := m.finish(ctx, &before, nil, key); err != nil {
 		return err
 	}
+	published := false
+	defer func() {
+		if published || bytes.Equal(key, localKey) {
+			return
+		}
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := durableTx(recCtx, m.DB.DB, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(recCtx, `UPDATE backups SET status='failed',error_message='local_archive_unavailable' WHERE id=?`, before.ID)
+			return err
+		}); err == nil {
+			m.changed(before.ID)
+		}
+	}()
 	if err := m.copyInventory(ctx, candidate); err != nil {
 		return err
 	}
@@ -546,11 +581,13 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if publishSync == nil {
 		publishSync = syncDir
 	}
-	return publishRestoreWithSync(m.DataDir, stage, nil, publishSync, func() {
+	err = publishRestoreWithSync(m.DataDir, stage, nil, publishSync, func() {
 		if m.Log != nil {
 			m.Log.Warn("恢复已发布；父目录同步失败，将立即重启重放")
 		}
 	})
+	published = err == nil
+	return err
 }
 
 func archiveEstimate(r io.Reader) int64 {
@@ -688,8 +725,8 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return restoreFailure(err)
 	}
-	if !m.tryLock() {
-		return busy()
+	if err := m.waitForRestoreGate(r.Context(), 30*time.Second); err != nil {
+		return err
 	}
 	defer m.gate.Unlock()
 	if err := m.requireNoPending(); err != nil {
@@ -702,12 +739,18 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 		}
 		return restoreFailure(err)
 	}
+	if m.Log != nil {
+		m.Log.Info("恢复已受理；重启时会在数据目录保留原始回退资料，确认恢复后可停机清理 restore-previous-* 目录")
+	}
 	defer m.Restart()
 	return httpapiRestoreAccepted(w)
 }
 
 func restoreFailure(err error) error {
 	code := failureCode(err)
+	if code == "deadline_exceeded" {
+		return apierr.New(504, "restore_validation_timeout", "恢复校验超时")
+	}
 	if code == "insufficient_space" {
 		return apierr.New(507, code, "剩余磁盘空间不足")
 	}
@@ -754,3 +797,25 @@ func multipartError(err error) error {
 }
 
 func uploadTooLarge() error { return apierr.New(413, "payload_too_large", "备份上传超过 1 GiB") }
+
+func (m *Module) waitForRestoreGate(ctx context.Context, delay time.Duration) error {
+	end := time.NewTimer(delay)
+	defer end.Stop()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		if !m.ready.Load() {
+			return apierr.New(503, "backup_unavailable", "备份模块暂不可用")
+		}
+		if m.tryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-end.C:
+			return busy()
+		case <-retry.C:
+		}
+	}
+}

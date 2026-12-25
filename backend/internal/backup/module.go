@@ -59,6 +59,8 @@ type Module struct {
 	gate            sync.Mutex // one expensive KDF/snapshot/restore operation at a time
 	jobs            chan backupJob
 	ready           atomic.Bool
+	failure         atomic.Pointer[string]
+	recheckInterval time.Duration
 }
 
 type backupJob struct {
@@ -81,12 +83,26 @@ func (m *Module) requireNoPending() error {
 	return busy()
 }
 
+func (m *Module) available(next httpapi.HandlerFunc) httpapi.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		if !m.ready.Load() {
+			reason := "awaiting_archive_registration"
+			if saved := m.failure.Load(); saved != nil {
+				reason = *saved
+			}
+			w.Header().Set("Retry-After", "60")
+			return apierr.New(503, "backup_unavailable", "备份模块暂不可用："+reason)
+		}
+		return next(w, r)
+	}
+}
+
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /backups", httpapi.Admin, m.list)
-	r.Handle("POST /backups", httpapi.Admin, m.create)
-	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.delete)
-	r.Handle("GET /backups/{id}/download", httpapi.Admin, m.download)
-	r.Handle("POST /backups/restore", httpapi.Admin, m.restore, httpapi.WithMaxBody(maxBackupLen))
-	r.Handle("GET /backup-schedule", httpapi.Admin, m.getSchedule)
-	r.Handle("PUT /backup-schedule", httpapi.Admin, m.putSchedule)
+	r.Handle("GET /backups", httpapi.Admin, m.available(m.list))
+	r.Handle("POST /backups", httpapi.Admin, m.available(m.create))
+	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.available(m.delete))
+	r.Handle("GET /backups/{id}/download", httpapi.Admin, m.available(m.download))
+	r.Handle("POST /backups/restore", httpapi.Admin, m.available(m.restore), httpapi.WithMaxBody(maxBackupLen))
+	r.Handle("GET /backup-schedule", httpapi.Admin, m.available(m.getSchedule))
+	r.Handle("PUT /backup-schedule", httpapi.Admin, m.available(m.putSchedule))
 }

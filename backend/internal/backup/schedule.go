@@ -163,7 +163,7 @@ func (m *Module) tick(ctx context.Context, now time.Time) error {
 }
 
 func (m *Module) pruneScheduled(ctx context.Context, fresh string, keep int) error {
-	rows, err := m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE trigger='scheduled' AND status='succeeded' AND id<>? ORDER BY created_at DESC,id DESC`, fresh)
+	rows, err := m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE trigger='scheduled' AND status='succeeded' AND id<>? AND id IN (SELECT backup_id FROM backup_retention_managed) ORDER BY created_at DESC,id DESC`, fresh)
 	if err != nil {
 		return err
 	}
@@ -213,12 +213,40 @@ func (m *Module) cleanup(ctx context.Context) error { return m.reconcileArchives
 // Run is started by app.Runner. This worker owns queued passphrase bytes and
 // releases the operation gate even when shutdown interrupts a manual backup.
 func (m *Module) Run(ctx context.Context) error {
-	if err := m.cleanup(ctx); err != nil {
-		return err
+	check := func() {
+		// Avoid racing a queued backup or an online restore. At startup there
+		// cannot be a queued job since public routes are not ready yet.
+		if !m.gate.TryLock() {
+			return
+		}
+		defer m.gate.Unlock()
+		var err error
+		if !m.ready.Load() {
+			err = m.cleanup(ctx)
+		} else {
+			err = m.ensureDir()
+		}
+		if err != nil {
+			reason := failureCode(err)
+			before := m.failure.Swap(&reason)
+			m.ready.Store(false)
+			if m.Log != nil && (before == nil || *before != reason) && ctx.Err() == nil {
+				m.Log.Warn("备份模块不可用；稍后自动重试", "reason", reason)
+			}
+			return
+		}
+		if m.failure.Swap(nil) != nil && m.Log != nil {
+			m.Log.Info("备份模块恢复可用")
+		}
+		m.ready.Store(true)
 	}
-	m.ready.Store(true)
+	check()
 	defer m.ready.Store(false)
-	ticker := time.NewTicker(time.Minute)
+	interval := m.recheckInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -232,6 +260,7 @@ func (m *Module) Run(ctx context.Context) error {
 				m.Log.Warn("手动备份未完成", "id", j.record.ID, "reason", failureCode(err))
 			}
 		case now := <-ticker.C:
+			check()
 			if err := m.tick(ctx, now); err != nil && m.Log != nil {
 				m.Log.Warn("定时备份未完成", "reason", failureCode(err))
 			}
