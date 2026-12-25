@@ -51,6 +51,11 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("创建数据目录: %w", err)
 	}
+	unlock, err := lockDataDir(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
 	if err := backup.ApplyPending(cfg.DataDir); err != nil {
 		return err
 	}
@@ -72,6 +77,10 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 		return err
 	}
 	log.Info("数据库已就绪", "migrations_applied", applied, "schema_version", schema)
+
+	if cfg.PublicURL == nil {
+		log.Warn("未设置 ZFRP_PUBLIC_URL。直接访问面板时可忽略；面板在 HTTPS 反向代理后面时必须设置，否则登录 Cookie 不带 Secure")
+	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
