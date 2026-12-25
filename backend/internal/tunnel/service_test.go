@@ -378,7 +378,7 @@ func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
 	_, err = patch(`{"options":{"request_headers":{"X-Bad":"legacy"}}}`)
 	expectCode(t, err, "bad_request")
 	_, err = patch(`{"secrets":{"request_headers":{"x-dupe":"one","X-Dupe":"two"}}}`)
-	expectCode(t, err, "bad_request")
+	expectCode(t, err, "validation_failed")
 	patched, err := patch(`{"secrets":{"request_headers":{"x-delete":null,"x-new":"secret-added"}}}`)
 	if err != nil || !reflect.DeepEqual(patched.HeaderNames.Request, []string{"Authorization", "X-New"}) || !reflect.DeepEqual(patched.HeaderNames.Response, []string{"X-Token"}) {
 		t.Fatalf("per-header patch: %+v, %v", patched.HeaderNames, err)
