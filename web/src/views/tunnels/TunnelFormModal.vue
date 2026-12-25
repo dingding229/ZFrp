@@ -39,6 +39,21 @@ import {
   type TunnelPluginType,
   type TunnelType,
 } from './tunnelMeta'
+import {
+  applyMergeChoices,
+  canonicalEq,
+  canonicalTunnelOptions,
+  computeTunnelThreeWayMerge,
+  normalizedDomainList,
+  snapshotFromTunnel,
+  type AutoMergedField,
+  type HeaderStatesSnapshot,
+  type MergeChoice,
+  type MergeConflictItem,
+  type ThreeWayMergeResult,
+  type TunnelMergeSnapshot,
+  type TunnelSecretKey,
+} from './tunnelMerge'
 
 type Frpc = Schemas['Frpc']
 type TunnelCheckResult = Schemas['TunnelCheckResult']
@@ -68,26 +83,14 @@ const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
 const advancedExpanded = ref(false)
 
-interface AutoMergedField {
-  label: string
-  from: string
-  to: string
-}
-
-interface ConflictMergeItem {
-  key: string
-  label: string
-  latestDisplay: string
-  mineDisplay: string
-  choice: 'latest' | 'mine'
-  applyChoice: (choice: 'latest' | 'mine') => void
-}
-
 const staleObjectError = ref(false)
 const staleFetchError = ref<unknown>(null)
 const staleResolutionPending = ref(false)
+const pendingMergeResult = ref<ThreeWayMergeResult | null>(null)
 const autoMergedFields = ref<AutoMergedField[]>([])
-const mergeConflicts = ref<ConflictMergeItem[]>([])
+const mergeConflicts = ref<MergeConflictItem[]>([])
+const mergeChoices = ref<Record<string, MergeChoice>>({})
+const mergeWarnings = ref<string[]>([])
 const staleHasUnreadableNotice = ref(false)
 const reloadingLatest = ref(false)
 const reloadedNotice = ref<string | null>(null)
@@ -108,10 +111,12 @@ const frpcLoading = ref(false)
 const frpcError = ref<unknown>(null)
 let frpcSeq = 0
 let groupPeersSeq = 0
+let mergeSeq = 0
 let checkEpoch = 0
 let suppressDirtyWatch = false
 
-const busy = computed(() => saving.value || checking.value)
+const busy = computed(() => saving.value || checking.value || reloadingLatest.value)
+const formDisabled = computed(() => busy.value || staleResolutionPending.value)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
 
 const form = reactive({
@@ -176,16 +181,16 @@ const activeBaseline = computed(() => baselineTunnel.value ?? props.editing)
 const samePluginAsOriginal = computed(
   () =>
     isEdit.value &&
-    Boolean(props.editing?.options?.plugin) &&
+    Boolean(activeBaseline.value?.options?.plugin) &&
     effectiveUsePlugin.value &&
-    form.plugin_type === props.editing?.options?.plugin?.type,
+    form.plugin_type === activeBaseline.value?.options?.plugin?.type,
 )
 
 const pluginHeadersWereCleared = computed(
   () =>
     isEdit.value &&
-    Boolean(props.editing?.options?.plugin) &&
-    (!effectiveUsePlugin.value || form.plugin_type !== props.editing?.options?.plugin?.type),
+    Boolean(activeBaseline.value?.options?.plugin) &&
+    (!effectiveUsePlugin.value || form.plugin_type !== activeBaseline.value?.options?.plugin?.type),
 )
 
 const effectiveFrpcList = computed(() =>
@@ -560,14 +565,18 @@ function applyEditingValues(e: Tunnel) {
 function resetForm() {
   suppressDirtyWatch = true
   checkEpoch += 1
+  mergeSeq += 1
   submitError.value = null
   checkError.value = null
   checkResult.value = null
   staleObjectError.value = false
   staleFetchError.value = null
   staleResolutionPending.value = false
+  pendingMergeResult.value = null
   autoMergedFields.value = []
   mergeConflicts.value = []
+  mergeChoices.value = {}
+  mergeWarnings.value = []
   staleHasUnreadableNotice.value = false
   latestFetchedTunnel.value = null
   reloadedNotice.value = null
@@ -636,8 +645,8 @@ function resetForm() {
 }
 
 watch(
-  () => props.show,
-  (open) => {
+  [() => props.show, () => props.editing?.id] as const,
+  ([open]) => {
     if (open) {
       resetForm()
       if (props.editing) {
@@ -648,12 +657,16 @@ watch(
     } else {
       checkEpoch += 1
       groupPeersSeq += 1
+      mergeSeq += 1
       groupPeers.value = []
       staleObjectError.value = false
       staleFetchError.value = null
       staleResolutionPending.value = false
+      pendingMergeResult.value = null
       autoMergedFields.value = []
       mergeConflicts.value = []
+      mergeChoices.value = {}
+      mergeWarnings.value = []
       latestFetchedTunnel.value = null
       lbGroupMismatchPeers.value = []
       resolveGroupConfirm(false)
@@ -860,545 +873,208 @@ function buildCheckBody(applyToGroup = false): Schemas['TunnelCheckRequest'] {
   return body
 }
 
-type JsonLike = unknown
-
-function normalizedDomainList(domains: string[]): string[] {
-  return [...domains.map((d) => d.trim().toLowerCase()).filter(Boolean)].sort()
-}
-
-function canonicalTunnelOptions(opts: TunnelOptions | undefined | null): TunnelOptions {
-  const o = opts ?? {}
-  const out: TunnelOptions = {}
-  if (o.use_encryption) out.use_encryption = true
-  if (o.use_compression) out.use_compression = true
-  if (o.bandwidth_limit?.trim()) {
-    out.bandwidth_limit = o.bandwidth_limit.trim()
-    out.bandwidth_limit_mode = o.bandwidth_limit_mode || 'client'
+function cloneHeaderGroupState(src: HeaderEditorState): HeaderEditorState {
+  const existing: HeaderEditorState['existing'] = {}
+  for (const [k, v] of Object.entries(src.existing)) {
+    existing[k] = { action: v.action, value: v.value, allowEmpty: v.allowEmpty }
   }
-  if (o.proxy_protocol_version) out.proxy_protocol_version = o.proxy_protocol_version
-  if (o.health_check?.type) {
-    const hc: NonNullable<TunnelOptions['health_check']> = { type: o.health_check.type }
-    if (o.health_check.timeout_seconds != null) hc.timeout_seconds = o.health_check.timeout_seconds
-    if (o.health_check.max_failed != null) hc.max_failed = o.health_check.max_failed
-    if (o.health_check.interval_seconds != null) hc.interval_seconds = o.health_check.interval_seconds
-    if (o.health_check.type === 'http' && o.health_check.path?.trim()) {
-      hc.path = o.health_check.path.trim()
-    }
-    out.health_check = hc
+  return {
+    existing,
+    added: src.added.map((row) => ({ key: row.key, value: row.value, allowEmpty: row.allowEmpty })),
   }
-  const locs = (o.locations ?? []).map((s) => s.trim()).filter(Boolean)
-  if (locs.length > 0) out.locations = locs
-  if (o.http_user?.trim()) out.http_user = o.http_user.trim()
-  if (o.host_header_rewrite?.trim()) out.host_header_rewrite = o.host_header_rewrite.trim()
-  if (o.route_by_http_user?.trim()) out.route_by_http_user = o.route_by_http_user.trim()
-  if (o.plugin?.type) {
-    const p: NonNullable<TunnelOptions['plugin']> = { type: o.plugin.type }
-    if (o.plugin.local_addr?.trim()) p.local_addr = o.plugin.local_addr.trim()
-    if (o.plugin.local_path?.trim()) p.local_path = o.plugin.local_path.trim()
-    if (o.plugin.strip_prefix?.trim()) p.strip_prefix = o.plugin.strip_prefix.trim()
-    if (o.plugin.unix_path?.trim()) p.unix_path = o.plugin.unix_path.trim()
-    if (o.plugin.username?.trim()) p.username = o.plugin.username.trim()
-    if (o.plugin.host_header_rewrite?.trim()) p.host_header_rewrite = o.plugin.host_header_rewrite.trim()
-    if (typeof o.plugin.enable_http2 === 'boolean') p.enable_http2 = o.plugin.enable_http2
-    if (o.plugin.crt_path?.trim()) p.crt_path = o.plugin.crt_path.trim()
-    if (o.plugin.key_path?.trim()) p.key_path = o.plugin.key_path.trim()
-    out.plugin = p
+}
+
+function captureMineSnapshot(base: Tunnel): TunnelMergeSnapshot {
+  const caps = getTunnelTypeMeta(form.type)
+  const usePlug = caps.supportsPlugin && form.use_plugin
+  const opts = canonicalTunnelOptions(buildOptions())
+  const headerStates: HeaderStatesSnapshot = {
+    request_headers: cloneHeaderGroupState(requestHeadersState.value),
+    response_headers: cloneHeaderGroupState(responseHeadersState.value),
+    plugin_request_headers: cloneHeaderGroupState(pluginHeadersState.value),
   }
-  return out
-}
-
-function canonicalEq(a: JsonLike, b: JsonLike): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
-}
-
-function fmtScalar(v: JsonLike): string {
-  if (v === null || v === undefined || v === '') return '空'
-  if (typeof v === 'boolean') return v ? '是' : '否'
-  if (Array.isArray(v)) return v.length > 0 ? v.join(', ') : '空'
-  if (typeof v === 'object') return JSON.stringify(v)
-  return String(v)
-}
-
-interface MergeFieldSpec<V> {
-  key: string
-  label: string
-  applicable?: () => boolean
-  fromForm: () => V
-  fromTunnel: (t: Tunnel) => V
-  applyToForm: (v: V) => void
-  format?: (v: V) => string
-}
-
-function buildMergeSpecs(): Array<MergeFieldSpec<JsonLike>> {
-  return [
-    {
-      key: 'name',
-      label: '隧道名称',
-      fromForm: () => form.name.trim(),
-      fromTunnel: (t) => t.name ?? '',
-      applyToForm: (v) => {
-        form.name = String(v ?? '')
-      },
-    },
-    {
-      key: 'enabled',
-      label: '启用状态',
-      fromForm: () => form.enabled,
-      fromTunnel: (t) => t.enabled,
-      applyToForm: (v) => {
-        form.enabled = Boolean(v)
-      },
-      format: (v) => (v ? '启用' : '停用'),
-    },
-    {
-      key: 'use_plugin',
-      label: '使用客户端插件',
-      applicable: () => typeMeta.value.supportsPlugin,
-      fromForm: () => effectiveUsePlugin.value,
-      fromTunnel: (t) => Boolean(t.options?.plugin && getTunnelTypeMeta(t.type).supportsPlugin),
-      applyToForm: (v) => {
-        form.use_plugin = Boolean(v)
-      },
-      format: (v) => (v ? '启用插件' : '直连本地端口'),
-    },
-    {
-      key: 'local_ip',
-      label: '本地地址',
-      fromForm: () => (effectiveUsePlugin.value ? '' : form.local_ip.trim() || '127.0.0.1'),
-      fromTunnel: (t) => (t.options?.plugin ? '' : t.local_ip || '127.0.0.1'),
-      applyToForm: (v) => {
-        form.local_ip = String(v || '127.0.0.1')
-      },
-    },
-    {
-      key: 'local_port',
-      label: '本地端口',
-      fromForm: () => (effectiveUsePlugin.value ? null : form.local_port),
-      fromTunnel: (t) => (t.options?.plugin ? null : (t.local_port ?? null)),
-      applyToForm: (v) => {
-        form.local_port = typeof v === 'number' ? v : null
-      },
-    },
-    {
-      key: 'remote_port',
-      label: '远程端口',
-      applicable: () => typeMeta.value.supportsRemotePort,
-      fromForm: () => form.remote_port,
-      fromTunnel: (t) => t.remote_port ?? null,
-      applyToForm: (v) => {
-        form.remote_port = typeof v === 'number' ? v : null
-      },
-    },
-    {
-      key: 'custom_domains',
-      label: '自定义域名',
-      applicable: () => typeMeta.value.supportsDomain,
-      fromForm: () => normalizedDomainList(form.custom_domains),
-      fromTunnel: (t) => normalizedDomainList(t.custom_domains ?? []),
-      applyToForm: (v) => {
-        form.custom_domains = Array.isArray(v) ? v.map(String) : []
-      },
-    },
-    {
-      key: 'subdomain',
-      label: '子域名',
-      applicable: () => typeMeta.value.supportsDomain,
-      fromForm: () => form.subdomain.trim().toLowerCase() || null,
-      fromTunnel: (t) => (t.subdomain ? t.subdomain.trim().toLowerCase() : null),
-      applyToForm: (v) => {
-        form.subdomain = typeof v === 'string' ? v : ''
-      },
-    },
-    {
-      key: 'lb_group',
-      label: '负载均衡组',
-      applicable: () => typeMeta.value.supportsLbGroup,
-      fromForm: () => form.lb_group.trim(),
-      fromTunnel: (t) => (t.lb_group ?? '').trim(),
-      applyToForm: (v) => {
-        form.lb_group = String(v ?? '')
-      },
-    },
-    {
-      key: 'remark',
-      label: '备注',
-      fromForm: () => form.remark.trim(),
-      fromTunnel: (t) => (t.remark ?? '').trim(),
-      applyToForm: (v) => {
-        form.remark = String(v ?? '')
-      },
-    },
-    {
-      key: 'locations',
-      label: 'URL 路径前缀',
-      applicable: () => typeMeta.value.supportsLocations,
-      fromForm: () => form.locations.map((s) => s.trim()).filter(Boolean),
-      fromTunnel: (t) => (t.options?.locations ?? []).map((s) => s.trim()).filter(Boolean),
-      applyToForm: (v) => {
-        form.locations = Array.isArray(v) ? v.map(String) : []
-      },
-    },
-    {
-      key: 'host_header_rewrite',
-      label: 'Host 重写',
-      applicable: () => typeMeta.value.supportsHostRewrite,
-      fromForm: () => form.host_header_rewrite.trim(),
-      fromTunnel: (t) => t.options?.host_header_rewrite ?? '',
-      applyToForm: (v) => {
-        form.host_header_rewrite = String(v ?? '')
-      },
-    },
-    {
-      key: 'http_user',
-      label: 'HTTP 用户名',
-      applicable: () => typeMeta.value.supportsHttpAuth,
-      fromForm: () => form.http_user.trim(),
-      fromTunnel: (t) => t.options?.http_user ?? '',
-      applyToForm: (v) => {
-        form.http_user = String(v ?? '')
-      },
-    },
-    {
-      key: 'route_by_http_user',
-      label: '按 HTTP 用户路由',
-      applicable: () => typeMeta.value.supportsHttpAuth,
-      fromForm: () => form.route_by_http_user.trim(),
-      fromTunnel: (t) => t.options?.route_by_http_user ?? '',
-      applyToForm: (v) => {
-        form.route_by_http_user = String(v ?? '')
-      },
-    },
-    {
-      key: 'use_encryption',
-      label: '传输加密',
-      fromForm: () => form.use_encryption,
-      fromTunnel: (t) => Boolean(t.options?.use_encryption),
-      applyToForm: (v) => {
-        form.use_encryption = Boolean(v)
-      },
-    },
-    {
-      key: 'use_compression',
-      label: '传输压缩',
-      fromForm: () => form.use_compression,
-      fromTunnel: (t) => Boolean(t.options?.use_compression),
-      applyToForm: (v) => {
-        form.use_compression = Boolean(v)
-      },
-    },
-    {
-      key: 'bandwidth_limit',
-      label: '带宽限制',
-      fromForm: () => (form.bandwidth_limit.trim() ? `${form.bandwidth_limit.trim()} (${form.bandwidth_limit_mode})` : ''),
-      fromTunnel: (t) =>
-        t.options?.bandwidth_limit?.trim()
-          ? `${t.options.bandwidth_limit.trim()} (${t.options.bandwidth_limit_mode || 'client'})`
-          : '',
-      applyToForm: (v) => {
-        const s = String(v ?? '')
-        if (!s) {
-          form.bandwidth_limit = ''
-          form.bandwidth_limit_mode = 'client'
-        } else {
-          const m = s.match(/^(.+)\s+\((client|server)\)$/)
-          form.bandwidth_limit = m ? m[1]! : s
-          form.bandwidth_limit_mode = m?.[2] === 'server' ? 'server' : 'client'
-        }
-      },
-    },
-    {
-      key: 'proxy_protocol_version',
-      label: 'Proxy Protocol',
-      fromForm: () => form.proxy_protocol_version,
-      fromTunnel: (t) => t.options?.proxy_protocol_version ?? '',
-      applyToForm: (v) => {
-        form.proxy_protocol_version = v === 'v1' || v === 'v2' ? v : ''
-      },
-    },
-    {
-      key: 'health_check',
-      label: '健康检查',
-      fromForm: () => canonicalTunnelOptions(buildOptions()).health_check ?? null,
-      fromTunnel: (t) => canonicalTunnelOptions(t.options).health_check ?? null,
-      applyToForm: (v) => {
-        const hc = v as TunnelOptions['health_check'] | null
-        form.health_check_type = hc?.type ?? ''
-        form.health_check_timeout = hc?.timeout_seconds ?? null
-        form.health_check_max_failed = hc?.max_failed ?? null
-        form.health_check_interval = hc?.interval_seconds ?? null
-        form.health_check_path = hc?.path ?? ''
-      },
-    },
-    {
-      key: 'plugin',
-      label: '客户端插件配置',
-      applicable: () => typeMeta.value.supportsPlugin,
-      fromForm: () => canonicalTunnelOptions(buildOptions()).plugin ?? null,
-      fromTunnel: (t) => canonicalTunnelOptions(t.options).plugin ?? null,
-      applyToForm: (v) => {
-        const p = v as TunnelOptions['plugin'] | null
-        if (!p) {
-          form.use_plugin = false
-          form.plugin_type = 'http_proxy'
-          form.plugin_local_addr = ''
-          form.plugin_local_path = ''
-          form.plugin_strip_prefix = ''
-          form.plugin_unix_path = ''
-          form.plugin_username = ''
-          form.plugin_host_header_rewrite = ''
-          form.plugin_enable_http2 = 'default'
-          form.plugin_crt_path = ''
-          form.plugin_key_path = ''
-        } else {
-          form.use_plugin = true
-          form.plugin_type = p.type
-          form.plugin_local_addr = p.local_addr ?? ''
-          form.plugin_local_path = p.local_path ?? ''
-          form.plugin_strip_prefix = p.strip_prefix ?? ''
-          form.plugin_unix_path = p.unix_path ?? ''
-          form.plugin_username = p.username ?? ''
-          form.plugin_host_header_rewrite = p.host_header_rewrite ?? ''
-          form.plugin_enable_http2 =
-            p.enable_http2 === true ? 'true' : p.enable_http2 === false ? 'false' : 'default'
-          form.plugin_crt_path = p.crt_path ?? ''
-          form.plugin_key_path = p.key_path ?? ''
-        }
-      },
-    },
-  ]
-}
-
-function runThreeWayMerge(orig: Tunnel, latest: Tunnel) {
-  const autoItems: AutoMergedField[] = []
-  const conflicts: ConflictMergeItem[] = []
-  let hasUnreadable = latest.secrets_set.length > 0
-
-  suppressDirtyWatch = true
-  try {
-    for (const spec of buildMergeSpecs()) {
-      if (spec.applicable && !spec.applicable()) continue
-      const o = spec.fromTunnel(orig)
-      const l = spec.fromTunnel(latest)
-      const m = spec.fromForm()
-      if (canonicalEq(o, l)) continue
-      const fmt = spec.format ?? fmtScalar
-      if (canonicalEq(o, m)) {
-        spec.applyToForm(l)
-        autoItems.push({ label: spec.label, from: fmt(o), to: fmt(l) })
-      } else if (!canonicalEq(m, l)) {
-        conflicts.push({
-          key: spec.key,
-          label: spec.label,
-          latestDisplay: fmt(l),
-          mineDisplay: fmt(m),
-          choice: 'latest',
-          applyChoice: (choice) => {
-            if (choice === 'latest') {
-              spec.applyToForm(l)
-            }
+  return {
+    type: form.type,
+    name: form.name.trim(),
+    enabled: form.enabled,
+    localTarget:
+      usePlug && opts.plugin
+        ? { mode: 'plugin', plugin: opts.plugin }
+        : {
+            mode: 'direct',
+            local_ip: form.local_ip.trim() || '127.0.0.1',
+            local_port: form.local_port,
           },
-        })
-      }
-    }
+    remote_port: caps.supportsRemotePort ? form.remote_port : null,
+    custom_domains: caps.supportsDomain ? normalizedDomainList(form.custom_domains) : [],
+    subdomain: caps.supportsDomain ? form.subdomain.trim().toLowerCase() || null : null,
+    lb_group: caps.supportsLbGroup ? form.lb_group.trim() : '',
+    remark: form.remark.trim(),
+    locations: caps.supportsLocations ? form.locations.map((s) => s.trim()).filter(Boolean) : [],
+    host_header_rewrite: caps.supportsHostRewrite ? form.host_header_rewrite.trim() : '',
+    http_user: caps.supportsHttpAuth ? form.http_user.trim() : '',
+    route_by_http_user: caps.supportsHttpAuth ? form.route_by_http_user.trim() : '',
+    use_encryption: form.use_encryption,
+    use_compression: form.use_compression,
+    bandwidth_limit: form.bandwidth_limit.trim()
+      ? `${form.bandwidth_limit.trim()} (${form.bandwidth_limit_mode})`
+      : '',
+    proxy_protocol_version: form.proxy_protocol_version,
+    health_check: usePlug ? null : (opts.health_check ?? null),
+    secrets_set: (base.secrets_set ?? []).filter(
+      (k): k is TunnelSecretKey =>
+        k === 'secret_key' ||
+        k === 'http_password' ||
+        k === 'lb_group_key' ||
+        k === 'plugin_password',
+    ),
+    header_names: {
+      request_headers: [...(base.header_names?.request_headers ?? [])],
+      response_headers: [...(base.header_names?.response_headers ?? [])],
+      plugin_request_headers: [...(base.header_names?.plugin_request_headers ?? [])],
+    },
+    secretInputs: {
+      secret_key_entered: Boolean(form.secret_key.trim()),
+      http_password_entered: Boolean(form.http_password.trim()),
+      http_password_cleared: form.clear_http_password,
+      lb_group_key_entered: Boolean(form.lb_group_key.trim()),
+      lb_group_key_cleared: form.clear_lb_group_key,
+      plugin_password_entered: Boolean(form.plugin_password.trim()),
+      plugin_password_cleared: form.clear_plugin_password,
+    },
+    headerStates,
+  }
+}
 
-    const secretSpecs: Array<{
-      key: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password'
-      label: string
-      touched: () => boolean
-      resetInput: () => void
-    }> = [
-      {
-        key: 'secret_key',
-        label: '访问密钥（secret_key）',
-        touched: () => Boolean(form.secret_key.trim()),
-        resetInput: () => {
-          form.secret_key = ''
-        },
-      },
-      {
-        key: 'http_password',
-        label: 'HTTP 认证密码（http_password）',
-        touched: () => form.clear_http_password || Boolean(form.http_password.trim()),
-        resetInput: () => {
-          form.http_password = ''
-          form.clear_http_password = false
-        },
-      },
-      {
-        key: 'lb_group_key',
-        label: '负载均衡组密钥（lb_group_key）',
-        touched: () => form.clear_lb_group_key || Boolean(form.lb_group_key.trim()),
-        resetInput: () => {
-          form.lb_group_key = ''
-          form.clear_lb_group_key = false
-        },
-      },
-      {
-        key: 'plugin_password',
-        label: '插件口令（plugin_password）',
-        touched: () => form.clear_plugin_password || Boolean(form.plugin_password.trim()),
-        resetInput: () => {
-          form.plugin_password = ''
-          form.clear_plugin_password = false
-        },
-      },
-    ]
-
-    for (const s of secretSpecs) {
-      const wasSet = orig.secrets_set?.includes(s.key) ?? false
-      const nowSet = latest.secrets_set?.includes(s.key) ?? false
-      if (wasSet === nowSet) continue
-      if (!s.touched()) {
-        autoItems.push({
-          label: s.label,
-          from: wasSet ? '已设置' : '未设置',
-          to: nowSet ? '已设置（已被修改）' : '已清除（已被修改）',
-        })
-      } else {
-        conflicts.push({
-          key: `secret:${s.key}`,
-          label: s.label,
-          latestDisplay: nowSet ? '已被修改为已设置状态' : '已被修改为已清除状态',
-          mineDisplay: '保留我的密码输入 / 清除操作',
-          choice: 'latest',
-          applyChoice: (choice) => {
-            if (choice === 'latest') s.resetInput()
-          },
-        })
-      }
-    }
-
-    const headerGroups: Array<{
-      field: 'request_headers' | 'response_headers' | 'plugin_request_headers'
-      label: string
-      stateRef: typeof requestHeadersState
-    }> = [
-      { field: 'request_headers', label: '自定义请求头', stateRef: requestHeadersState },
-      { field: 'response_headers', label: '自定义响应头', stateRef: responseHeadersState },
-      { field: 'plugin_request_headers', label: '插件请求头', stateRef: pluginHeadersState },
-    ]
-
-    for (const hg of headerGroups) {
-      const initNames = orig.header_names?.[hg.field] ?? []
-      const latestNames = latest.header_names?.[hg.field] ?? []
-      if (latestNames.length > 0) hasUnreadable = true
-      const initMap = new Map(initNames.map((n) => [n.toLowerCase(), n]))
-      const latestMap = new Map(latestNames.map((n) => [n.toLowerCase(), n]))
-
-      // 对方新增的头
-      for (const [lower, latestName] of latestMap) {
-        if (initMap.has(lower)) continue
-        const addedMatch = hg.stateRef.value.added.find((p) => p.key.trim().toLowerCase() === lower)
-        if (!addedMatch) {
-          hg.stateRef.value.existing[latestName] = { action: 'keep', value: '', allowEmpty: false }
-          autoItems.push({
-            label: `${hg.label}「${latestName}」`,
-            from: '未设置',
-            to: '对方已新增（已被修改）',
-          })
-        } else {
-          conflicts.push({
-            key: `hdr:${hg.field}:${latestName}`,
-            label: `${hg.label}「${latestName}」`,
-            latestDisplay: '对方已新增（已被修改，不显示值）',
-            mineDisplay: '使用我新增的值',
-            choice: 'latest',
-            applyChoice: (choice) => {
-              hg.stateRef.value.added = hg.stateRef.value.added.filter(
-                (p) => p.key.trim().toLowerCase() !== lower,
-              )
-              if (choice === 'latest') {
-                hg.stateRef.value.existing[latestName] = {
-                  action: 'keep',
-                  value: '',
-                  allowEmpty: false,
-                }
-              } else {
-                hg.stateRef.value.existing[latestName] = {
-                  action: 'override',
-                  value: addedMatch.value,
-                  allowEmpty: addedMatch.allowEmpty,
-                }
-              }
-            },
-          })
-        }
-      }
-
-      // 对方删除的头
-      for (const [lower, initName] of initMap) {
-        if (latestMap.has(lower)) continue
-        const existingEntry = hg.stateRef.value.existing[initName]
-        if (!existingEntry || existingEntry.action !== 'override') {
-          delete hg.stateRef.value.existing[initName]
-          autoItems.push({
-            label: `${hg.label}「${initName}」`,
-            from: '已设置',
-            to: '对方已删除',
-          })
-        } else {
-          const captured = { ...existingEntry }
-          conflicts.push({
-            key: `hdr:${hg.field}:${initName}`,
-            label: `${hg.label}「${initName}」`,
-            latestDisplay: '对方已删除（已被修改）',
-            mineDisplay: '按我的输入重新设置该请求头',
-            choice: 'latest',
-            applyChoice: (choice) => {
-              delete hg.stateRef.value.existing[initName]
-              if (choice === 'mine') {
-                hg.stateRef.value.added.push({
-                  key: initName,
-                  value: captured.value,
-                  allowEmpty: captured.allowEmpty,
-                })
-              }
-            },
-          })
-        }
-      }
-    }
-  } finally {
-    suppressDirtyWatch = false
+function applyMergedSnapshotToForm(snap: TunnelMergeSnapshot) {
+  form.name = snap.name
+  form.enabled = snap.enabled
+  if (snap.localTarget.mode === 'direct') {
+    form.use_plugin = false
+    form.local_ip = snap.localTarget.local_ip || '127.0.0.1'
+    form.local_port = snap.localTarget.local_port
+    form.plugin_type = 'http_proxy'
+    form.plugin_local_addr = ''
+    form.plugin_local_path = ''
+    form.plugin_strip_prefix = ''
+    form.plugin_unix_path = ''
+    form.plugin_username = ''
+    form.plugin_host_header_rewrite = ''
+    form.plugin_enable_http2 = 'default'
+    form.plugin_crt_path = ''
+    form.plugin_key_path = ''
+  } else {
+    const p = snap.localTarget.plugin
+    form.use_plugin = true
+    form.plugin_type = p.type
+    form.plugin_local_addr = p.local_addr ?? ''
+    form.plugin_local_path = p.local_path ?? ''
+    form.plugin_strip_prefix = p.strip_prefix ?? ''
+    form.plugin_unix_path = p.unix_path ?? ''
+    form.plugin_username = p.username ?? ''
+    form.plugin_host_header_rewrite = p.host_header_rewrite ?? ''
+    form.plugin_enable_http2 =
+      p.enable_http2 === true ? 'true' : p.enable_http2 === false ? 'false' : 'default'
+    form.plugin_crt_path = p.crt_path ?? ''
+    form.plugin_key_path = p.key_path ?? ''
   }
 
-  latestFetchedTunnel.value = latest
-  autoMergedFields.value = autoItems
-  mergeConflicts.value = conflicts
-  staleHasUnreadableNotice.value = hasUnreadable
-  staleResolutionPending.value = true
+  form.remote_port = snap.remote_port
+  form.custom_domains = [...snap.custom_domains]
+  form.subdomain = snap.subdomain ?? ''
+  form.lb_group = snap.lb_group
+  form.remark = snap.remark
+  form.locations = [...snap.locations]
+  form.host_header_rewrite = snap.host_header_rewrite
+  form.http_user = snap.http_user
+  form.route_by_http_user = snap.route_by_http_user
+  form.use_encryption = snap.use_encryption
+  form.use_compression = snap.use_compression
+
+  if (!snap.bandwidth_limit) {
+    form.bandwidth_limit = ''
+    form.bandwidth_limit_mode = 'client'
+  } else {
+    const m = snap.bandwidth_limit.match(/^(.+)\s+\((client|server)\)$/)
+    form.bandwidth_limit = m ? m[1]! : snap.bandwidth_limit
+    form.bandwidth_limit_mode = m?.[2] === 'server' ? 'server' : 'client'
+  }
+  form.proxy_protocol_version = snap.proxy_protocol_version
+
+  const hc = snap.health_check
+  form.health_check_type = hc?.type ?? ''
+  form.health_check_timeout = hc?.timeout_seconds ?? null
+  form.health_check_max_failed = hc?.max_failed ?? null
+  form.health_check_interval = hc?.interval_seconds ?? null
+  form.health_check_path = hc?.path ?? ''
+
+  if (!snap.secretInputs.secret_key_entered) form.secret_key = ''
+  if (!snap.secretInputs.http_password_entered) form.http_password = ''
+  form.clear_http_password = snap.secretInputs.http_password_cleared
+  if (!snap.secretInputs.lb_group_key_entered) form.lb_group_key = ''
+  form.clear_lb_group_key = snap.secretInputs.lb_group_key_cleared
+  if (!snap.secretInputs.plugin_password_entered) form.plugin_password = ''
+  form.clear_plugin_password = snap.secretInputs.plugin_password_cleared
+
+  requestHeadersState.value = cloneHeaderGroupState(snap.headerStates.request_headers)
+  responseHeadersState.value = cloneHeaderGroupState(snap.headerStates.response_headers)
+  pluginHeadersState.value = cloneHeaderGroupState(snap.headerStates.plugin_request_headers)
 }
 
 async function fetchLatestAndMerge(autoTriggered = false) {
-  const id = activeBaseline.value?.id
-  if (!id || reloadingLatest.value) return
-  if (!autoTriggered && busy.value) return
   const orig = activeBaseline.value
-  if (!orig) return
+  if (!orig || reloadingLatest.value) return
+  if (!autoTriggered && busy.value) return
+
+  const targetId = orig.id
+  const seq = ++mergeSeq
+  const origSnap = snapshotFromTunnel(orig)
+  const mineSnap = captureMineSnapshot(orig)
+
   reloadingLatest.value = true
   staleFetchError.value = null
   try {
-    const fresh = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id } } }))
+    const fresh = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id: targetId } } }))
+    if (seq !== mergeSeq || !props.show || activeBaseline.value?.id !== targetId) return
     emit('reloaded', fresh)
     void loadGroupPeers(fresh)
-    runThreeWayMerge(orig, fresh)
+
+    const result = computeTunnelThreeWayMerge(origSnap, snapshotFromTunnel(fresh), mineSnap)
+    const initialChoices: Record<string, MergeChoice> = {}
+    for (const item of result.conflicts) {
+      initialChoices[item.key] = item.defaultChoice
+    }
+
+    latestFetchedTunnel.value = fresh
+    pendingMergeResult.value = result
+    autoMergedFields.value = result.autoAdopted
+    mergeConflicts.value = result.conflicts
+    mergeChoices.value = initialChoices
+    mergeWarnings.value = result.warnings
+    staleHasUnreadableNotice.value = result.hasUnreadableNotice
+    staleResolutionPending.value = true
   } catch (err) {
+    if (seq !== mergeSeq || !props.show || activeBaseline.value?.id !== targetId) return
     staleFetchError.value = err
   } finally {
-    reloadingLatest.value = false
+    if (seq === mergeSeq) {
+      reloadingLatest.value = false
+    }
   }
 }
 
 function confirmMergeResolution() {
   const latest = latestFetchedTunnel.value
-  if (!latest) return
+  const pending = pendingMergeResult.value
+  if (!latest || !pending) return
+
+  const applied = applyMergeChoices(pending, mergeChoices.value)
   suppressDirtyWatch = true
   try {
-    for (const item of mergeConflicts.value) {
-      item.applyChoice(item.choice)
-    }
+    applyMergedSnapshotToForm(applied.snapshot)
     baselineTunnel.value = latest
     latestFetchedTunnel.value = null
+    pendingMergeResult.value = null
     staleObjectError.value = false
     staleFetchError.value = null
     staleResolutionPending.value = false
@@ -1407,7 +1083,10 @@ function confirmMergeResolution() {
     lbGroupMismatchPeers.value = []
     autoMergedFields.value = []
     mergeConflicts.value = []
-    reloadedNotice.value = '已合并最新版本（您的修改已保留，未改字段已采用最新值），请核对后点击「保存修改」。'
+    mergeChoices.value = {}
+    mergeWarnings.value = []
+    const extraNotice = applied.notices.length > 0 ? `（${applied.notices.join('；')}）` : ''
+    reloadedNotice.value = `已合并最新版本（您的修改已保留，未改字段已采用最新值）${extraNotice}，请核对后点击「保存修改」。`
   } finally {
     suppressDirtyWatch = false
   }
@@ -1421,6 +1100,7 @@ function resetAllToLatest() {
     baselineTunnel.value = latest
     applyEditingValues(latest)
     latestFetchedTunnel.value = null
+    pendingMergeResult.value = null
     staleObjectError.value = false
     staleFetchError.value = null
     staleResolutionPending.value = false
@@ -1429,6 +1109,8 @@ function resetAllToLatest() {
     lbGroupMismatchPeers.value = []
     autoMergedFields.value = []
     mergeConflicts.value = []
+    mergeChoices.value = {}
+    mergeWarnings.value = []
     reloadedNotice.value = '已放弃本地修改并加载服务器最新配置。'
   } finally {
     suppressDirtyWatch = false
@@ -1926,13 +1608,22 @@ function goConnectFrps() {
               <strong>以下字段双方均已修改，请逐项选择保留哪一方（默认采用最新值）：</strong>
               <div v-for="c in mergeConflicts" :key="c.key" class="merge-conflict-row">
                 <span class="merge-conflict-label">{{ c.label }}</span>
-                <NRadioGroup v-model:value="c.choice" size="small">
+                <NRadioGroup v-model:value="mergeChoices[c.key]" size="small">
                   <NSpace vertical>
                     <NRadio value="latest">采用最新值（默认）：{{ c.latestDisplay }}</NRadio>
                     <NRadio value="mine">保留我的输入：{{ c.mineDisplay }}</NRadio>
                   </NSpace>
                 </NRadioGroup>
               </div>
+            </div>
+
+            <div v-if="mergeWarnings.length > 0" class="merge-section">
+              <strong>请注意以下不可读或互斥项冲突提示：</strong>
+              <ul class="conflict-list">
+                <li v-for="(warn, idx) in mergeWarnings" :key="idx">
+                  {{ warn }}
+                </li>
+              </ul>
             </div>
 
             <span v-if="staleHasUnreadableNotice" class="merge-hint">
@@ -1978,7 +1669,7 @@ function goConnectFrps() {
               size="small"
               type="primary"
               :loading="saving"
-              :disabled="busy"
+              :disabled="formDisabled"
               @click="handleSubmit(true)"
             >
               确认同步修改同组全部隧道并保存
@@ -2002,7 +1693,7 @@ function goConnectFrps() {
           <span>未发现名称、端口或域名冲突。</span>
           <div v-if="checkResult.suggested_port && !form.remote_port" class="suggest-port">
             <span>可用建议端口：<strong class="mono">{{ checkResult.suggested_port }}</strong></span>
-            <NButton size="small" type="primary" secondary :disabled="busy" @click="applySuggestedPort">
+            <NButton size="small" type="primary" secondary :disabled="formDisabled" @click="applySuggestedPort">
               填入此端口
             </NButton>
           </div>
@@ -2025,14 +1716,14 @@ function goConnectFrps() {
           </ul>
           <div v-if="checkResult.suggested_port" class="suggest-port">
             <span>可用建议端口：<strong class="mono">{{ checkResult.suggested_port }}</strong></span>
-            <NButton size="small" type="primary" secondary :disabled="busy" @click="applySuggestedPort">
+            <NButton size="small" type="primary" secondary :disabled="formDisabled" @click="applySuggestedPort">
               改用此端口
             </NButton>
           </div>
         </div>
       </NAlert>
 
-      <NForm label-placement="top" :disabled="busy || staleResolutionPending" @submit.prevent="handleSubmit(false)">
+      <NForm label-placement="top" :disabled="formDisabled" @submit.prevent="handleSubmit(false)">
         <div class="form-row-2">
           <NFormItem
             label="所属设备连接（frpc）"
@@ -2072,7 +1763,7 @@ function goConnectFrps() {
 
           <NFormItem label="启用状态">
             <div class="switch-row">
-              <NSwitch v-model:value="form.enabled" :disabled="busy" />
+              <NSwitch v-model:value="form.enabled" :disabled="formDisabled" />
               <span class="switch-label">{{ form.enabled ? '启用（下发到设备）' : '停用（仅保留记录，仍占用固定端口）' }}</span>
             </div>
           </NFormItem>
@@ -2081,7 +1772,7 @@ function goConnectFrps() {
         <!-- 本地目标或插件开关（UDP / SUDP 不支持客户端插件） -->
         <NFormItem v-if="typeMeta.supportsPlugin" label="本地服务映射方式">
           <div class="switch-row">
-            <NSwitch v-model:value="form.use_plugin" :disabled="busy" />
+            <NSwitch v-model:value="form.use_plugin" :disabled="formDisabled" />
             <span class="switch-label">
               {{ form.use_plugin ? '使用 frpc 客户端插件（无需填写本地 IP 和端口）' : '映射本地 IP 与端口' }}
             </span>
@@ -2120,7 +1811,7 @@ function goConnectFrps() {
         <div v-else class="plugin-box">
           <div class="form-row-2">
             <NFormItem label="插件类型（plugin.type）" required>
-              <NSelect v-model:value="form.plugin_type" :options="pluginTypeOptions" :disabled="busy" />
+              <NSelect v-model:value="form.plugin_type" :options="pluginTypeOptions" :disabled="formDisabled" />
             </NFormItem>
             <NFormItem
               v-if="isPluginFieldAllowed('local_addr')"
@@ -2171,7 +1862,7 @@ function goConnectFrps() {
                   v-model:value="form.plugin_password"
                   type="password"
                   show-password-on="click"
-                  :disabled="busy || form.clear_plugin_password"
+                  :disabled="formDisabled || form.clear_plugin_password"
                   :placeholder="
                     canKeepExistingPluginPassword
                       ? '已设置（留空保持不变）'
@@ -2185,7 +1876,7 @@ function goConnectFrps() {
                 <NCheckbox
                   v-if="canKeepExistingPluginPassword"
                   v-model:checked="form.clear_plugin_password"
-                  :disabled="busy"
+                  :disabled="formDisabled"
                 >
                   清除已设置的口令
                 </NCheckbox>
@@ -2247,7 +1938,7 @@ function goConnectFrps() {
                 <NSelect
                   v-model:value="form.plugin_enable_http2"
                   :options="http2TriStateOptions"
-                  :disabled="busy"
+                  :disabled="formDisabled"
                 />
               </NFormItem>
             </div>
@@ -2261,7 +1952,7 @@ function goConnectFrps() {
               "
               :state="pluginHeadersState"
               :existing-cleared="pluginHeadersWereCleared"
-              :disabled="busy"
+              :disabled="formDisabled"
             />
           </div>
         </div>
@@ -2297,7 +1988,7 @@ function goConnectFrps() {
               :validation-status="fieldErrors.custom_domains ? 'error' : undefined"
               :feedback="fieldErrors.custom_domains || '输入域名后按回车添加；与子域名至少填一项'"
             >
-              <NDynamicTags v-model:value="form.custom_domains" :disabled="busy" />
+              <NDynamicTags v-model:value="form.custom_domains" :disabled="formDisabled" />
             </NFormItem>
 
             <NFormItem
@@ -2314,7 +2005,7 @@ function goConnectFrps() {
               label="URL 路径前缀（locations）"
               :feedback="'仅 http 支持；输入路径如 /api 后按回车'"
             >
-              <NDynamicTags v-model:value="form.locations" :disabled="busy" />
+              <NDynamicTags v-model:value="form.locations" :disabled="formDisabled" />
             </NFormItem>
 
             <NFormItem label="Host 重写（host_header_rewrite）">
@@ -2343,7 +2034,7 @@ function goConnectFrps() {
                   v-model:value="form.http_password"
                   type="password"
                   show-password-on="click"
-                  :disabled="busy || form.clear_http_password"
+                  :disabled="formDisabled || form.clear_http_password"
                   :placeholder="
                     canKeepExistingHttpPassword
                       ? '已设置（留空保持不变）'
@@ -2355,7 +2046,7 @@ function goConnectFrps() {
                 <NCheckbox
                   v-if="canKeepExistingHttpPassword"
                   v-model:checked="form.clear_http_password"
-                  :disabled="busy"
+                  :disabled="formDisabled"
                 >
                   清除密码
                 </NCheckbox>
@@ -2404,7 +2095,7 @@ function goConnectFrps() {
                 v-model:value="form.lb_group_key"
                 type="password"
                 show-password-on="click"
-                :disabled="busy || form.clear_lb_group_key"
+                :disabled="formDisabled || form.clear_lb_group_key"
                 :placeholder="
                   canKeepExistingLbGroupKey
                     ? '已设置（留空保持不变）'
@@ -2416,7 +2107,7 @@ function goConnectFrps() {
               <NCheckbox
                 v-if="canKeepExistingLbGroupKey"
                 v-model:checked="form.clear_lb_group_key"
-                :disabled="busy"
+                :disabled="formDisabled"
               >
                 清除组密钥
               </NCheckbox>
@@ -2452,10 +2143,10 @@ function goConnectFrps() {
           <div v-show="advancedExpanded" id="tunnel-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
-                <NSwitch v-model:value="form.use_encryption" :disabled="busy" />
+                <NSwitch v-model:value="form.use_encryption" :disabled="formDisabled" />
               </NFormItem>
               <NFormItem label="传输压缩（use_compression）">
-                <NSwitch v-model:value="form.use_compression" :disabled="busy" />
+                <NSwitch v-model:value="form.use_compression" :disabled="formDisabled" />
               </NFormItem>
             </div>
 
@@ -2464,17 +2155,17 @@ function goConnectFrps() {
                 <NInput v-model:value="form.bandwidth_limit" placeholder="留空不限速" />
               </NFormItem>
               <NFormItem label="限速端（bandwidth_limit_mode）">
-                <NSelect v-model:value="form.bandwidth_limit_mode" :options="bandwidthModeOptions" :disabled="busy" />
+                <NSelect v-model:value="form.bandwidth_limit_mode" :options="bandwidthModeOptions" :disabled="formDisabled" />
               </NFormItem>
               <NFormItem label="Proxy Protocol 版本">
-                <NSelect v-model:value="form.proxy_protocol_version" :options="proxyProtocolOptions" :disabled="busy" />
+                <NSelect v-model:value="form.proxy_protocol_version" :options="proxyProtocolOptions" :disabled="formDisabled" />
               </NFormItem>
             </div>
 
             <template v-if="!effectiveUsePlugin">
               <div class="form-row-2">
                 <NFormItem label="健康检查类型（health_check.type）">
-                  <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" :disabled="busy" />
+                  <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" :disabled="formDisabled" />
                 </NFormItem>
                 <NFormItem v-if="form.health_check_type === 'http'" label="HTTP 探测路径（path）" required>
                   <NInput v-model:value="form.health_check_path" placeholder="例如 /healthz" />
@@ -2502,14 +2193,14 @@ function goConnectFrps() {
                 label="自定义请求头（secrets.request_headers）"
                 hint="转发给内网服务时设置；值加密存储、只写不读，可覆盖或删除"
                 :state="requestHeadersState"
-                :disabled="busy"
+                :disabled="formDisabled"
               />
 
               <HeaderSecretsEditor
                 label="自定义响应头（secrets.response_headers）"
                 hint="返回给访问者时设置；值加密存储、只写不读，可覆盖或删除"
                 :state="responseHeadersState"
-                :disabled="busy"
+                :disabled="formDisabled"
               />
             </template>
           </div>
