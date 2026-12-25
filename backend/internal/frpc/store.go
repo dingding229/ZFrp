@@ -157,7 +157,7 @@ func (m *Module) CountByFrps(ctx context.Context, q store.Querier) (map[string]f
 	return out, nil
 }
 
-// CheckServerChange 在 frps 关闭 kcp 或 quic 端口时，找出正在使用它的 frpc。
+// CheckServerChange 在 frps 关闭某种连接协议时，找出正在使用它的 frpc。
 func (m *Module) CheckServerChange(ctx context.Context, q store.Querier, proposed frps.Server) error {
 	list, err := queryClients(ctx, q, "WHERE frps_id = ?", proposed.ID)
 	if err != nil {
@@ -180,14 +180,28 @@ func (m *Module) CheckServerChange(ctx context.Context, q store.Querier, propose
 }
 
 // serverPort 返回该协议连接的 frps 端口，0 表示 frps 没有启用。
+//
+// frps 不处理 wss 的 TLS，需要在它前面放置 HTTPS 反向代理。代理转发过来的已是明文 WebSocket，
+// 因此 frps 要求 TLS 时会拒绝。
 func serverPort(s frps.Server, proto string) int {
 	switch proto {
 	case "kcp":
 		return s.KCPBindPort
 	case "quic":
 		return s.QUICBindPort
+	case "wss":
+		if s.TLSForce {
+			return 0
+		}
 	}
 	return s.BindPort
+}
+
+func unavailable(proto string) string {
+	if proto == "wss" {
+		return "该 frps 要求 TLS（tls_force），不能使用 wss"
+	}
+	return "该 frps 没有启用 " + proto
 }
 
 func (m *Module) insert(ctx context.Context, tx store.Querier, c client) error {
@@ -271,7 +285,7 @@ func (m *Module) Render(ctx context.Context, q store.Querier, id string) (instan
 		Proxies:   proxies.Proxies, Visitors: proxies.Visitors,
 	}
 	if cfg.ServerPort == 0 {
-		return none, apierr.Conflict("transport_unavailable", "frps 没有启用 "+c.Protocol)
+		return none, apierr.Conflict("transport_unavailable", unavailable(c.Protocol))
 	}
 	if a := c.Options.ServerAddrOverride; a != nil && *a != "" {
 		cfg.ServerAddr = *a

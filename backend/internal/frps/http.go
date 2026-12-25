@@ -369,7 +369,7 @@ func (m *Module) handleUpdate(w http.ResponseWriter, r *http.Request) error {
 		if err := m.checkPorts(ctx, tx, next); err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(old.ReservedPorts(), next.ReservedPorts()) {
+		if old.TLSForce != next.TLSForce || !reflect.DeepEqual(old.ReservedPorts(), next.ReservedPorts()) {
 			if err := m.clients.CheckServerChange(ctx, tx, next.Server); err != nil {
 				return err
 			}

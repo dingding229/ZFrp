@@ -71,7 +71,7 @@ func (c client) validate(k *instance.Checker, s frps.Server) {
 	if !slices.Contains(protocols, c.Protocol) {
 		k.Add("transport_protocol", "invalid", "只能为 "+strings.Join(protocols, "、"))
 	} else if serverPort(s, c.Protocol) == 0 {
-		k.Add("transport_protocol", "transport_unavailable", "该 frps 没有启用 "+c.Protocol)
+		k.Add("transport_protocol", "transport_unavailable", unavailable(c.Protocol))
 	}
 	o := c.Options
 	k.Require(o.ServerAddrOverride == nil || *o.ServerAddrOverride == "" || instance.ValidHost(*o.ServerAddrOverride), "options.server_addr_override", "应为域名或 IP，不含协议与端口")

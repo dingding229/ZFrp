@@ -35,6 +35,7 @@ type Server struct {
 	AllowPorts        []PortRange // 为空表示不限制
 	UDPPacketSize     int         // 0 表示 frp 默认值；frpc 必须一致
 	TCPMux            *bool       // nil 表示 frp 默认值；frpc 必须一致
+	TLSForce          bool        // 只接受 TLS 连接，此时 wss 不可用
 }
 
 // ReservedPort 是 frps 自身监听的端口。

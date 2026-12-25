@@ -48,12 +48,12 @@ type server struct {
 
 // sync 把 frpc 必须一致的选项同步到 Server。
 func (s *server) sync() {
-	s.UDPPacketSize, s.TCPMux = 0, nil
+	s.UDPPacketSize, s.TCPMux, s.TLSForce = 0, nil, false
 	if s.Options.UDPPacketSize != nil {
 		s.UDPPacketSize = *s.Options.UDPPacketSize
 	}
 	if t := s.Options.Transport; t != nil {
-		s.TCPMux = t.TCPMux
+		s.TCPMux, s.TLSForce = t.TCPMux, t.TLSForce != nil && *t.TLSForce
 	}
 }
 
