@@ -4,8 +4,9 @@ package settings
 import (
 	"context"
 	"log/slog"
+	"net/url"
+	"time"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/store"
@@ -24,12 +25,14 @@ type Settings struct {
 
 type Service interface {
 	Get(ctx context.Context) (Settings, error)
+	Location(ctx context.Context) (*time.Location, error)
 }
 
 type Deps struct {
-	Log   *slog.Logger
-	DB    *store.DB
-	Audit auth.Auditor
+	Log       *slog.Logger
+	DB        *store.DB
+	Audit     auth.Auditor
+	PublicURL *url.URL
 }
 
 type Module struct{ Deps }
@@ -38,11 +41,7 @@ var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module { return &Module{d} }
 
-func (m *Module) Get(context.Context) (Settings, error) {
-	return Settings{}, apierr.NotImplemented("settings.get")
-}
-
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /settings", httpapi.Admin, httpapi.Todo("settings.get"))
-	r.Handle("PATCH /settings", httpapi.Admin, httpapi.Todo("settings.update"))
+	r.Handle("GET /settings", httpapi.Admin, m.get)
+	r.Handle("PATCH /settings", httpapi.Admin, m.patch, httpapi.WithMaxBody(16<<10))
 }
