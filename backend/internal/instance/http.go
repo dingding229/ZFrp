@@ -108,7 +108,7 @@ func (m *Module) handleControl(w http.ResponseWriter, r *http.Request) error {
 		case !online || (i.AppliedRevision == 0 && !i.last.open()):
 			// 离线时由重连后的对账纠正；还没有配置时，下发会带上期望状态。
 		case in.Action == protocol.ActionRestart:
-			_, err = m.Gateway.Enqueue(ctx, tx, i.NodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: id, Action: in.Action})
+			err = m.sendControl(ctx, tx, i.NodeID, id, in.Action)
 		default:
 			err = m.sendDesired(ctx, tx, i.NodeID, id, desired)
 		}

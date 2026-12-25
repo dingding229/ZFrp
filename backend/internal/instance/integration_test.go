@@ -11,11 +11,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,12 +90,20 @@ type lockedWriter struct {
 	w  io.Writer
 }
 
-func (l *lockedWriter) Write(b []byte) (int, error) { l.mu.Lock(); defer l.mu.Unlock(); return l.w.Write(b) }
+func (l *lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
+}
 
 type allow struct{}
 
-func (allow) AuthenticateAdmin(*http.Request) (httpapi.Principal, error) { return httpapi.Principal{}, nil }
-func (allow) AuthenticateAgent(*http.Request) (httpapi.Principal, error) { return httpapi.Principal{}, nil }
+func (allow) AuthenticateAdmin(*http.Request) (httpapi.Principal, error) {
+	return httpapi.Principal{}, nil
+}
+func (allow) AuthenticateAgent(*http.Request) (httpapi.Principal, error) {
+	return httpapi.Principal{}, nil
+}
 func (allow) Record(context.Context, store.Querier, auth.AuditEntry) error { return nil }
 
 type fixedAsset protocol.Asset
@@ -193,6 +204,33 @@ type gateway struct {
 	nodes    map[string]*testNode
 	handlers map[protocol.Type][]node.MessageHandler
 	connect  []node.ConnectHandler
+	events   []protocol.Event
+	// intercept 非空时先于 agent 决定命令结果，用于模拟难以按时触发的故障。
+	intercept func(t protocol.Type) *protocol.Error
+}
+
+func (g *gateway) RecordEvent(_ context.Context, _ string, e protocol.Event) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.events = append(g.events, e)
+	return nil
+}
+
+func (g *gateway) hasEvent(typ string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, e := range g.events {
+		if e.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *gateway) setIntercept(f func(protocol.Type) *protocol.Error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.intercept = f
 }
 
 type testNode struct {
@@ -206,8 +244,10 @@ func newGateway(t *testing.T, db *store.DB) *gateway {
 	return &gateway{t: t, db: db, nodes: map[string]*testNode{}, handlers: map[protocol.Type][]node.MessageHandler{}}
 }
 
-func (g *gateway) Handle(t protocol.Type, h node.MessageHandler) { g.handlers[t] = append(g.handlers[t], h) }
-func (g *gateway) OnConnect(h node.ConnectHandler)               { g.connect = append(g.connect, h) }
+func (g *gateway) Handle(t protocol.Type, h node.MessageHandler) {
+	g.handlers[t] = append(g.handlers[t], h)
+}
+func (g *gateway) OnConnect(h node.ConnectHandler) { g.connect = append(g.connect, h) }
 func (g *gateway) Online(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -315,9 +355,19 @@ func (g *gateway) start(nodeID string) {
 				time.Sleep(20 * time.Millisecond)
 				continue
 			}
-			res, e := a.Execute(ctx, cmd, protocol.Type(typ), raw, func(s string) {
-				g.deliver(protocol.TypeProgress, nodeID, cmd, protocol.Progress{Stage: s}, nil)
-			})
+			g.mu.Lock()
+			intercept := g.intercept
+			g.mu.Unlock()
+			var res any
+			var e *protocol.Error
+			if intercept != nil {
+				e = intercept(protocol.Type(typ))
+			}
+			if e == nil {
+				res, e = a.Execute(ctx, cmd, protocol.Type(typ), raw, func(s string) {
+					g.deliver(protocol.TypeProgress, nodeID, cmd, protocol.Progress{Stage: s}, nil)
+				})
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -533,7 +583,7 @@ func TestOfflineChangesAndReconcile(t *testing.T) {
 	if _, err := s.db.Exec(`DELETE FROM config_revisions WHERE instance_id = ?`, s.frpc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`UPDATE instances SET latest_revision = 0, applied_revision = 0 WHERE id = ?`, s.frpc); err != nil {
+	if _, err := s.db.Exec(`UPDATE instances SET latest_revision = 0, applied_revision = 0, latest_seq = 0 WHERE id = ?`, s.frpc); err != nil {
 		t.Fatal(err)
 	}
 	s.gw.start(s.device)
@@ -546,13 +596,92 @@ func TestOfflineChangesAndReconcile(t *testing.T) {
 	frptest.Eventually(t, "重新下发到空 agent", func() bool { i := s.get(s.frpc); return i.Sync.Status == "synced" && i.LatestRevision == before+3 })
 	s.works(last, "B")
 
-	// 面板不认识的实例会被移除。
+	// 备份之后删除过的实例：agent 上只剩墓碑，面板应提高序号与修订号后重新下发。
+	seq := s.gw.report(s.device, s.frpc).HighestSeq + 100
+	raw, _ := json.Marshal(protocol.InstanceRemove{InstanceID: s.frpc, Seq: seq})
+	if _, e := s.gw.nodes[s.device].agent.Execute(t.Context(), "cmd_elsewhere", protocol.TypeInstanceRemove, raw, nil); e != nil {
+		t.Fatal(e)
+	}
+	s.gw.nodes[s.device].stop()
+	s.gw.start(s.device)
+	frptest.Eventually(t, "越过墓碑重新下发", func() bool {
+		return s.get(s.frpc).Sync.Status == "synced" && s.gw.report(s.device, s.frpc).HighestSeq > seq
+	})
+	s.works(last, "B")
+}
+
+// 面板没有记录的实例只登记，管理员确认后才移除。
+func TestOrphanIsKeptUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	path := "/nodes/" + s.device + "/orphans"
+	list := func() []any { return s.call("GET", path, nil, 200)["items"].([]any) }
+	if len(list()) != 0 {
+		t.Fatal("不应有未记录的实例")
+	}
 	s.gw.nodes[s.device].stop()
 	if _, err := s.db.Exec(`DELETE FROM instances WHERE id = ?`, s.frpc); err != nil {
 		t.Fatal(err)
 	}
 	s.gw.start(s.device)
-	frptest.Eventually(t, "移除未知实例", func() bool { return s.gw.report(s.device, s.frpc).InstanceID == "" })
+	frptest.Eventually(t, "登记", func() bool { l := list(); return len(l) == 1 && l[0].(obj)["state"] == "running" })
+	if o := list()[0].(obj); o["instance_id"] != s.frpc || o["kind"] != "frpc" || o["removing"] != false || o["version"] == "" {
+		t.Fatalf("内容不正确: %v", o)
+	}
+	if !s.gw.hasEvent("instance.orphan_found") {
+		t.Error("没有产生警告事件")
+	}
+	s.works(s.remote, "A") // 继续运行
+	s.wantError("DELETE", path+"/ins_x", nil, 404, "not_found")
+	s.wantError("GET", "/nodes/nod_x/orphans", nil, 404, "not_found")
+
+	s.gw.nodes[s.device].stop() // 离线时确认，重连后执行
+	s.call("DELETE", path+"/"+s.frpc, nil, 202)
+	s.call("DELETE", path+"/"+s.frpc, nil, 202)
+	if o := list()[0].(obj); o["removing"] != true || o["state"] != "unknown" {
+		t.Fatalf("应等待移除: %v", o)
+	}
+	// 登记的序号偏旧时，以 agent 返回的最大值重新下发。
+	if _, err := s.db.Exec(`UPDATE node_commands SET payload_enc = ? WHERE status = 'pending'`,
+		[]byte(fmt.Sprintf(`{"instance_id":%q,"seq":1}`, s.frpc))); err != nil {
+		t.Fatal(err)
+	}
+	s.gw.start(s.device)
+	frptest.Eventually(t, "移除", func() bool { return len(list()) == 0 })
+	if r := s.gw.report(s.device, s.frpc); r.InstanceID != "" {
+		t.Fatalf("agent 仍有该实例: %+v", r)
+	}
+	if frptest.Read(s.remote) != "" {
+		t.Fatal("frpc 仍在运行")
+	}
+}
+
+func TestInterruptedIsRetriedOnce(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	var left atomic.Int64
+	s.gw.setIntercept(func(typ protocol.Type) *protocol.Error {
+		if typ == protocol.TypeInstanceApply && left.Add(-1) >= 0 {
+			return &protocol.Error{Code: protocol.ErrInterrupted, Message: "模拟中断"}
+		}
+		return nil
+	})
+	before := s.get(s.frpc).LatestRevision
+	redeploy := func() { s.call("POST", "/instances/"+s.frpc+"/redeploy", nil, 202) }
+	left.Store(1)
+	redeploy()
+	frptest.Eventually(t, "自动重试成功", func() bool { i := s.get(s.frpc); return i.LatestRevision == before+2 && i.Sync.Status == "synced" })
+	if got := s.revisions(s.frpc); got[0] != "applied" || got[1] != "failed" {
+		t.Fatalf("修订状态: %v", got)
+	}
+	left.Store(100)
+	redeploy()
+	frptest.Eventually(t, "重试一次后保持失败", func() bool { i := s.get(s.frpc); return i.LatestRevision == before+4 && i.Sync.Status == "failed" })
+	time.Sleep(time.Second)
+	if got := s.get(s.frpc).LatestRevision; got != before+4 {
+		t.Fatalf("只应自动重试一次，实际又产生 %d 个修订", got-before-4)
+	}
+	s.works(s.remote, "A")
 }
 
 func TestDelete(t *testing.T) {
@@ -585,28 +714,52 @@ func TestEveryOptionIsAcceptedByFrp(t *testing.T) {
 	n := p.gw.add("混合", "hybrid")
 	p.gw.start(n)
 	port := func() int { return frptest.Port(t) }
-	fs := p.call("POST", "/frps", obj{"node_id": n, "name": "全部选项", "public_host": "localhost", "bind_addr": "127.0.0.1", "bind_port": port(),
+	bind := port()
+	options := func(tlsForce bool) obj {
+		return obj{"proxy_bind_addr": "127.0.0.1", "vhost_http_timeout": 30, "tcpmux_passthrough": true, "max_ports_per_client": 5,
+			"user_conn_timeout": 5, "udp_packet_size": 1400, "detailed_errors_to_client": false, "log_level": "debug", "log_max_days": 7,
+			"transport": obj{"tcp_mux": false, "max_pool_count": 3, "heartbeat_timeout": 60, "tls_force": tlsForce}}
+	}
+	fs := p.call("POST", "/frps", obj{"node_id": n, "name": "全部选项", "public_host": "localhost", "bind_addr": "127.0.0.1", "bind_port": bind,
 		"kcp_bind_port": port(), "quic_bind_port": port(), "vhost_http_port": port(), "vhost_https_port": port(), "tcpmux_connect_port": port(),
 		"subdomain_host": "T.example.com", "allow_ports": []obj{{"start": 30000, "end": 30100}, {"start": 20000, "end": 20000}},
-		"options": obj{"proxy_bind_addr": "127.0.0.1", "vhost_http_timeout": 30, "tcpmux_passthrough": true, "max_ports_per_client": 5,
-			"user_conn_timeout": 5, "udp_packet_size": 1400, "detailed_errors_to_client": false, "log_level": "debug", "log_max_days": 7,
-			"transport": obj{"tcp_mux": false, "max_pool_count": 3, "heartbeat_timeout": 60, "tls_force": true}}}, 201)
+		"options": options(true)}, 201)
 	id := fs["id"].(string)
 	p.waitSync(id, "synced")
 	if fs["subdomain_host"] != "t.example.com" || fs["allow_ports"].([]any)[0].(obj)["start"] != 20000.0 {
 		t.Errorf("保存的内容不正确: %v", fs)
 	}
-	for _, proto := range []string{"tcp", "kcp", "quic", "websocket", "wss"} {
+	connect := func(proto, addr string) {
+		t.Helper()
 		dev := p.gw.add("设备 "+proto, "frpc")
 		p.gw.start(dev)
 		c := p.call("POST", "/frpc", obj{"node_id": dev, "frps_id": id, "transport_protocol": proto, "options": obj{
-			"server_addr_override": "127.0.0.1", "nat_hole_stun_server": "stun.example.com:3478", "dns_server": "127.0.0.11",
+			"server_addr_override": addr, "nat_hole_stun_server": "stun.example.com:3478", "dns_server": "127.0.0.11",
 			"log_level": "warn", "log_max_days": 2,
 			"transport": obj{"pool_count": 2, "dial_server_timeout": 5, "heartbeat_interval": 10, "heartbeat_timeout": 30}}}, 201)["id"].(string)
 		remote := 30000 + len(proto) + int(proto[0])%50
 		p.setTunnels(c, proxy("tun_"+proto, frptest.Echo(t, proto), remote))
 		frptest.Eventually(t, proto+" 隧道可用", func() bool { return frptest.Read(remote) == proto })
 	}
+	for _, proto := range []string{"tcp", "kcp", "quic", "websocket"} {
+		connect(proto, "127.0.0.1")
+	}
+	// frps 不处理 wss 的 TLS，需要由前面的 HTTPS 反向代理终止，且不能同时要求 TLS。
+	dev := p.gw.add("wss 设备", "frpc")
+	p.wantError("POST", "/frpc", obj{"node_id": dev, "frps_id": id, "transport_protocol": "wss"}, 422, "validation_failed")
+	p.call("PATCH", "/frps/"+id, obj{"options": options(false)}, 200)
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.2:%d", bind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := httptest.NewUnstartedServer(httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", bind)}))
+	edge.Listener.Close()
+	edge.Listener = ln
+	edge.StartTLS()
+	t.Cleanup(edge.CloseClientConnections) // 先断开长连接；监听随测试进程结束
+	p.waitSync(id, "synced")
+	connect("wss", "127.0.0.2")
+	p.wantError("PATCH", "/frps/"+id, obj{"options": options(true)}, 409, "clients_affected")
 	// 正在被 kcp 使用的端口不能关闭。
 	p.wantError("PATCH", "/frps/"+id, obj{"kcp_bind_port": nil}, 409, "clients_affected")
 }

@@ -26,7 +26,11 @@ const (
 	revSuperseded = "superseded"
 )
 
-const reasonRedeploy = "instance.redeploy" // 内容未变也生成新修订
+const (
+	reasonRedeploy    = "instance.redeploy" // 内容未变也生成新修订
+	reasonReconcile   = "instance.reconcile"
+	reasonInterrupted = "instance.retry_interrupted" // agent 在切换中途重启后的唯一一次自动重试
+)
 
 const keepRevisions = 50
 
@@ -46,6 +50,7 @@ type revision struct {
 	Revision  int64
 	Digest    string
 	Status    string
+	Reason    string
 	CommandID string
 	LinkKey   string
 	Error     string
@@ -58,7 +63,7 @@ const selectRow = `
 SELECT i.id, i.node_id, i.kind, i.name, i.desired_state, i.desired_version, i.actual_state, i.actual_version,
        i.latest_revision, i.applied_revision, i.last_error, i.status_at, i.deleting_at IS NOT NULL,
        i.deploy_requested_at IS NOT NULL, i.deploy_reason, i.deploy_note, i.remove_command_id,
-       COALESCE(r.revision, 0), COALESCE(r.content_sha256, ''), COALESCE(r.status, ''), COALESCE(r.command_id, ''),
+       COALESCE(r.revision, 0), COALESCE(r.content_sha256, ''), COALESCE(r.status, ''), COALESCE(r.reason, ''), COALESCE(r.command_id, ''),
        COALESCE(r.link_key, ''), COALESCE(r.error_message, ''), COALESCE(r.created_at, 0)
 FROM instances i
 LEFT JOIN config_revisions r ON r.instance_id = i.id
@@ -78,7 +83,7 @@ func queryRows(ctx context.Context, q store.Querier, where string, args ...any) 
 		if err := rows.Scan(&r.ID, &r.NodeID, &r.Kind, &r.Name, &r.DesiredState, &r.DesiredVersion, &r.ActualState, &r.ActualVersion,
 			&r.LatestRevision, &r.AppliedRevision, &r.LastError, &statusAt, &r.Deleting,
 			&r.requested, &r.reason, &r.note, &r.removeCmd,
-			&r.last.Revision, &r.last.Digest, &r.last.Status, &r.last.CommandID, &r.last.LinkKey, &r.last.Error, &created); err != nil {
+			&r.last.Revision, &r.last.Digest, &r.last.Status, &r.last.Reason, &r.last.CommandID, &r.last.LinkKey, &r.last.Error, &created); err != nil {
 			return nil, err
 		}
 		if statusAt.Valid {
@@ -210,18 +215,44 @@ func (m *Module) Delete(ctx context.Context, q store.Querier, id string) error {
 		return err
 	}
 	if r.Deleting {
-		return nil
+		return m.ensureRemove(ctx, q, r) // 上次移除失败时，再次删除即重试
 	}
 	if r.LatestRevision == 0 { // 从未下发，agent 上没有它
 		return deleteRow(ctx, q, id)
 	}
-	cmd, err := m.Gateway.Enqueue(ctx, q, r.NodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: id})
+	now := store.Millis(time.Now())
+	if _, err = q.ExecContext(ctx, `UPDATE instances SET deleting_at = ?, deploy_requested_at = NULL, updated_at = ? WHERE id = ?`, now, now, id); err != nil {
+		return err
+	}
+	return m.ensureRemove(ctx, q, r)
+}
+
+// ensureRemove 下发移除命令；已有未结束的则等待它的结果。
+func (m *Module) ensureRemove(ctx context.Context, q store.Querier, r row) error {
+	if r.removeCmd != "" {
+		return nil
+	}
+	seq, err := nextSeq(ctx, q, r.ID)
 	if err != nil {
 		return err
 	}
-	now := store.Millis(time.Now())
-	_, err = q.ExecContext(ctx, `UPDATE instances SET deleting_at = ?, remove_command_id = ?, deploy_requested_at = NULL, updated_at = ? WHERE id = ?`,
-		now, cmd, now, id)
+	cmd, err := m.Gateway.Enqueue(ctx, q, r.NodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: r.ID, Seq: seq})
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `UPDATE instances SET remove_command_id = ? WHERE id = ?`, cmd, r.ID)
+	return err
+}
+
+// nextSeq 分配命令序号，同一实例的所有命令共用。
+func nextSeq(ctx context.Context, q store.Querier, instanceID string) (seq int64, err error) {
+	err = q.QueryRowContext(ctx, `UPDATE instances SET latest_seq = latest_seq + 1 WHERE id = ? RETURNING latest_seq`, instanceID).Scan(&seq)
+	return seq, err
+}
+
+// raiseSeq 把计数提高到 agent 见过的最大值，之后分配的序号才会被接受。
+func raiseSeq(ctx context.Context, q store.Querier, instanceID string, highest int64) error {
+	_, err := q.ExecContext(ctx, `UPDATE instances SET latest_seq = ? WHERE id = ? AND latest_seq < ?`, highest, instanceID, highest)
 	return err
 }
 

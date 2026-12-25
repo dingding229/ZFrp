@@ -71,6 +71,11 @@ type AssetResolver interface {
 	Resolve(ctx context.Context, version, os, arch string) (protocol.Asset, error)
 }
 
+// EventRecorder 由 node 模块实现，写入面板自己产生的节点事件。Gateway 未实现它时只记日志。
+type EventRecorder interface {
+	RecordEvent(ctx context.Context, nodeID string, e protocol.Event) error
+}
+
 type Service interface {
 	Get(ctx context.Context, id string) (Instance, error)
 	List(ctx context.Context) ([]Instance, error)
@@ -108,16 +113,14 @@ type Module struct {
 	assets    AssetResolver
 	wake      chan struct{}
 
-	mu        sync.Mutex
-	connected map[string]time.Time // 各节点最近一次握手的时间
-	nudged    map[string]time.Time // 各实例最近一次纠正期望状态的时间
+	mu     sync.Mutex
+	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1),
-		connected: map[string]time.Time{}, nudged: map[string]time.Time{}}
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}}
 	d.Gateway.Handle(protocol.TypeResult, m.onResult)
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)
@@ -139,6 +142,6 @@ func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("POST /instances/{id}/redeploy", httpapi.Admin, m.handleRedeploy)
 	r.Handle("GET /instances/{id}/revisions", httpapi.Admin, m.handleRevisions)
 	r.Handle("GET /instances/{id}/revisions/{revision}", httpapi.Admin, m.handleRevision)
-	r.Handle("GET /nodes/{id}/orphans", httpapi.Admin, httpapi.Todo("instance.list_orphans"))
-	r.Handle("DELETE /nodes/{id}/orphans/{instance_id}", httpapi.Admin, httpapi.Todo("instance.remove_orphan"))
+	r.Handle("GET /nodes/{id}/orphans", httpapi.Admin, m.handleOrphans)
+	r.Handle("DELETE /nodes/{id}/orphans/{instance_id}", httpapi.Admin, m.handleRemoveOrphan)
 }

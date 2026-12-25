@@ -21,7 +21,6 @@ import (
 const (
 	mergeWindow = 300 * time.Millisecond // 合并短时间内的多次改动
 	sweepEvery  = 5 * time.Second
-	lostAfter   = 3 * time.Minute // 节点在线却一直没有接收下发，视为命令已丢失
 )
 
 // content 是 config_revisions.content_enc 解密后的内容。
@@ -67,9 +66,6 @@ func (m *Module) Run(ctx context.Context) error {
 }
 
 func (m *Module) deployAll(ctx context.Context) error {
-	if err := m.recoverLost(ctx); err != nil {
-		return err
-	}
 	// 唤醒可能早于调用方提交。写事务要等对方提交后才能开始，因此在写事务中读取不会漏掉。
 	var pending []row
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) (err error) {
@@ -158,8 +154,12 @@ func (m *Module) createRevision(ctx context.Context, tx store.Querier, cur row, 
 	if err != nil {
 		return 0, err
 	}
+	seq, err := nextSeq(ctx, tx, cur.ID)
+	if err != nil {
+		return 0, err
+	}
 	cmd, err := m.Gateway.Enqueue(ctx, tx, cur.NodeID, protocol.TypeInstanceApply, protocol.InstanceApply{
-		InstanceID: cur.ID, Kind: cur.Kind, Revision: rev, Digest: digest, DesiredState: cur.DesiredState,
+		InstanceID: cur.ID, Seq: seq, Kind: cur.Kind, Revision: rev, Digest: digest, DesiredState: cur.DesiredState,
 		Asset: asset, Config: out.Config, AuthToken: out.AuthToken,
 	})
 	if err != nil {
@@ -222,34 +222,12 @@ func (m *Module) resolve(ctx context.Context, version string, n node.Node) (prot
 	return a, apierr.Conflict("asset_unavailable", fmt.Sprintf("没有 frp %s 在 %s/%s 上的官方校验值", version, n.OS, n.Arch))
 }
 
-// recoverLost 处理节点始终没有接收的下发，例如命令已过期。agent 接收后会上报更大的
-// highest_revision，修订随之变为 applying，不会走到这里。
-func (m *Module) recoverLost(ctx context.Context) error {
-	rows, err := queryRows(ctx, m.DB, "WHERE r.status = 'pending' AND i.deleting_at IS NULL")
-	if err != nil {
-		return err
-	}
-	for _, r := range rows {
-		m.mu.Lock()
-		since, ok := m.connected[r.NodeID]
-		m.mu.Unlock()
-		if !ok || !m.Gateway.Online(r.NodeID) || time.Since(since) < lostAfter || time.Since(r.last.CreatedAt) < lostAfter {
-			continue
-		}
-		m.Log.Warn("下发命令没有被接收，重新生成", "instance", r.ID, "revision", r.last.Revision)
-		if err := m.DB.Tx(ctx, func(tx *sql.Tx) error { return m.supersede(ctx, tx, r) }); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // supersede 放弃进行中的修订并重新登记。
 func (m *Module) supersede(ctx context.Context, tx store.Querier, r row) error {
 	if _, err := setRevision(ctx, tx, r.ID, r.last.Revision, revSuperseded, "", ""); err != nil {
 		return err
 	}
-	return m.RequestDeploy(ctx, tx, r.ID, "instance.reconcile")
+	return m.RequestDeploy(ctx, tx, r.ID, reasonReconcile)
 }
 
 func (m *Module) publishRevision(instanceID string, rev int64, status string) {

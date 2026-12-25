@@ -4,6 +4,7 @@ ALTER TABLE instances ADD COLUMN deploy_requested_at INTEGER;                 --
 ALTER TABLE instances ADD COLUMN deploy_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE instances ADD COLUMN deploy_note TEXT NOT NULL DEFAULT '';        -- 暂时不能下发的原因
 ALTER TABLE instances ADD COLUMN remove_command_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE orphan_instances ADD COLUMN remove_command_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_instances_deploy ON instances (deploy_requested_at) WHERE deploy_requested_at IS NOT NULL;
 
 ALTER TABLE config_revisions ADD COLUMN command_id TEXT NOT NULL DEFAULT '';

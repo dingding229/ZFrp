@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
-	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -17,12 +16,18 @@ const nudgeInterval = 15 * time.Second
 type change struct {
 	instances map[string]bool
 	revisions []revisionChange
+	events    []nodeEvent
 }
 
 type revisionChange struct {
 	id     string
 	rev    int64
 	status string
+}
+
+type nodeEvent struct {
+	nodeID string
+	protocol.Event
 }
 
 // update 在写事务中执行 fn，成功后发布事件并唤醒下发。
@@ -37,10 +42,22 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 	for id := range c.instances {
 		m.Bus.Publish(events.InstanceChanged, id, nil)
 	}
+	for _, e := range c.events {
+		m.recordEvent(ctx, e)
+	}
 	if len(c.instances)+len(c.revisions) > 0 {
 		m.poke() // 可能有实例在等待它
 	}
 	return nil
+}
+
+func (m *Module) recordEvent(ctx context.Context, e nodeEvent) {
+	m.Log.Warn(e.Message, "node", e.nodeID, "instance", e.InstanceID)
+	if r, ok := m.Gateway.(EventRecorder); ok {
+		if err := r.RecordEvent(ctx, e.nodeID, e.Event); err != nil {
+			m.Log.Error("记录事件失败", "error", err)
+		}
+	}
 }
 
 func (m *Module) setRevision(ctx context.Context, tx store.Querier, c *change, r row, status string, code protocol.ErrorCode, msg string) error {
@@ -52,9 +69,6 @@ func (m *Module) setRevision(ctx context.Context, tx store.Querier, c *change, r
 }
 
 func (m *Module) onConnect(ctx context.Context, nodeID string, h protocol.Hello) error {
-	m.mu.Lock()
-	m.connected[nodeID] = time.Now()
-	m.mu.Unlock()
 	defer m.poke()
 	return m.reconcile(ctx, nodeID, h.Instances, true, true)
 }
@@ -82,17 +96,14 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 			r, ok := known[rep.InstanceID]
 			delete(known, rep.InstanceID)
 			switch {
-			case !ok:
-				if !hello { // 刚删除的实例可能仍出现在在途的上报中，只在握手时处理
-					continue
-				}
-				err = m.removeUnknown(ctx, tx, nodeID, rep.InstanceID)
+			case !ok: // 刚删除的实例可能仍出现在在途的上报中，只在握手时登记新的
+				err = m.orphan(ctx, tx, c, nodeID, rep, hello)
 			case r.Deleting:
-				if hello {
-					err = m.resendRemove(ctx, tx, r)
+				if err = raiseSeq(ctx, tx, r.ID, rep.HighestSeq); err == nil && hello {
+					err = m.ensureRemove(ctx, tx, r)
 				}
 			default:
-				err = m.report(ctx, tx, c, r, rep)
+				err = m.report(ctx, tx, c, r, rep, full)
 			}
 			if err != nil {
 				return err
@@ -106,47 +117,33 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 				return err
 			}
 		}
-		return nil
+		return forgetOrphans(ctx, tx, nodeID, reports)
 	})
-}
-
-// removeUnknown 清理面板中不存在的实例，例如恢复备份之后。
-func (m *Module) removeUnknown(ctx context.Context, tx store.Querier, nodeID, instanceID string) error {
-	m.Log.Warn("节点上有面板不认识的实例，将移除", "node", nodeID, "instance", instanceID)
-	if _, err := m.Gateway.Enqueue(ctx, tx, nodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: instanceID}); err != nil {
-		return err
-	}
-	return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "system", Action: "instance.remove_unknown",
-		TargetType: "instance", TargetID: instanceID, Detail: map[string]any{"node_id": nodeID}})
-}
-
-func (m *Module) resendRemove(ctx context.Context, tx store.Querier, r row) error {
-	cmd, err := m.Gateway.Enqueue(ctx, tx, r.NodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: r.ID})
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE instances SET remove_command_id = ? WHERE id = ?`, cmd, r.ID)
-	return err
 }
 
 // missing 处理 agent 上没有的实例。
 func (m *Module) missing(ctx context.Context, tx store.Querier, c *change, r row) error {
-	if r.Deleting {
-		c.instances[r.ID] = true
-		return deleteRow(ctx, tx, r.ID)
+	if r.Deleting { // 仍要得到移除命令的结果：agent 会留下墓碑，迟到的下发才不会让它复活
+		return m.ensureRemove(ctx, tx, r)
 	}
-	if r.AppliedRevision == 0 || r.last.open() {
+	if r.last.open() || (r.AppliedRevision == 0 && r.last.Status != revApplied) {
 		return nil
 	}
 	c.instances[r.ID] = true
 	if _, err := tx.ExecContext(ctx, `UPDATE instances SET applied_revision = 0, actual_state = 'unknown', actual_version = '' WHERE id = ?`, r.ID); err != nil {
 		return err
 	}
-	return m.RequestDeploy(ctx, tx, r.ID, "instance.reconcile")
+	if r.requested { // 已在等待下发，保留原因说明
+		return nil
+	}
+	return m.RequestDeploy(ctx, tx, r.ID, reasonReconcile)
 }
 
-// report 处理单个实例的上报。
-func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row, rep protocol.InstanceReport) error {
+// report 处理单个实例的上报。full 表示来自握手或定期的全量上报，此时还要纠正配置不一致。
+func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row, rep protocol.InstanceReport, full bool) error {
+	if err := raiseSeq(ctx, tx, r.ID, rep.HighestSeq); err != nil {
+		return err
+	}
 	applied := r.AppliedRevision
 	if rep.AppliedRevision != applied {
 		var digest string
@@ -184,9 +181,10 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 		r.AppliedRevision != applied || r.LatestRevision != latest {
 		c.instances[r.ID] = true
 	}
-	if latest != r.LatestRevision {
-		// 面板的修订号偏小（恢复了旧备份），从 agent 见过的最大值之后重新生成。
-		if err := m.RequestDeploy(ctx, tx, r.ID, "instance.reconcile"); err != nil {
+	// 面板的修订号偏小（恢复了旧备份），从 agent 见过的最大值之后重新生成；
+	// 或者面板认为已生效，agent 实际使用的却是另一份（agent 的磁盘被还原）。
+	if latest != r.LatestRevision || (full && r.last.Status == revApplied && applied != r.last.Revision && !r.requested) {
+		if err := m.RequestDeploy(ctx, tx, r.ID, reasonReconcile); err != nil {
 			return err
 		}
 	}
@@ -215,7 +213,15 @@ func (m *Module) sendDesired(ctx context.Context, q store.Querier, nodeID, insta
 	if desired == protocol.DesiredStopped {
 		action = protocol.ActionStop
 	}
-	_, err := m.Gateway.Enqueue(ctx, q, nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: instanceID, Action: action})
+	return m.sendControl(ctx, q, nodeID, instanceID, action)
+}
+
+func (m *Module) sendControl(ctx context.Context, q store.Querier, nodeID, instanceID string, action protocol.ControlAction) error {
+	seq, err := nextSeq(ctx, q, instanceID)
+	if err != nil {
+		return err
+	}
+	_, err = m.Gateway.Enqueue(ctx, q, nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: instanceID, Seq: seq, Action: action})
 	return err
 }
 
@@ -250,16 +256,34 @@ func (m *Module) onResult(ctx context.Context, nodeID string, e protocol.Envelop
 		switch {
 		case ok && r.Deleting && r.removeCmd == e.ReplyTo:
 			c.instances[r.ID] = true
-			if e.Error == nil {
-				return deleteRow(ctx, tx, r.ID)
-			}
-			_, err := tx.ExecContext(ctx, `UPDATE instances SET last_error = ? WHERE id = ?`, "移除失败："+e.Error.Message, r.ID)
-			return err
+			return m.removeResult(ctx, tx, r, e)
 		case ok && r.last.CommandID == e.ReplyTo:
 			return m.applyResult(ctx, tx, c, r, e)
 		}
+		if ok, err := m.orphanResult(ctx, tx, c, nodeID, e); err != nil || ok {
+			return err
+		}
 		return m.controlResult(ctx, tx, c, nodeID, e)
 	})
+}
+
+// removeResult 处理移除结果。失败后清空命令 ID，节点下次连接或管理员再次删除时重试。
+func (m *Module) removeResult(ctx context.Context, tx store.Querier, r row, e protocol.Envelope) error {
+	if e.Error == nil {
+		return deleteRow(ctx, tx, r.ID)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE instances SET remove_command_id = '', last_error = ? WHERE id = ?`, "移除失败："+e.Error.Message, r.ID); err != nil {
+		return err
+	}
+	rep, err := protocol.Decode[protocol.InstanceReport](e)
+	if err != nil || rep.InstanceID != r.ID {
+		return nil
+	}
+	if err := raiseSeq(ctx, tx, r.ID, rep.HighestSeq); err != nil || e.Error.Code != protocol.ErrStaleRevision {
+		return err
+	}
+	r.removeCmd = ""
+	return m.ensureRemove(ctx, tx, r) // 序号已提高，立即重发
 }
 
 func (m *Module) applyResult(ctx context.Context, tx store.Querier, c *change, r row, e protocol.Envelope) error {
@@ -273,10 +297,17 @@ func (m *Module) applyResult(ctx context.Context, tx store.Querier, c *change, r
 			_, err = tx.ExecContext(ctx, `UPDATE instances SET applied_revision = ? WHERE id = ?`, r.last.Revision, r.ID)
 			r.AppliedRevision = r.last.Revision
 		}
-	case e.Error.Code == protocol.ErrStaleRevision:
-		if r.last.open() {
+	case e.Error.Code == protocol.ErrStaleRevision, e.Error.Code == protocol.ErrSuperseded, e.Error.Code == protocol.ErrExpired:
+		if r.last.open() { // 没有执行，以新的序号与修订号重新下发
 			err = m.supersede(ctx, tx, r)
 			c.instances[r.ID] = true
+		}
+	case e.Error.Code == protocol.ErrInterrupted:
+		// agent 已恢复到切换前。自动重试一次；重试再中断则保持失败，避免有问题的配置反复触发。
+		retry := r.last.open() && !r.requested && r.last.Reason != reasonInterrupted
+		err = m.setRevision(ctx, tx, c, r, revFailed, e.Error.Code, e.Error.Message)
+		if err == nil && retry {
+			err = m.RequestDeploy(ctx, tx, r.ID, reasonInterrupted)
 		}
 	case e.Error.Code == protocol.ErrRolledBack:
 		err = m.setRevision(ctx, tx, c, r, revRolledBack, e.Error.Code, e.Error.Message)
@@ -289,7 +320,7 @@ func (m *Module) applyResult(ctx context.Context, tx store.Querier, c *change, r
 	if r, err = getRow(ctx, tx, r.ID); err != nil {
 		return err
 	}
-	return m.report(ctx, tx, c, r, res.Report)
+	return m.report(ctx, tx, c, r, res.Report, false)
 }
 
 func (m *Module) controlResult(ctx context.Context, tx store.Querier, c *change, nodeID string, e protocol.Envelope) error {
@@ -307,5 +338,5 @@ func (m *Module) controlResult(ctx context.Context, tx store.Querier, c *change,
 	if e.Error != nil && rep.LastError == "" {
 		rep.LastError = e.Error.Message
 	}
-	return m.report(ctx, tx, c, r, rep)
+	return m.report(ctx, tx, c, r, rep, false)
 }
