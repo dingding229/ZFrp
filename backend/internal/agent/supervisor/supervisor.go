@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
@@ -40,11 +42,14 @@ type timing struct {
 	login   time.Duration // 连接方式变化后登录 frps 的期限
 	verify  time.Duration
 	backoff time.Duration // 崩溃重启的初始间隔
+	term    time.Duration // 请求退出后等待多久再强制结束
+	kill    time.Duration // 强制结束后最多等待多久
 }
 
 var defaultTiming = timing{
 	poll: 3 * time.Second, ready: 15 * time.Second, stable: 2 * time.Second,
 	login: 30 * time.Second, verify: 15 * time.Second, backoff: time.Second,
+	term: 5 * time.Second, kill: 5 * time.Second,
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -60,8 +65,10 @@ type Supervisor struct {
 	runCtx    context.Context      // Run 开始后非空
 	wg        sync.WaitGroup
 
-	// fault 只在测试中设置，用于在切换的各个位置模拟断电。
-	fault func(point string)
+	// 以下只在测试中替换。
+	fault    func(point string) error // 在切换的各个位置模拟断电或读写失败
+	signal   func(*process, syscall.Signal)
+	pickPort func(used func(int) bool) (int, error)
 }
 
 // New 读取本地状态，并把上次中断的切换恢复到一致。不启动任何进程。
@@ -77,12 +84,23 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
-		instances: map[string]*instance{}, graves: map[string]tombstone{}, fault: func(string) {}}
+		instances: map[string]*instance{}, graves: map[string]tombstone{},
+		fault:    func(string) error { return nil },
+		signal:   func(p *process, sig syscall.Signal) { _ = p.cmd.Process.Signal(sig) },
+		pickPort: freePort}
 	if err := readJSON(s.gravesPath(), &s.graves); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("读取墓碑: %w", err)
 	}
 	if err := os.MkdirAll(s.root(), 0o700); err != nil {
 		return nil, err
+	}
+	for id, t := range s.graves { // 先补完上次没有做完的移除
+		if t.Stage != stageRemoving {
+			continue
+		}
+		if err := s.purge(id); err != nil {
+			o.Log.Error("移除实例没有完成，该实例不会启动", "instance", id, "error", err)
+		}
 	}
 	entries, err := os.ReadDir(s.root())
 	if err != nil {
@@ -91,7 +109,7 @@ func New(o Options) (*Supervisor, error) {
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), trashPrefix) { // 删除到一半的实例
 			if err := os.RemoveAll(filepath.Join(s.root(), e.Name())); err != nil {
-				return nil, err
+				o.Log.Warn("残留目录无法删除", "path", e.Name(), "error", err)
 			}
 			continue
 		}
@@ -101,15 +119,15 @@ func New(o Options) (*Supervisor, error) {
 		i := s.newInstance(e.Name())
 		if t, ok := s.graves[i.id]; ok {
 			var st state
-			if err := readJSON(i.path("state.json"), &st); err != nil || st.HighestSeq <= t.Seq { // 移除到一半
+			if err := readJSON(i.path("state.json"), &st); err != nil || st.HighestSeq <= t.Seq { // 只是残留
 				if err := os.RemoveAll(i.dir); err != nil {
-					return nil, err
+					o.Log.Warn("残留目录无法删除", "instance", i.id, "error", err)
 				}
 				continue
 			}
 		}
 		if err := i.load(); err != nil {
-			// 单个实例损坏不影响其他实例；面板发现缺少它后会重新下发。
+			// 序号未知，无法安全地继续使用。单个实例损坏不影响其他实例；面板发现缺少它后会重新下发。
 			o.Log.Error("本地状态无法读取，已跳过该实例", "instance", e.Name(), "error", err)
 			continue
 		}
@@ -120,49 +138,106 @@ func New(o Options) (*Supervisor, error) {
 
 func (s *Supervisor) gravesPath() string { return filepath.Join(s.Dir, "tombstones.json") }
 
-// bury 写入墓碑。seen 是实例当前的最大序号等，实例不存在时为零值。同一命令重复执行直接返回已有的墓碑。
-func (s *Supervisor) bury(id, cmdID string, seq int64, seen tombstone) (tombstone, *protocol.Error) {
+// setGrave 写入墓碑，成功后才更新内存。
+func (s *Supervisor) setGrave(id string, t tombstone) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buryLocked(id, cmdID, seq, seen)
+	next := maps.Clone(s.graves)
+	next[id] = t
+	err := s.fault("bury")
+	if err == nil {
+		err = writeJSON(s.gravesPath(), next)
+	}
+	if err == nil {
+		s.graves = next
+	}
+	return err
 }
 
-func (s *Supervisor) buryLocked(id, cmdID string, seq int64, seen tombstone) (tombstone, *protocol.Error) {
-	old, buried := s.graves[id]
-	if buried && old.CommandID == cmdID && old.Seq == seq {
-		return old, nil
-	}
-	if highest := max(old.Seq, seen.Seq); seq <= highest {
-		return old, stale("命令序号", seq, highest)
-	}
-	if seen.Kind == "" {
-		seen.Kind = old.Kind
-	}
-	t := tombstone{Kind: seen.Kind, Seq: seq, Revision: max(old.Revision, seen.Revision), CommandID: cmdID}
-	s.graves[id] = t
-	if err := writeJSON(s.gravesPath(), s.graves); err != nil {
-		if delete(s.graves, id); buried {
-			s.graves[id] = old
-		}
-		return old, internal("写入墓碑", err)
-	}
-	return t, nil
-}
-
-// removeAbsent 处理本机没有的实例：同样留下墓碑，并清除可能存在的损坏目录。
-func (s *Supervisor) removeAbsent(id, cmdID string, seq int64) (any, *protocol.Error, bool) {
+func (s *Supervisor) grave(id string) tombstone {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.instances[id] != nil {
-		return nil, nil, false
+	return s.graves[id]
+}
+
+// purge 删除实例目录，再把墓碑改为 done。可以重复执行，失败时墓碑保持 removing。
+// 调用时进程必须已经停止，且同一实例没有其他操作在进行。
+func (s *Supervisor) purge(id string) error {
+	dir, trash := filepath.Join(s.root(), id), filepath.Join(s.root(), trashPrefix+id)
+	if err := s.fault("purge"); err != nil {
+		return err
 	}
-	t, e := s.buryLocked(id, cmdID, seq, tombstone{})
-	if e == nil {
-		if err := os.RemoveAll(filepath.Join(s.root(), id)); err != nil {
-			e = internal("删除实例", err)
+	// 先整体改名，避免留下只剩一半的实例。
+	if err := os.RemoveAll(trash); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, trash); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := errors.Join(syncDir(s.root()), os.RemoveAll(trash)); err != nil {
+		return err
+	}
+	t := s.grave(id)
+	t.Stage = stageDone
+	return s.setGrave(id, t)
+}
+
+// remove 依次写入墓碑、停止进程、删除目录。墓碑一旦写入，实例就不会再被启动；
+// 之后任何一步失败，都由同一命令、更新的命令或下次启动继续。
+func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) {
+	var i *instance
+	for {
+		s.mu.Lock()
+		i = s.instances[id]
+		s.mu.Unlock()
+		if i == nil {
+			break
 		}
+		i.op.Lock()
+		if !i.removed {
+			defer i.op.Unlock()
+			break
+		}
+		i.op.Unlock()
 	}
-	return t.report(id), e, true
+
+	t := s.grave(id)
+	highest := t.Seq
+	report := func() protocol.InstanceReport { return t.report(id) }
+	if i != nil {
+		highest = max(highest, i.st.HighestSeq)
+		report = i.snapshot
+	}
+	// 墓碑中的命令再次到达：实例若在那之后重新建立过，这条命令已经过期，不能再删除。
+	resumed := t.CommandID == cmdID && t.Seq == seq && seq == highest
+	if !resumed {
+		if seq <= highest {
+			return report(), stale("命令序号", seq, highest)
+		}
+		next := tombstone{Stage: stageRemoving, Kind: t.Kind, Seq: seq, Revision: t.Revision, CommandID: cmdID}
+		if i != nil {
+			next.Revision = max(next.Revision, i.st.HighestRevision)
+			if i.st.Kind != "" {
+				next.Kind = i.st.Kind
+			}
+		}
+		if err := s.setGrave(id, next); err != nil {
+			return report(), internal("写入墓碑", err)
+		}
+		t = next
+		s.fault("buried")
+	}
+	var err error
+	if i != nil {
+		i.leaving, i.st.HighestSeq = true, seq
+		err = i.leave()
+	} else if t.Stage != stageDone {
+		err = s.purge(id)
+	}
+	if err != nil {
+		return report(), internal("移除没有完成", err)
+	}
+	return t.report(id), nil
 }
 
 func (s *Supervisor) root() string { return filepath.Join(s.Dir, "instances") }
@@ -232,12 +307,7 @@ func (s *Supervisor) Execute(ctx context.Context, commandID string, t protocol.T
 			if err := checkTarget(p.InstanceID, p.Seq); err != nil {
 				return nil, err
 			}
-			if r, e, done := s.removeAbsent(p.InstanceID, commandID, p.Seq); done {
-				return r, e
-			}
-			return s.withInstance(p.InstanceID, p.Seq, nil, func(i *instance) (any, *protocol.Error) {
-				return i.remove(commandID, p.Seq)
-			})
+			return s.remove(p.InstanceID, commandID, p.Seq)
 		})
 	default:
 		return nil, &protocol.Error{Code: protocol.ErrUnsupported, Message: "不支持的命令 " + string(t)}
@@ -290,11 +360,24 @@ func checkApply(p protocol.InstanceApply) *protocol.Error {
 
 // withInstance 取得实例并独占执行 fn。create 非空时不存在则新建，除非它比墓碑更旧。
 func (s *Supervisor) withInstance(id string, seq int64, create *protocol.InstanceApply, fn func(*instance) (any, *protocol.Error)) (any, *protocol.Error) {
+	reply := func(r protocol.InstanceReport, e *protocol.Error) (any, *protocol.Error) {
+		if create != nil {
+			return protocol.ApplyResult{Report: r, Method: "none"}, e
+		}
+		return r, e
+	}
 	for {
 		s.mu.Lock()
 		i := s.instances[id]
 		if i == nil {
 			t := s.graves[id]
+			if t.Stage == stageRemoving && seq > t.Seq { // 先补完移除
+				s.mu.Unlock()
+				if err := s.purge(id); err != nil {
+					return reply(t.report(id), internal("实例的上一次移除没有完成", err))
+				}
+				continue
+			}
 			var e *protocol.Error
 			switch {
 			case seq <= t.Seq:
@@ -306,10 +389,7 @@ func (s *Supervisor) withInstance(id string, seq int64, create *protocol.Instanc
 			}
 			if e != nil {
 				s.mu.Unlock()
-				if create != nil {
-					return protocol.ApplyResult{Report: t.report(id), Method: "none"}, e
-				}
-				return t.report(id), e
+				return reply(t.report(id), e)
 			}
 			i = s.newInstance(id)
 			if err := i.create(t); err != nil {
@@ -323,6 +403,19 @@ func (s *Supervisor) withInstance(id string, seq int64, create *protocol.Instanc
 		i.op.Lock()
 		if i.removed { // 等锁期间被删除，重新取得
 			i.op.Unlock()
+			continue
+		}
+		if i.leaving {
+			var e *protocol.Error
+			if seq <= i.st.HighestSeq {
+				e = stale("命令序号", seq, i.st.HighestSeq)
+			} else if err := i.leave(); err != nil {
+				e = internal("实例的上一次移除没有完成", err)
+			}
+			i.op.Unlock()
+			if e != nil {
+				return reply(i.snapshot(), e)
+			}
 			continue
 		}
 		defer i.op.Unlock()

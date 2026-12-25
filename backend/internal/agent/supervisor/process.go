@@ -1,10 +1,13 @@
 package supervisor
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -13,10 +16,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/id"
 )
 
-const (
-	stopTimeout = 5 * time.Second
-	tailBytes   = 4 << 10
-)
+const tailBytes = 4 << 10
 
 // process 是一次 frp 进程的运行。
 type process struct {
@@ -29,14 +29,20 @@ type process struct {
 	out     *tail
 	done    chan struct{} // 进程退出后关闭
 	exit    string        // done 关闭后可读
+	proven  bool          // 已确认本地接口属于本进程
+	killed  bool          // 已发出强制结束但尚未退出，此时不得启动替代进程
 }
 
 // startProcess 启动 frp。onExit 在进程退出后调用一次。
 func startProcess(bin, config, dir string, onExit func()) (*process, error) {
+	attr, err := sysProcAttr()
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(bin, "-c", config)
 	cmd.Dir = dir
 	cmd.Env = childEnv()
-	cmd.SysProcAttr = sysProcAttr()
+	cmd.SysProcAttr = attr
 	cmd.WaitDelay = 2 * time.Second
 	p := &process{epoch: id.New("run"), cmd: cmd, out: &tail{}, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = p.out, p.out
@@ -74,14 +80,23 @@ func (p *process) exited() bool {
 	}
 }
 
-// stop 先请求退出，超时后强制结束，返回时进程一定已退出。
-func (p *process) stop() {
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+// stop 先请求退出，超时后强制结束。返回错误时进程可能还在（例如卡在磁盘读写中），调用方不得启动替代进程。
+func (p *process) stop(signal func(*process, syscall.Signal), t timing) error {
+	if !p.killed {
+		signal(p, syscall.SIGTERM)
+		select {
+		case <-p.done:
+			return nil
+		case <-time.After(t.term):
+		}
+		p.killed = true
+	}
+	signal(p, syscall.SIGKILL)
 	select {
 	case <-p.done:
-	case <-time.After(stopTimeout):
-		_ = p.cmd.Process.Kill()
-		<-p.done
+		return nil
+	case <-time.After(t.kill):
+		return errors.New("frp 进程 " + strconv.Itoa(p.pid) + " 在强制结束后仍未退出")
 	}
 }
 
@@ -100,6 +115,7 @@ func childEnv() []string {
 type tail struct {
 	mu  sync.Mutex
 	buf []byte
+	cut bool // 开头已被截断
 }
 
 func (t *tail) Write(p []byte) (int, error) {
@@ -107,7 +123,7 @@ func (t *tail) Write(p []byte) (int, error) {
 	defer t.mu.Unlock()
 	t.buf = append(t.buf, p...)
 	if n := len(t.buf) - tailBytes; n > 0 {
-		t.buf = append(t.buf[:0], t.buf[n:]...)
+		t.buf, t.cut = append(t.buf[:0], t.buf[n:]...), true
 	}
 	return len(p), nil
 }
@@ -115,5 +131,9 @@ func (t *tail) Write(p []byte) (int, error) {
 func (t *tail) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.cut { // 第一行不完整，可能只剩半个密钥而无法识别
+		_, rest, _ := bytes.Cut(t.buf, []byte("\n"))
+		return string(rest)
+	}
 	return string(t.buf)
 }

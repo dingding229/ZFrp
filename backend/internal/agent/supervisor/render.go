@@ -2,14 +2,21 @@ package supervisor
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 )
@@ -164,25 +171,74 @@ var (
 )
 
 // clean 去掉文本中的敏感值与终端颜色，并限制长度，用于错误信息。
-func (s source) clean(text string) string {
-	text = ansi.ReplaceAllString(text, "")
-	hide := func(v string) {
-		if v != "" {
-			text = strings.ReplaceAll(text, v, "***")
+func (s source) clean(text string) string { return s.cleaner()(text) }
+
+// cleaner 返回 clean 所用的函数，处理多段文本时只需解析一次配置。
+func (s source) cleaner() func(string) string {
+	forms := map[string]bool{}
+	add := func(v string) {
+		for _, line := range append(strings.Split(v, "\n"), v) { // 多行内容可能只输出其中几行
+			if line = strings.TrimSpace(line); line != "" {
+				for _, f := range escaped(line) {
+					forms[f] = true
+				}
+			}
 		}
 	}
-	hide(s.AuthToken)
+	add(s.AuthToken)
 	if cfg, err := parseConfig(s.Config); err == nil {
-		walkSecrets(cfg, false, hide)
+		walkSecrets(cfg, false, add)
 	}
-	text = strings.TrimSpace(text)
-	if r := []rune(text); len(r) > 800 {
-		text = "…" + string(r[len(r)-800:])
+	// 长的优先，否则先替换其中一段后就认不出完整的值。
+	order := slices.SortedFunc(maps.Keys(forms), func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b))
+	})
+	return func(text string) string {
+		text = ansi.ReplaceAllString(text, "")
+		for _, v := range order {
+			text = mask(text, v)
+		}
+		text = strings.TrimSpace(text)
+		if r := []rune(text); len(r) > 800 {
+			text = "…" + string(r[len(r)-800:])
+		}
+		return text
 	}
-	return text
 }
 
-// walkSecrets 找出敏感值。请求头、响应头的值也可能是凭证；过短的不替换，以免把错误信息改得无法阅读。
+// escaped 列出一个值在日志与错误信息中可能出现的写法。
+func escaped(v string) []string {
+	quoted := strconv.Quote(v)
+	ascii := strconv.QuoteToASCII(v)
+	html, _ := json.Marshal(v)
+	return []string{v, quoted[1 : len(quoted)-1], ascii[1 : len(ascii)-1], string(html[1 : len(html)-1]),
+		url.QueryEscape(v), url.PathEscape(v), base64.StdEncoding.EncodeToString([]byte(v))}
+}
+
+// mask 隐藏 text 中的 v。过短的值只在独立出现时替换，否则错误信息会无法阅读。
+func mask(text, v string) string {
+	if len(v) >= 4 {
+		return strings.ReplaceAll(text, v, "***")
+	}
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	var out strings.Builder
+	last := rune(-1)
+	for text != "" {
+		if rest, ok := strings.CutPrefix(text, v); ok && !word(last) {
+			if next, _ := utf8.DecodeRuneInString(rest); rest == "" || !word(next) {
+				out.WriteString("***")
+				last, text = '*', rest
+				continue
+			}
+		}
+		r, n := utf8.DecodeRuneInString(text)
+		out.WriteString(text[:n])
+		last, text = r, text[n:]
+	}
+	return out.String()
+}
+
+// walkSecrets 找出敏感值。请求头、响应头的值也可能是凭证。
 func walkSecrets(v any, header bool, found func(string)) {
 	switch v := v.(type) {
 	case map[string]any:
@@ -198,7 +254,7 @@ func walkSecrets(v any, header bool, found func(string)) {
 			walkSecrets(x, header, found)
 		}
 	case string:
-		if header && len(v) >= 4 {
+		if header {
 			found(v)
 		}
 	}

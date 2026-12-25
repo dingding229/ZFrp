@@ -26,7 +26,8 @@ import (
 const token = "测试 token {{ .Envs.HOME }} \"'\\ 0123456789"
 
 var testTiming = timing{poll: 100 * time.Millisecond, ready: 10 * time.Second, stable: 300 * time.Millisecond,
-	login: 4 * time.Second, verify: 10 * time.Second, backoff: 100 * time.Millisecond}
+	login: 4 * time.Second, verify: 10 * time.Second, backoff: 100 * time.Millisecond,
+	term: 5 * time.Second, kill: 2 * time.Second}
 
 // lastSeq 供全部测试分配命令序号；协议只要求同一实例内递增。
 var lastSeq atomic.Int64
@@ -37,10 +38,11 @@ type agentUnderTest struct {
 	mu     sync.Mutex
 	events []protocol.Event
 	stop   func()
+	inject injector
 }
 
 // startAgent 在 dir 上启动一个 supervisor，返回时 Run 已在后台执行。
-func startAgent(t testing.TB, dir string) *agentUnderTest {
+func startAgent(t testing.TB, dir string, setup ...func(*agentUnderTest)) *agentUnderTest {
 	t.Helper()
 	a := &agentUnderTest{t: t}
 	s, err := New(Options{Dir: dir, Log: slog.New(slog.DiscardHandler), Emit: func(e protocol.Event) {
@@ -51,7 +53,10 @@ func startAgent(t testing.TB, dir string) *agentUnderTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.time, a.Supervisor = testTiming, s
+	s.time, a.Supervisor, s.fault = testTiming, s, a.inject.at
+	for _, f := range setup {
+		f(a)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); s.Run(ctx) }()
@@ -574,11 +579,12 @@ func crashingAgent() {
 	go s.Run(context.Background())
 	for n, c := range plan {
 		if n == len(plan)-1 {
-			s.fault = func(point string) {
+			s.fault = func(point string) error {
 				if point == os.Getenv(envPoint) {
 					syscall.Kill(os.Getpid(), syscall.SIGKILL)
 					select {}
 				}
+				return nil
 			}
 		}
 		_, e := s.Execute(context.Background(), c.ID, c.Type, c.Payload, nil)
@@ -620,9 +626,8 @@ func TestKilledDuringSwitch(t *testing.T) {
 			if frptest.Read(remoteC) != "" {
 				t.Fatal("中断的新配置仍在生效")
 			}
-			if !a.hasEvent("config.interrupted") {
-				t.Fatal("没有上报中断事件")
-			}
+			// 看护在一轮检查结束时才发出事件，可能略晚于隧道恢复。
+			frptest.Eventually(t, "上报中断事件", func() bool { return a.hasEvent("config.interrupted") })
 			_, e := a.exec("cmd_2", protocol.TypeInstanceApply, next) // 面板重发原命令
 			wantCode(t, e, protocol.ErrInterrupted)
 			next.Revision = 3
@@ -656,6 +661,22 @@ func TestKilledDuringSwitch(t *testing.T) {
 		var r protocol.ApplyResult
 		if json.Unmarshal(raw, &r); e != nil || r.Method != "reload" || r.Report.AppliedRevision != 2 || a.report("ins_c").Epoch != epoch {
 			t.Fatalf("应返回原结果: %+v %v", r, e)
+		}
+	})
+	// 修订号过旧的命令在记录序号后中断：重发时仍须拒绝，不能当作已准入的命令继续执行。
+	t.Run("过旧修订/begun", func(t *testing.T) {
+		dir := t.TempDir()
+		base, old := first, l.frpc(3, change["reload"])
+		base.Revision, base.Seq = 5, 1
+		runUntilKilled(t, dir, "begun", planned("cmd_1", protocol.TypeInstanceApply, base), planned("cmd_2", protocol.TypeInstanceApply, old))
+		a := startAgent(t, dir)
+		frptest.Eventually(t, "旧隧道自动恢复", func() bool { return frptest.Read(remoteB) == "B" })
+		raw, e := a.exec("cmd_2", protocol.TypeInstanceApply, old)
+		wantCode(t, e, protocol.ErrStaleRevision)
+		var r protocol.ApplyResult
+		json.Unmarshal(raw, &r)
+		if r.Report.AppliedRevision != 5 || r.Report.HighestRevision != 5 || r.Report.HighestSeq != old.Seq || frptest.Read(remoteC) != "" {
+			t.Fatalf("过旧的修订生效了: %+v", r.Report)
 		}
 	})
 	t.Run("restart 命令", func(t *testing.T) {

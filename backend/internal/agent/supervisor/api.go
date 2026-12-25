@@ -32,9 +32,31 @@ func (e endpoint) get(ctx context.Context, path string) (int, []byte, error) {
 	return resp.StatusCode, body, err
 }
 
+// healthy 使用不鉴权也不写日志的端点，只适合已经确认过归属的进程。
 func (e endpoint) healthy(ctx context.Context) bool {
 	code, _, err := e.get(ctx, "/healthz")
 	return err == nil && code == http.StatusOK
+}
+
+// ready 确认本地接口可用，且响应的确实是用这组口令启动的 frp。
+// 端口在选取后到监听前可能被其他程序占用，/healthz 又不鉴权，单凭 200 不能说明问题：
+// 必须接受本次随机生成的口令、返回该类程序应有的内容，并拒绝没有口令的请求。
+func (e endpoint) ready(ctx context.Context, kind protocol.Kind) bool {
+	path := "/api/status"
+	if kind == protocol.KindFRPS {
+		path = "/api/serverinfo"
+	}
+	code, body, err := e.get(ctx, path)
+	var got map[string]json.RawMessage
+	if err != nil || code != http.StatusOK || json.Unmarshal(body, &got) != nil || got == nil {
+		return false
+	}
+	if kind == protocol.KindFRPS && got["version"] == nil {
+		return false
+	}
+	e.User, e.Password = "", ""
+	code, _, err = e.get(ctx, path)
+	return err == nil && code == http.StatusUnauthorized
 }
 
 // loggedIn 判断 frpc 自启动以来是否登录成功过。

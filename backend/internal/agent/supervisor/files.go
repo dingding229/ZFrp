@@ -16,6 +16,7 @@ type source struct {
 	Revision  int64         `json:"revision"`
 	Digest    string        `json:"digest"`
 	Version   string        `json:"version"`
+	Asset     string        `json:"asset"` // 安装包的 SHA256，与版本一起确定程序所在目录
 	Config    string        `json:"config"`
 	AuthToken string        `json:"auth_token"`
 }
@@ -48,8 +49,16 @@ type lastResult struct {
 	Error     *protocol.Error `json:"error,omitempty"`
 }
 
-// tombstone 记录已移除的实例，使迟到的旧命令不会让它复活。不自动清理。
+type removalStage string
+
+const (
+	stageRemoving removalStage = "removing" // 目录可能还在，须删除完才能执行后续命令
+	stageDone     removalStage = "done"
+)
+
+// tombstone 记录正在移除或已移除的实例，使迟到的旧命令不会让它复活。不自动清理。
 type tombstone struct {
+	Stage     removalStage  `json:"stage"`
 	Kind      protocol.Kind `json:"kind,omitempty"` // 本机从未有过该实例时为空
 	Seq       int64         `json:"seq"`
 	Revision  int64         `json:"revision"`

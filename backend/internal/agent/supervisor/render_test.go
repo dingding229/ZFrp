@@ -3,6 +3,8 @@ package supervisor
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -103,5 +105,43 @@ func TestCleanHidesHeaderValues(t *testing.T) {
 		"requestHeaders":{"set":{"X-Auth":"hush2"}},"plugin":{"requestHeaders":{"set":{"Authorization":"hush3"}}}}]}`}
 	if got := s.clean("web hush0 hush1 hush2 hush3"); got != "web *** *** *** ***" {
 		t.Fatalf("实际 %q", got)
+	}
+}
+
+func TestCleanHidesEveryForm(t *testing.T) {
+	const secret = "引\"号\n第二行<&>+ x"
+	cfg, _ := json.Marshal(map[string]any{"proxies": []any{map[string]any{"httpPassword": secret,
+		"requestHeaders": map[string]any{"set": map[string]any{"X-Pin": "7q"}}}}})
+	s := source{AuthToken: "hush", Config: string(cfg)}
+	asJSON, _ := json.Marshal(secret)
+	var plain bytes.Buffer
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	enc.Encode(secret)
+	for name, text := range map[string]string{
+		"原样": secret, "其中一行": "第二行<&>+ x", "%q": strconv.Quote(secret), "%+q": strconv.QuoteToASCII(secret),
+		"JSON": string(asJSON), "不转义 HTML 的 JSON": plain.String(), "URL": url.QueryEscape("第二行<&>+ x"),
+	} {
+		got := s.clean("前 " + text + " 后")
+		for _, part := range []string{"第二行", "号", "<&>", `\u003c`, `\u7b2c`, "%E7"} {
+			if strings.Contains(got, part) {
+				t.Errorf("%s 没有隐藏：%q", name, got)
+			}
+		}
+	}
+	if got := s.clean("pin=7q 端口 77q7 7q"); got != "pin=*** 端口 77q7 ***" {
+		t.Errorf("短值只应在独立出现时替换：%q", got)
+	}
+}
+
+func TestTailDropsPartialLine(t *testing.T) {
+	var out tail
+	out.Write([]byte("第一行\n"))
+	if out.String() != "第一行\n" {
+		t.Fatalf("未截断时应保留全部：%q", out.String())
+	}
+	out.Write([]byte(strings.Repeat("s", tailBytes) + "\n完整的一行\n"))
+	if got := out.String(); got != "完整的一行\n" {
+		t.Fatalf("开头不完整的一行可能含半个密钥，应丢弃：%q", got)
 	}
 }

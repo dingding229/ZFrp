@@ -4,12 +4,15 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -91,15 +94,148 @@ func TestEnsureInstallsOnceAndRepairsDamage(t *testing.T) {
 	if *hits != 1 {
 		t.Fatalf("应只下载一次，实际 %d", *hits)
 	}
-	if err := os.WriteFile(s.Path("1.2.3", protocol.KindFRPS), []byte("被改动"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	damage(t, s, a)
 	if err := s.Ensure(t.Context(), a, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := os.ReadFile(s.Path("1.2.3", protocol.KindFRPS))
-	if *hits != 2 || string(got) != "S" {
+	if got := content(s, a); *hits != 2 || got != "S" {
 		t.Fatalf("程序损坏后应重新安装：下载 %d 次，内容 %q", *hits, got)
+	}
+}
+
+func damage(t *testing.T, s *Store, a protocol.Asset) {
+	t.Helper()
+	if err := os.WriteFile(s.Path(a.Version, a.SHA256, protocol.KindFRPS), []byte("旧的"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func content(s *Store, a protocol.Asset) string {
+	got, _ := os.ReadFile(s.Path(a.Version, a.SHA256, protocol.KindFRPS))
+	return string(got)
+}
+
+func TestInterruptedPublishKeepsOldRelease(t *testing.T) {
+	a, _ := serve(t, archive(t, good...))
+	s := newStore(t)
+	if err := s.Ensure(t.Context(), a, nil); err != nil {
+		t.Fatal(err)
+	}
+	damage(t, s, a) // 用不同内容区分新旧两份
+
+	// 旧目录已移开，新目录改名失败：立即放回。
+	s.rename = func(from, to string) error {
+		if strings.Contains(from, tmpPrefix) {
+			return errors.New("注入的错误")
+		}
+		return os.Rename(from, to)
+	}
+	wantCode(t, s.Ensure(t.Context(), a, nil), protocol.ErrInternal)
+	if got := content(s, a); got != "旧的" {
+		t.Fatalf("改名失败后旧程序丢失：%q", got)
+	}
+
+	// 同一位置退出：重新打开时放回。
+	s.rename = func(from, to string) error {
+		if strings.Contains(from, tmpPrefix) {
+			panic("模拟退出")
+		}
+		return os.Rename(from, to)
+	}
+	func() {
+		defer func() { recover() }()
+		s.Ensure(t.Context(), a, nil)
+	}()
+	if got := content(s, a); got != "" {
+		t.Fatalf("没有停在两次改名之间：%q", got)
+	}
+	s, err := New(s.dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := content(s, a); got != "旧的" {
+		t.Fatalf("重启后旧程序没有恢复：%q", got)
+	}
+	if err := s.Ensure(t.Context(), a, nil); err != nil || content(s, a) != "S" {
+		t.Fatalf("之后应能重新安装：%v", err)
+	}
+	if left, _ := os.ReadDir(s.dir); len(left) != 1 {
+		t.Fatalf("留下了多余的目录：%v", left)
+	}
+}
+
+// 同一版本号的不同安装包各自存放，先校验过的程序不会被换掉。
+func TestSameVersionDifferentArchive(t *testing.T) {
+	a, _ := serve(t, archive(t, good...))
+	other := append([]entry{}, good...)
+	other[1].body = "另一份"
+	b, _ := serve(t, archive(t, other...))
+	s := newStore(t)
+	for _, asset := range []protocol.Asset{a, b} {
+		if err := s.Ensure(t.Context(), asset, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if content(s, a) != "S" || content(s, b) != "另一份" {
+		t.Fatalf("两份程序互相影响：%q %q", content(s, a), content(s, b))
+	}
+}
+
+func TestExtractLimits(t *testing.T) {
+	padded := append([]entry{{"frp_1/doc", tar.TypeReg, strings.Repeat("x", 64<<10)}}, good...)
+	a, _ := serve(t, archive(t, padded...))
+	for name, limit := range map[string]func(*Store){
+		"总大小": func(s *Store) { s.expanded = 32 << 10 },
+		"条目数": func(s *Store) { s.entries = len(padded) - 1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t)
+			limit(s)
+			wantCode(t, s.Ensure(t.Context(), a, nil), protocol.ErrDownloadFailed)
+			assertEmpty(t, s)
+		})
+	}
+	s := newStore(t)
+	s.entries = len(padded) // 恰好等于上限时允许
+	if err := s.Ensure(t.Context(), a, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 解压期间取消。
+	file := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(file, archive(t, padded...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.extract(ctx, file, filepath.Join(t.TempDir(), "out")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消后仍在解压：%v", err)
+	}
+}
+
+func TestDownloadErrorHidesURL(t *testing.T) {
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	host := strings.TrimPrefix(gone.URL, "http://")
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, gone.URL+"/signed?X-Signature=hush-signature", http.StatusFound)
+	}))
+	defer redirect.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://%zz/hush-signature")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer broken.Close()
+	for name, u := range map[string]string{
+		"直接":  "http://hush-user:hush-password@" + host + "/f?token=hush-token",
+		"重定向": redirect.URL, "无效的重定向": broken.URL,
+	} {
+		a, _ := serve(t, archive(t, good...))
+		a.URL = u
+		err := newStore(t).Ensure(t.Context(), a, nil)
+		wantCode(t, err, protocol.ErrDownloadFailed)
+		if strings.Contains(err.Message, "hush") || !strings.Contains(err.Message, "127.0.0.1") {
+			t.Errorf("%s：%s", name, err.Message)
+		}
 	}
 }
 
