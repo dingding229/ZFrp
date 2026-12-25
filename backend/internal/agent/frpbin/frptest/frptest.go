@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,11 +90,16 @@ func sum(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// Port 返回一个当前空闲的 TCP 端口。取自临时端口范围之外，不会被并行测试的对外连接占用。
+var nextPort atomic.Int64
+
+func init() { nextPort.Store(rand.Int64N(20000)) }
+
+// Port 返回一个当前空闲的 TCP 端口。取自临时端口范围之外，不会被并行测试的对外连接占用；
+// 从随机位置起依次分配，同一进程中的并行测试不会得到相同的端口。
 func Port(t testing.TB) int {
 	t.Helper()
 	for range 100 {
-		p := 10000 + rand.IntN(20000)
+		p := 10000 + int(nextPort.Add(1)%20000)
 		if l, err := net.ListenTCP("tcp", &net.TCPAddr{Port: p}); err == nil {
 			l.Close()
 			return p

@@ -100,7 +100,8 @@ type Service interface {
 	// RequestDeploy 在事务中登记“需要下发”。短时间内的多次请求合并为一个修订。
 	RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error
 	// Upgrade 切换 frp 版本，进度通过 events.UpgradeChanged 与 node.Gateway 上报。
-	Upgrade(ctx context.Context, q store.Querier, jobID, instanceID, version string) error
+	// 在调用方的事务中写入设备命令并返回其 ID，供升级任务对应命令结果。
+	Upgrade(ctx context.Context, q store.Querier, jobID, instanceID, version string) (commandID string, err error)
 
 	// 以下仅在启动阶段调用。
 	RegisterRenderer(kind protocol.Kind, r Renderer)
@@ -141,8 +142,8 @@ func New(d Deps) *Module {
 func (m *Module) RegisterRenderer(kind protocol.Kind, r Renderer) { m.renderers[kind] = r }
 func (m *Module) RegisterAssets(a AssetResolver)                  { m.assets = a }
 
-func (m *Module) Upgrade(context.Context, store.Querier, string, string, string) error {
-	return apierr.NotImplemented("instance.upgrade")
+func (m *Module) Upgrade(context.Context, store.Querier, string, string, string) (string, error) {
+	return "", apierr.NotImplemented("instance.upgrade")
 }
 
 func (m *Module) Routes(r httpapi.Router) {
