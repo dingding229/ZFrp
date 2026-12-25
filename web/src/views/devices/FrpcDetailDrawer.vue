@@ -12,13 +12,14 @@ import {
   NTag,
   useMessage,
 } from 'naive-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
+import { formatDeletingWait, getDeletingAt } from './instanceMeta'
 
 type Frpc = Schemas['Frpc']
 type Revision = Schemas['Revision']
@@ -57,6 +58,44 @@ let revisionsSeq = 0
 let configSeq = 0
 
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
+const nowTick = ref(Date.now())
+let waitTicker: ReturnType<typeof setInterval> | null = null
+
+onMounted(() => {
+  waitTicker = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 30000)
+})
+
+onUnmounted(() => {
+  if (waitTicker !== null) {
+    clearInterval(waitTicker)
+    waitTicker = null
+  }
+})
+
+async function handleRetryDelete() {
+  if (!props.frpc) return
+  const ok = await confirm({
+    title: `重试删除 frpc「${props.frpc.name}」？`,
+    content: '将重新通知设备停止并移除该 frpc 实例；若设备已失联且无法恢复，可在设备详情执行「解除管理」。',
+    confirmText: '确认重试删除',
+    danger: true,
+  })
+  if (!ok) return
+
+  actionLoading.value = true
+  actionError.value = null
+  try {
+    await unwrap(api.DELETE('/frpc/{id}', { params: { path: { id: props.frpc.id } } }))
+    message.success('已重新发起删除 frpc')
+    emit('refresh')
+  } catch (err) {
+    actionError.value = err
+  } finally {
+    actionLoading.value = false
+  }
+}
 
 const syncHelpText = computed(() => {
   const ins = props.frpc?.instance
@@ -260,6 +299,32 @@ function goTunnels() {
               </div>
             </div>
           </div>
+
+          <NAlert
+            v-if="frpc.instance.deleting"
+            :type="formatDeletingWait(getDeletingAt(frpc.instance), nowTick).timedOut ? 'warning' : 'info'"
+            :title="`正在删除实例（${formatDeletingWait(getDeletingAt(frpc.instance), nowTick).elapsedText}）`"
+            class="sync-alert"
+          >
+            <div class="sync-error-box">
+              <p v-if="formatDeletingWait(getDeletingAt(frpc.instance), nowTick).timedOut" class="err-hint">
+                设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情的危险操作区执行「解除管理」。
+              </p>
+              <p v-else class="err-hint">已通知节点停止并移除该 frpc 实例，正在等待设备确认。</p>
+              <div>
+                <NButton
+                  size="small"
+                  type="warning"
+                  secondary
+                  :loading="actionLoading"
+                  @click="handleRetryDelete"
+                >
+                  <template #icon><NIcon :component="RotateCw" /></template>
+                  重试删除
+                </NButton>
+              </div>
+            </div>
+          </NAlert>
 
           <NAlert
             v-if="frpc.instance.sync.status === 'failed' || frpc.instance.last_error"

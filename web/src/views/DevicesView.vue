@@ -42,6 +42,13 @@ import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
 import EnrollmentModal from './devices/EnrollmentModal.vue'
 import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
 import FrpcFormModal from './devices/FrpcFormModal.vue'
+import {
+  formatDeletingWait,
+  formatOrphanRemoveError,
+  getDeletingAt,
+  getOrphanDetachedAt,
+  getOrphanName,
+} from './devices/instanceMeta'
 
 type NodeItem = Schemas['Node']
 type NodeRole = Schemas['NodeRole']
@@ -144,6 +151,8 @@ let refreshWindowStart: number | null = null
 const MAX_REFRESH_WAIT_MS = 1500
 const pendingTopics = new Set<string>()
 const eventRefreshTick = ref(0)
+const nowTick = ref(Date.now())
+let waitTicker: ReturnType<typeof setInterval> | null = null
 
 // 缓存当前打开抽屉的对象，避免筛选/翻页导致抽屉空白
 const cachedSelectedNode = ref<NodeItem | null>(null)
@@ -540,7 +549,7 @@ async function confirmDeleteOrphan() {
     deleteOrphanTarget.value = null
     await loadOrphans()
   } catch (err) {
-    deleteOrphanError.value = err
+    deleteOrphanError.value = formatOrphanRemoveError(err)
   } finally {
     deletingOrphan.value = false
   }
@@ -709,9 +718,12 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
   {
     title: '进程与下发状态',
     key: 'status',
-    minWidth: 210,
-    render: (row) =>
-      h('div', { class: 'cell-stack' }, [
+    minWidth: 230,
+    render: (row) => {
+      const deletingInfo = row.instance.deleting
+        ? formatDeletingWait(getDeletingAt(row.instance), nowTick.value)
+        : null
+      return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
           h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
@@ -719,19 +731,28 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
             ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
             : null,
         ]),
-        row.instance.sync.status === 'failed' && row.instance.sync.error
-          ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
-          : h(
+        deletingInfo
+          ? h(
               'span',
-              { class: 'cell-sub mono' },
-              `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
-            ),
-      ]),
+              { class: deletingInfo.timedOut ? 'cell-error-text' : 'cell-sub' },
+              deletingInfo.timedOut
+                ? `${deletingInfo.elapsedText} · 设备尚未确认，frp 可能仍在运行`
+                : deletingInfo.elapsedText,
+            )
+          : row.instance.sync.status === 'failed' && row.instance.sync.error
+            ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
+            : h(
+                'span',
+                { class: 'cell-sub mono' },
+                `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+              ),
+      ])
+    },
   },
   {
     title: '操作',
     key: 'actions',
-    width: 270,
+    width: 280,
     render: (row) =>
       h(NSpace, { size: 6, wrap: true }, () => [
         h(
@@ -773,14 +794,13 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
           },
           { default: () => '编辑' },
         ),
-        row.instance.sync.status === 'failed'
+        row.instance.sync.status === 'failed' && !row.instance.deleting
           ? h(
               NButton,
               {
                 size: 'small',
                 type: 'warning',
                 secondary: true,
-                disabled: Boolean(row.instance.deleting),
                 onClick: (e: MouseEvent) => {
                   e.stopPropagation()
                   void handleRedeployFrpc(row)
@@ -793,16 +813,16 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
           NButton,
           {
             size: 'small',
-            type: 'error',
-            quaternary: true,
-            disabled: Boolean(row.instance.deleting),
+            type: row.instance.deleting ? 'warning' : 'error',
+            secondary: Boolean(row.instance.deleting),
+            quaternary: !row.instance.deleting,
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               deleteFrpcError.value = null
               deleteFrpcTarget.value = row
             },
           },
-          { default: () => '删除' },
+          { default: () => (row.instance.deleting ? '重试删除' : '删除') },
         ),
       ]),
   },
@@ -869,14 +889,20 @@ const enrollmentColumns = computed<DataTableColumns<Enrollment>>(() => [
 
 const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
   {
-    title: '实例 ID / 节点',
+    title: '实例名称 / ID / 节点',
     key: 'instance_id',
-    minWidth: 200,
-    render: (row) =>
-      h('div', { class: 'cell-stack' }, [
-        h('span', { class: 'cell-primary mono' }, row.instance_id),
-        h('span', { class: 'cell-sub' }, row.node_name),
-      ]),
+    minWidth: 230,
+    render: (row) => {
+      const name = getOrphanName(row)
+      return h('div', { class: 'cell-stack' }, [
+        name
+          ? h('span', { class: 'cell-primary' }, name)
+          : h('span', { class: 'cell-primary mono' }, row.instance_id),
+        name
+          ? h('span', { class: 'cell-sub mono' }, `${row.node_name} · ${row.instance_id}`)
+          : h('span', { class: 'cell-sub' }, row.node_name),
+      ])
+    },
   },
   {
     title: '类型',
@@ -887,14 +913,28 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
   {
     title: '状态',
     key: 'state',
-    minWidth: 160,
-    render: (row) =>
-      h('div', { class: 'cell-badges' }, [
-        h(StatusBadge, { kind: 'instance', value: row.state }),
-        row.removing
-          ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '移除中')
+    minWidth: 200,
+    render: (row) => {
+      const detachedAt = getOrphanDetachedAt(row)
+      return h('div', { class: 'cell-stack' }, [
+        h('div', { class: 'cell-badges' }, [
+          h(StatusBadge, { kind: 'instance', value: row.state }),
+          detachedAt
+            ? h(NTag, { size: 'small', type: 'info', bordered: false }, () => '已解除管理')
+            : null,
+          row.removing
+            ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '移除中')
+            : null,
+        ]),
+        detachedAt
+          ? h(
+              'span',
+              { class: 'cell-sub' },
+              '已解除管理（设备尚未重新接入，frp 可能仍在运行）',
+            )
           : null,
-      ]),
+      ])
+    },
   },
   {
     title: 'frp 版本',
@@ -975,10 +1015,17 @@ useRealtimeSubscription(['node.changed', 'instance.changed', 'revision.changed',
 
 onMounted(() => {
   void loadAll()
+  waitTicker = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 30000)
 })
 
 onUnmounted(() => {
   if (refreshTimer !== null) clearTimeout(refreshTimer)
+  if (waitTicker !== null) {
+    clearInterval(waitTicker)
+    waitTicker = null
+  }
 })
 </script>
 
@@ -1236,6 +1283,16 @@ onUnmounted(() => {
                 </div>
               </dl>
               <NAlert
+                v-if="item.instance.deleting"
+                :type="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut ? 'warning' : 'info'"
+                :title="`正在等待移除（${formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText}）`"
+              >
+                <span v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+                  设备尚未确认，frp 可能仍在运行。若设备永久失联，可在设备详情执行「解除管理」。
+                </span>
+                <span v-else>等待节点确认停止并删除实例。</span>
+              </NAlert>
+              <NAlert
                 v-if="item.instance.sync.status === 'failed'"
                 type="error"
                 :title="item.instance.sync.error || '配置下发失败'"
@@ -1273,26 +1330,25 @@ onUnmounted(() => {
               编辑
             </NButton>
             <NButton
-              v-if="item.instance.sync.status === 'failed'"
+              v-if="item.instance.sync.status === 'failed' && !item.instance.deleting"
               size="small"
               type="warning"
               secondary
-              :disabled="Boolean(item.instance.deleting)"
               @click="handleRedeployFrpc(item)"
             >
               重试
             </NButton>
             <NButton
               size="small"
-              type="error"
-              quaternary
-              :disabled="Boolean(item.instance.deleting)"
+              :type="item.instance.deleting ? 'warning' : 'error'"
+              :secondary="Boolean(item.instance.deleting)"
+              :quaternary="!item.instance.deleting"
               @click="(deleteFrpcError = null), (deleteFrpcTarget = item)"
             >
               <template #icon>
                 <NIcon :component="Trash2" />
               </template>
-              删除
+              {{ item.instance.deleting ? '重试删除' : '删除' }}
             </NButton>
           </template>
         </ResponsiveTable>
@@ -1423,16 +1479,27 @@ onUnmounted(() => {
             <div class="mobile-card-body">
               <div class="mobile-card-head">
                 <div>
-                  <strong class="mobile-card-title mono">{{ item.instance_id }}</strong>
-                  <div class="cell-sub">{{ item.node_name }} · {{ item.kind }}</div>
+                  <strong class="mobile-card-title">
+                    {{ getOrphanName(item) || item.instance_id }}
+                  </strong>
+                  <div class="cell-sub mono">
+                    {{ item.node_name }} · {{ item.kind }}
+                    <template v-if="getOrphanName(item)"> · {{ item.instance_id }}</template>
+                  </div>
                 </div>
                 <div class="cell-badges">
                   <StatusBadge kind="instance" :value="item.state" />
+                  <NTag v-if="getOrphanDetachedAt(item)" size="small" type="info" :bordered="false">
+                    已解除管理
+                  </NTag>
                   <NTag v-if="item.removing" size="small" type="warning" :bordered="false">
                     移除中
                   </NTag>
                 </div>
               </div>
+              <NAlert v-if="getOrphanDetachedAt(item)" type="info" title="设备已解除管理且尚未重新接入">
+                已于 {{ formatRelativeTime(getOrphanDetachedAt(item)) }} 解除管理（设备上的 frp 可能仍在运行），重新接入后才能移除。
+              </NAlert>
               <dl class="mobile-dl">
                 <div class="mobile-dl-row">
                   <dt>frp 版本</dt>
@@ -1471,6 +1538,7 @@ onUnmounted(() => {
       :target-node="enrollTargetNode"
       :default-role="enrollDefaultRole"
       @created="loadEnrollments"
+      @revoked="loadEnrollments"
     />
 
     <FrpcFormModal
@@ -1485,6 +1553,7 @@ onUnmounted(() => {
       v-model:show="nodeDetailOpen"
       :node="selectedNode"
       :frpc-list="frpcList"
+      :frps-list="frpsList"
       :event-refresh-tick="eventRefreshTick"
       @refresh="loadAll"
       @re-enroll="(n) => openEnrollModal(n)"
@@ -1514,9 +1583,17 @@ onUnmounted(() => {
 
     <ConfirmDialog
       :show="deleteFrpcTarget !== null"
-      :title="`确认断开并删除 frpc「${deleteFrpcTarget?.name ?? ''}」？`"
-      description="将通知设备停止并移除该 frpc 实例。若其下仍有隧道或访问端，删除会被拒绝。"
-      confirm-text="确认删除"
+      :title="
+        deleteFrpcTarget?.instance.deleting
+          ? `重试删除 frpc「${deleteFrpcTarget?.name ?? ''}」？`
+          : `确认断开并删除 frpc「${deleteFrpcTarget?.name ?? ''}」？`
+      "
+      :description="
+        deleteFrpcTarget?.instance.deleting
+          ? '该实例正在等待节点确认移除，再次删除将重新下发移除命令；若设备永久离线，可在设备详情执行「解除管理」。'
+          : '将通知设备停止并移除该 frpc 实例。若其下仍有隧道或访问端，删除会被拒绝。'
+      "
+      :confirm-text="deleteFrpcTarget?.instance.deleting ? '确认重试删除' : '确认删除'"
       danger
       :loading="deletingFrpc"
       :error="deleteFrpcError"

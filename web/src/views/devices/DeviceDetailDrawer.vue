@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { KeyRound, Link2, RefreshCw, ShieldOff, Trash2 } from 'lucide-vue-next'
+import { AlertTriangle, KeyRound, Link2, RefreshCw, RotateCw, ShieldOff, Trash2 } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
@@ -15,24 +15,41 @@ import {
   NTag,
   useMessage,
 } from 'naive-ui'
-import { computed, reactive, ref, watch } from 'vue'
-import { api, unwrap, type Schemas } from '@/api/client'
-import { EmptyState, ErrorAlert, StatusBadge } from '@/components'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { ApiError, api, unwrap, type Schemas } from '@/api/client'
+import { ConfirmDialog, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
+import {
+  detachNodeApi,
+  formatDeletingWait,
+  formatDetachError,
+  formatOrphanRemoveError,
+  getDeletingAt,
+  getOrphanDetachedAt,
+  getOrphanName,
+  type InstanceNameLookup,
+} from './instanceMeta'
 
 type NodeItem = Schemas['Node']
 type Frpc = Schemas['Frpc']
+type Frps = Schemas['Frps']
 type NodeEvent = Schemas['NodeEvent']
 type OrphanInstance = Schemas['OrphanInstance']
 
-const props = defineProps<{
-  show: boolean
-  node: NodeItem | null
-  frpcList: Frpc[]
-  eventRefreshTick?: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    show: boolean
+    node: NodeItem | null
+    frpcList: Frpc[]
+    frpsList?: Frps[]
+    eventRefreshTick?: number
+  }>(),
+  {
+    frpsList: () => [],
+  },
+)
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
@@ -50,11 +67,35 @@ const editForm = reactive({
   name: '',
   remark: '',
 })
+const openedProfile = ref<{ name: string; remark: string }>({ name: '', remark: '' })
 const savingProfile = ref(false)
 const profileError = ref<unknown>(null)
 
 const credLoading = ref(false)
 const credError = ref<unknown>(null)
+
+const retryDeleteId = ref<string | null>(null)
+const retryDeleteError = ref<unknown>(null)
+
+const detachConfirmOpen = ref(false)
+const detaching = ref(false)
+const detachError = ref<unknown>(null)
+
+const nowTick = ref(Date.now())
+let waitTicker: ReturnType<typeof setInterval> | null = null
+
+onMounted(() => {
+  waitTicker = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 30000)
+})
+
+onUnmounted(() => {
+  if (waitTicker !== null) {
+    clearInterval(waitTicker)
+    waitTicker = null
+  }
+})
 
 const events = ref<NodeEvent[]>([])
 const eventsLoading = ref(false)
@@ -73,6 +114,28 @@ const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
 const nodeFrpcList = computed(() =>
   props.node ? props.frpcList.filter((c) => c.node_id === props.node?.id) : [],
 )
+
+const nodeFrpsList = computed(() =>
+  props.node ? props.frpsList.filter((s) => s.node_id === props.node?.id) : [],
+)
+
+const deletingInstances = computed(() => [
+  ...nodeFrpsList.value
+    .filter((s) => s.instance.deleting)
+    .map((s) => ({ id: s.id, kind: 'frps' as const, name: s.name ?? s.id, instance: s.instance })),
+  ...nodeFrpcList.value
+    .filter((c) => c.instance.deleting)
+    .map((c) => ({ id: c.id, kind: 'frpc' as const, name: c.name, instance: c.instance })),
+])
+
+const activeInstanceLookups = computed<InstanceNameLookup[]>(() => [
+  ...nodeFrpsList.value.map((s) => ({
+    id: s.instance.id,
+    kind: 'frps' as const,
+    name: s.name ?? s.id,
+  })),
+  ...nodeFrpcList.value.map((c) => ({ id: c.instance.id, kind: 'frpc' as const, name: c.name })),
+])
 
 async function loadEvents() {
   if (!props.node) return
@@ -141,9 +204,60 @@ async function handleRemoveOrphan(item: OrphanInstance) {
     await loadOrphans()
     emit('refresh')
   } catch (err) {
-    orphansError.value = err
+    orphansError.value = formatOrphanRemoveError(err)
   } finally {
     removingOrphanId.value = null
+  }
+}
+
+async function handleRetryDeleteInstance(kind: 'frps' | 'frpc', id: string, name: string) {
+  const ok = await confirm({
+    title: `重试删除 ${kind}「${name}」？`,
+    content: '将重新向节点发送停止并移除实例指令；若设备仍离线，会在设备下次重连后继续执行。',
+    confirmText: '确认重试删除',
+    danger: true,
+  })
+  if (!ok) return
+
+  retryDeleteId.value = id
+  retryDeleteError.value = null
+  try {
+    if (kind === 'frps') {
+      await unwrap(api.DELETE('/frps/{id}', { params: { path: { id } } }))
+    } else {
+      await unwrap(api.DELETE('/frpc/{id}', { params: { path: { id } } }))
+    }
+    message.success(`已重新发起删除 ${kind}「${name}」`)
+    emit('refresh')
+  } catch (err) {
+    retryDeleteError.value = err
+  } finally {
+    retryDeleteId.value = null
+  }
+}
+
+function openDetachDialog() {
+  detachError.value = null
+  detachConfirmOpen.value = true
+}
+
+async function handleDetachNode() {
+  if (!props.node) return
+  detaching.value = true
+  detachError.value = null
+  try {
+    await detachNodeApi(props.node.id, props.node.name)
+    detachConfirmOpen.value = false
+    message.success(`已对「${props.node.name}」解除管理，正在等待移除的实例已转为未记录实例`)
+    await loadOrphans()
+    emit('refresh')
+  } catch (err) {
+    detachError.value = formatDetachError(err, activeInstanceLookups.value)
+    if (err instanceof ApiError && err.code === 'node_online') {
+      emit('refresh')
+    }
+  } finally {
+    detaching.value = false
   }
 }
 
@@ -158,7 +272,11 @@ watch(
     orphansError.value = null
     profileError.value = null
     credError.value = null
+    retryDeleteError.value = null
+    detachError.value = null
+    detachConfirmOpen.value = false
     if (open && nodeId && props.node) {
+      openedProfile.value = { name: props.node.name, remark: props.node.remark }
       editForm.name = props.node.name
       editForm.remark = props.node.remark
       void Promise.all([loadEvents(), loadOrphans()])
@@ -188,8 +306,8 @@ async function saveProfile() {
     return
   }
   const body: Schemas['NodePatch'] = {}
-  if (nextName !== props.node.name) body.name = nextName
-  if (nextRemark !== props.node.remark) body.remark = nextRemark
+  if (nextName !== openedProfile.value.name) body.name = nextName
+  if (nextRemark !== openedProfile.value.remark) body.remark = nextRemark
   if (Object.keys(body).length === 0) {
     message.info('未修改任何节点信息')
     return
@@ -203,6 +321,10 @@ async function saveProfile() {
         body,
       }),
     )
+    openedProfile.value = {
+      name: body.name ?? openedProfile.value.name,
+      remark: body.remark ?? openedProfile.value.remark,
+    }
     message.success('节点信息已更新')
     emit('refresh')
   } catch (err) {
@@ -408,7 +530,73 @@ async function handleRevokeCredential() {
               </div>
               <div class="frpc-mini-bottom">
                 <span class="mono muted">隧道 {{ c.tunnel_count }} 条</span>
-                <NButton size="small" secondary @click="emit('inspectFrpc', c)">查看详情</NButton>
+                <NSpace size="small">
+                  <NButton
+                    v-if="c.instance.deleting"
+                    size="small"
+                    type="warning"
+                    secondary
+                    :loading="retryDeleteId === c.id"
+                    @click="handleRetryDeleteInstance('frpc', c.id, c.name)"
+                  >
+                    <template #icon><NIcon :component="RotateCw" /></template>
+                    重试删除
+                  </NButton>
+                  <NButton size="small" secondary @click="emit('inspectFrpc', c)">查看详情</NButton>
+                </NSpace>
+              </div>
+              <NAlert
+                v-if="c.instance.deleting"
+                :type="formatDeletingWait(getDeletingAt(c.instance), nowTick).timedOut ? 'warning' : 'info'"
+                class="deleting-mini-alert"
+                :title="`正在等待移除（${formatDeletingWait(getDeletingAt(c.instance), nowTick).elapsedText}）`"
+              >
+                <span v-if="formatDeletingWait(getDeletingAt(c.instance), nowTick).timedOut">
+                  设备尚未确认，frp 可能仍在运行。若设备永久失联，可在下方危险操作区执行「解除管理」。
+                </span>
+                <span v-else>等待节点确认停止进程并清理配置文件。</span>
+                <div v-if="c.instance.last_error" class="mono muted">
+                  失败原因：{{ c.instance.last_error }}
+                </div>
+              </NAlert>
+            </div>
+          </div>
+          <ErrorAlert :error="retryDeleteError" class="mt-block" />
+        </NCard>
+
+        <NCard v-if="nodeFrpsList.length > 0" size="small" title="服务端实例（frps）">
+          <div class="frpc-mini-list">
+            <div v-for="s in nodeFrpsList" :key="s.id" class="frpc-mini-item">
+              <div class="frpc-mini-top">
+                <div class="frpc-mini-title">
+                  <strong>{{ s.name ?? s.id }}</strong>
+                  <span class="mono muted">{{ s.public_host }}:{{ s.bind_port }}</span>
+                </div>
+                <div class="frpc-mini-badges">
+                  <StatusBadge kind="instance" :value="s.instance.state" />
+                  <StatusBadge kind="sync" :value="s.instance.sync.status" />
+                  <NTag v-if="s.instance.deleting" size="small" type="warning" :bordered="false">
+                    等待节点移除
+                  </NTag>
+                </div>
+              </div>
+              <div v-if="s.instance.deleting" class="frpc-mini-bottom">
+                <span class="muted">
+                  {{ formatDeletingWait(getDeletingAt(s.instance), nowTick).elapsedText }}
+                  <template v-if="formatDeletingWait(getDeletingAt(s.instance), nowTick).timedOut">
+                    · 设备尚未确认，frp 可能仍在运行
+                  </template>
+                </span>
+                <NButton
+                  size="small"
+                  type="warning"
+                  secondary
+                  :loading="retryDeleteId === s.id"
+                  @click="handleRetryDeleteInstance('frps', s.id, s.name ?? s.id)"
+                >
+                  <template #icon><NIcon :component="RotateCw" /></template>
+                  重试删除
+                </NButton>
               </div>
             </div>
           </div>
@@ -436,14 +624,21 @@ async function handleRevokeCredential() {
                 <div class="orphan-top">
                   <div class="orphan-title">
                     <NTag size="small" :bordered="false">{{ o.kind }}</NTag>
+                    <strong v-if="getOrphanName(o)">{{ getOrphanName(o) }}</strong>
                     <span class="mono orphan-id">{{ o.instance_id }}</span>
                   </div>
                   <div class="orphan-badges">
                     <StatusBadge kind="instance" :value="o.state" />
+                    <NTag v-if="getOrphanDetachedAt(o)" size="small" type="info" :bordered="false">
+                      已解除管理
+                    </NTag>
                     <NTag v-if="o.removing" size="small" type="warning" :bordered="false">
                       移除中
                     </NTag>
                   </div>
+                </div>
+                <div v-if="getOrphanDetachedAt(o)" class="orphan-detached-note">
+                  已于 {{ formatRelativeTime(getOrphanDetachedAt(o)) }} 解除管理，设备尚未重新接入（设备上的 frp 可能仍在运行）；需用注册码重新接入设备后才能确认移除。
                 </div>
                 <div class="orphan-meta">
                   <span class="mono muted">
@@ -464,6 +659,46 @@ async function handleRevokeCredential() {
               </div>
             </div>
           </NSpin>
+        </NCard>
+
+        <NCard
+          v-if="!node.online && deletingInstances.length > 0"
+          size="small"
+          title="危险操作"
+          class="danger-card"
+        >
+          <div class="danger-zone-stack">
+            <NAlert type="warning" title="设备离线且存在删除未完成的实例，可执行「解除管理」">
+              <ul class="danger-notes">
+                <li><strong>不会停止设备上正在运行的 frp 进程</strong>，也不代表设备本地已完成清理。</li>
+                <li><strong>请务必更换相关 frps 的 token</strong>，否则该设备上的 frpc 仍能继续连接到服务端。</li>
+                <li>将吊销节点凭证、作废未执行命令，并把以下正在删除的实例转为「未记录的实例」；<strong>设备重新接入后，遗留实例需要手动确认才会移除</strong>。</li>
+              </ul>
+            </NAlert>
+            <div class="deleting-summary">
+              <div v-for="item in deletingInstances" :key="item.id" class="deleting-summary-row">
+                <span>
+                  <NTag size="small" :bordered="false">{{ item.kind }}</NTag>
+                  <strong>{{ item.name }}</strong>
+                  <span class="mono muted">（{{ item.instance.id }}）</span>
+                </span>
+                <span class="muted">
+                  {{ formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText }}
+                  <template v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+                    · 设备尚未确认，frp 可能仍在运行
+                  </template>
+                </span>
+              </div>
+            </div>
+            <div>
+              <NButton type="error" secondary @click="openDetachDialog">
+                <template #icon>
+                  <NIcon :component="AlertTriangle" />
+                </template>
+                解除管理
+              </NButton>
+            </div>
+          </div>
         </NCard>
 
         <NCard size="small" title="最近节点事件">
@@ -492,6 +727,25 @@ async function handleRevokeCredential() {
       </div>
     </NDrawerContent>
   </NDrawer>
+
+  <ConfirmDialog
+    :show="detachConfirmOpen"
+    :title="`确认解除对设备「${node?.name ?? ''}」的管理？`"
+    confirm-text="确认解除管理"
+    danger
+    :loading="detaching"
+    :error="detachError"
+    :require-input="node?.name"
+    :require-input-hint="`请输入设备名称「${node?.name ?? ''}」以确认解除管理：`"
+    @update:show="(v) => !v && (detachConfirmOpen = false)"
+    @confirm="handleDetachNode"
+  >
+    <ul class="danger-notes">
+      <li>此操作<strong>不会停止设备上的 frp</strong>，也不代表设备已被清理；</li>
+      <li>请随后<strong>更换相关 frps 的 token</strong>，否则该设备上的 frpc 仍能继续连接；</li>
+      <li>正在删除的实例将转为「未记录的实例」，设备以后重新接入时仍需管理员手动确认才会移除。</li>
+    </ul>
+  </ConfirmDialog>
 </template>
 
 <style scoped>
@@ -642,6 +896,48 @@ async function handleRevokeCredential() {
 
 .orphan-meta {
   margin-top: 6px;
+}
+
+.orphan-detached-note {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--zfrp-text-muted);
+  line-height: 1.5;
+}
+
+.deleting-mini-alert {
+  margin-top: 8px;
+}
+
+.danger-card {
+  border-color: var(--n-color-target, rgba(208, 48, 80, 0.35));
+}
+
+.danger-zone-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.danger-notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.deleting-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.deleting-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 13px;
 }
 
 .event-msg {

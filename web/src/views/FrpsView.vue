@@ -17,6 +17,7 @@ import {
 import { useConfirm } from '@/composables/useConfirm'
 import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
 import FrpsFormModal from './frps/FrpsFormModal.vue'
+import { formatDeletingWait, getDeletingAt } from './devices/instanceMeta'
 
 type Frps = Schemas['Frps']
 type NodeItem = Schemas['Node']
@@ -34,6 +35,8 @@ const nodes = ref<NodeItem[]>([])
 let loadSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let refreshWindowStart = 0
+const nowTick = ref(Date.now())
+let waitTicker: ReturnType<typeof setInterval> | null = null
 
 const formOpen = ref(false)
 const editingFrps = ref<Frps | null>(null)
@@ -249,9 +252,12 @@ const columns = computed<DataTableColumns<Frps>>(() => [
   {
     title: '进程与下发状态',
     key: 'status',
-    minWidth: 210,
-    render: (row) =>
-      h('div', { class: 'cell-stack' }, [
+    minWidth: 230,
+    render: (row) => {
+      const deletingInfo = row.instance.deleting
+        ? formatDeletingWait(getDeletingAt(row.instance), nowTick.value)
+        : null
+      return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
           h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
@@ -259,14 +265,23 @@ const columns = computed<DataTableColumns<Frps>>(() => [
             ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
             : null,
         ]),
-        row.instance.sync.status === 'failed' && row.instance.sync.error
-          ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
-          : h(
+        deletingInfo
+          ? h(
               'span',
-              { class: 'cell-sub mono' },
-              `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
-            ),
-      ]),
+              { class: deletingInfo.timedOut ? 'cell-error-text' : 'cell-sub' },
+              deletingInfo.timedOut
+                ? `${deletingInfo.elapsedText} · 设备尚未确认，frp 可能仍在运行`
+                : deletingInfo.elapsedText,
+            )
+          : row.instance.sync.status === 'failed' && row.instance.sync.error
+            ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
+            : h(
+                'span',
+                { class: 'cell-sub mono' },
+                `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+              ),
+      ])
+    },
   },
   {
     title: '操作',
@@ -299,14 +314,13 @@ const columns = computed<DataTableColumns<Frps>>(() => [
           },
           { default: () => '编辑' },
         ),
-        row.instance.sync.status === 'failed'
+        row.instance.sync.status === 'failed' && !row.instance.deleting
           ? h(
               NButton,
               {
                 size: 'small',
                 type: 'warning',
                 secondary: true,
-                disabled: Boolean(row.instance.deleting),
                 onClick: (e: MouseEvent) => {
                   e.stopPropagation()
                   void handleRedeploy(row)
@@ -319,15 +333,15 @@ const columns = computed<DataTableColumns<Frps>>(() => [
           NButton,
           {
             size: 'small',
-            type: 'error',
-            quaternary: true,
-            disabled: Boolean(row.instance.deleting),
+            type: row.instance.deleting ? 'warning' : 'error',
+            secondary: Boolean(row.instance.deleting),
+            quaternary: !row.instance.deleting,
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               openDelete(row)
             },
           },
-          { default: () => '删除' },
+          { default: () => (row.instance.deleting ? '重试删除' : '删除') },
         ),
       ]),
   },
@@ -356,10 +370,17 @@ useRealtimeSubscription(['instance.changed', 'revision.changed', 'node.changed']
 
 onMounted(() => {
   void loadAll()
+  waitTicker = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 30000)
 })
 
 onUnmounted(() => {
   if (refreshTimer !== null) clearTimeout(refreshTimer)
+  if (waitTicker !== null) {
+    clearInterval(waitTicker)
+    waitTicker = null
+  }
 })
 </script>
 
@@ -468,6 +489,17 @@ onUnmounted(() => {
           </dl>
 
           <NAlert
+            v-if="item.instance.deleting"
+            :type="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut ? 'warning' : 'info'"
+            class="mobile-sync-err"
+            :title="`正在等待移除（${formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText}）`"
+          >
+            <span v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+              设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情执行「解除管理」。
+            </span>
+            <span v-else>等待节点确认停止并删除实例。</span>
+          </NAlert>
+          <NAlert
             v-if="item.instance.sync.status === 'failed'"
             type="error"
             class="mobile-sync-err"
@@ -492,20 +524,25 @@ onUnmounted(() => {
           编辑
         </NButton>
         <NButton
-          v-if="item.instance.sync.status === 'failed'"
+          v-if="item.instance.sync.status === 'failed' && !item.instance.deleting"
           size="small"
           type="warning"
           secondary
-          :disabled="Boolean(item.instance.deleting)"
           @click="handleRedeploy(item)"
         >
           重试下发
         </NButton>
-        <NButton size="small" type="error" quaternary :disabled="Boolean(item.instance.deleting)" @click="openDelete(item)">
+        <NButton
+          size="small"
+          :type="item.instance.deleting ? 'warning' : 'error'"
+          :secondary="Boolean(item.instance.deleting)"
+          :quaternary="!item.instance.deleting"
+          @click="openDelete(item)"
+        >
           <template #icon>
             <NIcon :component="Trash2" />
           </template>
-          删除
+          {{ item.instance.deleting ? '重试删除' : '删除' }}
         </NButton>
       </template>
     </ResponsiveTable>
@@ -526,13 +563,19 @@ onUnmounted(() => {
 
     <ConfirmDialog
       :show="deleteTarget !== null"
-      :title="`确认删除服务端「${deleteTarget?.name ?? ''}」？`"
+      :title="
+        deleteTarget?.instance.deleting
+          ? `重试删除服务端「${deleteTarget?.name ?? ''}」？`
+          : `确认删除服务端「${deleteTarget?.name ?? ''}」？`
+      "
       :description="
         deleteTarget
-          ? `删除后将通知节点移除该 frps 实例。若仍有 frpc 连接到它（当前 ${deleteTarget.frpc_count} 台），删除会被拒绝。`
+          ? deleteTarget.instance.deleting
+            ? '该实例正在等待节点确认移除，再次删除将重新下发移除命令；若设备永久离线，可在「设备」详情执行「解除管理」。'
+            : `删除后将通知节点移除该 frps 实例。若仍有 frpc 连接到它（当前 ${deleteTarget.frpc_count} 台），删除会被拒绝。`
           : ''
       "
-      confirm-text="确认删除"
+      :confirm-text="deleteTarget?.instance.deleting ? '确认重试删除' : '确认删除'"
       danger
       :loading="deleting"
       :error="deleteError"
