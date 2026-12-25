@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 root=$1
 src=$2
+export E2E_SUITE=${3:-auth}
 cd "$src/tests/e2e/phase1"
 export COMPOSE_PROJECT_NAME="zfrp-t1-$(basename "$src" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | tail -c 16)"
 export E2E_IMAGE="$COMPOSE_PROJECT_NAME-panel:local"
@@ -35,17 +36,27 @@ cleanup() {
   PROXY_IP=127.0.0.1 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-proxy" timeout 60s docker compose -f proxy/compose.yml down --volumes --remove-orphans || failed=1
   timeout 60s "${D[@]}" down --volumes --remove-orphans || failed=1
   docker image rm "$E2E_IMAGE" >/dev/null 2>&1 || true
+  if docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then echo "FAIL: test image remains" >&2; failed=1; fi
   docker buildx rm "$builder" >/dev/null 2>&1 || true
-  for kind in container network volume; do
-    if [[ $kind == container ]]; then
-      found=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME") || failed=1
-    else
-      found=$(docker "$kind" ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME") || failed=1
-    fi
-    if [[ -n ${found:-} ]]; then echo "FAIL: $kind resources remain for $COMPOSE_PROJECT_NAME" >&2; failed=1; fi
+  local stable=0 deadline=$((SECONDS + 90)) pass
+  while ((SECONDS < deadline && stable < 5)); do
+    pass=1
+    for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy"; do
+      for kind in container network volume; do
+        if [[ $kind == container ]]; then
+          found=$(timeout 5s docker ps -aq --filter "label=com.docker.compose.project=$project") || pass=0
+        else
+          found=$(timeout 5s docker "$kind" ls -q --filter "label=com.docker.compose.project=$project") || pass=0
+        fi
+        [[ -z ${found:-} ]] || pass=0
+      done
+    done
+    if ((pass)); then stable=$((stable + 1)); else stable=0; fi
+    ((stable >= 5)) || sleep 2
   done
+  if ((stable < 5)); then echo 'FAIL: project resource cleanup not confirmed' >&2; failed=1; fi
   if docker buildx inspect "$builder" >/dev/null 2>&1; then echo 'FAIL: builder remains' >&2; failed=1; fi
-  ((failed == 0)) || rc=1
+  if ((failed == 0)); then touch "$src/.cleanup-ok"; else rc=1; fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -62,11 +73,12 @@ run_bounded 60s docker buildx create --name "$builder" --driver docker-container
   --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
 run_bounded 900s docker buildx build --builder "$builder" --load -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
 run_bounded 90s "${D[@]}" up -d panel
-run_bounded 180s "${D[@]}" run --rm probe
+run_bounded 480s "${D[@]}" run --rm probe
+if [[ $E2E_SUITE == auth ]]; then
 # Recreate the volume before the negative run, so setup is repeatable.
 run_bounded 60s "${D[@]}" down --volumes --remove-orphans
 run_bounded 90s "${D[@]}" up -d panel
-negative_log=$(mktemp)
+negative_log="$src/negative.log"
 if E2E_INVERT=1 run_bounded 180s "${D[@]}" run --rm probe >"$negative_log" 2>&1; then
   echo 'FAIL: inverted assertion unexpectedly passed' >&2
   exit 1
@@ -77,3 +89,4 @@ else
 fi
 
 run_bounded 600s bash proxy/run.sh
+fi

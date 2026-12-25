@@ -7,6 +7,8 @@ cd "$(dirname "$0")/../../.."
 [[ ${ZFRP_TEST_TASK:-} == t1 ]] || { echo 'ZFRP_TEST_TASK must be t1' >&2; exit 2; }
 [[ $ZFRP_TEST_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || exit 2
 ref=${1:-HEAD}
+suite=${2:-auth}
+[[ $suite == auth || $suite == enrollment ]] || { echo 'suite must be auth or enrollment' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$ref" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
@@ -15,4 +17,4 @@ cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ZFRP_TEST_PORT")
 # The remote side creates and owns a private temporary directory under the task root.
 COPYFILE_DISABLE=1 tar -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \
-  "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'rm -rf -- \"\$d\"' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\""
+  "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'if [ -f \"\$d/.cleanup-ok\" ]; then rm -rf -- \"\$d\"; else echo \"Test directory retained for cleanup: \$d\" >&2; fi' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\" '$suite'"
