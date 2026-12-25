@@ -10,11 +10,27 @@ declare module 'vue-router' {
   }
 }
 
-/** 仅允许站内相对路径，防止开放重定向。 */
+/** 仅允许站内相对路径，拒绝 //、/\ 开头及带协议的地址。 */
 export function sanitizeRedirect(raw: unknown): string {
   if (typeof raw !== 'string') return '/'
-  if (!raw.startsWith('/') || raw.startsWith('//')) return '/'
-  return raw
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return '/'
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return '/'
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://zfrp.invalid')
+    if (parsed.origin !== 'https://zfrp.invalid') return '/'
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`
+    if (!normalized.startsWith('/') || normalized.startsWith('//') || normalized.startsWith('/\\')) {
+      return '/'
+    }
+    return normalized
+  } catch {
+    return '/'
+  }
 }
 
 export const router = createRouter({
@@ -39,6 +55,9 @@ router.beforeEach(async (to) => {
   }
 
   if (to.name === 'login') {
+    if (session.status === 'unknown') {
+      await session.load()
+    }
     if (session.status === 'authenticated') {
       return sanitizeRedirect(to.query.redirect)
     }

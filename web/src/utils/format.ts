@@ -31,9 +31,9 @@ export function formatRelativeTime(value: string | null | undefined, empty = '�
   return formatDateTime(value, empty)
 }
 
-/** 将字节数格式化为易读流量单位。 */
+/** 将字节数格式化为易读流量单位；缺失数据返回“—”。 */
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '0 B'
+  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
   let val = Math.max(0, bytes)
   let idx = 0

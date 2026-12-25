@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, onUnmounted, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
-import type { Schemas } from './client'
+import { api, ApiError, unwrap, type Schemas } from './client'
 
 export type RealtimeStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 
@@ -14,7 +14,14 @@ export interface RealtimeEvent {
   data: unknown
 }
 
+export interface RealtimeTopicError {
+  topic: string
+  code: string
+  message: string
+}
+
 export type RealtimeEventHandler = (event: RealtimeEvent) => void
+export type RealtimeErrorHandler = (error: RealtimeTopicError) => void
 export type RealtimeResyncHandler = () => void
 
 const MAX_TOPICS_PER_MSG = 50
@@ -33,6 +40,32 @@ function chunkTopics(topics: string[]): string[][] {
   return chunks
 }
 
+function incrementHandlerRef<T>(
+  store: Map<string, Map<T, number>>,
+  topic: string,
+  handler: T,
+) {
+  let map = store.get(topic)
+  if (!map) {
+    map = new Map()
+    store.set(topic, map)
+  }
+  map.set(handler, (map.get(handler) ?? 0) + 1)
+}
+
+function decrementHandlerRef<T>(
+  store: Map<string, Map<T, number>>,
+  topic: string,
+  handler: T,
+) {
+  const map = store.get(topic)
+  if (!map) return
+  const next = (map.get(handler) ?? 1) - 1
+  if (next <= 0) map.delete(handler)
+  else map.set(handler, next)
+  if (map.size === 0) store.delete(topic)
+}
+
 export const useRealtimeStore = defineStore('realtime', () => {
   const status = ref<RealtimeStatus>('disconnected')
   const lastError = ref('')
@@ -47,7 +80,8 @@ export const useRealtimeStore = defineStore('realtime', () => {
 
   const topicRefCounts = new Map<string, number>()
   const serverSubscribed = new Set<string>()
-  const topicListeners = new Map<string, Set<RealtimeEventHandler>>()
+  const topicListeners = new Map<string, Map<RealtimeEventHandler, number>>()
+  const errorListeners = new Map<string, Map<RealtimeErrorHandler, number>>()
   const resyncListeners = new Set<RealtimeResyncHandler>()
 
   const isConnected = computed(() => status.value === 'connected')
@@ -102,6 +136,17 @@ export const useRealtimeStore = defineStore('realtime', () => {
     }
   }
 
+  function dispatchTopicError(errInfo: RealtimeTopicError) {
+    const exact = errorListeners.get(errInfo.topic)
+    if (exact) {
+      for (const fn of [...exact.keys()]) fn(errInfo)
+    }
+    const wildcard = errorListeners.get('*')
+    if (wildcard) {
+      for (const fn of [...wildcard.keys()]) fn(errInfo)
+    }
+  }
+
   function handleMessage(raw: string) {
     let msg: WsServerMessage
     try {
@@ -139,17 +184,26 @@ export const useRealtimeStore = defineStore('realtime', () => {
       }
       const exact = topicListeners.get(msg.topic)
       if (exact) {
-        for (const fn of [...exact]) fn(event)
+        for (const fn of [...exact.keys()]) fn(event)
       }
       const wildcard = topicListeners.get('*')
       if (wildcard) {
-        for (const fn of [...wildcard]) fn(event)
+        for (const fn of [...wildcard.keys()]) fn(event)
       }
       return
     }
 
     if (msg.type === 'error' && msg.error) {
-      lastError.value = msg.error.message || msg.error.code
+      const errMsg = msg.error.message || msg.error.code
+      lastError.value = errMsg
+      if (msg.topic) {
+        serverSubscribed.delete(msg.topic)
+      }
+      dispatchTopicError({
+        topic: msg.topic ?? '',
+        code: msg.error.code,
+        message: errMsg,
+      })
     }
   }
 
@@ -169,6 +223,18 @@ export const useRealtimeStore = defineStore('realtime', () => {
     }, delay)
   }
 
+  async function probeSessionAfterClose(): Promise<boolean> {
+    try {
+      await unwrap(api.GET('/auth/me'), { skipUnauthorizedRedirect: true })
+      return true
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        return false
+      }
+      return true
+    }
+  }
+
   function openSocket() {
     if (!shouldConnect || typeof window === 'undefined') return
     if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return
@@ -178,10 +244,20 @@ export const useRealtimeStore = defineStore('realtime', () => {
     status.value = reconnectAttempt > 0 ? 'reconnecting' : 'connecting'
 
     const socket = new WebSocket(buildWsUrl())
+    let receivedReadyForSocket = false
     ws = socket
 
     socket.onmessage = (ev) => {
+      if (ws !== socket) return
       if (typeof ev.data === 'string') {
+        try {
+          const parsed = JSON.parse(ev.data) as WsServerMessage
+          if (parsed.type === 'ready') {
+            receivedReadyForSocket = true
+          }
+        } catch {
+          // handleMessage 统一忽略非法 JSON
+        }
         handleMessage(ev.data)
       }
     }
@@ -190,10 +266,9 @@ export const useRealtimeStore = defineStore('realtime', () => {
       // close 事件会随后触发，统一处理重连
     }
 
-    socket.onclose = (ev) => {
-      if (ws === socket) {
-        ws = null
-      }
+    socket.onclose = async (ev) => {
+      if (ws !== socket) return
+      ws = null
       ready = false
       serverSubscribed.clear()
 
@@ -205,11 +280,24 @@ export const useRealtimeStore = defineStore('realtime', () => {
         return
       }
 
-      if (shouldConnect) {
-        scheduleReconnect()
-      } else {
+      if (!shouldConnect) {
         status.value = 'disconnected'
+        return
       }
+
+      if (!receivedReadyForSocket) {
+        const sessionValid = await probeSessionAfterClose()
+        if (!shouldConnect || ws !== null) return
+        if (!sessionValid) {
+          shouldConnect = false
+          status.value = 'disconnected'
+          lastError.value = '登录状态已失效'
+          unauthorizedCb?.()
+          return
+        }
+      }
+
+      scheduleReconnect()
     }
   }
 
@@ -234,17 +322,19 @@ export const useRealtimeStore = defineStore('realtime', () => {
     status.value = 'disconnected'
   }
 
-  function retainTopics(topics: string[], handler?: RealtimeEventHandler): () => void {
+  function retainTopics(
+    topics: string[],
+    handler?: RealtimeEventHandler,
+    errorHandler?: RealtimeErrorHandler,
+  ): () => void {
     const unique = [...new Set(topics.filter(Boolean))]
     for (const topic of unique) {
       topicRefCounts.set(topic, (topicRefCounts.get(topic) ?? 0) + 1)
       if (handler) {
-        let set = topicListeners.get(topic)
-        if (!set) {
-          set = new Set()
-          topicListeners.set(topic, set)
-        }
-        set.add(handler)
+        incrementHandlerRef(topicListeners, topic, handler)
+      }
+      if (errorHandler) {
+        incrementHandlerRef(errorListeners, topic, errorHandler)
       }
     }
     syncSubscriptions()
@@ -258,9 +348,10 @@ export const useRealtimeStore = defineStore('realtime', () => {
         if (next <= 0) topicRefCounts.delete(topic)
         else topicRefCounts.set(topic, next)
         if (handler) {
-          const set = topicListeners.get(topic)
-          set?.delete(handler)
-          if (set && set.size === 0) topicListeners.delete(topic)
+          decrementHandlerRef(topicListeners, topic, handler)
+        }
+        if (errorHandler) {
+          decrementHandlerRef(errorListeners, topic, errorHandler)
         }
       }
       syncSubscriptions()
@@ -288,12 +379,13 @@ export const useRealtimeStore = defineStore('realtime', () => {
 
 export interface UseRealtimeOptions {
   onEvent?: RealtimeEventHandler
+  onError?: RealtimeErrorHandler
   onResync?: RealtimeResyncHandler
 }
 
 /**
  * 在组件生命周期内订阅实时主题，并在组件卸载或主题列表变更时自动清理。
- * 断线重连或收到服务端 resync 时会自动调用 onResync。
+ * 主题列表变化时先保留新主题再释放旧主题，避免相同主题出现短暂退订窗口。
  */
 export function useRealtimeSubscription(
   topics: MaybeRefOrGetter<string[]>,
@@ -305,8 +397,9 @@ export function useRealtimeSubscription(
   const stopWatch = watch(
     () => toValue(topics),
     (nextTopics) => {
-      releaseTopics?.()
-      releaseTopics = realtime.retainTopics(nextTopics, options.onEvent)
+      const prevRelease = releaseTopics
+      releaseTopics = realtime.retainTopics(nextTopics, options.onEvent, options.onError)
+      prevRelease?.()
     },
     { immediate: true, deep: true },
   )
