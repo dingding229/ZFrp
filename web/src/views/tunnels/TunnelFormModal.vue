@@ -66,7 +66,9 @@ const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
 
 const allFrpcList = ref<Frpc[]>([])
+const frpcLoaded = ref(false)
 const frpcLoading = ref(false)
+const frpcError = ref<unknown>(null)
 let frpcSeq = 0
 let checkEpoch = 0
 
@@ -131,7 +133,11 @@ const isEdit = computed(() => props.editing !== null)
 const typeMeta = computed(() => getTunnelTypeMeta(form.type))
 
 const effectiveFrpcList = computed(() =>
-  allFrpcList.value.length > 0 ? allFrpcList.value : (props.frpcList ?? []),
+  frpcLoaded.value
+    ? allFrpcList.value
+    : allFrpcList.value.length > 0
+      ? allFrpcList.value
+      : (props.frpcList ?? []),
 )
 
 const frpcOptions = computed<SelectOption[]>(() =>
@@ -214,15 +220,25 @@ const willAutoClearItems = computed<string[]>(() => {
 async function loadFrpcList() {
   const seq = ++frpcSeq
   frpcLoading.value = true
+  frpcError.value = null
   try {
     const res = await unwrap(api.GET('/frpc'))
     if (seq !== frpcSeq) return
     allFrpcList.value = res.items
-    if (!isEdit.value && !form.frpc_id) {
-      form.frpc_id = props.defaultFrpcId || res.items[0]?.id || ''
+    frpcLoaded.value = true
+    if (!isEdit.value) {
+      const ids = new Set(res.items.map((c) => c.id))
+      if (!form.frpc_id || !ids.has(form.frpc_id)) {
+        if (props.defaultFrpcId && ids.has(props.defaultFrpcId)) {
+          form.frpc_id = props.defaultFrpcId
+        } else {
+          form.frpc_id = res.items[0]?.id ?? ''
+        }
+      }
     }
-  } catch {
-    // 列表加载失败时不覆盖已有表单内容
+  } catch (err) {
+    if (seq !== frpcSeq) return
+    frpcError.value = err
   } finally {
     if (seq === frpcSeq) frpcLoading.value = false
   }
@@ -311,7 +327,7 @@ function resetForm() {
       form.plugin_key_path = ''
     }
   } else {
-    form.frpc_id = props.defaultFrpcId || effectiveFrpcList.value[0]?.id || ''
+    form.frpc_id = props.defaultFrpcId || ''
     form.type = 'tcp'
     form.name = ''
     form.enabled = true
@@ -567,6 +583,7 @@ async function runConflictCheck(): Promise<TunnelCheckResult | null> {
   const body = buildCheckBody()
   checking.value = true
   checkError.value = null
+  submitError.value = null
   try {
     const res = await unwrap(api.POST('/tunnels/check', { body }))
     if (!props.show || epoch !== checkEpoch) return null
@@ -754,8 +771,10 @@ function goConnectFrps() {
     @update:show="(v) => !v && close()"
   >
     <div class="tunnel-form-wrap">
+      <ErrorAlert v-if="!isEdit && frpcError" :error="frpcError" retryable @retry="loadFrpcList" />
+
       <NAlert
-        v-if="!isEdit && !frpcLoading && effectiveFrpcList.length === 0"
+        v-if="!isEdit && !frpcLoading && !frpcError && effectiveFrpcList.length === 0"
         type="info"
         title="尚无可用的 frpc 连接"
       >

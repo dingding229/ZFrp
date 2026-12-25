@@ -48,6 +48,7 @@ const fieldErrors = computed(() => getFieldErrors(submitError.value))
 const allEligibleNodes = ref<NodeItem[]>([])
 const allFrpsList = ref<Frps[]>([])
 const refsLoading = ref(false)
+const refsError = ref<unknown>(null)
 let refsSeq = 0
 
 const form = reactive({
@@ -103,6 +104,7 @@ async function fetchNodesByRole(role: 'frpc' | 'hybrid'): Promise<NodeItem[]> {
 async function loadOptions() {
   const seq = ++refsSeq
   refsLoading.value = true
+  refsError.value = null
   try {
     const [frpcNodes, hybridNodes, frpsRes] = await Promise.all([
       fetchNodesByRole('frpc'),
@@ -115,15 +117,26 @@ async function loadOptions() {
     allEligibleNodes.value = [...merged.values()]
     allFrpsList.value = frpsRes.items
     if (!isEdit.value) {
-      if (!form.node_id) {
-        form.node_id = props.defaultNodeId || allEligibleNodes.value[0]?.id || ''
+      const nodeIds = new Set(allEligibleNodes.value.map((n) => n.id))
+      if (!form.node_id || !nodeIds.has(form.node_id)) {
+        if (props.defaultNodeId && nodeIds.has(props.defaultNodeId)) {
+          form.node_id = props.defaultNodeId
+        } else {
+          form.node_id = allEligibleNodes.value[0]?.id ?? ''
+        }
       }
-      if (!form.frps_id) {
-        form.frps_id = props.defaultFrpsId || allFrpsList.value[0]?.id || ''
+      const frpsIds = new Set(allFrpsList.value.map((f) => f.id))
+      if (!form.frps_id || !frpsIds.has(form.frps_id)) {
+        if (props.defaultFrpsId && frpsIds.has(props.defaultFrpsId)) {
+          form.frps_id = props.defaultFrpsId
+        } else {
+          form.frps_id = allFrpsList.value[0]?.id ?? ''
+        }
       }
     }
-  } catch {
-    // 选项加载失败时不覆盖已有输入
+  } catch (err) {
+    if (seq !== refsSeq) return
+    refsError.value = err
   } finally {
     if (seq === refsSeq) refsLoading.value = false
   }
@@ -169,8 +182,8 @@ watch(
       form.log_level = opts.log_level ?? null
       form.log_max_days = opts.log_max_days ?? null
     } else {
-      form.node_id = props.defaultNodeId || eligibleNodes.value[0]?.id || ''
-      form.frps_id = props.defaultFrpsId || allFrpsList.value[0]?.id || ''
+      form.node_id = props.defaultNodeId || ''
+      form.frps_id = props.defaultFrpsId || ''
       form.name = ''
       form.transport_protocol = 'tcp'
       form.frp_version = ''
@@ -300,8 +313,10 @@ function goCreateFrps() {
         frpc 公共连接参数更改无法热重载，保存后将重启该 frpc 实例并导致其隧道短暂中断。
       </NAlert>
 
+      <ErrorAlert v-if="!isEdit && refsError" :error="refsError" retryable @retry="loadOptions" />
+
       <NAlert
-        v-if="!isEdit && !refsLoading && allFrpsList.length === 0"
+        v-if="!isEdit && !refsLoading && !refsError && allFrpsList.length === 0"
         type="info"
         title="尚无可用的 frps 服务端"
       >

@@ -108,12 +108,17 @@ watch(
   ([open, id], prev) => {
     const [prevOpen, prevId] = prev ?? [false, undefined]
     if (open === prevOpen && id === prevId) return
+    revisions.value = []
+    revisionsError.value = null
+    revisionDetail.value = null
+    configError.value = null
+    configModalOpen.value = false
     actionError.value = null
     if (open && id) {
       void loadRevisions()
     } else {
-      revisions.value = []
-      revisionsError.value = null
+      revisionsSeq += 1
+      configSeq += 1
     }
   },
   { immediate: true },

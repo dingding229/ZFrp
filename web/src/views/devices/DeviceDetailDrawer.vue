@@ -152,15 +152,19 @@ watch(
   ([open, nodeId], prev) => {
     const [prevOpen, prevNodeId] = prev ?? [false, undefined]
     if (open === prevOpen && nodeId === prevNodeId) return
+    events.value = []
+    eventsError.value = null
+    orphans.value = []
+    orphansError.value = null
+    profileError.value = null
+    credError.value = null
     if (open && nodeId && props.node) {
       editForm.name = props.node.name
       editForm.remark = props.node.remark
-      profileError.value = null
-      credError.value = null
       void Promise.all([loadEvents(), loadOrphans()])
-    } else if (!open) {
-      events.value = []
-      orphans.value = []
+    } else {
+      eventsSeq += 1
+      orphansSeq += 1
     }
   },
   { immediate: true },

@@ -44,6 +44,7 @@ const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
 const allEligibleNodes = ref<NodeItem[]>([])
 const nodesLoading = ref(false)
+const nodesError = ref<unknown>(null)
 let nodesSeq = 0
 
 const form = reactive({
@@ -98,6 +99,7 @@ async function fetchNodesByRole(role: 'frps' | 'hybrid'): Promise<NodeItem[]> {
 async function loadEligibleNodes() {
   const seq = ++nodesSeq
   nodesLoading.value = true
+  nodesError.value = null
   try {
     const [frpsNodes, hybridNodes] = await Promise.all([
       fetchNodesByRole('frps'),
@@ -107,11 +109,14 @@ async function loadEligibleNodes() {
     const merged = new Map<string, NodeItem>()
     for (const n of [...frpsNodes, ...hybridNodes]) merged.set(n.id, n)
     allEligibleNodes.value = [...merged.values()]
-    if (!isEdit.value && !form.node_id && allEligibleNodes.value.length > 0) {
-      form.node_id = allEligibleNodes.value[0]!.id
+    if (!isEdit.value) {
+      if (!form.node_id || !allEligibleNodes.value.some((n) => n.id === form.node_id)) {
+        form.node_id = allEligibleNodes.value[0]?.id ?? ''
+      }
     }
-  } catch {
-    // 节点列表加载失败时不覆盖已有表单内容
+  } catch (err) {
+    if (seq !== nodesSeq) return
+    nodesError.value = err
   } finally {
     if (seq === nodesSeq) nodesLoading.value = false
   }
@@ -184,7 +189,7 @@ function resetForm() {
     form.log_level = opts.log_level ?? null
     form.log_max_days = opts.log_max_days ?? null
   } else {
-    form.node_id = eligibleNodes.value[0]?.id ?? ''
+    form.node_id = ''
     form.name = ''
     form.public_host = ''
     form.bind_addr = '0.0.0.0'
@@ -395,8 +400,10 @@ function goEnrollFrpsNode() {
         {{ editing.tunnel_count }} 条隧道）。若端口范围或域名收缩导致现有隧道失效，保存将被拒绝。
       </NAlert>
 
+      <ErrorAlert v-if="!isEdit && nodesError" :error="nodesError" retryable @retry="loadEligibleNodes" />
+
       <NAlert
-        v-if="!isEdit && !nodesLoading && eligibleNodes.length === 0"
+        v-if="!isEdit && !nodesLoading && !nodesError && eligibleNodes.length === 0"
         type="info"
         title="尚无可用的服务端节点"
         class="form-alert"

@@ -42,6 +42,7 @@ const fieldErrors = computed(() => getFieldErrors(submitError.value))
 const allPrivateTunnels = ref<Tunnel[]>([])
 const allFrpcList = ref<Frpc[]>([])
 const refsLoading = ref(false)
+const refsError = ref<unknown>(null)
 let refsSeq = 0
 
 const form = reactive({
@@ -125,6 +126,7 @@ function pickDefaultFrpcForTunnel(t: Tunnel | null): string {
 async function loadOptions() {
   const seq = ++refsSeq
   refsLoading.value = true
+  refsError.value = null
   try {
     const [stcpList, sudpList, xtcpList, frpcRes] = await Promise.all([
       fetchPrivateTunnelsByType('stcp'),
@@ -144,19 +146,31 @@ async function loadOptions() {
     allFrpcList.value = frpcRes.items
 
     if (!isEdit.value) {
-      if (!form.tunnel_id) {
-        form.tunnel_id = props.defaultTunnelId || privateTunnels.value[0]?.id || ''
+      const tunnelIds = new Set(privateTunnels.value.map((t) => t.id))
+      if (!form.tunnel_id || !tunnelIds.has(form.tunnel_id)) {
+        if (props.defaultTunnelId && tunnelIds.has(props.defaultTunnelId)) {
+          form.tunnel_id = props.defaultTunnelId
+        } else {
+          form.tunnel_id = privateTunnels.value[0]?.id ?? ''
+        }
       }
       const target = privateTunnels.value.find((t) => t.id === form.tunnel_id) ?? null
       if (target && !form.name.trim()) {
         form.name = `${target.name}-visitor`
       }
-      if (!form.frpc_id) {
+      const eligibleIds = new Set(
+        (target
+          ? allFrpcList.value.filter((c) => c.frps_id === target.frps_id)
+          : allFrpcList.value
+        ).map((c) => c.id),
+      )
+      if (!form.frpc_id || !eligibleIds.has(form.frpc_id)) {
         form.frpc_id = pickDefaultFrpcForTunnel(target)
       }
     }
-  } catch {
-    // 选项加载失败时不覆盖用户输入
+  } catch (err) {
+    if (seq !== refsSeq) return
+    refsError.value = err
   } finally {
     if (seq === refsSeq) refsLoading.value = false
   }
@@ -189,10 +203,10 @@ watch(
       form.max_retries_an_hour = opts.max_retries_an_hour ?? null
       form.min_retry_interval = opts.min_retry_interval ?? null
     } else {
-      const tid = props.defaultTunnelId || privateTunnels.value[0]?.id || ''
+      const tid = props.defaultTunnelId || ''
       form.tunnel_id = tid
-      const t = privateTunnels.value.find((item) => item.id === tid) ?? null
-      form.frpc_id = pickDefaultFrpcForTunnel(t)
+      const t = props.defaultTunnel && props.defaultTunnel.id === tid ? props.defaultTunnel : null
+      form.frpc_id = ''
       form.name = t ? `${t.name}-visitor` : ''
       form.enabled = true
       form.bind_addr = '127.0.0.1'
@@ -310,7 +324,9 @@ function close() {
     @update:show="(v) => !v && close()"
   >
     <div class="visitor-form-wrap">
-      <NAlert v-if="!isEdit && !refsLoading && privateTunnels.length === 0" type="info">
+      <ErrorAlert v-if="!isEdit && refsError" :error="refsError" retryable @retry="loadOptions" />
+
+      <NAlert v-if="!isEdit && !refsLoading && !refsError && privateTunnels.length === 0" type="info">
         当前没有 stcp、sudp 或 xtcp 隧道。请先创建此类安全隧道后再添加访问端。
       </NAlert>
 

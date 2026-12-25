@@ -131,11 +131,12 @@ watch(
     if (open === prevOpen && id === prevId) return
     resetRotateState()
     actionError.value = null
+    revisions.value = []
+    revisionsError.value = null
+    revisionDetail.value = null
+    configError.value = null
     if (open && id) {
       void loadRevisions()
-    } else {
-      revisions.value = []
-      revisionsError.value = null
     }
   },
   { immediate: true },
