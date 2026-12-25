@@ -186,7 +186,8 @@ frps 的流量计数保存在内存中，按 frps 所在机器的日期归零，
 | 写请求与 WebSocket 的 Origin | 必须与该地址完全相同，不看 Host | 与请求的 Host 相同 |
 
 不根据 `X-Forwarded-Proto` 或 `X-Forwarded-Host` 判断。WebSocket 请求必须带 Origin。
-经反向代理提供 HTTPS 时必须设置它，否则 Cookie 不带 Secure。
+经反向代理提供 HTTPS 时必须设置它，否则 Cookie 不带 Secure。未设置时面板启动会输出一条告警，
+直接访问面板可以忽略，在 HTTPS 反向代理后面则应立即补上并重启。
 
 ### 反向代理
 
