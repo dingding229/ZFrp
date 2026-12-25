@@ -16,6 +16,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 )
 
 type nodeList struct {
@@ -28,6 +29,7 @@ type nodeList struct {
 }
 
 func TestNodeAPI(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	a, b := newNode(t, p, "Alpha"), newNode(t, p, "beta_1")
 	conn := connect(t, p, a)
@@ -110,6 +112,7 @@ func TestNodeAPI(t *testing.T) {
 }
 
 func TestClip(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   string
 		n    int
@@ -122,6 +125,7 @@ func TestClip(t *testing.T) {
 }
 
 func TestDownload(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	get := func(path string) (*http.Response, []byte) {
 		resp, err := http.Get(p.URL + "/api/v1/agent/download/" + path)
@@ -147,6 +151,7 @@ func TestDownload(t *testing.T) {
 }
 
 func TestInstallCommand(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	var out struct {
 		Code, Compose  string
@@ -162,7 +167,7 @@ func TestInstallCommand(t *testing.T) {
 	if !strings.Contains(out.InstallCommand, "--panel '"+p.URL+"'") || !strings.HasSuffix(out.InstallCommand, "--allow-insecure") || !strings.Contains(out.Compose, "ZFRP_ALLOW_INSECURE") {
 		t.Fatal(out.InstallCommand)
 	}
-	p.Settings.Value.PublicURL = "https://x.example/a'$b/"
+	p.Settings.Set(settings.Settings{PublicURL: "https://x.example/a'$b/"})
 	create("b")
 	if !strings.Contains(out.InstallCommand, `--panel 'https://x.example/a'\''$b' --code '`+out.Code+`'`) || strings.Contains(out.InstallCommand, "insecure") {
 		t.Fatal(out.InstallCommand)
@@ -174,6 +179,7 @@ func TestInstallCommand(t *testing.T) {
 
 // 在临时目录中实际运行安装脚本。下载到的是本测试程序，见 TestMain。
 func TestInstallScript(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("安装脚本只支持 Linux")
 	}

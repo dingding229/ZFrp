@@ -13,6 +13,7 @@ import (
 )
 
 func TestEnroll(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	code, hash := p.Code("设备", ""), hashOf(t, protocol.NewSecret())
 	status, first := enroll(t, p, code, hash)
@@ -35,6 +36,7 @@ func TestEnroll(t *testing.T) {
 }
 
 func TestEnrollRejected(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	reject := func(why, code, hash string) {
 		t.Helper()
@@ -96,6 +98,7 @@ func TestEnrollRejected(t *testing.T) {
 }
 
 func TestEnrollBadHash(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	code := p.Code("a", "")
 	good := hashOf(t, protocol.NewSecret())
@@ -116,6 +119,7 @@ func TestEnrollBadHash(t *testing.T) {
 
 // 多台设备同时抢用一个注册码，只有一台成功。
 func TestEnrollConcurrent(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	code := p.Code("race", "")
 	const n = 20
@@ -145,6 +149,7 @@ func TestEnrollConcurrent(t *testing.T) {
 
 // 重新接入保留节点，旧凭证与旧连接立即失效。
 func TestReEnroll(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	old := newNode(t, p, "a")
 	conn := connect(t, p, old)
@@ -162,22 +167,24 @@ func TestReEnroll(t *testing.T) {
 
 // 审计写不进去时整个注册回滚，注册码仍可用。
 func TestEnrollAtomic(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	code, hash := p.Code("a", ""), hashOf(t, protocol.NewSecret())
-	p.Audit.Err = errors.New("audit down")
+	p.Audit.Fail(errors.New("audit down"))
 	if status, _ := enroll(t, p, code, hash); status != 500 {
 		t.Fatal(status)
 	}
 	if n := p.Count(`SELECT COUNT(*) FROM nodes`); n != 0 {
 		t.Fatal("残留了节点")
 	}
-	p.Audit.Err = nil
+	p.Audit.Fail(nil)
 	if status, _ := enroll(t, p, code, hash); status != 200 {
 		t.Fatal(status)
 	}
 }
 
 func TestEnrollNames(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	long := strings.Repeat("名", node.FreeNameMax)
 	codes := []string{p.Code(long, ""), p.Code(long, ""), p.Code(long, "")}

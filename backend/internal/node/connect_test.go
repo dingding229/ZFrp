@@ -12,9 +12,11 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 )
 
 func TestForgedCredentials(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	a, b := newNode(t, p, "a"), newNode(t, p, "b")
 	rawHash, _ := hex.DecodeString(hashOf(t, a.secret))
@@ -41,6 +43,7 @@ func TestForgedCredentials(t *testing.T) {
 }
 
 func TestRevoke(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c, other := newNode(t, p, "a"), newNode(t, p, "b")
 	conn, unaffected := connect(t, p, c), connect(t, p, other)
@@ -69,6 +72,7 @@ func TestRevoke(t *testing.T) {
 
 // 吊销发生在 HTTP 鉴权之后、hello 之前，也不能放行。
 func TestRevokeDuringHandshake(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	conn := open(t, p, c)
@@ -80,8 +84,27 @@ func TestRevokeDuringHandshake(t *testing.T) {
 	}
 }
 
+// 吊销恰好发生在握手通过之后、连接登记之前：此时没有连接可断开，必须由登记后的复查拦住。
+func TestRevokeBeforeRegister(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	var c credential
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeRegister(func() { p.Do("POST", "/nodes/"+c.nodeID+"/credential/revoke", nil, nil) })
+	})
+	c = newNode(t, p, "a")
+	conn := open(t, p, c)
+	conn.send(protocol.TypeHello, "", hello())
+	conn.closed(protocol.CloseCredentialRevoked)
+	eventually(t, "节点离线", func() bool { return !p.Node.Online(c.nodeID) })
+	if n := countEvents(p, c.nodeID, "node.online"); n != 0 {
+		t.Fatal("不应视为上线")
+	}
+}
+
 // 反复让吊销与连接同时发生，无论先后，最终都不能有连接存活。
 func TestRevokeRace(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	for i := range 20 {
 		c := newNode(t, p, "race"+string(rune('a'+i)))
@@ -96,6 +119,7 @@ func TestRevokeRace(t *testing.T) {
 }
 
 func TestDuplicateConnection(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	first := connect(t, p, c)
@@ -137,6 +161,7 @@ func TestReconnectIsNotDuplicate(t *testing.T) {
 }
 
 func TestProtocolVersion(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	connect(t, p, c)
@@ -160,6 +185,7 @@ func TestProtocolVersion(t *testing.T) {
 }
 
 func TestBadHandshake(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	for why, raw := range map[string]string{
@@ -220,6 +246,7 @@ func TestStopClosesConnections(t *testing.T) {
 }
 
 func TestCredentialEncoding(t *testing.T) {
+	t.Parallel()
 	s := protocol.NewSecret()
 	if _, err := protocol.HashSecret(s); err != nil {
 		t.Fatal(err)

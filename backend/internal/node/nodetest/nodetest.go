@@ -164,18 +164,25 @@ func (allow) AuthenticateAdmin(*http.Request) (httpapi.Principal, error) {
 	return httpapi.Principal{SessionID: "ses_test"}, nil
 }
 
-// Auditor 记录审计条目；Err 非空时返回该错误。
+// Auditor 记录审计条目。
 type Auditor struct {
 	mu      sync.Mutex
 	entries []auth.AuditEntry
-	Err     error
+	err     error
+}
+
+// Fail 让之后的写入返回 err；nil 恢复正常。
+func (a *Auditor) Fail(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.err = err
 }
 
 func (a *Auditor) Record(_ context.Context, _ store.Querier, e auth.AuditEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.Err != nil {
-		return a.Err
+	if a.err != nil {
+		return a.err
 	}
 	a.entries = append(a.entries, e)
 	return nil
@@ -191,10 +198,15 @@ func (a *Auditor) Actions() []string {
 	return out
 }
 
-// Settings 返回固定的设置。
+// Settings 返回测试指定的设置。
 type Settings struct {
 	settings.Service // 只实现测试用到的方法
-	Value            settings.Settings
+	value            atomic.Value
 }
 
-func (s *Settings) Get(context.Context) (settings.Settings, error) { return s.Value, nil }
+func (s *Settings) Set(v settings.Settings) { s.value.Store(v) }
+
+func (s *Settings) Get(context.Context) (settings.Settings, error) {
+	v, _ := s.value.Load().(settings.Settings)
+	return v, nil
+}

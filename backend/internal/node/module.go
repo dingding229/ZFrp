@@ -104,6 +104,8 @@ type Module struct {
 
 	stopping context.Context // 面板停止时取消，用于中断尚未完成的握手
 	stop     context.CancelFunc
+
+	beforeRegister func() // 仅供测试：在握手通过与登记连接之间插入操作
 }
 
 var (

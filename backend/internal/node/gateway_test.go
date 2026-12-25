@@ -18,6 +18,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/id"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 )
 
 // results 收集交给业务模块的命令结果。
@@ -66,6 +67,7 @@ func status(p *nodetest.Panel, cmdID string) string {
 }
 
 func TestEnqueueFollowsTransaction(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	conn := connect(t, p, c)
@@ -103,6 +105,7 @@ func TestEnqueueFollowsTransaction(t *testing.T) {
 
 // 没有结果的命令在每次重连、面板重启后以相同 ID 重发；得到结果后不再发送，也只通知一次。
 func TestCommandResentUntilResult(t *testing.T) {
+	t.Parallel()
 	var r results
 	p := newPanel(t, func(m *node.Module) { m.Handle(protocol.TypeResult, r.handle) })
 	c := newNode(t, p, "a")
@@ -133,6 +136,7 @@ func TestCommandResentUntilResult(t *testing.T) {
 
 // 处理函数暂时失败时，稍后重新取得结果，不需要等断线重连。
 func TestResultRetriedWhenHandlerFails(t *testing.T) {
+	t.Parallel()
 	r := results{fail: 2}
 	p := newPanel(t, func(m *node.Module) { m.Handle(protocol.TypeResult, r.handle) })
 	c := newNode(t, p, "a")
@@ -152,6 +156,7 @@ func TestResultRetriedWhenHandlerFails(t *testing.T) {
 
 // 一个节点不能冒充其他节点回复命令，也不能凭空更换凭证。
 func TestForgedResults(t *testing.T) {
+	t.Parallel()
 	var r results
 	p := newPanel(t, func(m *node.Module) {
 		m.Handle(protocol.TypeResult, r.handle)
@@ -180,6 +185,7 @@ func TestForgedResults(t *testing.T) {
 }
 
 func TestSupersededUnsupportedExpired(t *testing.T) {
+	t.Parallel()
 	var r results
 	p := newPanel(t, func(m *node.Module) { m.Handle(protocol.TypeResult, r.handle) })
 	c := newNode(t, p, "a")
@@ -225,6 +231,7 @@ func TestSupersededUnsupportedExpired(t *testing.T) {
 }
 
 func TestEnqueueRejects(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	if _, err := p.Node.Enqueue(t.Context(), p.DB, c.nodeID, protocol.TypeLogsQuery, protocol.LogsQuery{}); err == nil {
@@ -242,6 +249,7 @@ func TestEnqueueRejects(t *testing.T) {
 
 // 对账在发送命令之前完成；对账失败会断开并在重连后重试。
 func TestOnConnect(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	calls := 0
 	var p *nodetest.Panel
@@ -285,6 +293,7 @@ func TestOnConnect(t *testing.T) {
 }
 
 func TestEvents(t *testing.T) {
+	t.Parallel()
 	var r results
 	r.fail = 1
 	p := newPanel(t, func(m *node.Module) { m.Handle(protocol.TypeEvent, r.handle) })
@@ -350,17 +359,18 @@ func TestEvents(t *testing.T) {
 }
 
 func TestEventRetention(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	if _, err := p.DB.Exec(`UPDATE node_events SET occurred_at = ?`, time.Now().AddDate(0, 0, -10).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	p.Settings.Value.EventRetentionDays = 30
+	p.Settings.Set(settings.Settings{EventRetentionDays: 30})
 	p.Node.Sweep(t.Context())
 	if countEvents(p, c.nodeID, "node.enrolled") != 1 {
 		t.Fatal("过早清理")
 	}
-	p.Settings.Value.EventRetentionDays = 7
+	p.Settings.Set(settings.Settings{EventRetentionDays: 7})
 	p.Node.Sweep(t.Context())
 	if countEvents(p, c.nodeID, "node.enrolled") != 0 {
 		t.Fatal("没有清理")
@@ -368,6 +378,7 @@ func TestEventRetention(t *testing.T) {
 }
 
 func TestCall(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	code := func(err error) string {
@@ -413,6 +424,7 @@ func TestCall(t *testing.T) {
 }
 
 func TestRotateRejects(t *testing.T) {
+	t.Parallel()
 	p := newPanel(t, nil)
 	c := newNode(t, p, "a")
 	path := "/nodes/" + c.nodeID + "/credential/rotate"

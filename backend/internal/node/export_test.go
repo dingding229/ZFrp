@@ -15,6 +15,7 @@ func (m *Module) FastTimers() {
 }
 
 func (m *Module) SetHeartbeat(d time.Duration) { m.timing.heartbeat = d }
+func (m *Module) BeforeRegister(f func())      { m.beforeRegister = f }
 func (m *Module) Sweep(ctx context.Context)    { m.sweep(ctx) }
 
 var (

@@ -112,6 +112,9 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 		return
 	}
 	c.lastMessage.Store(time.Now().UnixMilli())
+	if m.beforeRegister != nil {
+		m.beforeRegister()
+	}
 	if !m.register(c) {
 		c.close(websocket.StatusGoingAway, "panel shutting down")
 		return
@@ -210,12 +213,12 @@ func (m *Module) replace(old, by *conn) {
 	ctx, cancel := context.WithTimeout(old.ctx, m.timing.probe)
 	alive := old.ws.Ping(ctx) == nil
 	cancel()
-	old.close(protocol.CloseReplaced, "replaced by a new connection")
 	if alive {
 		m.Log.Warn("同一节点凭证同时建立了两个连接", "node_id", old.principal.NodeID)
 		m.recordEvent(context.WithoutCancel(by.ctx), old.principal.NodeID, protocol.LevelWarning, "node.duplicate_connection",
 			"同一节点凭证同时建立了两个连接，旧连接已断开。如果反复出现，说明凭证被复制到了多台设备，请吊销后分别接入")
 	}
+	old.close(protocol.CloseReplaced, "replaced by a new connection")
 }
 
 func (m *Module) unregister(c *conn) {

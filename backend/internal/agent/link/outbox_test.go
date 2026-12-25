@@ -23,6 +23,7 @@ func openTestOutbox(t *testing.T, dir string) *outbox {
 }
 
 func TestOutboxStats(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	o := openTestOutbox(t, dir)
 	put := func(instance, day, epoch string, in int64) {
@@ -65,6 +66,7 @@ func TestOutboxStats(t *testing.T) {
 }
 
 func TestOutboxEventLimit(t *testing.T) {
+	t.Parallel()
 	o := openTestOutbox(t, t.TempDir())
 	for i := range maxEvents + 5 {
 		if err := o.putEvent(protocol.Event{Type: fmt.Sprint(i)}); err != nil {
@@ -86,6 +88,7 @@ func TestOutboxEventLimit(t *testing.T) {
 
 // 离线期间的事件在重连后补发，经过 agent 重启也不丢失、不重复。
 func TestOfflineEventsDelivered(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	p.Stop()
@@ -106,6 +109,7 @@ func TestOfflineEventsDelivered(t *testing.T) {
 }
 
 func TestJournal(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "commands.json")
 	j, err := openJournal(path)
 	if err != nil {
@@ -155,6 +159,7 @@ func TestJournal(t *testing.T) {
 }
 
 func TestBackoff(t *testing.T) {
+	t.Parallel()
 	var b backoff
 	for _, base := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60} {
 		base *= time.Second

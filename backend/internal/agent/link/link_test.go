@@ -43,6 +43,7 @@ func countEvents(p *nodetest.Panel, typ string) int {
 
 // 断网、面板重启和重复下发穿插发生时，每条命令恰好执行一次，且面板最终得到全部结果。
 func TestExactlyOnceUnderFaults(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	results := map[string]int{}
 	p := nodetest.New(t, func(m *node.Module) {
@@ -105,6 +106,7 @@ func TestExactlyOnceUnderFaults(t *testing.T) {
 
 // 执行期间断网：命令不中断，恢复后面板得到原来的结果。
 func TestDisconnectDuringCommand(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	net := newProxy(t, p.URL)
 	started, finish := make(chan struct{}), make(chan struct{})
@@ -131,6 +133,7 @@ func TestDisconnectDuringCommand(t *testing.T) {
 
 // 执行期间 agent 重启：不重复执行，回复 interrupted；排队中尚未开始的命令在重启后执行。
 func TestRestartDuringCommand(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	started := make(chan struct{}, 10)
 	var runs sync.Map
@@ -166,6 +169,7 @@ func TestRestartDuringCommand(t *testing.T) {
 }
 
 func TestCommandErrors(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	got := map[string]protocol.Envelope{}
 	p := nodetest.New(t, func(m *node.Module) {
@@ -217,6 +221,7 @@ func TestCommandErrors(t *testing.T) {
 }
 
 func TestTransientCommands(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	cancelled := make(chan struct{})
 	entered := make(chan struct{})
@@ -250,6 +255,7 @@ func TestTransientCommands(t *testing.T) {
 }
 
 func TestRotateCredential(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	old := d.link.identity().Secret
@@ -277,6 +283,7 @@ func TestRotateCredential(t *testing.T) {
 
 // 更换凭证时，确认丢失、agent 重启都能从断点继续。
 func TestRotateResumes(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	old := d.link.identity().Secret
@@ -316,6 +323,7 @@ func TestRotateResumes(t *testing.T) {
 
 // 面板不认识已确认的新密钥时（例如恢复了旧备份），退回旧密钥继续工作。
 func TestRotateFallsBack(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	d.stop()
@@ -330,6 +338,7 @@ func TestRotateFallsBack(t *testing.T) {
 }
 
 func TestRevokedThenReEnrolled(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	nodeID := d.nodeID()
@@ -362,6 +371,7 @@ func TestRevokedThenReEnrolled(t *testing.T) {
 }
 
 func TestEnrollmentErrors(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	for _, code := range []string{"", "bad"} {
 		l := newLink(t, newDevice(t, p.URL, "", nil).dir, p.URL, code)
@@ -373,6 +383,7 @@ func TestEnrollmentErrors(t *testing.T) {
 
 // 面板已处理注册但响应丢失，期间 agent 还重启过：重试得到同一节点。
 func TestEnrollResponseLost(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	var calls atomic.Int32
 	lossy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -400,6 +411,7 @@ func TestEnrollResponseLost(t *testing.T) {
 }
 
 func TestTwoAgentsSameCredential(t *testing.T) {
+	t.Parallel()
 	p := nodetest.New(t, nil)
 	first := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	second := newDevice(t, p.URL, first.code, nil)
@@ -432,6 +444,7 @@ func fakePanel(t *testing.T, serve func(ws *websocket.Conn)) string {
 }
 
 func TestIncompatiblePanel(t *testing.T) {
+	t.Parallel()
 	welcome := func(v int) func(*websocket.Conn) {
 		return func(ws *websocket.Conn) {
 			e, _ := protocol.NewEnvelope("m", protocol.TypeWelcome, "", protocol.Welcome{Protocol: v, HeartbeatSeconds: 1})
