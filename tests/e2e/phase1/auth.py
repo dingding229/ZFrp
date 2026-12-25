@@ -110,6 +110,13 @@ def main():
     expect(a, 'GET', '/auth/me', 200)
     with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
         assert db.execute('SELECT count(*) FROM login_attempts WHERE success=0').fetchone()[0] >= 5
+        audit = ''.join(row[0] for row in db.execute('SELECT detail FROM audit_logs'))
+        for private in [PASSWORD, NEW_PASSWORD, secret, *recovery]:
+            assert private not in audit, 'sensitive authentication material appeared in audit detail'
+        for handler in a.handlers:
+            if isinstance(handler, urllib.request.HTTPCookieProcessor):
+                for cookie in handler.cookiejar:
+                    assert cookie.value not in audit, 'session cookie appeared in audit detail'
     print('PASS: setup, login, session invalidation, TOTP, replay, rate limit, DB state')
 
 
