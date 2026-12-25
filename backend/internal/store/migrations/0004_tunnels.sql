@@ -13,7 +13,7 @@ CREATE TABLE tunnels (
     remote_port     INTEGER CHECK (remote_port BETWEEN 1 AND 65535),
     subdomain       TEXT COLLATE NOCASE,
     lb_group        TEXT NOT NULL DEFAULT '',
-    secrets_enc     BLOB,                               -- secretKey、httpPassword、groupKey、插件口令
+    secrets_enc     BLOB,                               -- secretKey、httpPassword、groupKey、插件口令、所有请求头与响应头
     options         TEXT NOT NULL DEFAULT '{}',         -- 其余选项，结构见 openapi TunnelOptions
     remark          TEXT NOT NULL DEFAULT '',
     runtime_status  TEXT NOT NULL DEFAULT 'unknown'

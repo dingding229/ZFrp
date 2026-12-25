@@ -10,7 +10,7 @@ info:
 
     **鉴权**：每个接口用 `x-access` 标明方式，后端测试会核对它与实际路由一致。
     - `public`：无需登录。
-    - `admin`：管理员会话，Cookie `zfrp_session`（HttpOnly、SameSite=Strict，HTTPS 下带 Secure）。
+    - `admin`：管理员会话，Cookie `zfrp_session`（HttpOnly、SameSite=Strict；对外地址为 HTTPS 时带 Secure）。
     - `agent`：节点凭证，`Authorization: Bearer <node_id>.<secret>`。
 
     **跨站防护**：浏览器发起的跨站写请求返回 403 `cross_origin_denied`，前端无需额外处理。
@@ -25,7 +25,7 @@ info:
 
     **分页**：`page` 从 1 开始，`page_size` 默认 20、最大 100，响应包含 `items`、`page`、`page_size`、`total`。
 
-    **敏感值**：frp token、访问密钥、通知渠道口令等只写不读，读取时用 `has_*` 表示是否已设置；
+    **敏感值**：frp token、访问密钥、隧道请求头与响应头的值、通知渠道口令等只写不读，读取时用 `has_*` 表示是否已设置；
     更新时省略表示不变，传空字符串表示清除。
 
     **配置下发**：保存成功只表示已写入数据库并排队下发。是否生效看 `sync` 字段，
@@ -426,7 +426,7 @@ paths:
       operationId: revokeNodeCredential
       summary: 吊销节点凭证
       description: |
-        立即断开 agent 并拒绝其重连。设备上已运行的 frp 不会停止；要彻底阻止该设备，请同时轮换对应 frps 的 token。
+        立即断开 agent 并拒绝其重连，未完成的凭证更换一并作废。设备上已运行的 frp 不会停止；要彻底阻止该设备，请同时轮换对应 frps 的 token。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
@@ -440,7 +440,7 @@ paths:
       operationId: rotateNodeCredential
       summary: 更换节点凭证
       description: |
-        由 agent 生成新密钥；用新密钥重连成功后旧凭证才失效。
+        由 agent 生成新密钥；用新密钥重连成功后旧凭证才失效。上一次更换未完成时不会创建第二次。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
@@ -452,6 +452,43 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/orphans:
+    get:
+      tags: [instances]
+      operationId: listOrphanInstances
+      summary: 面板没有记录的实例
+      description: |
+        节点上存在、但面板没有记录的 frp 实例，通常出现在恢复旧备份之后。
+        它们会继续运行，不会被自动删除。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/OrphanInstance'}}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/orphans/{instance_id}:
+    delete:
+      tags: [instances]
+      operationId: removeOrphanInstance
+      summary: 确认移除未记录的实例
+      description: |
+        停止该 frp 进程并删除其本地文件，不可恢复。节点离线时在重连后执行。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - {name: instance_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '202':
+          description: 已受理，后台执行
         default: {$ref: '#/components/responses/Error'}
   /enrollments:
     get:
@@ -1097,7 +1134,7 @@ paths:
       operationId: deleteTunnel
       summary: 删除隧道
       description: |
-        同时删除指向它的访问端。
+        同时删除指向它的访问端，并重新下发所有受影响设备的配置。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
@@ -1809,7 +1846,7 @@ components:
       type: object
       required: [public_url, timezone, frp_download_mirror, event_retention_days, audit_retention_days, hourly_stats_days, daily_stats_days]
       properties:
-        public_url: {type: string, description: agent 连接面板用的地址，生成安装命令时使用}
+        public_url: {type: string, description: agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL}
         timezone: {type: string, description: IANA 时区，影响按天统计和定时备份, examples: [Asia/Shanghai]}
         frp_download_mirror: {type: string, description: frp 下载地址前缀，空为官方 Release；校验值始终取自官方}
         event_retention_days: {type: integer, minimum: 1, maximum: 3650}
@@ -1820,7 +1857,7 @@ components:
       type: object
       minProperties: 1
       properties:
-        public_url: {type: string, description: agent 连接面板用的地址，生成安装命令时使用}
+        public_url: {type: string, description: agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL}
         timezone: {type: string, description: IANA 时区，影响按天统计和定时备份, examples: [Asia/Shanghai]}
         frp_download_mirror: {type: string, description: frp 下载地址前缀，空为官方 Release；校验值始终取自官方}
         event_retention_days: {type: integer, minimum: 1, maximum: 3650}
@@ -1965,6 +2002,17 @@ components:
         last_error: {type: string}
         deleting: {type: boolean, description: 正在等待节点确认移除}
         status_at: {type: [string, 'null'], format: date-time}
+    OrphanInstance:
+      type: object
+      required: [instance_id, kind, state, version, removing, first_seen_at, last_seen_at]
+      properties:
+        instance_id: {type: string}
+        kind: {type: string, enum: [frps, frpc]}
+        state: {$ref: '#/components/schemas/InstanceState'}
+        version: {type: string}
+        removing: {type: boolean, description: 已确认移除，等待节点执行}
+        first_seen_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
     InstanceControl:
       type: object
       required: [action]
@@ -2118,7 +2166,18 @@ components:
       type: string
       enum: [unknown, waiting, running, error, offline]
       description: offline 表示节点离线或实例已停止；停用的隧道看 enabled
-    HeaderMap: {type: object, additionalProperties: {type: string}}
+    HeaderValues:
+      type: object
+      description: 头名称到值，名称不区分大小写。只写不读；出现的名称被设置，值为 null 表示删除，未出现的保持不变
+      additionalProperties: {type: [string, 'null']}
+    HeaderNames:
+      type: object
+      description: 已设置的头名称；值可能含密钥，因此从不返回
+      required: [request_headers, response_headers, plugin_request_headers]
+      properties:
+        request_headers: {type: array, items: {type: string}}
+        response_headers: {type: array, items: {type: string}}
+        plugin_request_headers: {type: array, items: {type: string}}
     TunnelPlugin:
       type: object
       description: frpc 客户端插件；使用后不填 local_ip 与 local_port
@@ -2132,7 +2191,6 @@ components:
         unix_path: {type: string}
         username: {type: string, description: http_proxy、static_file 的 httpUser 或 socks5 的 username；口令见 secrets.plugin_password}
         host_header_rewrite: {type: string}
-        request_headers: {$ref: '#/components/schemas/HeaderMap'}
         enable_http2: {type: boolean}
         crt_path: {type: string, description: 设备上的证书路径}
         key_path: {type: string, description: 设备上的私钥路径}
@@ -2158,8 +2216,6 @@ components:
         locations: {type: array, items: {type: string}, description: 仅 http，URL 路径前缀}
         http_user: {type: string, description: http、tcpmux}
         host_header_rewrite: {type: string, description: 仅 http}
-        request_headers: {$ref: '#/components/schemas/HeaderMap'}
-        response_headers: {$ref: '#/components/schemas/HeaderMap'}
         route_by_http_user: {type: string, description: http、tcpmux}
         plugin: {$ref: '#/components/schemas/TunnelPlugin'}
     TunnelSecrets:
@@ -2171,6 +2227,9 @@ components:
         http_password: {type: string}
         lb_group_key: {type: string}
         plugin_password: {type: string}
+        request_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，转发给内网服务时设置}
+        response_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，返回给访问者时设置}
+        plugin_request_headers: {$ref: '#/components/schemas/HeaderValues', description: http2https、https2http、https2https、http2http 插件}
     TunnelFields:
       type: object
       properties:
@@ -2188,7 +2247,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/TunnelFields'
         - type: object
-          required: [id, frpc_id, frps_id, node_id, frpc_name, frps_name, node_name, name, type, enabled, custom_domains, remark, options, secrets_set, access_addresses, status, status_error, sync, traffic_today, created_at, updated_at]
+          required: [id, frpc_id, frps_id, node_id, frpc_name, frps_name, node_name, name, type, enabled, custom_domains, remark, options, secrets_set, header_names, access_addresses, status, status_error, sync, traffic_today, created_at, updated_at]
           properties:
             id: {type: string}
             frpc_id: {type: string}
@@ -2202,6 +2261,7 @@ components:
               type: array
               description: 已设置的敏感字段名
               items: {type: string, enum: [secret_key, http_password, lb_group_key, plugin_password]}
+            header_names: {$ref: '#/components/schemas/HeaderNames'}
             access_addresses: {type: array, items: {type: string}, description: 访问地址；stcp、sudp、xtcp 为空}
             status: {$ref: '#/components/schemas/TunnelStatus'}
             status_error: {type: string}
