@@ -634,6 +634,9 @@ export interface paths {
         /**
          * 读取 frp 日志
          * @description 日志保存在设备上，需要节点在线。
+         *
+         *     与实时推送衔接：先订阅 `logs:<实例 ID>`，再取最新一页，按 `LogLine.id` 去重合并。重连后，或 `LogChunk.dropped` 大于 0 时，
+         *     重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
          */
         get: operations["getInstanceLogs"];
         put?: never;
@@ -883,6 +886,9 @@ export interface paths {
         /**
          * 流量曲线
          * @description 缺少数据的时间段不返回对应点，前端不要当作 0。
+         *
+         *     `from` 向下对齐到所在时间段的起点，`to` 为不含的上界。`hour` 按整点，`day` 按面板时区的自然日；“近 7 天”是含今天在内的 7 个自然日。
+         *     后端负责对齐，前端也应传对齐后的值，避免把首尾时间段误当成缺失。
          */
         get: operations["getTraffic"];
         put?: never;
@@ -1730,7 +1736,7 @@ export interface components {
             custom_domains?: string[];
             /** @description http、https、tcpmux；不含点和星号 */
             subdomain?: string | null;
-            /** @description 负载均衡组，同组隧道可共用端口或域名 */
+            /** @description 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝 */
             lb_group?: string;
             remark?: string;
             options?: components["schemas"]["TunnelOptions"];
@@ -1752,7 +1758,8 @@ export interface components {
             status: components["schemas"]["TunnelStatus"];
             status_error: string;
             sync: components["schemas"]["Sync"];
-            traffic_today: components["schemas"]["TrafficAmount"];
+            /** @description 当日流量；尚无统计数据时为 null，不代表 0 */
+            traffic_today: components["schemas"]["TrafficAmount"] | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -1765,6 +1772,16 @@ export interface components {
         };
         TunnelPatch: components["schemas"]["TunnelFields"] & {
             secrets?: components["schemas"]["TunnelSecrets"];
+            /**
+             * @description 省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+             *     http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+             */
+            apply_to_group?: boolean;
+            /**
+             * Format: date-time
+             * @description 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
+             */
+            expected_updated_at?: string;
         };
         TunnelCheckRequest: {
             frpc_id: string;
@@ -1849,8 +1866,11 @@ export interface components {
         };
         VisitorPatch: components["schemas"]["VisitorFields"] & Record<string, never>;
         LogLine: {
+            /** @description 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小 */
+            id: string;
             /** Format: date-time */
             time?: string | null;
+            /** @description 该行没有级别时为空 */
             level?: string;
             /** @description 已脱敏的原始文本，必须按纯文本显示 */
             text: string;
@@ -3065,7 +3085,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description 节点离线（`node_offline`） */
+            /** @description 节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3156,8 +3176,9 @@ export interface operations {
                 /** @description 上一页返回的 next_cursor；为空则取最新日志 */
                 cursor?: string;
                 limit?: number;
+                /** @description 该级别及以上，如 warn 包含 error；省略则全部。没有级别的行（如堆栈续行）沿用上一条有级别的行 */
                 level?: "trace" | "debug" | "info" | "warn" | "error";
-                /** @description 包含的文字 */
+                /** @description 包含的文字，不区分大小写，按纯文本匹配，不支持正则 */
                 q?: string;
             };
             header?: never;
@@ -3323,7 +3344,12 @@ export interface operations {
                     "application/json": components["schemas"]["Frps"];
                 };
             };
-            /** @description 与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道 */
+            /**
+             * @description - `tunnels_affected`：与现有隧道冲突，`error.fields` 列出受影响的隧道
+             *     - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
+             *     - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+             *     - `name_conflict`、`deleting`
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3686,7 +3712,11 @@ export interface operations {
                     "application/json": components["schemas"]["Tunnel"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`） */
+            /**
+             * @description - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突
+             *     - `lb_group_mismatch`：会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+             *     - `stale_object`：隧道在读取之后已被修改，需重新加载
+             */
             409: {
                 headers: {
                     [name: string]: unknown;

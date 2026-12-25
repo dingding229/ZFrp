@@ -3,8 +3,8 @@ info:
   title: ZFrp API
   version: 1.0.0
   license:
-    name: 待主人确定
-    identifier: LicenseRef-TBD
+    name: MIT
+    identifier: MIT
   description: |
     ZFrp 面板接口约定。前端只通过这里定义的接口与后端交互。
 
@@ -700,7 +700,7 @@ paths:
         '202':
           description: 已受理，后台执行
         '409':
-          description: '节点离线（`node_offline`）'
+          description: '节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`）'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -765,13 +765,16 @@ paths:
       summary: 读取 frp 日志
       description: |
         日志保存在设备上，需要节点在线。
+
+        与实时推送衔接：先订阅 `logs:<实例 ID>`，再取最新一页，按 `LogLine.id` 去重合并。重连后，或 `LogChunk.dropped` 大于 0 时，
+        重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
         - {name: cursor, in: query, schema: {type: string}, description: 上一页返回的 next_cursor；为空则取最新日志}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
-        - {name: level, in: query, schema: {type: string, enum: [trace, debug, info, warn, error]}}
-        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: 包含的文字}
+        - {name: level, in: query, schema: {type: string, enum: [trace, debug, info, warn, error]}, description: 该级别及以上，如 warn 包含 error；省略则全部。没有级别的行（如堆栈续行）沿用上一条有级别的行}
+        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: 包含的文字，不区分大小写，按纯文本匹配，不支持正则}
       responses:
         '200':
           description: 成功
@@ -861,7 +864,11 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
-          description: '与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道'
+          description: |
+            - `tunnels_affected`：与现有隧道冲突，`error.fields` 列出受影响的隧道
+            - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
+            - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+            - `name_conflict`、`deleting`
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1124,7 +1131,10 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Tunnel'}
         '409':
-          description: '冲突（`port_conflict`、`domain_conflict`、`name_conflict`）'
+          description: |
+            - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突
+            - `lb_group_mismatch`：会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+            - `stale_object`：隧道在读取之后已被修改，需重新加载
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1243,6 +1253,9 @@ paths:
       summary: 流量曲线
       description: |
         缺少数据的时间段不返回对应点，前端不要当作 0。
+
+        `from` 向下对齐到所在时间段的起点，`to` 为不含的上界。`hour` 按整点，`day` 按面板时区的自然日；“近 7 天”是含今天在内的 7 个自然日。
+        后端负责对齐，前端也应传对齐后的值，避免把首尾时间段误当成缺失。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/From'
@@ -2240,7 +2253,7 @@ components:
         remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535, description: 仅 tcp、udp}
         custom_domains: {type: array, items: {type: string}, description: http、https、tcpmux；与 subdomain 至少填一个}
         subdomain: {type: [string, 'null'], description: http、https、tcpmux；不含点和星号}
-        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名}
+        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝}
         remark: {type: string, maxLength: 500}
         options: {$ref: '#/components/schemas/TunnelOptions'}
     Tunnel:
@@ -2266,7 +2279,11 @@ components:
             status: {$ref: '#/components/schemas/TunnelStatus'}
             status_error: {type: string}
             sync: {$ref: '#/components/schemas/Sync'}
-            traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+            traffic_today:
+              description: 当日流量；尚无统计数据时为 null，不代表 0
+              oneOf:
+                - $ref: '#/components/schemas/TrafficAmount'
+                - {type: 'null'}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
     TunnelCreate:
@@ -2285,6 +2302,15 @@ components:
           minProperties: 1
           properties:
             secrets: {$ref: '#/components/schemas/TunnelSecrets'}
+            apply_to_group:
+              type: boolean
+              description: |
+                省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+                http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+            expected_updated_at:
+              type: string
+              format: date-time
+              description: 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
     TunnelCheckRequest:
       type: object
       required: [frpc_id, type]
@@ -2381,10 +2407,11 @@ components:
     # ---------- 日志 ----------
     LogLine:
       type: object
-      required: [text]
+      required: [id, text]
       properties:
+        id: {type: string, description: 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小}
         time: {type: [string, 'null'], format: date-time}
-        level: {type: string}
+        level: {type: string, description: 该行没有级别时为空}
         text: {type: string, description: 已脱敏的原始文本，必须按纯文本显示}
     LogPage:
       type: object
