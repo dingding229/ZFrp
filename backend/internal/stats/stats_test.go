@@ -137,7 +137,7 @@ func TestCumulativeSequenceResetsAndHistory(t *testing.T) {
 	// Late final data for a deleted tunnel retains the historical node mapping.
 	delete(ts, "t1")
 	must(put("b", "p2", "2026-11-02", "2026-11-02T09:00:00Z", 4, 55, 44, true))
-	got, measured, err := m.TotalMeasured(t.Context(), Scope{NodeID: "client", TunnelID: "t1"}, at("2026-11-01T00:00:00Z"), at("2026-11-03T00:00:00Z"))
+	got, measured, _, err := m.totalWithRangeAt(t.Context(), Scope{NodeID: "client", TunnelID: "t1"}, at("2026-11-01T00:00:00Z"), at("2026-11-03T00:00:00Z"), now)
 	if err != nil || !measured || got != (Traffic{247, 162}) {
 		t.Fatalf("total = %+v, measured=%v, err=%v", got, measured, err)
 	}
@@ -145,7 +145,7 @@ func TestCumulativeSequenceResetsAndHistory(t *testing.T) {
 	if err != nil || len(points.Points) != 3 || points.Points[0].BytesIn != 5 || points.Points[2].BytesIn != 5 || !points.Points[2].At.Equal(now) {
 		t.Fatalf("points=%+v, err=%v", points, err)
 	}
-	top, err := m.top(t.Context(), "tunnel", 1, at("2026-11-01T00:00:00Z"), at("2026-11-03T00:00:00Z"), time.UTC)
+	top, err := m.topWithTable(t.Context(), "tunnel", 1, at("2026-11-01T00:00:00Z"), at("2026-11-03T00:00:00Z"), time.UTC, dayBuckets)
 	if err != nil || len(top) != 1 || !top[0].Deleted || top[0].ID != "t1" || top[0].Traffic != got {
 		t.Fatalf("top = %+v, %v", top, err)
 	}

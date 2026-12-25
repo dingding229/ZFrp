@@ -192,7 +192,7 @@ func TestOverflowDoesNotPoisonBucketsOrQueries(t *testing.T) {
 	if err != nil || len(s.Points) != 1 || s.Total != want || s.Points[0].Traffic != want {
 		t.Fatalf("overflow series %+v %v", s, err)
 	}
-	top, err := m.top(t.Context(), "frps", 10, from, to, time.UTC)
+	top, err := m.topWithTable(t.Context(), "frps", 10, from, to, time.UTC, hourBuckets)
 	if err != nil || len(top) != 1 || top[0].Traffic != want {
 		t.Fatalf("overflow top %+v %v", top, err)
 	}

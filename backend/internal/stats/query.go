@@ -15,6 +15,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -110,11 +111,46 @@ type Range struct {
 	Saturated   bool
 }
 
-func selectedTable(from, to, now time.Time, loc *time.Location, hourDays int, preferDay, autoDays bool) bucketTable {
-	if preferDay || hour(from).Before(hourCutoff(now, hourDays)) || autoDays && fullDays(from, to, loc) {
-		return dayBuckets
+type queryWindow struct {
+	table     bucketTable
+	span      Range
+	low, high any
+}
+
+func bucketWindow(bt bucketTable, from, to time.Time, loc *time.Location) (queryWindow, error) {
+	a, b, err := bounds(bt, from, to, loc)
+	if err != nil {
+		return queryWindow{}, err
 	}
-	return hourBuckets
+	return queryWindow{table: bt, span: effectiveRange(bt, from, to, loc), low: a, high: b}, nil
+}
+
+func retainedWindow(from, to, now time.Time, loc *time.Location, cfg settings.Settings, preferDay, autoDays bool) (queryWindow, error) {
+	// Reject invalid or unbounded input even if the whole range would be clipped.
+	if _, _, err := bounds(dayBuckets, from, to, loc); err != nil {
+		return queryWindow{}, err
+	}
+	hourStart := hourCutoff(now, cfg.HourlyStatsDays)
+	dayStart := firstInstant(dayCutoff(now, loc, cfg.DailyStatsDays), loc)
+	hoursCover, daysCover := !from.Before(hourStart), !from.Before(dayStart)
+	bt, cutoff := hourBuckets, hourStart
+	switch {
+	case hoursCover && daysCover:
+		if preferDay || autoDays && fullDays(from, to, loc) {
+			bt, cutoff = dayBuckets, dayStart
+		}
+	case daysCover || !hoursCover && dayStart.Before(hourStart):
+		bt, cutoff = dayBuckets, dayStart
+	}
+	if from.Before(cutoff) {
+		from = cutoff
+	}
+	if !from.Before(to) {
+		// Entirely expired: anchor the empty range at the first retained bucket.
+		span := effectiveRange(bt, cutoff, cutoff, loc)
+		return queryWindow{table: bt, span: span}, nil
+	}
+	return bucketWindow(bt, from, to, loc)
 }
 
 func effectiveRange(bt bucketTable, from, to time.Time, loc *time.Location) Range {
@@ -172,6 +208,10 @@ func (m *Module) TotalMeasured(ctx context.Context, s Scope, from, to time.Time)
 
 // TotalWithRange also returns the actual bucket range and resolution used.
 func (m *Module) TotalWithRange(ctx context.Context, s Scope, from, to time.Time) (Traffic, bool, Range, error) {
+	return m.totalWithRangeAt(ctx, s, from, to, time.Now())
+}
+
+func (m *Module) totalWithRangeAt(ctx context.Context, s Scope, from, to, now time.Time) (Traffic, bool, Range, error) {
 	if err := m.readiness(); err != nil {
 		return Traffic{}, false, Range{}, err
 	}
@@ -179,13 +219,15 @@ func (m *Module) TotalWithRange(ctx context.Context, s Scope, from, to time.Time
 	if err != nil {
 		return Traffic{}, false, Range{}, err
 	}
-	bt := selectedTable(from, to, time.Now(), loc, cfg.HourlyStatsDays, false, true)
-	a, b, err := bounds(bt, from, to, loc)
+	window, err := retainedWindow(from, to, now, loc, cfg, false, true)
 	if err != nil {
 		return Traffic{}, false, Range{}, err
 	}
-	cond, args := where(bt, a, b, s)
-	rows, err := m.DB.QueryContext(ctx, `SELECT bytes_in,bytes_out FROM `+bt.table+cond, args...)
+	if window.low == nil {
+		return Traffic{}, false, window.span, nil
+	}
+	cond, args := where(window.table, window.low, window.high, s)
+	rows, err := m.DB.QueryContext(ctx, `SELECT bytes_in,bytes_out FROM `+window.table.table+cond, args...)
 	if err != nil {
 		return Traffic{}, false, Range{}, err
 	}
@@ -200,9 +242,8 @@ func (m *Module) TotalWithRange(ctx context.Context, s Scope, from, to time.Time
 		saturated = total.add(v) || saturated
 		measured = true
 	}
-	span := effectiveRange(bt, from, to, loc)
-	span.Saturated = saturated
-	return total, measured, span, rows.Err()
+	window.span.Saturated = saturated
+	return total, measured, window.span, rows.Err()
 }
 
 type point struct {
@@ -219,17 +260,24 @@ type series struct {
 }
 
 func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Scope, loc *time.Location) (series, error) {
-	out := series{Granularity: g, Points: []point{}}
 	bt := hourBuckets
 	if g == "day" {
 		bt = dayBuckets
 	}
-	a, b, err := bounds(bt, from, to, loc)
+	window, err := bucketWindow(bt, from, to, loc)
 	if err != nil {
-		return out, err
+		return series{}, err
 	}
-	out.effectiveWindow = effectiveRange(bt, from, to, loc).responseWindow()
-	cond, args := where(bt, a, b, s)
+	return m.trafficWindow(ctx, window, s, loc)
+}
+
+func (m *Module) trafficWindow(ctx context.Context, window queryWindow, s Scope, loc *time.Location) (series, error) {
+	bt := window.table
+	out := series{effectiveWindow: window.span.responseWindow(), Granularity: window.span.Granularity, Points: []point{}}
+	if window.low == nil {
+		return out, nil
+	}
+	cond, args := where(bt, window.low, window.high, s)
 	rows, err := m.DB.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s,bytes_in,bytes_out,max_conns FROM %[2]s%[3]s ORDER BY %[1]s`, bt.key, bt.table, cond), args...)
 	if err != nil {
 		return out, err
@@ -322,11 +370,11 @@ func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
 			return apierr.BadRequest("流量筛选 ID 过长")
 		}
 	}
-	bt := selectedTable(from, to, now, loc, cfg.HourlyStatsDays, g == "day", false)
-	if bt == dayBuckets {
-		g = "day"
+	window, err := retainedWindow(from, to, now, loc, cfg, g == "day", false)
+	if err != nil {
+		return err
 	}
-	out, err := m.traffic(r.Context(), g, from, to, s, loc)
+	out, err := m.trafficWindow(r.Context(), window, s, loc)
 	if err != nil {
 		return err
 	}
@@ -347,26 +395,26 @@ type topResponse struct {
 	Items           []topItem `json:"items"`
 }
 
-func (m *Module) top(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location) ([]topItem, error) {
-	_, cfg, err := m.policy(ctx)
+func (m *Module) topWithTable(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location, bt bucketTable) ([]topItem, error) {
+	window, err := bucketWindow(bt, from, to, loc)
 	if err != nil {
 		return nil, err
 	}
-	return m.topWithTable(ctx, by, limit, from, to, loc, selectedTable(from, to, time.Now(), loc, cfg.HourlyStatsDays, false, true))
+	return m.topWindow(ctx, by, limit, window)
 }
 
-func (m *Module) topWithTable(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location, bt bucketTable) ([]topItem, error) {
+func (m *Module) topWindow(ctx context.Context, by string, limit int, window queryWindow) ([]topItem, error) {
 	if limit < 1 || limit > 50 {
 		return nil, apierr.BadRequest("limit 必须在 1–50 之间")
 	}
 	if by == "node" && m.Nodes == nil {
 		return nil, apierr.NotImplemented("stats.node_names")
 	}
-	a, b, err := bounds(bt, from, to, loc)
-	if err != nil {
-		return nil, err
+	if window.low == nil {
+		return []topItem{}, nil
 	}
-	cond, args := where(bt, a, b, Scope{})
+	bt := window.table
+	cond, args := where(bt, window.low, window.high, Scope{})
 	out, err := m.rank(ctx, bt, by, cond, args, limit)
 	if err != nil {
 		return nil, err
@@ -519,13 +567,15 @@ func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	bt := selectedTable(from, to, now, loc, cfg.HourlyStatsDays, false, true)
-	items, err := m.topWithTable(r.Context(), by, limit, from, to, loc, bt)
+	window, err := retainedWindow(from, to, now, loc, cfg, false, true)
 	if err != nil {
 		return err
 	}
-	span := effectiveRange(bt, from, to, loc)
-	out := topResponse{effectiveWindow: span.responseWindow(), EffectiveBucket: span.Granularity, Items: items}
+	items, err := m.topWindow(r.Context(), by, limit, window)
+	if err != nil {
+		return err
+	}
+	out := topResponse{effectiveWindow: window.span.responseWindow(), EffectiveBucket: window.span.Granularity, Items: items}
 	for _, item := range items {
 		out.Saturated = out.Saturated || item.saturated
 	}

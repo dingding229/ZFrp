@@ -1,9 +1,12 @@
 package stats
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +183,123 @@ func TestFailedOptionalHelloRetriesWithoutLosingSample(t *testing.T) {
 	var active string
 	if err := m.DB.QueryRowContext(t.Context(), `SELECT stream_id FROM traffic_streams WHERE frps_id='s1' AND retired_at IS NULL`).Scan(&active); err != nil || active != "new" {
 		t.Fatalf("reconciliation did not settle: %s %v", active, err)
+	}
+}
+
+func sendStreamSample(t *testing.T, g *testGateway, ctx context.Context, instance, stream, proxy string, in int64) error {
+	t.Helper()
+	now := time.Now().UTC()
+	batch := protocol.StatsBatch{InstanceID: instance, StreamID: stream, Sequence: 1, Epoch: "p", ServerDay: now.Format(time.DateOnly), SampledAt: now, Proxies: []protocol.ProxySample{{Name: proxy, TodayIn: in}}}
+	e, err := protocol.NewEnvelope("sample", protocol.TypeStatsBatch, "", batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g.batch(ctx, "server", e)
+}
+
+func TestHelloConnectionCheckFailureCanRecoverOnSameSocket(t *testing.T) {
+	seed, _ := testModule(t, "UTC")
+	d := seed.Deps
+	g := &testGateway{}
+	d.Gateway = g
+	var logs bytes.Buffer
+	d.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkErr := errors.New("simulated connection lookup failure")
+	var gateErr error
+	d.Connections = gateFunc(func(_ context.Context, _ string, fn func() error) error {
+		if gateErr != nil {
+			return gateErr
+		}
+		return fn()
+	})
+	m := New(d)
+	if err := sendStreamSample(t, g, ctx, "s1", "old", "t1", 30); err != nil {
+		t.Fatal(err)
+	}
+	gateErr = checkErr
+	if err := g.hello(context.WithValue(ctx, struct{}{}, "hello callback"), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), checkErr.Error()) {
+		t.Fatalf("missing reason in handshake log: %s", logs.String())
+	}
+	if err := sendStreamSample(t, g, ctx, "s1", "new", "t1", 75); !errors.Is(err, checkErr) {
+		t.Fatalf("connection check was bypassed: %v", err)
+	}
+	gateErr = nil
+	if err := sendStreamSample(t, g, context.WithValue(ctx, struct{}{}, "batch callback"), "s1", "new", "t1", 75); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	got, err := m.Total(t.Context(), Scope{}, now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil || got.BytesIn != 75 {
+		t.Fatalf("recovery duplicated or lost traffic: %+v %v", got, err)
+	}
+}
+
+func TestFailedMultiFrpsHelloRetriesAndCannotCrossConnections(t *testing.T) {
+	seed, _ := testModule(t, "UTC")
+	d := seed.Deps
+	g := &testGateway{}
+	d.Gateway = g
+	d.Servers = testServers{owners: map[string]string{"s1": "server", "s2": "server"}}
+	old, cancelOld := context.WithCancel(t.Context())
+	defer cancelOld()
+	active := old.Done()
+	d.Connections = gateFunc(func(ctx context.Context, _ string, fn func() error) error {
+		if ctx.Done() != active || ctx.Err() != nil {
+			return errStaleConnection
+		}
+		return fn()
+	})
+	m := New(d)
+	sqlOK(t, m, `INSERT INTO instances(id,node_id,kind,name,desired_version,created_at,updated_at) VALUES ('s2','server','frps','s2','0.72.1',0,0)`)
+	sqlOK(t, m, `INSERT INTO frps_servers(id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('s2','host',7001,x'00',0,0)`)
+	sqlOK(t, m, `CREATE TRIGGER stop_s2 BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='new2' BEGIN SELECT RAISE(ABORT,'temporary'); END`)
+	hello := func(ctx context.Context, one, two string) {
+		t.Helper()
+		if err := g.hello(ctx, "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", one), report("s2", two)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hello(old, "old1", "old2")
+	hello(old, "new1", "new2")
+	if err := sendStreamSample(t, g, old, "s1", "new1", "t1", 11); err == nil {
+		t.Fatal("partial hello should not activate the first stream")
+	}
+	sqlOK(t, m, `DROP TRIGGER stop_s2`)
+	for _, item := range []struct {
+		instance, stream, proxy string
+		in                      int64
+	}{{"s1", "new1", "t1", 11}, {"s2", "new2", "t2", 13}} {
+		if err := sendStreamSample(t, g, old, item.instance, item.stream, item.proxy, item.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Keep a new failed hello around while the connection is replaced; none of
+	// its stream bindings can be applied by the new connection.
+	sqlOK(t, m, `CREATE TRIGGER stop_replacement BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='abandoned2' BEGIN SELECT RAISE(ABORT,'temporary'); END`)
+	hello(old, "abandoned1", "abandoned2")
+	cancelOld()
+	replacement, cancelNew := context.WithCancel(t.Context())
+	defer cancelNew()
+	active = replacement.Done()
+	sqlOK(t, m, `DROP TRIGGER stop_replacement`)
+	hello(replacement, "final1", "final2")
+	if err := sendStreamSample(t, g, replacement, "s1", "abandoned1", "t1", 999); !errors.Is(err, errUnconfirmedStream) {
+		t.Fatalf("abandoned stream was authorized on new connection: %v", err)
+	}
+	if err := sendStreamSample(t, g, old, "s1", "abandoned1", "t1", 999); !errors.Is(err, errStaleConnection) {
+		t.Fatalf("disconnected stream was accepted: %v", err)
+	}
+	if err := sendStreamSample(t, g, replacement, "s1", "final1", "t1", 21); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	got, err := m.Total(t.Context(), Scope{}, now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil || got.BytesIn != 34 {
+		t.Fatalf("unexpected traffic after multi-frps recovery: %+v %v", got, err)
 	}
 }

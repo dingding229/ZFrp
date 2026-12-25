@@ -72,7 +72,7 @@ type Module struct {
 	warningMu sync.Mutex
 	warningAt map[[2]string]time.Time
 	pendingMu sync.Mutex
-	pending   map[string]*pendingHello
+	pending   map[helloConnection]*pendingHello
 }
 
 func (m *Module) readiness() error {

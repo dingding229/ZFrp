@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -59,33 +60,42 @@ func (m *Module) handleConnect(ctx context.Context, nodeID string, h protocol.He
 		}
 		return nil
 	}
-	return m.withConnection(ctx, nodeID, func() error {
-		// Even an empty current hello invalidates any cached prior hello.
-		m.clearPending(nodeID, nil)
+	key := helloConnection{nodeID: nodeID, done: ctx.Done()}
+	m.clearPending(key, nil)
+	err := m.withConnection(ctx, nodeID, func() error {
 		if len(reports) == 0 {
 			return nil
 		}
-		if err := m.reconcileStreams(ctx, nodeID, reports); err != nil {
-			m.rememberHello(ctx, nodeID, reports)
-			return err
-		}
-		return nil
+		return m.reconcileStreams(ctx, nodeID, reports)
 	})
+	if err != nil && len(reports) > 0 && key.done != nil && ctx.Err() == nil {
+		// The gate itself can fail before calling fn. Save the report only
+		// under this connection's lifetime; a retry must pass the gate again.
+		m.rememberHello(ctx, key, reports)
+	}
+	return err
 }
 
 // This adapter matches node.Optional until O1's package-level wrapper is
 // available in main. A stats reconciliation failure cannot disconnect a node.
 func (m *Module) optionalConnect(ctx context.Context, nodeID string, h protocol.Hello) (err error) {
 	defer func() {
-		if recover() != nil {
-			m.warnStream(ctx, nodeID, "", "stats.hello_failed", "流量握手处理异常，节点保持连接")
+		if recovered := recover(); recovered != nil {
+			m.warnStreamCause(ctx, nodeID, "", "stats.hello_failed", "流量握手处理异常，节点保持连接", fmt.Errorf("panic: %v", recovered))
 			err = nil
 		}
 	}()
-	if m.handleConnect(ctx, nodeID, h) != nil {
-		m.warnStream(ctx, nodeID, "", "stats.hello_failed", "流量握手未完成，节点保持连接；新流样本将触发重试")
+	if cause := m.handleConnect(ctx, nodeID, h); cause != nil {
+		m.warnStreamCause(ctx, nodeID, "", "stats.hello_failed", "流量握手未完成，节点保持连接；新流样本将触发重试", cause)
 	}
 	return nil
+}
+
+// O1 derives callback contexts from the socket's cancellable context. Done
+// identifies that socket across callbacks, not the node or individual call.
+type helloConnection struct {
+	nodeID string
+	done   <-chan struct{}
 }
 
 type pendingHello struct {
@@ -93,48 +103,50 @@ type pendingHello struct {
 	stop    func() bool
 }
 
-func (m *Module) rememberHello(ctx context.Context, nodeID string, reports []protocol.InstanceReport) {
+func (m *Module) rememberHello(ctx context.Context, key helloConnection, reports []protocol.InstanceReport) {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
 	if m.pending == nil {
-		m.pending = make(map[string]*pendingHello)
+		m.pending = make(map[helloConnection]*pendingHello)
 	}
 	if len(m.pending) >= 1024 {
 		return
 	} // fail closed: unknown streams will not be ACKed
 	p := &pendingHello{reports: reports}
-	m.pending[nodeID] = p
-	p.stop = context.AfterFunc(ctx, func() { m.clearPending(nodeID, p) })
+	m.pending[key] = p
+	p.stop = context.AfterFunc(ctx, func() { m.clearPending(key, p) })
 }
 
-func (m *Module) clearPending(nodeID string, expected *pendingHello) {
+func (m *Module) clearPending(key helloConnection, expected *pendingHello) {
 	m.pendingMu.Lock()
-	current := m.pending[nodeID]
-	if current != nil && (expected == nil || current == expected) {
-		delete(m.pending, nodeID)
+	p := m.pending[key]
+	if p != nil && (expected == nil || p == expected) {
+		delete(m.pending, key)
 	} else {
-		current = nil
+		p = nil
 	}
 	m.pendingMu.Unlock()
-	if current != nil {
-		current.stop()
+	if p != nil {
+		p.stop()
 	}
 }
 
+// Caller must hold the connection gate for the received batch.
 func (m *Module) retryHello(ctx context.Context, nodeID, frpsID, streamID string) error {
+	key := helloConnection{nodeID: nodeID, done: ctx.Done()}
 	m.pendingMu.Lock()
-	p := m.pending[nodeID]
+	p := m.pending[key]
 	m.pendingMu.Unlock()
 	if p == nil {
 		return nil
 	}
 	for _, report := range p.reports {
 		if report.InstanceID == frpsID && report.StreamID == streamID {
-			// Retry the authenticated hello, never use a batch as authority to switch.
+			// Retry the registered hello, never use a batch as authority to switch.
 			if err := m.reconcileStreams(ctx, nodeID, p.reports); err != nil {
 				return err
 			}
-			m.clearPending(nodeID, p)
+			m.clearPending(key, p)
 			break
 		}
 	}
@@ -193,6 +205,10 @@ const maxWarningKeys = 1024
 
 // Limit by authenticated node and reason (not agent-controlled stream IDs).
 func (m *Module) warnStream(ctx context.Context, nodeID, frpsID, kind, message string) {
+	m.warnStreamCause(ctx, nodeID, frpsID, kind, message, nil)
+}
+
+func (m *Module) warnStreamCause(ctx context.Context, nodeID, frpsID, kind, message string, cause error) {
 	now := time.Now()
 	m.warningMu.Lock()
 	if m.warningAt == nil {
@@ -221,7 +237,11 @@ func (m *Module) warnStream(ctx context.Context, nodeID, frpsID, kind, message s
 		if kind == "stats.unavailable" {
 			level = slog.LevelError
 		}
-		m.Log.Log(ctx, level, message, "node_id", nodeID, "frps_id", frpsID, "event_type", kind)
+		args := []any{"node_id", nodeID, "frps_id", frpsID, "event_type", kind}
+		if cause != nil {
+			args = append(args, "error", cause)
+		}
+		m.Log.Log(ctx, level, message, args...)
 	}
 	if m.Warnings != nil {
 		err := m.Warnings.RecordEvent(ctx, nodeID, protocol.Event{InstanceID: frpsID, Level: protocol.LevelWarning, Type: kind, Message: message, OccurredAt: now.UTC()})
