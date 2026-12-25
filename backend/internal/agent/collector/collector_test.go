@@ -1,0 +1,196 @@
+package collector
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+)
+
+type sourceFunc func(context.Context) ([]Target, error)
+
+func (f sourceFunc) FrpsTargets(ctx context.Context) ([]Target, error) { return f(ctx) }
+
+func openQueue(t *testing.T, dir string) *Queue {
+	t.Helper()
+	q, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+func batch(epoch, day string, n int64) protocol.StatsBatch {
+	return protocol.StatsBatch{InstanceID: "s1", Epoch: epoch, ServerDay: day, SampledAt: time.Now(), Proxies: []protocol.ProxySample{{Name: "t1", TodayIn: n}}}
+}
+func heads(t *testing.T, q *Queue) []protocol.Envelope {
+	t.Helper()
+	bound := map[string]string{}
+	for k, v := range q.Streams() {
+		bound[k] = v.ID
+	}
+	es, err := q.Ready(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return es
+}
+func decoded(t *testing.T, e protocol.Envelope) protocol.StatsBatch {
+	t.Helper()
+	b, err := protocol.Decode[protocol.StatsBatch](e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestDurableQueueAndDateRollback(t *testing.T) {
+	dir := t.TempDir()
+	q := openQueue(t, dir)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(q.Record(batch("r1", "2026-11-02", 3)))
+	no, err := q.Ready(map[string]string{"s1": "wrong"})
+	if err != nil || len(no) != 0 {
+		t.Fatal("unbound stream offered")
+	}
+	first := heads(t, q)[0]
+	must(q.Record(batch("r1", "2026-11-01", 5)))
+	must(q.Record(batch("r1", "2026-11-02", 8)))
+	must(q.Record(batch("r1", "2026-11-03", 1)))
+	must(q.Record(batch("r2", "2026-11-03", 2)))
+	q = openQueue(t, dir)
+	got := heads(t, q)
+	if len(got) != 1 || got[0].ID != first.ID || !got[0].SentAt.Equal(first.SentAt) || string(got[0].Payload) != string(first.Payload) {
+		t.Fatalf("replay mutated: %+v %+v", first, got)
+	}
+	must(q.Confirm("unknown"))
+	must(q.Confirm(first.ID))
+	for _, seq := range []int64{3, 4, 5} {
+		one := heads(t, q)
+		if len(one) != 1 {
+			t.Fatalf("heads = %v", one)
+		}
+		b := decoded(t, one[0])
+		if b.Sequence != seq || b.StreamID != decoded(t, first).StreamID {
+			t.Fatalf("wrong batch %+v", b)
+		}
+		if seq == 3 && (b.ServerDay != "2026-11-02" || b.Proxies[0].TodayIn != 8) {
+			t.Fatalf("rollback sample %+v", b)
+		}
+		must(q.Confirm(one[0].ID))
+	}
+	q = openQueue(t, dir)
+	if len(heads(t, q)) != 0 {
+		t.Fatal("acknowledged batch resurrected")
+	}
+	must(q.Record(batch("r2", "2026-11-03", 6)))
+	if got := decoded(t, heads(t, q)[0]); got.Sequence != 6 || got.StreamID != decoded(t, first).StreamID {
+		t.Fatalf("lost sequence after empty restart: %+v", got)
+	}
+}
+
+func TestQueueBoundPreservesOfferedAndReset(t *testing.T) {
+	q := openQueue(t, t.TempDir())
+	for i := 0; i < maxPending+7; i++ {
+		b := batch(time.Unix(int64(i), 0).String(), "2026-11-02", 1)
+		if err := q.Record(b); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			heads(t, q)
+		}
+	}
+	if len(q.state.Pending) != maxPending || q.Dropped() != 7 {
+		t.Fatalf("queue=%d dropped=%d", len(q.state.Pending), q.Dropped())
+	}
+	if got := decoded(t, heads(t, q)[0]).Sequence; got != 1 {
+		t.Fatalf("offered item lost: seq %d", got)
+	}
+}
+
+func TestPollOnlyUsesCompleteCurrentLoopbackSnapshot(t *testing.T) {
+	q := openQueue(t, t.TempDir())
+	fail := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "u" || p != "p" {
+			w.WriteHeader(401)
+			return
+		}
+		if fail && strings.HasSuffix(r.URL.Path, "udp") {
+			w.WriteHeader(503)
+			return
+		}
+		proxies := []map[string]any{}
+		if r.URL.Path == "/api/proxy/tcp" {
+			proxies = append(proxies, map[string]any{"name": "tun_real", "todayTrafficIn": 15, "todayTrafficOut": 30, "curConns": 0, "status": "offline"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"proxies": proxies})
+	}))
+	defer srv.Close()
+	target := Target{InstanceID: "s1", Epoch: "r1", Address: strings.TrimPrefix(srv.URL, "http://"), User: "u", Password: "p"}
+	c := Collector{Queue: q, Source: sourceFunc(func(context.Context) ([]Target, error) { return []Target{target}, nil })}
+	if err := c.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := decoded(t, heads(t, q)[0])
+	if len(got.Proxies) != 1 || got.Proxies[0].TodayOut != 30 {
+		t.Fatalf("wrong snapshot %+v", got)
+	}
+	fail = true
+	if err := c.Poll(t.Context()); err == nil || q.Streams()["s1"].Sequence != 1 {
+		t.Fatalf("partial snapshot persisted: %v", err)
+	}
+	fail = false
+	calls := 0
+	c.Source = sourceFunc(func(context.Context) ([]Target, error) {
+		calls++
+		v := target
+		if calls > 1 {
+			v.Epoch = "r2"
+		}
+		return []Target{v}, nil
+	})
+	if err := c.Poll(t.Context()); err == nil || q.Streams()["s1"].Sequence != 1 {
+		t.Fatalf("old epoch was recorded: %v", err)
+	}
+	target.Address = "192.0.2.2:7500"
+	if _, err := readProxies(t.Context(), target); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("non-loopback endpoint was queried: %v", err)
+	}
+}
+
+func TestOfflineCompactionKeepsProxyDisappearance(t *testing.T) {
+	q := openQueue(t, t.TempDir())
+	before := batch("p", "2026-11-02", 10)
+	missing := before
+	missing.Proxies = nil
+	after := batch("p", "2026-11-02", 30)
+	for _, b := range []protocol.StatsBatch{before, missing, after} {
+		if err := q.Record(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, n := range []int{1, 0, 1} {
+		es := heads(t, q)
+		if len(es) != 1 {
+			t.Fatalf("snapshot %d missing", i)
+		}
+		if got := len(decoded(t, es[0]).Proxies); got != n {
+			t.Fatalf("snapshot %d has %d proxies; want %d", i, got, n)
+		}
+		if err := q.Confirm(es[0].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
