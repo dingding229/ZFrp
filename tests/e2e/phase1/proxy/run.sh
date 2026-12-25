@@ -34,4 +34,5 @@ timeout 120s "${D[@]}" exec -T -e E2E_SETUP_TOKEN="$E2E_SETUP_TOKEN" client1 pyt
 timeout 120s "${D[@]}" exec -T client1 python /tests/proxy/client.py blocked
 timeout 120s "${D[@]}" exec -T client2 python /tests/proxy/client.py unblocked
 timeout 30s "${D[@]}" exec -T client1 python /tests/proxy/client.py audit "$ip1" "$ip2"
-echo 'PASS: container nginx isolates clients and ignores spoofed X-Forwarded-For'
+timeout 120s "${D[@]}" exec -T -e E2E_BASE_URL=http://panel:8080/api/v1 client2 python /tests/proxy/client.py direct "$ip2"
+echo 'PASS: container nginx isolates clients; forwarded and direct spoofed headers are ignored'

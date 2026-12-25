@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 
-base = 'http://proxy:8080/api/v1'
+base = os.environ.get('E2E_BASE_URL', 'http://proxy:8080/api/v1')
 
 def post(path, body):
     data = json.dumps(body).encode()
@@ -43,6 +43,12 @@ elif sys.argv[1] == 'blocked':
 elif sys.argv[1] == 'unblocked':
     status, response = post('/auth/login', {'username': 'admin', 'password': 'wrong-password'})
     assert status == 401, (status, response)
+elif sys.argv[1] == 'direct':
+    status, response = post('/auth/login', {'username': 'admin', 'password': 'wrong-password'})
+    assert status == 401, (status, response)
+    with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
+        actual = db.execute("SELECT ip FROM audit_logs WHERE action='auth.login' AND result='failure' ORDER BY created_at DESC LIMIT 1").fetchone()
+    assert actual == (sys.argv[2],), (actual, sys.argv[2])
 elif sys.argv[1] == 'audit':
     addresses = sys.argv[2:]
     with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
