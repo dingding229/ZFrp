@@ -4,6 +4,8 @@ package alert
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
@@ -11,6 +13,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/instance"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/stats"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 	"github.com/dingding229/ZFrp/backend/internal/tunnel"
@@ -24,9 +27,22 @@ type Service interface {
 // includes processes awaiting removal acknowledgement.
 type OrphanRef struct{ NodeID, InstanceID string }
 
+// DeploymentRef adapts O2's LatestDeployments result. State is pending,
+// succeeded or failed and At is when that state was recorded.
+type DeploymentRef struct {
+	InstanceID, Name, State string
+	At                      time.Time
+}
+
 // Outcome is a durable snapshot of a backup or upgrade, not its provider error.
 // Status is failed, succeeded, rolled_back (upgrade only), or a nonterminal status.
-type Outcome struct{ ID, Status string }
+type Outcome struct {
+	// ID is the operation ID, InstanceID the affected instance (upgrade only).
+	ID, InstanceID, Name, Status string
+	// Sequence optionally supplies the producer’s durable ordering, independent of wall-time rollback.
+	Sequence   int64
+	FinishedAt time.Time
+}
 
 type Deps struct {
 	Log       *slog.Logger
@@ -38,24 +54,35 @@ type Deps struct {
 	Instances instance.Service
 	Tunnels   tunnel.Service
 	Stats     stats.Service
+	Settings  settings.Service
 
 	// Adapters must read authoritative module state, including across restarts.
-	// Nil adapters are explicitly reported when the runner starts.
-	Orphans  func(context.Context) ([]OrphanRef, error)
-	Backups  func(context.Context) ([]Outcome, error)
-	Upgrades func(context.Context) ([]Outcome, error)
+	// Unavailable adapters are reported when a rule probes its source.
+	Orphans     func(context.Context) ([]OrphanRef, error)
+	Backups     func(context.Context) ([]Outcome, error)
+	Upgrades    func(context.Context) ([]Outcome, error)
+	Deployments func(context.Context) ([]DeploymentRef, error)
 }
 
 type Module struct {
 	Deps
-	sender   deliverySender
-	ruleWake chan struct{}
+	sender       deliverySender
+	ruleWake     chan struct{}
+	subscription *events.Subscription
+	stateMu      sync.Mutex
+	started      time.Time
+	seenOnline   map[string]bool
+	sources      map[string]sourceHealth
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	return &Module{Deps: d, sender: newSender(), ruleWake: make(chan struct{}, 1)}
+	m := &Module{Deps: d, sender: newSender(), ruleWake: make(chan struct{}, 1), seenOnline: map[string]bool{}, sources: map[string]sourceHealth{}}
+	if d.Bus != nil {
+		m.subscription = d.Bus.Subscribe(1024)
+	}
+	return m
 }
 
 func (m *Module) FiringCount(ctx context.Context) (int, error) {

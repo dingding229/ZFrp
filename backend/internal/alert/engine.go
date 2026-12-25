@@ -20,16 +20,22 @@ const reconcileInterval = 5 * time.Second
 
 type conditionKey struct{ kind, id string }
 type condition struct {
-	name         string
-	bad, unknown bool
-	changedAt    int64
+	name                 string
+	bad, unknown         bool
+	detail               string
+	starting, recovering bool
+	preservePending      bool
+	historical           bool
 }
 type snapshot struct {
-	kinds  []string
-	values map[conditionKey]condition
+	kinds          []string
+	values         map[conditionKey]condition
+	missingUnknown bool
 }
 
-func newSnapshot(kinds ...string) snapshot { return snapshot{kinds, make(map[conditionKey]condition)} }
+func newSnapshot(kinds ...string) snapshot {
+	return snapshot{kinds: kinds, values: make(map[conditionKey]condition)}
+}
 func (s snapshot) set(kind, key, name string, bad, unknown bool) {
 	if key != "" {
 		s.values[conditionKey{kind, key}] = condition{name: name, bad: bad, unknown: unknown}
@@ -45,7 +51,7 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 	switch r.Type {
 	case nodeOffline:
 		if m.Nodes == nil {
-			return nil, nil
+			return nil, errSourceMissing
 		}
 		nodes, err := m.Nodes.List(ctx)
 		if err != nil {
@@ -53,12 +59,25 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 		}
 		s := newSnapshot("node")
 		for _, n := range nodes {
-			s.set("node", n.ID, n.Name, !n.Online, false)
+			m.stateMu.Lock()
+			grace := !m.started.IsZero() && now.Before(m.started.Add(2*time.Minute))
+			if n.Online && grace {
+				m.seenOnline[n.ID] = true
+			}
+			if !grace {
+				clear(m.seenOnline)
+			}
+			unknown := !n.Online && grace && !m.seenOnline[n.ID]
+			m.stateMu.Unlock()
+			s.set("node", n.ID, n.Name, !n.Online, unknown)
 		}
 		return []snapshot{s}, nil
 	case instanceDown:
 		out := []snapshot{}
 		var combined error
+		if m.Instances == nil {
+			combined = errSourceMissing
+		}
 		if m.Instances != nil {
 			items, err := m.Instances.List(ctx)
 			if err != nil {
@@ -66,9 +85,10 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 			} else {
 				s := newSnapshot("instance")
 				for _, i := range items {
-					bad := i.DesiredState == protocol.DesiredRunning && (i.ActualState == "stopped" || i.ActualState == "failed")
-					unknown := i.DesiredState == protocol.DesiredRunning && (i.ActualState == "unknown" || i.ActualState == "starting" || i.ActualState == "")
-					s.set("instance", i.ID, i.Name, bad, unknown)
+					desired := i.DesiredState == protocol.DesiredRunning
+					starting := desired && i.ActualState == "starting"
+					s.values[conditionKey{"instance", i.ID}] = condition{name: i.Name, bad: desired && (starting || i.ActualState == "stopped" || i.ActualState == "failed"), unknown: desired && (i.ActualState == "unknown" || i.ActualState == ""), starting: starting, recovering: desired && i.ActualState == "running"}
+
 				}
 				out = append(out, s)
 			}
@@ -79,18 +99,26 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 				combined = errors.Join(combined, err)
 			} else {
 				s := newSnapshot("orphan_instance")
+				names := map[string]string{}
 				for _, orphan := range items {
 					if orphan.NodeID != "" && orphan.InstanceID != "" {
-						s.set("orphan_instance", orphan.NodeID+"/"+orphan.InstanceID, orphan.InstanceID, true, false)
+						name, ok := names[orphan.NodeID]
+						if !ok {
+							name = m.trafficName(ctx, "node", orphan.NodeID)
+							names[orphan.NodeID] = name
+						}
+						s.values[conditionKey{"orphan_instance", orphan.NodeID + "/" + orphan.InstanceID}] = condition{name: orphan.InstanceID, bad: true, detail: "节点：" + name}
 					}
 				}
 				out = append(out, s)
 			}
+		} else {
+			combined = errors.Join(combined, errOrphanSource)
 		}
 		return out, combined
 	case tunnelError:
 		if m.Tunnels == nil {
-			return nil, nil
+			return nil, errSourceMissing
 		}
 		items, err := m.Tunnels.List(ctx)
 		if err != nil {
@@ -103,11 +131,11 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 		return []snapshot{s}, nil
 	case trafficThreshold:
 		if m.Stats == nil || r.Params.TrafficBytes == nil {
-			return nil, nil
+			return nil, errSourceMissing
 		}
 		source, ok := m.Stats.(trafficClock)
 		if !ok {
-			return nil, nil
+			return nil, errSourceMissing
 		} // Run reports unconnected policy at startup.
 		loc, err := source.Location(ctx)
 		if err != nil {
@@ -133,6 +161,7 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 			keys = []string{"all"}
 		}
 		var combined error
+		successful := 0
 		for _, key := range keys {
 			var scope stats.Scope
 			kind := "traffic"
@@ -156,11 +185,23 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 				combined = errors.Join(combined, err)
 				continue
 			}
+			successful++
 			threshold := *r.Params.TrafficBytes
-			s.set(kind, key, key, total.BytesIn >= threshold || total.BytesOut >= threshold-total.BytesIn, false)
+			period := "日"
+			if r.Params.TrafficPeriod == "month" {
+				period = "月"
+			}
+			// Report directions separately to avoid overflow when formatting their total.
+			s.values[conditionKey{kind, key}] = condition{name: m.trafficName(ctx, kind, key), bad: total.BytesIn >= threshold || total.BytesOut >= threshold-total.BytesIn, detail: fmt.Sprintf("本%s入站 %d B，出站 %d B；合计阈值 %d B", period, total.BytesIn, total.BytesOut, threshold)}
+		}
+		if successful == 0 && combined != nil {
+			return nil, combined
 		}
 		return []snapshot{s}, combined
 	case loginFailed:
+		if m.Bus == nil {
+			return nil, errSourceMissing
+		}
 		s := newSnapshot("auth")
 		minCount := 5
 		if r.Params.FailureCount != nil {
@@ -173,47 +214,78 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 		}
 		s.set("auth", "panel", "面板", n >= int64(minCount), false)
 		return []snapshot{s}, nil
+	case deployFailed:
+		if m.Deployments == nil {
+			return nil, errSourceMissing
+		}
+		reports, err := m.Deployments(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s := newSnapshot("instance")
+		for _, r := range reports {
+			if r.InstanceID == "" {
+				continue
+			}
+			c := condition{name: r.Name, bad: r.State == "failed", unknown: r.State != "failed" && r.State != "succeeded", preservePending: r.State == "pending"}
+			if c.name == "" {
+				c.name = r.InstanceID
+			}
+			if !r.At.IsZero() {
+				c.detail = "结果时间：" + r.At.UTC().Format(time.RFC3339)
+			}
+			s.values[conditionKey{"instance", r.InstanceID}] = c
+		}
+		return []snapshot{s}, nil
 	case upgradeFailed, backupFailed:
 		kind, source := "upgrade", m.Upgrades
 		if r.Type == backupFailed {
 			kind, source = "backup", m.Backups
 		}
 		if source == nil {
-			return nil, nil
-		} // Never mistake a missing reader for a healthy snapshot.
+			return nil, errSourceMissing
+		}
 		outcomes, err := source(ctx)
 		if err != nil {
 			return nil, err
 		}
 		s := newSnapshot(kind)
-		for _, outcome := range outcomes {
-			failed := outcome.Status == "failed" || (kind == "upgrade" && outcome.Status == "rolled_back")
-			s.set(kind, outcome.ID, outcome.ID, failed, !failed && outcome.Status != "succeeded")
-		}
-		return []snapshot{s}, nil
-	case deployFailed:
-		kind := "instance"
-		s := newSnapshot(kind)
-		rows, err := m.DB.QueryContext(ctx, `SELECT target_id,bad,changed_at FROM alert_signals WHERE rule_type=?`, r.Type)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var key string
-			var bad bool
-			var changedAt int64
-			if err := rows.Scan(&key, &bad, &changedAt); err != nil {
-				return nil, err
+		s.missingUnknown = true
+		latest := make(map[string]Outcome)
+		for _, o := range outcomes {
+			if o.Status != "failed" && o.Status != "succeeded" && o.Status != "applied" && o.Status != "synced" && o.Status != "rolled_back" {
+				continue
 			}
-			s.values[conditionKey{kind, key}] = condition{name: key, bad: bad, changedAt: changedAt}
+			key := o.InstanceID
+			if kind == "backup" {
+				key = "panel"
+			}
+			if key == "" {
+				continue
+			}
+			prev, ok := latest[key]
+			if !ok || laterOutcome(o, prev) {
+				latest[key] = o
+			}
 		}
-		if err := rows.Err(); err != nil {
-			return nil, err
+		for key, o := range latest {
+			name := o.Name
+			if kind == "backup" {
+				name = "面板备份"
+			}
+			if name == "" && m.Instances != nil {
+				if i, err := m.Instances.Get(ctx, key); err == nil {
+					name = i.Name
+				}
+			}
+			if name == "" {
+				name = key
+			}
+			s.values[conditionKey{kind, key}] = condition{name: name, bad: o.Status == "failed" || o.Status == "rolled_back", historical: !o.FinishedAt.IsZero() && o.FinishedAt.Before(r.EnabledAt)}
 		}
 		return []snapshot{s}, nil
 	}
-	return nil, nil
+	return nil, errSourceMissing
 }
 
 func (m *Module) reconcile(ctx context.Context, now time.Time) error {
@@ -222,10 +294,7 @@ func (m *Module) reconcile(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for _, r := range rules {
-		groups, err := m.snapshot(ctx, r, now)
-		if err != nil && apierr.From(err).Status != 501 {
-			m.warn("告警数据源暂不可用", r.Type)
-		}
+		groups := m.inspectSource(ctx, &r, now)
 		for _, s := range groups {
 			if err := m.applySnapshot(ctx, r, s, now); err != nil {
 				return err
@@ -251,6 +320,10 @@ func (m *Module) applySnapshot(ctx context.Context, r rule, s snapshot, now time
 		}
 		at := store.Millis(now)
 		previousKeys := make(map[conditionKey]bool)
+		observed := make(map[conditionKey]struct{}, len(s.values))
+		for key := range s.values {
+			observed[key] = struct{}{}
+		}
 		for _, kind := range s.kinds {
 			rows, err := tx.QueryContext(ctx, `SELECT target_id FROM alert_conditions WHERE rule_id=? AND target_type=? UNION SELECT target_id FROM alert_events WHERE rule_id=? AND target_type=? AND status='firing'`, r.ID, kind, r.ID, kind)
 			if err != nil {
@@ -265,7 +338,7 @@ func (m *Module) applySnapshot(ctx context.Context, r rule, s snapshot, now time
 				k := conditionKey{kind, key}
 				previousKeys[k] = true
 				if _, ok := s.values[k]; !ok {
-					s.values[k] = condition{}
+					s.values[k] = condition{unknown: s.missingUnknown}
 				}
 			}
 			err = rows.Err()
@@ -275,62 +348,94 @@ func (m *Module) applySnapshot(ctx context.Context, r rule, s snapshot, now time
 			}
 		}
 		for key, c := range s.values {
-			accepted := r.accepts(key.id)
-			if key.kind == "orphan_instance" {
-				accepted = accepted || r.accepts(c.name) || r.accepts(orphanInstanceID(key.id))
-			}
+			_, present := observed[key]
+			accepted := r.accepts(key.id) || (key.kind == "orphan_instance" && r.accepts(orphanInstanceID(key.id)))
 			if !accepted {
-				c.bad, c.unknown = false, false
+				c.bad, c.unknown, c.recovering = false, false, false
 			}
-			if (!c.bad || c.unknown) && !previousKeys[key] {
+			if !previousKeys[key] && (!c.bad || c.unknown || c.historical) {
 				continue
 			}
-			if c.unknown { // Preserve firing incidents; an unknown period cannot qualify a new one.
-				if _, err := tx.ExecContext(ctx, `DELETE FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, r.ID, key.kind, key.id); err != nil {
+			args := []any{r.ID, key.kind, key.id}
+			var liveID string
+			err := tx.QueryRowContext(ctx, `SELECT id FROM alert_events WHERE rule_id=? AND target_type=? AND target_id=? AND status='firing'`, args...).Scan(&liveID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if c.unknown {
+				if liveID != "" || c.preservePending {
+					if _, err := tx.ExecContext(ctx, `UPDATE alert_conditions SET healthy_since=NULL WHERE rule_id=? AND target_type=? AND target_id=?`, args...); err != nil {
+						return err
+					}
+				} else if _, err := tx.ExecContext(ctx, `DELETE FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, args...); err != nil {
 					return err
 				}
 				continue
 			}
-			var liveID, message string
-			err := tx.QueryRowContext(ctx, `SELECT id,message FROM alert_events WHERE rule_id=? AND target_type=? AND target_id=? AND status='firing'`, r.ID, key.kind, key.id).Scan(&liveID, &message)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
 			if !c.bad {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, r.ID, key.kind, key.id); err != nil {
+				if c.recovering && previousKeys[key] {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO alert_conditions(rule_id,target_type,target_id,since_at,healthy_since) VALUES(?,?,?,?,?) ON CONFLICT(rule_id,target_type,target_id) DO UPDATE SET healthy_since=CASE WHEN healthy_since IS NULL OR healthy_since>? THEN excluded.healthy_since ELSE healthy_since END`, r.ID, key.kind, key.id, at, at, at); err != nil {
+						return err
+					}
+					var stable int64
+					if err := tx.QueryRowContext(ctx, `SELECT healthy_since FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, args...).Scan(&stable); err != nil {
+						return err
+					}
+					if at-stable < 15000 {
+						continue
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, args...); err != nil {
 					return err
 				}
 				if liveID == "" {
 					continue
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE alert_events SET status='resolved',resolved_at=? WHERE id=?`, at, liveID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE alert_events SET status='resolved',resolved_at=max(fired_at,?) WHERE id=?`, at, liveID); err != nil {
 					return err
 				}
-				if r.NotifyRecovery {
+				if !present && key.kind == "orphan_instance" && accepted {
+					present = true
+				} // authoritative disappearance is removal/absence from the agent report.
+				if !accepted || !present {
+					if err := cancelUnsent(ctx, tx, liveID, "对象已删除或不再监控"); err != nil {
+						return err
+					}
+				} else if r.NotifyRecovery {
 					if err := enqueue(ctx, tx, r.ID, liveID, "resolved", at); err != nil {
 						return err
 					}
+				} else if err := cancelUnsent(ctx, tx, liveID, "告警已结束且未启用恢复通知"); err != nil {
+					return err
 				}
 				changed = append(changed, liveID)
 				continue
 			}
+			if c.historical && !previousKeys[key] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO alert_conditions(rule_id,target_type,target_id,since_at,confirmed) VALUES(?,?,?,?,?) ON CONFLICT(rule_id,target_type,target_id) DO UPDATE SET since_at=min(since_at,excluded.since_at),healthy_since=NULL,confirmed=max(confirmed,excluded.confirmed)`, r.ID, key.kind, key.id, at, !c.starting); err != nil {
+				return err
+			}
 			if liveID != "" {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO alert_conditions(rule_id,target_type,target_id,since_at) VALUES(?,?,?,?) ON CONFLICT(rule_id,target_type,target_id) DO UPDATE SET since_at=max(since_at,?)`, r.ID, key.kind, key.id, at, min(c.changedAt, at)); err != nil {
-				return err
-			}
 			var since int64
+			var confirmed bool
 			var previous sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT since_at,(SELECT max(fired_at) FROM alert_events WHERE rule_id=? AND target_type=? AND target_id=?) FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, r.ID, key.kind, key.id, r.ID, key.kind, key.id).Scan(&since, &previous); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT since_at,confirmed,(SELECT max(fired_at) FROM alert_events WHERE rule_id=? AND target_type=? AND target_id=? AND fired_at>=? AND fired_at<=?) FROM alert_conditions WHERE rule_id=? AND target_type=? AND target_id=?`, r.ID, key.kind, key.id, min(at, store.Millis(r.EnabledAt)), at, r.ID, key.kind, key.id).Scan(&since, &confirmed, &previous); err != nil {
 				return err
 			}
-			if at-since < int64(r.ForSeconds)*1000 || (previous.Valid && at-previous.Int64 < int64(r.CooldownSeconds)*1000) {
+			delay := int64(r.ForSeconds) * 1000
+			if !confirmed {
+				delay = max(delay, 120000)
+			}
+			if at-since < delay || (previous.Valid && at-previous.Int64 < int64(r.CooldownSeconds)*1000) {
 				continue
 			}
 			newID := id.New(id.Alert)
-			message = conditionMessage(r.Type, key, c)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,target_name,status,message,fired_at) VALUES(?,?,?,?,?,?,'firing',?,?)`, newID, r.ID, r.Type, key.kind, key.id, c.name, message, at); err != nil {
+			message := conditionMessage(r.Type, key, c)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,target_name,status,message,fired_at,rule_name) VALUES(?,?,?,?,?,?,'firing',?,?,?)`, newID, r.ID, r.Type, key.kind, key.id, c.name, message, at, r.Name); err != nil {
 				return err
 			}
 			if err := enqueue(ctx, tx, r.ID, newID, "firing", at); err != nil {
@@ -357,7 +462,11 @@ func conditionMessage(ruleType string, key conditionKey, c condition) string {
 	if key.kind == "orphan_instance" {
 		prefix = "发现未记录的实例"
 	}
-	return fmt.Sprintf("%s：%s", prefix, name)
+	result := fmt.Sprintf("%s：%s", prefix, name)
+	if c.detail != "" {
+		result += "（" + c.detail + "）"
+	}
+	return result
 }
 
 // LoginFailed has no source identity by design (S1); the global rolling window
@@ -379,25 +488,15 @@ func (m *Module) recordSignal(ctx context.Context, e events.Event, now time.Time
 		if !online || e.EntityID == "" {
 			return nil
 		}
-		// Preserve a recovery observation even if the following full snapshot
-		// sees the node offline again. An observed reconnect resets debounce.
-		_, err := m.DB.ExecContext(ctx, `DELETE FROM alert_conditions WHERE target_type='node' AND target_id=? AND since_at<=?`, e.EntityID, store.Millis(e.At))
+		m.stateMu.Lock()
+		if !m.started.IsZero() && now.Before(m.started.Add(2*time.Minute)) {
+			m.seenOnline[e.EntityID] = true
+		}
+		m.stateMu.Unlock()
+		_, err := m.DB.ExecContext(ctx, `DELETE FROM alert_conditions WHERE target_type='node' AND target_id=? AND since_at<=? AND rule_id IN (SELECT id FROM alert_rules WHERE type='node_offline')`, e.EntityID, store.Millis(e.At))
 		return err
 	}
-	if e.Topic != events.RevisionChanged {
-		return nil
-	}
-	data, _ := e.Data.(map[string]any)
-	status, _ := data["status"].(string)
-	failed := status == "failed" || status == "rolled_back"
-	healthy := status == "applied" || status == "synced"
-	if e.EntityID == "" || (!failed && !healthy) {
-		return nil
-	}
-	_, err := m.DB.ExecContext(ctx, `INSERT INTO alert_signals(rule_type,target_id,bad,changed_at,observed_at) VALUES(?,?,?,?,?)
- ON CONFLICT(rule_type,target_id) DO UPDATE SET bad=excluded.bad, observed_at=excluded.observed_at,
- changed_at=CASE WHEN excluded.bad<>bad THEN excluded.changed_at ELSE changed_at END WHERE excluded.observed_at>=observed_at`, deployFailed, e.EntityID, failed, store.Millis(e.At), store.Millis(e.At))
-	return err
+	return nil
 }
 
 // localBoundary takes a UTC date label and finds its earliest local boundary.
@@ -417,4 +516,37 @@ func localBoundary(date time.Time, loc *time.Location) time.Time {
 		cursor = end
 	}
 	return date
+}
+
+func (m *Module) trafficName(ctx context.Context, kind, key string) string {
+	switch kind {
+	case "traffic":
+		return "全局流量"
+	case "node":
+		if m.Nodes != nil {
+			if n, err := m.Nodes.Get(ctx, key); err == nil && n.Name != "" {
+				return n.Name
+			}
+		}
+	case "frps":
+		if m.Instances != nil {
+			if i, err := m.Instances.Get(ctx, key); err == nil && i.Name != "" {
+				return i.Name
+			}
+		}
+	case "tunnel":
+		if m.Tunnels != nil {
+			if ts, err := m.Tunnels.Lookup(ctx, []string{key}); err == nil && ts[key].Name != "" {
+				return ts[key].Name
+			}
+		}
+	}
+	return key
+}
+
+func laterOutcome(a, b Outcome) bool {
+	if a.Sequence != 0 && b.Sequence != 0 && a.Sequence != b.Sequence {
+		return a.Sequence > b.Sequence
+	}
+	return a.FinishedAt.After(b.FinishedAt) || (a.FinishedAt.Equal(b.FinishedAt) && a.ID > b.ID)
 }

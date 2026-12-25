@@ -17,13 +17,38 @@ import (
 	"net/http"
 	"net/netip"
 	"net/smtp"
+	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const sendTimeout = 10 * time.Second
+const mailTimeout = 30 * time.Second
+
+type deliveryClass int
+
+const (
+	deliveryRetry deliveryClass = iota
+	deliveryConfig
+	deliveryRate
+	deliveryPartial
+	deliveryCanceled
+	deliveryBlocked
+)
+
+type deliveryError struct {
+	class   deliveryClass
+	message string
+	delay   time.Duration
+}
+
+func (e *deliveryError) Error() string { return e.message }
+func failure(class deliveryClass, message string) *deliveryError {
+	return &deliveryError{class: class, message: message}
+}
 
 // Only locally authored diagnostics cross the transport boundary. Never return raw
 // provider responses, request URLs, SMTP replies or wrapped network errors.
@@ -58,7 +83,7 @@ func publicIP(ip netip.Addr) bool {
 
 // Resolve once, reject the whole answer if any address is forbidden, and pass
 // only validated numeric addresses to the dialer. TLS still verifies the URL host.
-func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), local func() ([]net.Addr, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -73,8 +98,15 @@ func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, er
 				return nil, errWebhookDNS
 			}
 		}
+		var addresses []net.Addr
+		if local != nil {
+			addresses, err = local()
+			if err != nil {
+				return nil, errWebhookDNS
+			}
+		}
 		for _, ip := range ips {
-			if !publicIP(ip) {
+			if !publicIP(ip) || localAddress(ip, addresses) {
 				return nil, errWebhookIP
 			}
 		}
@@ -127,20 +159,39 @@ func newSender() deliverySender {
 	d := &net.Dialer{Timeout: sendTimeout}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return deliverySender{
-		webhook:      &http.Client{Transport: &http.Transport{DialContext: guardedDial(net.DefaultResolver.LookupNetIP, d.DialContext), DisableKeepAlives: true}, CheckRedirect: noRedirect, Timeout: sendTimeout},
+		webhook:      &http.Client{Transport: &http.Transport{DialContext: guardedDial(net.DefaultResolver.LookupNetIP, d.DialContext, net.InterfaceAddrs), DisableKeepAlives: true}, CheckRedirect: noRedirect, Timeout: sendTimeout},
 		telegram:     &http.Client{Transport: &http.Transport{DialContext: d.DialContext, IdleConnTimeout: 30 * time.Second}, CheckRedirect: noRedirect, Timeout: sendTimeout},
 		telegramBase: "https://api.telegram.org",
 	}
 }
 
-func (s deliverySender) send(ctx context.Context, c channel, n notification) error {
-	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
+func localAddress(ip netip.Addr, addresses []net.Addr) bool {
+	for _, a := range addresses {
+		if a == nil {
+			continue
+		}
+		raw, _, _ := strings.Cut(a.String(), "/")
+		raw, _, _ = strings.Cut(raw, "%")
+		if local, err := netip.ParseAddr(raw); err == nil && ip.Unmap() == local.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s deliverySender) send(ctx context.Context, c channel, n notification) *deliveryError {
+	timeout := sendTimeout
+	if c.Type == "email" {
+		timeout = mailTimeout
+	}
+	send, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var result *deliveryError
 	switch c.Type {
 	case "webhook":
 		u, err := webhookURL(c.config.Webhook.URL)
 		if err != nil {
-			return err
+			return failure(deliveryConfig, err.Error())
 		}
 		b, _ := json.Marshal(n)
 		sig := ""
@@ -149,21 +200,34 @@ func (s deliverySender) send(ctx context.Context, c channel, n notification) err
 			mac.Write(b)
 			sig = hex.EncodeToString(mac.Sum(nil))
 		}
-		return post(ctx, s.webhook, "Webhook", u.String(), b, sig)
+		result = post(send, s.webhook, "Webhook", u.String(), b, sig)
 	case "telegram":
 		cfg := c.config.Telegram
 		b, _ := json.Marshal(map[string]string{"chat_id": cfg.ChatID, "text": n.Message})
-		return post(ctx, s.telegram, "Telegram", s.telegramBase+"/bot"+url.PathEscape(cfg.BotToken)+"/sendMessage", b, "")
+		result = post(send, s.telegram, "Telegram", s.telegramBase+"/bot"+url.PathEscape(cfg.BotToken)+"/sendMessage", b, "")
 	case "email":
-		return s.sendMail(ctx, *c.config.Email, n.Message)
+		result = s.sendMail(send, *c.config.Email, n)
+	default:
+		return failure(deliveryConfig, "未知的通知渠道")
 	}
-	return errors.New("未知的通知渠道")
+	if result != nil && result.class == deliveryRetry && ctx.Err() != nil {
+		return failure(deliveryCanceled, "发送因停机取消")
+	}
+	return result
 }
 
-func post(ctx context.Context, client *http.Client, provider, endpoint string, b []byte, sig string) error {
+type telegramReply struct {
+	OK         bool `json:"ok"`
+	ErrorCode  int  `json:"error_code"`
+	Parameters struct {
+		RetryAfter int64 `json:"retry_after"`
+	} `json:"parameters"`
+}
+
+func post(ctx context.Context, client *http.Client, provider, endpoint string, b []byte, sig string) *deliveryError {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 	if err != nil {
-		return errors.New(provider + " 地址无效")
+		return failure(deliveryConfig, provider+" 地址无效")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if sig != "" {
@@ -172,44 +236,85 @@ func post(ctx context.Context, client *http.Client, provider, endpoint string, b
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, errWebhookIP) {
-			return errWebhookIP
+			return failure(deliveryConfig, errWebhookIP.Error())
 		}
 		if errors.Is(err, errWebhookDNS) {
-			return errWebhookDNS
+			return failure(deliveryRetry, errWebhookDNS.Error())
 		}
-		return errors.New(provider + " 连接失败，请检查网络、端口和 TLS 证书")
+		return failure(tlsClass(err), provider+" 连接失败，请检查网络、端口和 TLS 证书")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return errors.New(provider + " 不跟随重定向，请填写最终接收地址")
+	var reply telegramReply
+	telegram := provider == "Telegram"
+	if telegram {
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if provider == "Telegram" && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404) {
-			return fmt.Errorf("Telegram 返回 HTTP %d，请检查机器人令牌、聊天 ID 和机器人权限", resp.StatusCode)
+	code := resp.StatusCode
+	if code == 429 || (telegram && reply.ErrorCode == 429) {
+		delay := max(retryHeader(resp.Header.Get("Retry-After"), time.Now()), boundedDelay(reply.Parameters.RetryAfter))
+		if delay <= 0 {
+			delay = time.Minute
 		}
-		return fmt.Errorf("%s 返回 HTTP %d，请检查接收服务", provider, resp.StatusCode)
+		return &deliveryError{class: deliveryRate, message: provider + " 限流，已暂停此通知渠道", delay: delay}
 	}
-	if provider == "Telegram" {
-		var result struct {
-			OK bool `json:"ok"`
+	if code >= 300 && code < 400 {
+		return failure(deliveryConfig, provider+" 不跟随重定向，请填写最终接收地址")
+	}
+	if telegram && code >= 200 && code < 300 && reply.ErrorCode >= 400 && reply.ErrorCode <= 599 {
+		code = reply.ErrorCode
+	}
+	if code < 200 || code >= 300 {
+		class := deliveryRetry
+		if code >= 400 && code < 500 && code != 408 && code != 425 {
+			class = deliveryConfig
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result) != nil || !result.OK {
-			return errors.New("Telegram 未确认发送，请检查机器人、聊天及发送权限")
+		if telegram && class == deliveryConfig {
+			return failure(class, fmt.Sprintf("Telegram 返回 HTTP %d，请检查机器人令牌、聊天 ID 和机器人权限", code))
 		}
+		return failure(class, fmt.Sprintf("%s 返回 HTTP %d，请检查接收服务", provider, code))
+	}
+	if telegram && !reply.OK {
+		return failure(deliveryRetry, "Telegram 未确认发送，请检查机器人、聊天及发送权限")
 	}
 	return nil
 }
-
-func (s deliverySender) sendMail(ctx context.Context, c emailConfig, message string) error {
+func boundedDelay(seconds int64) time.Duration {
+	return time.Duration(max(0, min(seconds, 86400))) * time.Second
+}
+func retryHeader(value string, now time.Time) time.Duration {
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return boundedDelay(n)
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return min(24*time.Hour, max(0, date.Sub(now)))
+	}
+	return 0
+}
+func tlsClass(err error) deliveryClass {
+	var cert *tls.CertificateVerificationError
+	if errors.As(err, &cert) {
+		return deliveryConfig
+	}
+	return deliveryRetry
+}
+func smtpFailure(err error, message string) *deliveryError {
+	class := tlsClass(err)
+	var reply *textproto.Error
+	if errors.As(err, &reply) && reply.Code >= 500 && reply.Code < 600 {
+		class = deliveryConfig
+	}
+	return failure(class, message)
+}
+func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notification) *deliveryError {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
 	if err != nil {
-		return errors.New("无法连接 SMTP，请检查主机、端口和网络")
+		return failure(deliveryRetry, "无法连接 SMTP，请检查主机、端口和网络")
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	deadline, _ := ctx.Deadline()
-	conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(deadline)
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: c.Host}
 	if s.smtpTLS != nil {
 		tlsConfig = s.smtpTLS.Clone()
@@ -219,49 +324,82 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, message str
 	if c.Security == "tls" {
 		tc := tls.Client(conn, tlsConfig)
 		if err := tc.HandshakeContext(ctx); err != nil {
-			return errors.New("SMTP TLS 握手失败，请检查端口和证书")
+			return smtpFailure(err, "SMTP TLS 握手失败，请检查端口和证书")
 		}
 		wire = tc
 	}
 	client, err := smtp.NewClient(wire, c.Host)
 	if err != nil {
-		return errors.New("SMTP 握手失败，请检查端口和安全模式")
+		return smtpFailure(err, "SMTP 握手失败，请检查端口和安全模式")
 	}
 	defer client.Close()
+	if err := client.Hello(mailHostname()); err != nil {
+		return smtpFailure(err, "SMTP 拒绝 EHLO，请检查服务器设置")
+	}
 	if c.Security == "starttls" {
+		if supported, _ := client.Extension("STARTTLS"); !supported {
+			return failure(deliveryConfig, "SMTP 服务器不支持 STARTTLS，请检查端口和模式")
+		}
 		if err := client.StartTLS(tlsConfig); err != nil {
-			return errors.New("SMTP STARTTLS 失败，请检查服务器支持和证书")
+			return smtpFailure(err, "SMTP STARTTLS 失败，请检查服务器支持和证书")
 		}
 	}
 	if c.Username != "" {
 		if c.Security == "none" {
-			return errors.New("SMTP 认证必须启用 STARTTLS 或 TLS")
+			return failure(deliveryConfig, "SMTP 认证必须启用 STARTTLS 或 TLS")
+		}
+		if supported, mechanisms := client.Extension("AUTH"); !supported || !strings.Contains(" "+strings.ToUpper(mechanisms)+" ", " PLAIN ") {
+			return failure(deliveryConfig, "SMTP 服务器不支持 PLAIN 认证")
 		}
 		if err := client.Auth(smtp.PlainAuth("", c.Username, c.Password, c.Host)); err != nil {
-			return errors.New("SMTP 认证失败，请检查用户名、密码和 PLAIN 认证支持")
+			return smtpFailure(err, "SMTP 认证失败，请检查用户名、密码和 PLAIN 认证支持")
 		}
 	}
 	if err := client.Mail(c.From); err != nil {
-		return errors.New("SMTP 拒绝发件人，请检查地址和发送权限")
+		return smtpFailure(err, "SMTP 拒绝发件人，请检查地址和发送权限")
 	}
+	accepted := make([]string, 0, len(c.To))
+	rejected, transient := 0, false
 	for _, to := range c.To {
 		if err := client.Rcpt(to); err != nil {
-			return errors.New("SMTP 拒绝收件人，请检查收件地址和中继权限")
+			rejected++
+			var reply *textproto.Error
+			if !errors.As(err, &reply) || reply.Code < 500 {
+				transient = true
+			}
+			continue
 		}
+		accepted = append(accepted, to)
+	}
+	if len(accepted) == 0 {
+		class := deliveryConfig
+		if transient {
+			class = deliveryRetry
+		}
+		return failure(class, "SMTP 拒绝所有收件人，请检查地址和中继权限")
 	}
 	w, err := client.Data()
 	if err != nil {
-		return errors.New("SMTP 拒绝邮件内容，请检查服务器策略")
+		return smtpFailure(err, "SMTP 拒绝邮件内容，请检查服务器策略")
 	}
-	_, err = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: ZFrp notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s", c.From, strings.Join(c.To, ", "), encodeMail(message))
+	_, err = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nDate: %s\r\nMessage-ID: <%s@zfrp.local>\r\nSubject: ZFrp notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s", c.From, strings.Join(accepted, ",\r\n "), time.Now().UTC().Format(time.RFC1123Z), n.ID, encodeMail(n.Message))
 	if err != nil {
-		return errors.New("SMTP 写入失败，请检查网络")
+		return failure(deliveryRetry, "SMTP 写入失败，请检查网络")
 	}
 	if err = w.Close(); err != nil {
-		return errors.New("SMTP 未接受邮件，请检查服务器策略和网络")
+		return smtpFailure(err, "SMTP 未接受邮件，请检查服务器策略和网络")
 	}
-	// Acceptance is the DATA response; a subsequent QUIT failure must not resend.
+	if rejected > 0 {
+		return failure(deliveryPartial, fmt.Sprintf("SMTP 已投递，但拒绝了 %d 位收件人；请检查地址及权限", rejected))
+	}
 	return nil
+}
+func mailHostname() string {
+	host, err := os.Hostname()
+	if err != nil || len(host) == 0 || len(host) > 253 || strings.Trim(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != "" {
+		return "zfrp.local"
+	}
+	return host
 }
 
 func encodeMail(message string) string {

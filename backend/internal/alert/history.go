@@ -70,46 +70,40 @@ func (m *Module) listEvents(w http.ResponseWriter, r *http.Request) error {
 		args = append(args, stat)
 	}
 	where := " WHERE " + strings.Join(filters, " AND ")
-	// Read transactions use a reserved writer lock in store.DB. Keep this page
-	// snapshot short: retrieve only indexed page rows and their delivery summaries.
-	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM alert_events`+where, args...).Scan(&out.Total); err != nil {
-			return err
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT id,rule_id,rule_type,target_type,target_id,target_name,status,message,fired_at,resolved_at FROM alert_events`+where+` ORDER BY fired_at DESC,id DESC LIMIT ? OFFSET ?`, append(args, page.Size, page.Offset())...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			e := alertEvent{Deliveries: []eventDelivery{}}
-			var fired int64
-			var resolved sql.NullInt64
-			if err := rows.Scan(&e.ID, &e.RuleID, &e.RuleType, &e.TargetType, &e.TargetID, &e.TargetName, &e.Status, &e.Message, &fired, &resolved); err != nil {
-				return err
-			}
-			e.FiredAt = store.FromMillis(fired)
-			if resolved.Valid {
-				day := store.FromMillis(resolved.Int64)
-				e.ResolvedAt = &day
-			}
-			out.Items = append(out.Items, e)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		rows.Close()
-		for i := range out.Items {
-			e := &out.Items[i]
-			if err := loadDeliveries(ctx, tx, e); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	// A page is an eventually consistent history view. Avoid reserving the
+	// SQLite write lock while counting, paging and loading delivery summaries.
+	if err := m.DB.QueryRowContext(ctx, `SELECT count(*) FROM alert_events`+where, args...).Scan(&out.Total); err != nil {
+		return err
+	}
+	rows, err := m.DB.QueryContext(ctx, `SELECT id,rule_id,rule_type,target_type,target_id,target_name,status,message,fired_at,resolved_at FROM alert_events`+where+` ORDER BY fired_at DESC,id DESC LIMIT ? OFFSET ?`, append(args, page.Size, page.Offset())...)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
+	for rows.Next() {
+		e := alertEvent{Deliveries: []eventDelivery{}}
+		var fired int64
+		var resolved sql.NullInt64
+		if err := rows.Scan(&e.ID, &e.RuleID, &e.RuleType, &e.TargetType, &e.TargetID, &e.TargetName, &e.Status, &e.Message, &fired, &resolved); err != nil {
+			return err
+		}
+		e.FiredAt = store.FromMillis(fired)
+		if resolved.Valid {
+			day := store.FromMillis(resolved.Int64)
+			e.ResolvedAt = &day
+		}
+		out.Items = append(out.Items, e)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for i := range out.Items {
+		if err := loadDeliveries(ctx, m.DB, &out.Items[i]); err != nil {
+			return err
+		}
+	}
+
 	return httpapi.WriteJSON(w, 200, out)
 }
 func ceilMillis(t time.Time) int64 {

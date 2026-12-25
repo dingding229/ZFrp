@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -44,6 +45,9 @@ type rule struct {
 	NotifyRecovery  bool       `json:"notify_recovery"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	EnabledAt       time.Time  `json:"-"`
+	SourceStatus    string     `json:"source_status"`
+	SourceMessage   *string    `json:"source_message"`
 }
 type rulePatch struct {
 	Name            *string     `json:"name"`
@@ -109,6 +113,27 @@ func (r *rule) apply(p rulePatch) error {
 	if n := r.Params.FailureCount; n != nil && *n < 1 {
 		return invalid("params.failure_count", "次数必须大于 0")
 	}
+	for _, key := range r.Params.TargetIDs {
+		allowed := false
+		switch r.Type {
+		case nodeOffline:
+			allowed = hasIDPrefix(key, "nod_")
+		case tunnelError:
+			allowed = hasIDPrefix(key, "tun_")
+		case instanceDown:
+			node, instance, composite := strings.Cut(key, "/")
+			allowed = (!composite && hasIDPrefix(key, "ins_")) || (composite && hasIDPrefix(node, "nod_") && hasIDPrefix(instance, "ins_"))
+		case upgradeFailed, deployFailed:
+			allowed = hasIDPrefix(key, "ins_")
+		case trafficThreshold:
+			allowed = key == "all" || hasIDPrefix(key, "nod_") || hasIDPrefix(key, "tun_") || hasIDPrefix(key, "ins_")
+		case loginFailed, backupFailed:
+			allowed = key == "panel"
+		}
+		if !allowed {
+			return invalid("params.target_ids", "对象 ID 与告警规则类型不匹配")
+		}
+	}
 	seen := map[string]bool{}
 	for _, ch := range r.ChannelIDs {
 		if ch == "" || seen[ch] {
@@ -119,21 +144,21 @@ func (r *rule) apply(p rulePatch) error {
 	return nil
 }
 
-const ruleCols = `r.id,r.name,r.type,r.enabled,r.params,r.for_seconds,r.cooldown_seconds,r.notify_recovery,r.created_at,r.updated_at,
+const ruleCols = `r.id,r.name,r.type,r.enabled,r.params,r.for_seconds,r.cooldown_seconds,r.notify_recovery,r.created_at,r.updated_at,r.enabled_at,
  (SELECT json_group_array(channel_id ORDER BY channel_id) FROM alert_rule_channels WHERE rule_id=r.id)`
 
 func scanRule(scan func(...any) error) (rule, error) {
 	var r rule
 	var params, channels string
-	var created, updated int64
-	err := scan(&r.ID, &r.Name, &r.Type, &r.Enabled, &params, &r.ForSeconds, &r.CooldownSeconds, &r.NotifyRecovery, &created, &updated, &channels)
+	var created, updated, enabled int64
+	err := scan(&r.ID, &r.Name, &r.Type, &r.Enabled, &params, &r.ForSeconds, &r.CooldownSeconds, &r.NotifyRecovery, &created, &updated, &enabled, &channels)
 	if err != nil {
 		return r, err
 	}
 	if json.Unmarshal([]byte(params), &r.Params) != nil || json.Unmarshal([]byte(channels), &r.ChannelIDs) != nil {
 		return r, errors.New("无法读取告警规则")
 	}
-	r.CreatedAt, r.UpdatedAt = store.FromMillis(created), store.FromMillis(updated)
+	r.CreatedAt, r.UpdatedAt, r.EnabledAt = store.FromMillis(created), store.FromMillis(updated), store.FromMillis(enabled)
 	return r, nil
 }
 func readRules(ctx context.Context, q store.Querier, where string) ([]rule, error) {
@@ -163,9 +188,9 @@ func saveRule(ctx context.Context, tx *sql.Tx, r rule, create bool) error {
 	raw, _ := json.Marshal(r.Params)
 	var err error
 	if create {
-		_, err = tx.ExecContext(ctx, `INSERT INTO alert_rules(id,name,type,enabled,params,for_seconds,cooldown_seconds,notify_recovery,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, r.Type, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.CreatedAt), store.Millis(r.UpdatedAt))
+		_, err = tx.ExecContext(ctx, `INSERT INTO alert_rules(id,name,type,enabled,params,for_seconds,cooldown_seconds,notify_recovery,created_at,updated_at,enabled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, r.Type, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.CreatedAt), store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt))
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE alert_rules SET name=?,enabled=?,params=?,for_seconds=?,cooldown_seconds=?,notify_recovery=?,updated_at=? WHERE id=?`, r.Name, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.UpdatedAt), r.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE alert_rules SET name=?,enabled=?,params=?,for_seconds=?,cooldown_seconds=?,notify_recovery=?,updated_at=?,enabled_at=? WHERE id=?`, r.Name, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt), r.ID)
 	}
 	if err != nil {
 		return err
@@ -191,6 +216,9 @@ func (m *Module) listRules(w http.ResponseWriter, req *http.Request) error {
 	if err != nil {
 		return err
 	}
+	for i := range r {
+		m.sourceView(req.Context(), &r[i])
+	}
 	return httpapi.WriteJSON(w, 200, map[string]any{"items": r})
 }
 func (m *Module) createRule(w http.ResponseWriter, req *http.Request) error {
@@ -202,13 +230,19 @@ func (m *Module) createRule(w http.ResponseWriter, req *http.Request) error {
 		return invalid("channel_ids", "请提供通知渠道列表")
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	r := rule{ID: id.New(id.Rule), Type: p.Type, Enabled: true, CooldownSeconds: 3600, NotifyRecovery: true, CreatedAt: now, UpdatedAt: now}
+	r := rule{ID: id.New(id.Rule), Type: p.Type, Enabled: true, CooldownSeconds: 3600, NotifyRecovery: true, CreatedAt: now, UpdatedAt: now, EnabledAt: now}
 	if err := r.apply(p.rulePatch); err != nil {
 		return err
 	}
-	if err := m.DB.Tx(req.Context(), func(tx *sql.Tx) error { return saveRule(req.Context(), tx, r, true) }); err != nil {
+	if err := m.DB.Tx(req.Context(), func(tx *sql.Tx) error {
+		if err := saveRule(req.Context(), tx, r, true); err != nil {
+			return err
+		}
+		return m.audit(req.Context(), tx, "create", "alert_rule", r.ID, r.Type, r.Enabled, false, nil)
+	}); err != nil {
 		return err
 	}
+	m.inspectSource(req.Context(), &r, time.Now())
 	m.wakeRules()
 	return httpapi.WriteJSON(w, 201, r)
 }
@@ -228,6 +262,7 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 		if err != nil {
 			return err
 		}
+		wasEnabled := r.Enabled
 		if err = r.apply(p); err != nil {
 			return err
 		}
@@ -236,6 +271,9 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 			now = r.UpdatedAt.Add(time.Millisecond)
 		}
 		r.UpdatedAt = now
+		if !wasEnabled && r.Enabled {
+			r.EnabledAt = now
+		}
 		if err = saveRule(ctx, tx, r, false); err != nil {
 			return err
 		}
@@ -245,13 +283,16 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 			}
 		}
 		if !r.Enabled {
-			return retireRule(ctx, tx, r.ID, now)
+			if err := retireRule(ctx, tx, r.ID, now); err != nil {
+				return err
+			}
 		}
-		return nil
+		return m.audit(ctx, tx, "update", "alert_rule", r.ID, r.Type, r.Enabled, false, p.fields())
 	})
 	if err != nil {
 		return err
 	}
+	m.inspectSource(ctx, &r, time.Now())
 	m.wakeRules()
 	return httpapi.WriteJSON(w, 200, r)
 }
@@ -269,14 +310,40 @@ func (m *Module) deleteRule(w http.ResponseWriter, req *http.Request) error {
 		if err := retireRule(ctx, tx, key, time.Now()); err != nil {
 			return err
 		}
-		return deleteOne(ctx, tx, `DELETE FROM alert_rules WHERE id=?`, key, "告警规则")
+		r, err := getRule(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if err := deleteOne(ctx, tx, `DELETE FROM alert_rules WHERE id=?`, key, "告警规则"); err != nil {
+			return err
+		}
+		return m.audit(ctx, tx, "delete", "alert_rule", r.ID, r.Type, r.Enabled, false, nil)
 	})
 	if err != nil {
 		return err
 	}
+	m.stateMu.Lock()
+	delete(m.sources, key)
+	m.stateMu.Unlock()
 	w.WriteHeader(204)
 	return nil
 }
 func (r rule) accepts(key string) bool {
 	return len(r.Params.TargetIDs) == 0 || slices.Contains(r.Params.TargetIDs, key)
+}
+
+func hasIDPrefix(key, prefix string) bool {
+	return strings.HasPrefix(key, prefix) && len(key) > len(prefix) && !strings.ContainsAny(key, "/ \t\r\n\x00")
+}
+func (p rulePatch) fields() []string {
+	fields := []string{}
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{{"name", p.Name != nil}, {"enabled", p.Enabled != nil}, {"channel_ids", p.ChannelIDs != nil}, {"params", p.Params != nil}, {"for_seconds", p.ForSeconds != nil}, {"cooldown_seconds", p.CooldownSeconds != nil}, {"notify_recovery", p.NotifyRecovery != nil}} {
+		if f.set {
+			fields = append(fields, f.name)
+		}
+	}
+	return fields
 }

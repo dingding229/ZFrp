@@ -40,10 +40,13 @@ type channelConfig struct {
 	Webhook  *webhookConfig  `json:"webhook,omitempty"`
 }
 type channel struct {
-	ID, Name, Type       string
-	Enabled              bool
-	CreatedAt, UpdatedAt int64
-	config               channelConfig
+	ID, Name, Type           string
+	Enabled                  bool
+	LastError                string
+	Blocked                  bool
+	PauseUntil, PauseStarted sql.NullInt64
+	CreatedAt, UpdatedAt     int64
+	config                   channelConfig
 }
 type channelMetadata struct {
 	Name     *string         `json:"name"`
@@ -75,7 +78,7 @@ func validName(name string) bool {
 }
 func validAddress(raw string) bool {
 	a, err := mail.ParseAddress(raw)
-	return err == nil && a.Name == "" && a.Address == raw && !strings.ContainsAny(raw, "\r\n\x00")
+	return err == nil && len(raw) <= 254 && a.Name == "" && a.Address == raw && !strings.ContainsAny(raw, "\r\n\x00")
 }
 
 func (c *channel) apply(p channelMetadata, create bool) error {
@@ -87,6 +90,14 @@ func (c *channel) apply(p channelMetadata, create bool) error {
 	}
 	if p.Enabled != nil {
 		c.Enabled = *p.Enabled
+	}
+	var oldEmail emailConfig
+	if c.config.Email != nil {
+		oldEmail = *c.config.Email
+	}
+	var oldURL string
+	if c.config.Webhook != nil {
+		oldURL = c.config.Webhook.URL
 	}
 	var raw json.RawMessage
 	var dst any
@@ -133,6 +144,31 @@ func (c *channel) apply(p channelMetadata, create bool) error {
 	} else if create {
 		return invalid(c.Type, "缺少渠道配置")
 	}
+	if !create && raw != nil {
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		// Match encoding/json's case-insensitive decoding so no spelling bypasses
+		// the requirement. A null value never counts as explicitly resupplied.
+		supplied := func(name string) bool {
+			// Accept only a single, canonical key for a write-only credential.
+			value, ok := fields[name]
+			if !ok || len(value) == 0 || value[0] != '"' {
+				return false
+			}
+			for key := range fields {
+				if key != name && strings.EqualFold(key, name) {
+					return false
+				}
+			}
+			return true
+		}
+		if e := c.config.Email; e != nil && (e.Host != oldEmail.Host || e.Port != oldEmail.Port || e.Security != oldEmail.Security || e.Username != oldEmail.Username) && !supplied("password") {
+			return invalid("email.password", "SMTP 主机、端口、安全模式或用户名变更时须重新提交密码；无认证时提交空字符串")
+		}
+		if h := c.config.Webhook; h != nil && h.URL != oldURL && !supplied("signing_secret") {
+			return invalid("webhook.signing_secret", "Webhook 地址变更时须重新提交签名密钥；未启用签名时提交空字符串")
+		}
+	}
 	switch c.Type {
 	case "telegram":
 		t := c.config.Telegram
@@ -176,7 +212,7 @@ func (c *channel) apply(p channelMetadata, create bool) error {
 }
 
 func (c channel) view() map[string]any {
-	v := map[string]any{"id": c.ID, "name": c.Name, "type": c.Type, "enabled": c.Enabled, "created_at": store.FromMillis(c.CreatedAt), "updated_at": store.FromMillis(c.UpdatedAt)}
+	v := map[string]any{"id": c.ID, "name": c.Name, "type": c.Type, "enabled": c.Enabled, "created_at": store.FromMillis(c.CreatedAt), "updated_at": store.FromMillis(c.UpdatedAt), "last_error": c.LastError}
 	switch c.Type {
 	case "telegram":
 		t := c.config.Telegram
@@ -196,12 +232,12 @@ func (c channel) view() map[string]any {
 	return v
 }
 
-const channelCols = `id,name,type,enabled,created_at,updated_at,config_enc`
+const channelCols = `id,name,type,enabled,created_at,updated_at,config_enc,last_error,config_blocked,pause_until,pause_started_at`
 
 func (m *Module) scanChannel(scan func(...any) error) (channel, error) {
 	var c channel
 	var ciphertext []byte
-	if err := scan(&c.ID, &c.Name, &c.Type, &c.Enabled, &c.CreatedAt, &c.UpdatedAt, &ciphertext); err != nil {
+	if err := scan(&c.ID, &c.Name, &c.Type, &c.Enabled, &c.CreatedAt, &c.UpdatedAt, &ciphertext, &c.LastError, &c.Blocked, &c.PauseUntil, &c.PauseStarted); err != nil {
 		return c, err
 	}
 	data, err := m.Secrets.Open("alert.channel:"+c.ID, ciphertext)
@@ -246,7 +282,12 @@ func (m *Module) createChannel(w http.ResponseWriter, r *http.Request) error {
 	if err := c.apply(p.channelMetadata, true); err != nil {
 		return err
 	}
-	err := m.DB.Tx(r.Context(), func(tx *sql.Tx) error { return m.saveChannel(r.Context(), tx, c, true) })
+	err := m.DB.Tx(r.Context(), func(tx *sql.Tx) error {
+		if err := m.saveChannel(r.Context(), tx, c, true); err != nil {
+			return err
+		}
+		return m.audit(r.Context(), tx, "create", "alert_channel", c.ID, c.Type, c.Enabled, false, nil)
+	})
 	if err != nil {
 		return err
 	}
@@ -270,8 +311,15 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 		if err = c.apply(p, false); err != nil {
 			return err
 		}
-		c.UpdatedAt = store.Millis(time.Now())
-		return m.saveChannel(r.Context(), tx, c, false)
+		c.UpdatedAt = max(store.Millis(time.Now()), c.UpdatedAt+1)
+		if p.Telegram != nil || p.Email != nil || p.Webhook != nil {
+			c.LastError = ""
+			c.Blocked = false
+		}
+		if err := m.saveChannel(r.Context(), tx, c, false); err != nil {
+			return err
+		}
+		return m.audit(r.Context(), tx, "update", "alert_channel", c.ID, c.Type, c.Enabled, false, p.fields())
 	})
 	if err != nil {
 		return err
@@ -292,9 +340,9 @@ func (m *Module) saveChannel(ctx context.Context, tx *sql.Tx, c channel, create 
 	}
 	sealed := m.Secrets.Seal("alert.channel:"+c.ID, raw)
 	if create {
-		_, err = tx.ExecContext(ctx, `INSERT INTO alert_channels(`+channelCols+`) VALUES(?,?,?,?,?,?,?)`, c.ID, c.Name, c.Type, c.Enabled, c.CreatedAt, c.UpdatedAt, sealed)
+		_, err = tx.ExecContext(ctx, `INSERT INTO alert_channels(`+channelCols+`) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)`, c.ID, c.Name, c.Type, c.Enabled, c.CreatedAt, c.UpdatedAt, sealed, c.LastError, c.Blocked)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE alert_channels SET name=?,enabled=?,updated_at=?,config_enc=? WHERE id=?`, c.Name, c.Enabled, c.UpdatedAt, sealed, c.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE alert_channels SET name=?,enabled=?,updated_at=?,config_enc=?,last_error=?,config_blocked=? WHERE id=?`, c.Name, c.Enabled, c.UpdatedAt, sealed, c.LastError, c.Blocked, c.ID)
 	}
 	return err
 }
@@ -303,7 +351,18 @@ func (m *Module) deleteChannel(w http.ResponseWriter, r *http.Request) error {
 		if _, err := tx.ExecContext(r.Context(), `UPDATE alert_deliveries SET status='failed',next_attempt_at=NULL,last_error='通知渠道已删除' WHERE channel_id=? AND status='pending'`, r.PathValue("id")); err != nil {
 			return err
 		}
-		return deleteOne(r.Context(), tx, `DELETE FROM alert_channels WHERE id=?`, r.PathValue("id"), "通知渠道")
+		c := channel{ID: r.PathValue("id")}
+		err := tx.QueryRowContext(r.Context(), `SELECT type,enabled FROM alert_channels WHERE id=?`, c.ID).Scan(&c.Type, &c.Enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return apierr.NotFound("通知渠道")
+		}
+		if err != nil {
+			return err
+		}
+		if err := deleteOne(r.Context(), tx, `DELETE FROM alert_channels WHERE id=?`, c.ID, "通知渠道"); err != nil {
+			return err
+		}
+		return m.audit(r.Context(), tx, "delete", "alert_channel", c.ID, c.Type, c.Enabled, false, nil)
 	}); err != nil {
 		return err
 	}
@@ -326,9 +385,35 @@ func (m *Module) testChannel(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err = m.sender.send(r.Context(), c, notification{ID: id.New(id.Delivery), Kind: "test", Message: "ZFrp 通知渠道测试"}); err != nil {
-		return apierr.New(502, "delivery_failed", err.Error())
+	// A test is an external send too; persist the audit intent before making it.
+	if err := m.audit(r.Context(), nil, "test", "alert_channel", c.ID, c.Type, c.Enabled, false, nil); err != nil {
+		return err
+	}
+	now := time.Now()
+	if c.PauseUntil.Valid && (!c.PauseStarted.Valid || c.PauseStarted.Int64 <= store.Millis(now)) && c.PauseUntil.Int64 > store.Millis(now) && c.PauseUntil.Int64 <= store.Millis(now.Add(deliveryHorizon)) {
+		return apierr.New(502, "delivery_failed", "此通知渠道仍处于限流暂停期间")
+	}
+	result := m.sender.send(r.Context(), c, notification{ID: id.New(id.Delivery), Kind: "test", Message: "ZFrp 通知渠道测试"})
+	if err := m.saveChannelResult(r.Context(), m.DB, c.ID, c.UpdatedAt, result, time.Now()); err != nil {
+		return err
+	}
+	if result != nil && result.class != deliveryPartial {
+		_ = m.audit(r.Context(), nil, "test_failed", "alert_channel", c.ID, c.Type, c.Enabled, true, nil)
+		return apierr.New(502, "delivery_failed", result.Error())
 	}
 	w.WriteHeader(204)
 	return nil
+}
+
+func (p channelMetadata) fields() []string {
+	fields := []string{}
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{{"name", p.Name != nil}, {"enabled", p.Enabled != nil}, {"telegram", p.Telegram != nil}, {"email", p.Email != nil}, {"webhook", p.Webhook != nil}} {
+		if f.set {
+			fields = append(fields, f.name)
+		}
+	}
+	return fields
 }

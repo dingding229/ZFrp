@@ -20,6 +20,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/auth"
 )
 
 func TestPrivateTargets(t *testing.T) {
@@ -47,7 +50,7 @@ func TestPrivateTargets(t *testing.T) {
 			t.Errorf("dial was not pinned: %q", host)
 		}
 		return nil, errors.New("network error")
-	})
+	}, nil)
 	if _, err := dial(t.Context(), "tcp", "mock.example:8443"); err == nil || errors.Is(err, errWebhookIP) {
 		t.Fatal("public retry did not dial once", err)
 	}
@@ -107,7 +110,11 @@ func smtpFixture(t *testing.T, cert tls.Certificate, implicit bool, received *at
 						}
 						fmt.Fprint(conn, "235 ok\r\n")
 					case "MAIL", "RCPT":
-						fmt.Fprint(conn, "250 ok\r\n")
+						if verb == "RCPT" && strings.Contains(line, "denied@") {
+							fmt.Fprint(conn, "550 denied-recipient-marker\r\n")
+						} else {
+							fmt.Fprint(conn, "250 ok\r\n")
+						}
 					case "DATA":
 						fmt.Fprint(conn, "354 send\r\n")
 						var mail strings.Builder
@@ -121,7 +128,7 @@ func smtpFixture(t *testing.T, cert tls.Certificate, implicit bool, received *at
 							}
 							mail.WriteString(line)
 						}
-						if !strings.Contains(mail.String(), "WkZycA==") {
+						if !strings.Contains(mail.String(), "WkZycA==") || !strings.Contains(mail.String(), "\r\nDate: ") || !strings.Contains(mail.String(), "\r\nMessage-ID: <") || strings.Contains(mail.String(), "denied@") {
 							fmt.Fprint(conn, "550 unexpected content\r\n")
 							continue
 						}
@@ -172,7 +179,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 				return
 			}
 			if hitTG.Add(1) == 1 {
-				http.Error(w, "telegram-token", 403)
+				http.Error(w, "telegram-token", 503)
 				return
 			}
 			fmt.Fprint(w, `{"ok":true}`)
@@ -190,11 +197,11 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
 	}, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, mock.Listener.Addr().String())
-	})}
+	}, nil)}
 	c1, _ := create(t, m.createChannel, `{"name":"hook","type":"webhook","webhook":{"url":"http://mock.example/hook/private-token?auth=private-query","signing_secret":"hook-secret"}}`)
 	c2, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"telegram-token"}}`)
 	email := func(name, security string, port int) string {
-		key, _ := create(t, m.createChannel, `{"name":"`+name+`","type":"email","email":{"host":"127.0.0.1","port":`+strconv.Itoa(port)+`,"security":"`+security+`","from":"from@example.com","to":["to@example.com"],"username":"u","password":"secret"}}`)
+		key, _ := create(t, m.createChannel, `{"name":"`+name+`","type":"email","email":{"host":"127.0.0.1","port":`+strconv.Itoa(port)+`,"security":"`+security+`","from":"from@example.com","to":["to@example.com","denied@example.com"],"username":"u","password":"secret"}}`)
 		return key
 	}
 	c3 := email("smtp", "starttls", smtpPort)
@@ -203,7 +210,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	ctx := t.Context()
 	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('fixture',?,'node_offline','node','nod_1','firing','ZFrp',?)`, ruleID, now.UnixMilli())
-	if err := enqueue(ctx, m.DB, ruleID, "fixture", "firing", now.UnixMilli()); err != nil {
+	if err := enqueue(ctx, m.DB, ruleID, "fixture", "firing", now.Add(-batchWindow).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	sendDue := func(at time.Time, n int) {
@@ -213,13 +220,17 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 			if err != nil || j.key == "" {
 				t.Fatalf("claim failed: %v", err)
 			}
-			reason, terminal := m.deliver(ctx, j)
+			result := m.deliver(ctx, j)
+			reason := ""
+			if result != nil {
+				reason = result.message
+			}
 			for _, needle := range []string{"private-token", "private-query", "hook-secret", "telegram-token", "smtp-secret"} {
 				if strings.Contains(reason, needle) {
 					t.Fatal("unsanitized provider error")
 				}
 			}
-			if err = m.finish(ctx, j, at, reason, terminal); err != nil {
+			if err = m.finish(ctx, j, at, result); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -235,6 +246,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	m.sender = sender
 	sendDue(now.Add(5*time.Second), 3)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 4)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND last_error LIKE 'SMTP 已投递%'`, 2)
 	if hitHook.Load() != 2 || hitTG.Load() != 2 || mailReceived.Load() != 1 || mailAttempts.Load() != 2 || tlsReceived.Load() != 1 {
 		t.Fatal("transport fixture did not see expected requests")
 	}
@@ -244,17 +256,171 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	if err := m.testChannel(httptest.NewRecorder(), req); err == nil || !strings.Contains(err.Error(), "不跟随重定向") || redirectHit.Load() != 0 {
 		t.Fatalf("redirect not safely refused: %v", err)
 	}
-	// Force repeated failures; a channel is not eligible after attempt five.
-	_, err := m.DB.ExecContext(ctx, `UPDATE alert_deliveries SET status='pending',attempts=4,next_attempt_at=? WHERE channel_id=?`, now.UnixMilli(), c1)
-	if err != nil {
+}
+
+func TestEndpointPatchRequiresSecretAndAuditIsSafe(t *testing.T) {
+	m := fixture(t)
+	m.Audit = auth.New(auth.Deps{DB: m.DB})
+	c, _ := create(t, m.createChannel, `{"name":"smtp","type":"email","email":{"host":"mail.example.com","port":587,"security":"starttls","username":"mailer","password":"smtp-private-marker","from":"from@example.com","to":["to@example.com"]}}`)
+	h, _ := create(t, m.createChannel, `{"name":"hook","type":"webhook","webhook":{"url":"https://example.com/private-marker","signing_secret":"hook-private-marker"}}`)
+	for _, v := range []struct{ key, body string }{{c, `{"email":{"host":"changed.example.com"}}`}, {c, `{"email":{"port":465,"password":null}}`}, {c, `{"email":{"security":"tls"}}`}, {c, `{"email":{"username":"other"}}`}, {h, `{"webhook":{"url":"https://example.com/different"}}`}} {
+		r := httptest.NewRequest("PATCH", "/", strings.NewReader(v.body))
+		r.SetPathValue("id", v.key)
+		if err := m.updateChannel(httptest.NewRecorder(), r); err == nil || apierr.From(err).Status != 422 {
+			t.Fatalf("secret rebind: %v", err)
+		}
+	}
+	call(t, m.updateChannel, c, `{"email":{"host":"changed.example.com","password":"new-private-marker"}}`, 200)
+	call(t, m.updateChannel, h, `{"webhook":{"url":"https://example.com/different","signing_secret":""}}`, 200)
+	count(t, m, `SELECT count(*) FROM audit_logs WHERE action IN ('alert_channel.create','alert_channel.update')`, 4)
+	count(t, m, `SELECT count(*) FROM audit_logs WHERE detail LIKE '%private-marker%' OR detail LIKE '%example.com%'`, 0)
+}
+
+func TestChannelPauseBatchRetryAndMergedRecovery(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"dummy"}}`)
+	key, _ := create(t, m.createRule, `{"name":"nodes","type":"node_offline","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	for _, event := range []string{"one", "two", "three"} {
+		exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at,rule_name) VALUES(?,?,'node_offline','node',?,'firing','down',?,'nodes')`, event, key, event, now.UnixMilli())
+		if err := enqueue(ctx, m.DB, key, event, "firing", now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hits atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hits.Add(1) {
+		case 1:
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(429)
+			fmt.Fprint(w, `{"ok":false,"error_code":429,"parameters":{"retry_after":120}}`)
+		case 2:
+			w.WriteHeader(503)
+		default:
+			fmt.Fprint(w, `{"ok":true}`)
+		}
+	}))
+	defer mock.Close()
+	m.sender.telegramBase = mock.URL
+	next := func(at time.Time) job {
+		t.Helper()
+		j, err := m.claim(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	finish := func(j job, at time.Time) {
+		t.Helper()
+		if err := m.finish(ctx, j, at, m.deliver(ctx, j)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := now.Add(batchWindow)
+	j := next(first)
+	if len(j.rows) != 3 || !strings.Contains(j.payload.Message, "3 条") {
+		t.Fatal("expected grouped node failures")
+	}
+	batch := j.payload.ID
+	finish(j, first)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending' AND attempts=0`, 3)
+	if trial := next(first.Add(119 * time.Second)); trial.key != "" {
+		t.Fatal("429 did not pause channel")
+	}
+	j = next(first.Add(10 * time.Minute))
+	if j.payload.ID != batch {
+		t.Fatal("batch retry ID changed")
+	}
+	finish(j, first.Add(10*time.Minute))
+	exec(t, m, `UPDATE alert_events SET status='resolved',resolved_at=? WHERE id='one'`, first.Add(10*time.Minute).UnixMilli())
+	if err := enqueue(ctx, m.DB, key, "one", "resolved", first.Add(10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
+	j = next(first.Add(10 * time.Minute))
+	if j.payload.Kind != "resolved" || !strings.Contains(j.payload.Message, "未送达") {
+		t.Fatalf("missing merged notice: %+v", j.payload)
+	}
+	finish(j, first.Add(10*time.Minute))
+	j = next(first.Add(10*time.Minute + 5*time.Second))
+	if len(j.rows) != 2 {
+		t.Fatal("other alerts were not retried")
+	}
+	finish(j, first.Add(10*time.Minute+5*time.Second))
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 3)
+}
+
+func TestOnInterfacePublicAddressAndPermanentConfigError(t *testing.T) {
+	dial := guardedDial(nil, func(context.Context, string, string) (net.Conn, error) {
+		t.Error("dialed our own public address")
+		return nil, errors.New("unexpected dial")
+	}, func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("8.8.8.8"), Mask: net.CIDRMask(32, 32)}}, nil
+	})
+	if _, err := dial(t.Context(), "tcp", "8.8.8.8:80"); !errors.Is(err, errWebhookIP) {
+		t.Fatalf("local public address was not blocked: %v", err)
+	}
+	m := fixture(t)
+	ctx := t.Context()
+	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"dummy"}}`)
+	r, _ := create(t, m.createRule, `{"name":"deploy","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('one',?,'deploy_failed','instance','ins_1','firing','error',?)`, r, now.UnixMilli())
+	if err := enqueue(ctx, m.DB, r, "one", "firing", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private-credential-marker", 401) }))
+	defer mock.Close()
+	m.sender.telegramBase = mock.URL
 	j, err := m.claim(ctx, now)
-	if err != nil || j.attempts != 5 {
-		t.Fatal("final claim", err)
+	if err != nil || j.key == "" {
+		t.Fatal("claim", err)
 	}
-	if err := m.finish(ctx, j, now, "safe failure", false); err != nil {
+	if err := m.finish(ctx, j, now, m.deliver(ctx, j)); err != nil {
 		t.Fatal(err)
 	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed' AND attempts=5 AND next_attempt_at IS NULL`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed' AND attempts=1`, 1)
+	body := call(t, m.listChannels, "", "", 200)
+	if !strings.Contains(body, "HTTP 401") || strings.Contains(body, "private-credential-marker") {
+		t.Fatal("channel diagnostics not safely exposed")
+	}
+}
+
+func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"dummy"}}`)
+	r, _ := create(t, m.createRule, `{"name":"deploy","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	add := func(e string) {
+		exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES(?,?,'deploy_failed','instance',?,'firing','error',?)`, e, r, e, now.UnixMilli())
+		if err := enqueue(ctx, m.DB, r, e, "firing", now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("outage")
+	at := now
+	for at.Sub(now) < 10*time.Minute {
+		j, err := m.claim(ctx, at)
+		if err != nil || j.key == "" {
+			t.Fatalf("outage claim %v %v", at.Sub(now), err)
+		}
+		if err := m.finish(ctx, j, at, failure(deliveryRetry, "网络不可用")); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(retryAfter(j.attempts + 1))
+	}
+	j, err := m.claim(ctx, at)
+	if err != nil || j.attempts < 5 {
+		t.Fatalf("retry was stopped early: %+v %v", j, err)
+	}
+	if err := m.finish(ctx, j, at, nil); err != nil {
+		t.Fatal(err)
+	}
+	add("expiry")
+	if err := m.maintain(ctx, now.Add(deliveryHorizon)); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND event_id='outage'`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed' AND event_id='expiry'`, 1)
 }

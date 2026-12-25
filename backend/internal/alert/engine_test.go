@@ -11,9 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/instance"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/stats"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -145,11 +149,15 @@ func TestLoginPolicyAndPointSignals(t *testing.T) {
 	check(now)
 	count(t, m, `SELECT count(*) FROM alert_events`, 0)
 	record(events.Event{Topic: events.LoginFailed, At: now})
-	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now, Data: map[string]any{"status": "failed", "error": "provider secret"}})
+	deployments := []DeploymentRef{{InstanceID: "ins_1", Name: "edge", State: "failed", At: now}}
+	m.Deployments = func(context.Context) ([]DeploymentRef, error) { return deployments, nil }
 	check(now)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 2)
-	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now, Data: map[string]any{"status": "applied"}})
-	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now.Add(-time.Second), Data: map[string]any{"status": "failed"}})
+	deployments[0].State = "pending"
+	check(now.Add(time.Second))
+	count(t, m, `SELECT count(*) FROM alert_events WHERE rule_type='deploy_failed' AND status='firing'`, 1)
+	deployments = nil // deleted instance; no revision event or synthetic success
+
 	check(now.Add(time.Minute * 10))
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 2)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE message LIKE '%secret%'`, 0)
@@ -162,8 +170,8 @@ func TestOrphanAndOutcomesReconcileWithoutEvents(t *testing.T) {
 	create(t, m.createRule, `{"type":"backup_failed","name":"backup","channel_ids":[]}`)
 	now := time.Now().Truncate(time.Millisecond)
 	orphans := []OrphanRef{{NodeID: "nod_a", InstanceID: "ins_1"}, {NodeID: "nod_b", InstanceID: "ins_1"}}
-	backups := []Outcome{{ID: "bak_bad", Status: "failed"}, {ID: "bak_good", Status: "succeeded"}}
-	upgrades := []Outcome{{ID: "job_rollback", Status: "rolled_back"}}
+	backups := []Outcome{{ID: "bak_old", Status: "failed", FinishedAt: now.Add(-time.Hour)}, {ID: "bak_bad", Status: "failed", FinishedAt: now.Add(time.Second)}}
+	upgrades := []Outcome{{ID: "job_partial", InstanceID: "ins_2", Status: "rolled_back", FinishedAt: now.Add(time.Second)}, {ID: "job_partial", InstanceID: "ins_3", Status: "succeeded", FinishedAt: now.Add(time.Second)}}
 	m.Orphans = func(context.Context) ([]OrphanRef, error) { return orphans, nil }
 	m.Backups = func(context.Context) ([]Outcome, error) { return backups, nil }
 	m.Upgrades = func(context.Context) ([]Outcome, error) { return upgrades, nil }
@@ -175,8 +183,8 @@ func TestOrphanAndOutcomesReconcileWithoutEvents(t *testing.T) {
 	count(t, m, `SELECT count(*) FROM alert_events WHERE target_type='orphan_instance' AND message LIKE '发现未记录的实例%'`, 2)
 	m = New(m.Deps)
 	orphans = orphans[1:]
-	backups[0].Status = "succeeded"
-	upgrades[0].Status = "succeeded"
+	backups = append(backups, Outcome{ID: "bak_success", Status: "succeeded", FinishedAt: now.Add(2 * time.Second)})
+	upgrades = append(upgrades, Outcome{ID: "job_next", InstanceID: "ins_2", Status: "succeeded", FinishedAt: now.Add(2 * time.Second)})
 	if err := m.reconcile(t.Context(), now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -214,4 +222,157 @@ func TestTrafficUsesStatisticsCalendar(t *testing.T) {
 		t.Fatal(err)
 	}
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 1)
+}
+
+func TestRestartGraceAndCooldownReset(t *testing.T) {
+	m := fixture(t)
+	base := time.Now().Truncate(time.Millisecond)
+	key, _ := create(t, m.createRule, `{"type":"node_offline","name":"nodes","channel_ids":[],"for_seconds":30}`)
+	exec(t, m, `INSERT INTO alert_conditions(rule_id,target_type,target_id,since_at) VALUES(?,'node','nod_1',?)`, key, base.Add(-time.Hour).UnixMilli())
+	f := &fakeNodes{[]node.Node{{ID: "nod_1", Name: "edge"}}}
+	m.Nodes = f
+	m.started = base
+	check := func(seconds int) {
+		t.Helper()
+		if err := m.reconcile(t.Context(), base.Add(time.Duration(seconds)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(0)
+	check(65)
+	count(t, m, `SELECT count(*) FROM alert_conditions`, 0)
+	count(t, m, `SELECT count(*) FROM alert_events`, 0)
+	f.now[0].Online = true
+	check(70)
+	f.now[0].Online = false
+	check(75)
+	check(104)
+	count(t, m, `SELECT count(*) FROM alert_events`, 0)
+	check(105)
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
+	exec(t, m, `UPDATE alert_events SET fired_at=?`, base.Add(-time.Minute).UnixMilli())
+	call(t, m.updateRule, key, `{"enabled":false}`, 200)
+	call(t, m.updateRule, key, `{"enabled":true}`, 200)
+	check(110)
+	check(140)
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
+}
+
+type fakeInstanceList struct {
+	instance.Service
+	rows []instance.Instance
+	err  error
+}
+
+func (f *fakeInstanceList) List(context.Context) ([]instance.Instance, error) { return f.rows, f.err }
+func (f *fakeInstanceList) Get(_ context.Context, key string) (instance.Instance, error) {
+	for _, r := range f.rows {
+		if key == r.ID {
+			return r, nil
+		}
+	}
+	return instance.Instance{}, apierr.NotFound("实例")
+}
+func TestCrashLoopAndStableRecovery(t *testing.T) {
+	m := fixture(t)
+	f := &fakeInstanceList{rows: []instance.Instance{{ID: "ins_1", DesiredState: protocol.DesiredRunning}, {ID: "ins_2", DesiredState: protocol.DesiredRunning, ActualState: "starting"}}}
+	m.Instances = f
+	create(t, m.createRule, `{"type":"instance_down","name":"crash","channel_ids":[],"for_seconds":60}`)
+	now := time.Now().Truncate(time.Millisecond)
+	at := func(sec int, state string) {
+		t.Helper()
+		f.rows[0].ActualState = state
+		if err := m.reconcile(t.Context(), now.Add(time.Duration(sec)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at(0, "failed")
+	at(20, "starting")
+	at(35, "failed")
+	at(60, "starting")
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
+	at(65, "running")
+	at(70, "failed")
+	at(120, "running")
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 2)
+	at(135, "running")
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
+}
+
+func TestSourceUnavailablePartialAndReadOnly(t *testing.T) {
+	m := fixture(t)
+	m.Deployments = func(context.Context) ([]DeploymentRef, error) {
+		return nil, apierr.NotImplemented("fixture-provider-private-message")
+	}
+	key, body := create(t, m.createRule, `{"type":"deploy_failed","name":"deploy","enabled":false,"channel_ids":[]}`)
+	assert := func(body, want string) {
+		t.Helper()
+		if !strings.Contains(body, `"source_status":"`+want+`"`) || strings.Contains(body, "fixture-provider-private-message") {
+			t.Fatalf("unexpected source projection: %s", body)
+		}
+	}
+	assert(body, "unavailable")
+	assert(call(t, m.updateRule, key, `{"enabled":true}`, 200), "unavailable")
+	m.Deployments = func(context.Context) ([]DeploymentRef, error) { return []DeploymentRef{}, nil }
+	if err := m.reconcile(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	assert(call(t, m.listRules, "", "", 200), "ok")
+	m.Instances = &fakeInstanceList{}
+	_, body = create(t, m.createRule, `{"type":"instance_down","name":"instances","channel_ids":[]}`)
+	assert(body, "partial")
+	req := httptest.NewRequest("POST", "/", strings.NewReader(`{"source_status":"ok"}`))
+	req.SetPathValue("id", key)
+	if err := m.updateRule(httptest.NewRecorder(), req); apierr.From(err).Status != 400 {
+		t.Fatalf("writable source status: %v", err)
+	}
+}
+
+type fakeSettings struct{ days int }
+
+func (f fakeSettings) Get(context.Context) (settings.Settings, error) {
+	return settings.Settings{EventRetentionDays: f.days}, nil
+}
+func TestRollbackRetentionAndRestore(t *testing.T) {
+	m := fixture(t)
+	m.Settings = fakeSettings{days: 1}
+	m.Nodes = &fakeNodes{[]node.Node{{ID: "nod_1"}}}
+	c, _ := create(t, m.createChannel, `{"name":"hook","type":"webhook","webhook":{"url":"https://example.com/"}}`)
+	key, _ := create(t, m.createRule, `{"type":"node_offline","name":"off","for_seconds":10,"channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	future := now.Add(48 * time.Hour).UnixMilli()
+	old := now.Add(-48 * time.Hour).UnixMilli()
+	exec(t, m, `INSERT INTO alert_conditions(rule_id,target_type,target_id,since_at) VALUES(?,'node','nod_1',?)`, key, future)
+	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at,resolved_at) VALUES('future',?,'node_offline','node','nod_1','resolved','future',?,?),('old',?,'node_offline','node','nod_2','resolved','old',?,?),('pending',?,'node_offline','node','nod_3','resolved','pending',?,?)`, key, future, future, key, old, old, key, old, old)
+	exec(t, m, `INSERT INTO alert_deliveries(id,event_id,channel_id,kind,status,created_at,next_attempt_at,lease_until,lease_id) VALUES('waiting','pending',?,'resolved','pending',?,?,?,'future-lease')`, c, future, future, future)
+	exec(t, m, `UPDATE alert_channels SET pause_until=?,pause_started_at=? WHERE id=?`, future, future, c)
+	exec(t, m, `INSERT INTO alert_login_buckets VALUES(?,5)`, future)
+	if err := m.maintain(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_login_buckets`, 0)
+	if err := m.prune(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE id='old'`, 0)
+	count(t, m, `SELECT count(*) FROM alert_events WHERE id='pending'`, 1)
+	j, err := m.claim(t.Context(), now)
+	if err != nil || j.key != "waiting" {
+		t.Fatalf("rollback stopped send queue: %s %v", j.key, err)
+	}
+	if err := m.finish(t.Context(), j, now, failure(deliveryCanceled, "shutdown")); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE id='waiting' AND attempts=0 AND lease_id IS NULL`, 1)
+	for _, seconds := range []int{0, 10} {
+		if err := m.reconcile(t.Context(), now.Add(time.Duration(seconds)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
+	if err := ResetAfterRestore(t.Context(), m.DB); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 0)
+	count(t, m, `SELECT count(*) FROM alert_channels WHERE pause_until IS NOT NULL`, 0)
 }
