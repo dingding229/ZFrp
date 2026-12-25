@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$ref" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
 mkdir -p "$tmp/tests/e2e/phase1"
-cp tests/e2e/phase1/* "$tmp/tests/e2e/phase1/"
+cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ZFRP_TEST_PORT")
 # The remote side creates and owns a private temporary directory under the task root.
 COPYFILE_DISABLE=1 tar -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \

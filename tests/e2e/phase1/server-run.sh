@@ -32,6 +32,7 @@ trap interrupted HUP INT TERM
 cleanup() {
   local rc=$? failed=0
   trap - EXIT HUP INT TERM
+  PROXY_IP=127.0.0.1 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-proxy" timeout 60s docker compose -f proxy/compose.yml down --volumes --remove-orphans || failed=1
   timeout 60s "${D[@]}" down --volumes --remove-orphans || failed=1
   docker image rm "$E2E_IMAGE" >/dev/null 2>&1 || true
   docker buildx rm "$builder" >/dev/null 2>&1 || true
@@ -74,3 +75,5 @@ else
   rm -f "$negative_log"
   echo 'PASS: inverted setup assertion failed as expected'
 fi
+
+run_bounded 600s bash proxy/run.sh
