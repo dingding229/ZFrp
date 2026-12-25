@@ -133,9 +133,12 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	if err != nil {
 		return err
 	}
+	// 请求使用独立的 context：停止时先让进行中的请求完成，再取消 WebSocket 等长连接。
+	reqCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
 	// 不设 WriteTimeout：备份下载与 WebSocket 会长时间占用连接。
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		BaseContext: func(net.Listener) context.Context { return ctx }}
+		BaseContext: func(net.Listener) context.Context { return reqCtx }}
 
 	var wg sync.WaitGroup
 	for _, m := range modules {
@@ -162,6 +165,7 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	if shutdownErr != nil {
 		srv.Close()
 	}
+	cancelRequests()
 	wg.Wait()
 	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
 		return cause
