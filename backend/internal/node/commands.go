@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -26,8 +27,20 @@ const (
 type command struct {
 	id        string
 	typ       protocol.Type
-	payload   []byte
+	instance  string
 	expiresAt time.Time
+}
+
+// instanceOf 取命令所属的实例；upgrade 的实例在 apply 中。
+func instanceOf(payload []byte) (string, error) {
+	var v struct {
+		InstanceID string `json:"instance_id"`
+		Apply      struct {
+			InstanceID string `json:"instance_id"`
+		} `json:"apply"`
+	}
+	err := json.Unmarshal(payload, &v)
+	return cmp.Or(v.InstanceID, v.Apply.InstanceID), err
 }
 
 func payloadContext(cmdID string) string { return "node_commands.payload:" + cmdID }
@@ -53,9 +66,13 @@ func (m *Module) Enqueue(ctx context.Context, q store.Querier, nodeID string, t 
 			ttl = restartTTL
 		}
 	}
+	instance, err := instanceOf(raw)
+	if err != nil {
+		return "", err
+	}
 	cmdID, now := id.New(id.Command), time.Now()
-	if _, err := q.ExecContext(ctx, `INSERT INTO node_commands (id, node_id, type, payload_enc, status, created_at, expires_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-		cmdID, nodeID, t, m.Secrets.Seal(payloadContext(cmdID), raw), store.Millis(now), store.Millis(now.Add(ttl))); err != nil {
+	if _, err := q.ExecContext(ctx, `INSERT INTO node_commands (id, node_id, type, instance_id, payload_enc, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		cmdID, nodeID, t, instance, m.Secrets.Seal(payloadContext(cmdID), raw), store.Millis(now), store.Millis(now.Add(ttl))); err != nil {
 		return "", err
 	}
 	// 发送协程要先取得写锁，因此会等到调用方的事务结束：提交后才看得到命令，回滚则什么也不发。
@@ -65,85 +82,66 @@ func (m *Module) Enqueue(ctx context.Context, q store.Querier, nodeID string, t 
 	return cmdID, nil
 }
 
+const maxBatch = 32
+
 // batch 是一次取出的命令。
 type batch struct {
 	send       []command
 	superseded []string // 已有同一实例更新的 apply，不必再发送
 	expired    []string
+	more       bool // 还有可以发送的
 }
 
-// takeCommands 取出本次连接尚未发送的命令，按创建顺序返回，并把要发送的标记为 sent。
-// 某实例的 upgrade 结束之前，其后的 apply 留在队列中。
+// takeCommands 取出本次连接尚未发送的命令，按创建顺序返回，并标记为 sent。事务只读写调度字段，不碰命令内容。
+//
+// 某实例的 upgrade 结束之前，其后的 apply 须等待；一旦某条命令在等待，同一实例更晚的命令也不得越过它，
+// 否则 agent 会先看到较大的 seq，等待的那条随后被判为过旧。其他实例不受影响。
 func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdID string) bool) (b batch, err error) {
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id, type, expires_at FROM node_commands WHERE node_id = ? AND status IN ('pending', 'sent') ORDER BY rowid`, nodeID)
+		rows, err := tx.QueryContext(ctx, `SELECT id, type, instance_id, expires_at FROM node_commands WHERE node_id = ? AND status IN ('pending', 'sent') ORDER BY rowid`, nodeID)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		var open []command
+		latest := map[string]string{} // 实例 → 最后一条 apply
 		for rows.Next() {
 			var c command
 			var expires int64
-			if err := rows.Scan(&c.id, &c.typ, &expires); err != nil {
+			if err := rows.Scan(&c.id, &c.typ, &c.instance, &expires); err != nil {
 				return err
 			}
 			c.expiresAt = store.FromMillis(expires)
-			if !sent(c.id) || c.typ == protocol.TypeInstanceUpgrade {
-				open = append(open, c)
+			open = append(open, c)
+			if c.typ == protocol.TypeInstanceApply {
+				latest[c.instance] = c.id
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-
-		latest := map[string]string{} // 实例 → 最后一条 apply
-		instances := make([]string, len(open))
-		for i := range open {
-			c := &open[i]
-			var sealed []byte
-			if err := tx.QueryRowContext(ctx, `SELECT payload_enc FROM node_commands WHERE id = ?`, c.id).Scan(&sealed); err != nil {
-				return err
-			}
-			if c.payload, err = m.Secrets.Open(payloadContext(c.id), sealed); err != nil {
-				return fmt.Errorf("命令 %s: %w", c.id, err)
-			}
-			switch c.typ {
-			case protocol.TypeInstanceApply:
-				var v protocol.InstanceApply
-				if err := json.Unmarshal(c.payload, &v); err != nil {
-					return err
-				}
-				instances[i], latest[v.InstanceID] = v.InstanceID, c.id
-			case protocol.TypeInstanceUpgrade:
-				var v protocol.InstanceUpgrade
-				if err := json.Unmarshal(c.payload, &v); err != nil {
-					return err
-				}
-				instances[i] = v.Apply.InstanceID
-			}
-		}
 		now := time.Now()
-		upgrading := map[string]bool{}
-		for i, c := range open {
-			instance, isApply := instances[i], c.typ == protocol.TypeInstanceApply
-			if !now.Before(c.expiresAt) {
+		upgrading, blocked := map[string]bool{}, map[string]bool{}
+		for _, c := range open {
+			isApply := c.typ == protocol.TypeInstanceApply
+			switch {
+			case !now.Before(c.expiresAt):
 				b.expired = append(b.expired, c.id)
 				continue
-			}
-			if c.typ == protocol.TypeInstanceUpgrade {
-				upgrading[instance] = true
-				if sent(c.id) {
-					continue
-				}
-			}
-			if isApply && latest[instance] != c.id {
+			case sent(c.id):
+				upgrading[c.instance] = upgrading[c.instance] || c.typ == protocol.TypeInstanceUpgrade
+				continue
+			case isApply && c.instance != "" && latest[c.instance] != c.id:
 				b.superseded = append(b.superseded, c.id)
 				continue
+			case c.instance != "" && (blocked[c.instance] || isApply && upgrading[c.instance]):
+				blocked[c.instance] = true
+				continue
+			case len(b.send) == maxBatch:
+				b.more = true
+				return nil
 			}
-			if isApply && upgrading[instance] {
-				continue // upgrade 得到结果后会再次唤醒
-			}
+			upgrading[c.instance] = upgrading[c.instance] || c.typ == protocol.TypeInstanceUpgrade
 			if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'sent', sent_at = ? WHERE id = ?`, store.Millis(now), c.id); err != nil {
 				return err
 			}
@@ -154,6 +152,16 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 	return b, err
 }
 
+// loadPayload 在发送前读取加密的内容；命令已结束时返回 nil。
+func (m *Module) loadPayload(ctx context.Context, cmdID string) ([]byte, error) {
+	var sealed []byte
+	err := m.DB.QueryRowContext(ctx, `SELECT payload_enc FROM node_commands WHERE id = ? AND status IN ('pending', 'sent')`, cmdID).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return sealed, err
+}
+
 // openCommand 返回节点自己的、尚未结束的命令类型；不存在、已结束或属于其他节点时返回空。
 func (m *Module) openCommand(ctx context.Context, nodeID, cmdID string) (protocol.Type, error) {
 	var t protocol.Type
@@ -162,6 +170,25 @@ func (m *Module) openCommand(ctx context.Context, nodeID, cmdID string) (protoco
 		return "", nil
 	}
 	return t, err
+}
+
+// openCommand 与 Module.openCommand 相同，但凭证已失效的连接视为没有这条命令。
+func (c *conn) openCommand(cmdID string) (protocol.Type, error) {
+	if ok, err := credentialActive(c.ctx, c.m.DB, c.principal.CredentialID); err != nil || !ok {
+		return "", err
+	}
+	return c.m.openCommand(c.ctx, c.principal.NodeID, cmdID)
+}
+
+// acceptResult 用 agent 的结果结束命令。同时要求来源凭证仍有效：处理期间节点被吊销或重新接入时，
+// 命令保持未结束，由新的接入重新执行。
+func (m *Module) acceptResult(ctx context.Context, credentialID, cmdID, status string, e *protocol.Error) error {
+	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if ok, err := credentialActive(ctx, tx, credentialID); err != nil || !ok {
+			return err
+		}
+		return finishCommand(ctx, tx, cmdID, status, e)
+	})
 }
 
 func finishCommand(ctx context.Context, q store.Querier, cmdID, status string, e *protocol.Error) error {

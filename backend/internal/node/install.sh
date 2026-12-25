@@ -6,9 +6,13 @@ set -eu
 usage() {
   cat <<'EOF'
 用法：
-  install.sh --panel <面板地址> --code <注册码> [--allow-insecure]
-  install.sh --panel <面板地址>                    升级，保留原有凭证
+  install.sh --panel <面板地址> --enroll           接入面板，在终端中提示输入注册码
+  install.sh --panel <面板地址>                    升级，保留原有凭证；首次安装时等同于加了 --enroll
   install.sh --uninstall [--purge]                 卸载；--purge 同时删除凭证与 frp 配置
+
+自动化安装时，可用 --code-file <文件> 或环境变量 ZFRP_ENROLL_CODE 提供注册码。
+也支持 --code <注册码>，但它会出现在进程列表与命令历史中。
+面板地址为 http:// 时须加 --allow-insecure，凭证与程序会明文传输。
 
 环境变量 DESTDIR：只把文件安装到该目录下，不注册服务。
 EOF
@@ -16,11 +20,19 @@ EOF
 
 die() { echo "错误：$*" >&2; exit 1; }
 
-panel='' code=${ZFRP_ENROLL_CODE:-} insecure=false uninstall=false purge=false
+main() { # 整个脚本读完后才开始执行，下载中断时不会只执行前半部分
+
+panel='' enroll=false code=${ZFRP_ENROLL_CODE:-} insecure=false uninstall=false purge=false
 while [ $# -gt 0 ]; do
   case $1 in
     --panel) [ $# -ge 2 ] || die "--panel 缺少参数"; panel=${2%/}; shift 2 ;;
     --code) [ $# -ge 2 ] || die "--code 缺少参数"; code=$2; shift 2 ;;
+    --code-file)
+      [ $# -ge 2 ] || die "--code-file 缺少参数"
+      code=$(cat "$2") || die "无法读取 $2"
+      [ -n "$code" ] || die "$2 是空文件"
+      shift 2 ;;
+    --enroll) enroll=true; shift ;;
     --allow-insecure) insecure=true; shift ;;
     --uninstall) uninstall=true; shift ;;
     --purge) purge=true; shift ;;
@@ -52,13 +64,26 @@ fi
 # 这些值会写入环境文件，只接受不需要转义的字符。
 [ -n "$panel" ] || { usage >&2; die "缺少 --panel"; }
 case $panel in *[!][A-Za-z0-9:/._~%-]*) die "面板地址含有不支持的字符" ;; esac
-case $code in *[!A-Za-z0-9_-]*) die "注册码格式不正确" ;; esac
 case $panel in
-  https://?*) ;;
-  http://?*) $insecure || die "面板地址使用 http:// 会明文传输凭证；如确需使用，请加 --allow-insecure" ;;
+  https://?*) proto='=https' ;;
+  http://?*) proto='=http'; $insecure || die "面板地址使用 http:// 会明文传输凭证；如确需使用，请加 --allow-insecure" ;;
   *) die "面板地址必须以 https:// 开头" ;;
 esac
-[ -n "$code" ] || [ -f "$state/identity.json" ] || die "首次安装需要 --code"
+[ -f "$state/identity.json" ] || enroll=true
+if $enroll && [ -z "$code" ]; then
+  # 标准输入是脚本本身，因此从终端读取，且不回显。
+  (: </dev/tty) 2>/dev/null || die "没有终端可以输入注册码，请使用 --code-file 或环境变量 ZFRP_ENROLL_CODE"
+  trap 'stty echo </dev/tty' EXIT
+  trap 'exit 1' HUP INT TERM
+  stty -echo </dev/tty
+  printf '注册码（输入时不显示）：' >/dev/tty
+  read -r code </dev/tty || code=''
+  stty echo </dev/tty
+  trap - EXIT
+  echo >/dev/tty
+  [ -n "$code" ] || die "没有输入注册码"
+fi
+case $code in *[!A-Za-z0-9_-]*) die "注册码格式不正确" ;; esac
 
 [ "$(uname -s)" = Linux ] || die "目前只支持在 Linux 上自动安装"
 case $(uname -m) in
@@ -76,13 +101,23 @@ trap 'exit 1' HUP INT TERM
 
 url=$panel/api/v1/agent/download/linux/$arch
 echo "正在下载 $url"
+# 不接受任何跳转：程序会以 root 运行，只能来自面板本身。
 if command -v curl >/dev/null 2>&1; then
-  curl -fsS --retry 3 -D "$tmp/headers" -o "$tmp/zfrp" "$url" || die "下载失败"
+  status=$(curl -fsS --proto "$proto" --retry 3 -D "$tmp/headers" -o "$tmp/zfrp" -w '%{http_code}' "$url") || die "下载失败"
 elif command -v wget >/dev/null 2>&1; then
-  wget -S -O "$tmp/zfrp" "$url" 2>"$tmp/headers" || { cat "$tmp/headers" >&2; die "下载失败"; }
+  failed=false
+  wget -S -O "$tmp/zfrp" "$url" 2>"$tmp/headers" || failed=true
+  # 不同版本的 wget 不都能禁止跳转，因此检查收到的每个状态行。
+  status=$(awk '$1 ~ /^HTTP\// { if (s == "" || $2 != 200) s = $2 } END { print s }' "$tmp/headers")
+  case $status in 3??) ;; *) if $failed; then cat "$tmp/headers" >&2; die "下载失败"; fi ;; esac
 else
   die "需要 curl 或 wget"
 fi
+case $status in
+  200) ;;
+  3??) die "面板返回了跳转（HTTP $status），已拒绝。请检查面板地址" ;;
+  *) die "下载失败（HTTP $status）" ;;
+esac
 want=$(tr -d '\r' <"$tmp/headers" | awk 'tolower($1) == "x-checksum-sha256:" { print $2 }' | tail -n 1)
 got=$(sha256sum "$tmp/zfrp" | awk '{ print $1 }')
 [ -n "$want" ] || die "面板没有返回校验值"
@@ -93,12 +128,15 @@ mv -f "$tmp/zfrp" "$bin" # 同一文件系统内改名，不影响正在运行�
 
 mkdir -p "$conf"
 chmod 0700 "$conf"
-{
-  echo "ZFRP_PANEL_URL=$panel"
-  if [ -n "$code" ]; then echo "ZFRP_ENROLL_CODE=$code"; fi
-  if $insecure; then echo "ZFRP_ALLOW_INSECURE=true"; fi
-} >"$conf/agent.env.new"
-mv -f "$conf/agent.env.new" "$conf/agent.env"
+write_env() { # 参数：注册码，可为空
+  {
+    echo "ZFRP_PANEL_URL=$panel"
+    if [ -n "$1" ]; then echo "ZFRP_ENROLL_CODE=$1"; fi
+    if $insecure; then echo "ZFRP_ALLOW_INSECURE=true"; fi
+  } >"$conf/agent.env.new"
+  mv -f "$conf/agent.env.new" "$conf/agent.env"
+}
+write_env "$code"
 
 cat >"$unit" <<'EOF'
 [Unit]
@@ -129,8 +167,24 @@ if $systemd; then
   systemctl daemon-reload
   systemctl enable zfrp-agent.service
   systemctl restart zfrp-agent.service
+  if [ -n "$code" ]; then
+    # 接入成功后，identity.json 中有该注册码的哈希，且没有进行中的注册；此时配置中不必再保留注册码。
+    used=$(printf %s "$code" | sha256sum | awk '{ print $1 }')
+    n=0
+    until grep -qs "\"code_sha256\":\"$used\"" "$state/identity.json" && ! grep -q '"enrolling"' "$state/identity.json"; do
+      n=$((n + 1))
+      [ $n -le 30 ] || die "程序已安装，但 30 秒内没有接入面板。查看原因：journalctl -u zfrp-agent -n 20"
+      sleep 1
+    done
+    write_env ''
+    echo "已接入面板。"
+  fi
   echo "安装完成。查看日志：journalctl -u zfrp-agent -f"
 else
   echo "程序已安装到 $bin。未检测到 systemd，请自行以下列方式运行："
   echo "  set -a; . $conf/agent.env; set +a; $bin agent"
+  if [ -n "$code" ]; then echo "接入成功后，可从 $conf/agent.env 删除 ZFRP_ENROLL_CODE。"; fi
 fi
+}
+
+main "$@"

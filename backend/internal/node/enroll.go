@@ -92,6 +92,7 @@ func (m *Module) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 		Role             string `json:"role"`
 		NodeID           string `json:"node_id"`
 		ExpiresInMinutes *int   `json:"expires_in_minutes"`
+		AllowInsecure    bool   `json:"allow_insecure"`
 	}
 	if err := httpapi.ReadJSON(r, &in); err != nil {
 		return err
@@ -144,13 +145,13 @@ func (m *Module) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 			return err
 		}
 		return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: "enrollment.create", TargetType: "enrollment", TargetID: e.ID,
-			Detail: map[string]any{"node_name": e.NodeName, "role": e.Role, "node_id": in.NodeID, "expires_in_minutes": minutes}})
+			Detail: map[string]any{"node_name": e.NodeName, "role": e.Role, "node_id": in.NodeID, "expires_in_minutes": minutes, "allow_insecure": in.AllowInsecure}})
 	})
 	if err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusCreated, map[string]any{
-		"enrollment": e, "code": code, "install_command": installCommand(panel, code), "compose": composeExample(panel, code)})
+		"enrollment": e, "code": code, "install_command": installCommand(panel, in.AllowInsecure), "compose": composeExample(panel, in.AllowInsecure)})
 }
 
 // handleDeleteEnrollment 作废注册码。已完成的接入不受影响，要断开节点请吊销凭证。
@@ -240,7 +241,7 @@ func (m *Module) enroll(ctx context.Context, tx *sql.Tx, in protocol.EnrollReque
 		return out, false, err
 	}
 	if reused > 0 {
-		return out, false, apierr.Conflict("secret_reused", "该节点密钥已被使用过，请删除 agent 的状态目录后重试")
+		return out, false, apierr.Conflict("secret_reused", "该节点密钥已被使用过，请只删除设备上的 identity.json 后重试，不要删除整个状态目录")
 	}
 
 	nodeID := target.String

@@ -23,7 +23,8 @@ import (
 
 const (
 	statsInterval = 60 * time.Second
-	inboundQueue  = 256
+	inboundQueue  = 1024
+	inboundBytes  = 16 << 20 // 每个连接等待处理的消息总量
 	maxIDLen      = 64
 )
 
@@ -39,6 +40,7 @@ type conn struct {
 	ctx    context.Context // 连接结束后取消
 	cancel context.CancelFunc
 	queue  chan protocol.Envelope
+	queued atomic.Int64 // queue 中消息的字节数
 	wake   chan struct{}
 	ready  chan struct{} // 对账完成后关闭，此后才发送排队的命令
 
@@ -115,19 +117,24 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 	if m.beforeRegister != nil {
 		m.beforeRegister()
 	}
-	if !m.register(c) {
+	switch err := m.publish(c); {
+	case errors.Is(err, errStopping):
 		c.close(websocket.StatusGoingAway, "panel shutting down")
+		return
+	case errors.Is(err, errCredentialRevoked):
+		log.Warn("登记连接前凭证已失效")
+		c.close(protocol.CloseCredentialRevoked, "credential revoked")
+		return
+	case err != nil:
+		log.Error("核对凭证失败", "error", err)
+		c.close(websocket.StatusInternalError, "internal error")
 		return
 	}
 	defer m.unregister(c)
-	// 吊销先提交再断开现有连接。若它发生在握手与登记之间，上面的断开会漏掉本连接，因此登记后再查一次。
-	if valid, err := m.credentialValid(ctx, p); err != nil || !valid {
-		if err != nil {
-			log.Error("核对凭证失败", "error", err)
-			c.close(websocket.StatusInternalError, "internal error")
-		} else {
-			c.close(protocol.CloseCredentialRevoked, "credential revoked")
-		}
+	// 吊销先提交再断开现有连接。若它恰好发生在 publish 的检查与登记之间，那次断开会漏掉本连接，因此再查一次。
+	if ok, err := credentialActive(ctx, m.DB, p.CredentialID); err != nil || !ok {
+		log.Warn("登记连接时凭证已失效", "error", err)
+		c.close(protocol.CloseCredentialRevoked, "credential revoked")
 		return
 	}
 	log.Info("节点已连接", "agent_version", c.hello.AgentVersion, "boot_id", c.hello.BootID)
@@ -191,6 +198,29 @@ func (c *conn) handshake() error {
 	return c.write(welcome)
 }
 
+var errStopping = errors.New("面板正在停止")
+
+// publish 在节点锁内确认凭证仍有效，再取代旧连接。
+//
+// 持锁使旧连接正在处理的那条消息先完成，之后的都被忽略；也使两个握手依次登记：
+// 凭证已失效的握手在取代别人之前就被拒绝。
+func (m *Module) publish(c *conn) error {
+	unlock := m.lockNode(c.principal.NodeID)
+	defer unlock()
+	if ok, err := credentialActive(c.ctx, m.DB, c.principal.CredentialID); err != nil {
+		return err
+	} else if !ok {
+		return errCredentialRevoked
+	}
+	if m.beforeReplace != nil {
+		m.beforeReplace()
+	}
+	if !m.register(c) {
+		return errStopping
+	}
+	return nil
+}
+
 // register 让 c 成为节点的有效连接，并断开旧连接。
 func (m *Module) register(c *conn) bool {
 	m.mu.Lock()
@@ -223,6 +253,9 @@ func (m *Module) replace(old, by *conn) {
 
 func (m *Module) unregister(c *conn) {
 	nodeID := c.principal.NodeID
+	// 与下一个连接的登记互斥，避免迟到的离线记录覆盖新连接的状态。
+	unlock := m.lockNode(nodeID)
+	defer unlock()
 	m.mu.Lock()
 	wasCurrent := m.conns[nodeID] == c
 	if wasCurrent {
@@ -234,7 +267,7 @@ func (m *Module) unregister(c *conn) {
 		return
 	}
 	ctx := context.WithoutCancel(c.ctx)
-	if _, err := m.DB.ExecContext(ctx, `UPDATE nodes SET last_seen_at = ? WHERE id = ?`, c.lastMessage.Load(), nodeID); err != nil {
+	if _, err := m.DB.ExecContext(ctx, `UPDATE nodes SET last_seen_at = MAX(COALESCE(last_seen_at, 0), ?) WHERE id = ?`, c.lastMessage.Load(), nodeID); err != nil {
 		m.Log.Error("更新最后在线时间失败", "node_id", nodeID, "error", err)
 	}
 	m.recordOffline(ctx, nodeID)
@@ -313,11 +346,23 @@ func (c *conn) read() error {
 		if e.Type == protocol.TypeResult && c.deliver(e) {
 			continue
 		}
-		select {
-		case c.queue <- e:
-		case <-c.ctx.Done():
-			return c.ctx.Err()
+		// 读循环不能等待：否则收不到 pong 与 Call 的结果，业务繁忙会被误判为断网。
+		// 正常的 agent 限制了未确认消息的数量，不会超出；超出时断开，未确认的消息在重连后重发。
+		size := int64(len(e.Payload))
+		if c.queued.Add(size) > inboundBytes || !c.enqueue(e) {
+			c.m.Log.Warn("节点消息积压过多，断开连接", "node_id", c.principal.NodeID)
+			c.close(websocket.StatusTryAgainLater, "too many pending messages")
+			return errors.New("消息积压过多")
 		}
+	}
+}
+
+func (c *conn) enqueue(e protocol.Envelope) bool {
+	select {
+	case c.queue <- e:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -337,6 +382,7 @@ func (c *conn) process() {
 		case <-c.ctx.Done():
 			return
 		case e := <-c.queue:
+			c.queued.Add(-int64(len(e.Payload)))
 			c.handle(e)
 		}
 	}
@@ -374,7 +420,7 @@ func (c *conn) handle(e protocol.Envelope) {
 		}
 	case protocol.TypeProgress:
 		var t protocol.Type
-		if t, err = m.openCommand(c.ctx, nodeID, e.ReplyTo); err == nil && t != "" {
+		if t, err = c.openCommand(e.ReplyTo); err == nil && t != "" {
 			_, err = m.invoke(c.ctx, nodeID, e)
 		}
 	case protocol.TypeHello, protocol.TypeWelcome, protocol.TypeAck:
@@ -422,7 +468,7 @@ func (c *conn) handleEvent(e protocol.Envelope) (ack bool, err error) {
 // handleResult 只接受本节点尚未结束的命令，重复或伪造的结果直接忽略。
 func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	m, nodeID := c.m, c.principal.NodeID
-	t, err := m.openCommand(c.ctx, nodeID, e.ReplyTo)
+	t, err := c.openCommand(e.ReplyTo)
 	if err != nil || t == "" {
 		return false, err
 	}
@@ -432,11 +478,17 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	if _, err := m.invoke(c.ctx, nodeID, e); err != nil {
 		return false, err
 	}
+	if m.beforeAccept != nil {
+		m.beforeAccept()
+	}
 	status := "succeeded"
 	if e.Error != nil {
 		status = "failed"
+		if e.Error.Code == protocol.ErrExpired {
+			status = "expired"
+		}
 	}
-	if err := finishCommand(c.ctx, m.DB, e.ReplyTo, status, e.Error); err != nil {
+	if err := m.acceptResult(c.ctx, c.principal.CredentialID, e.ReplyTo, status, e.Error); err != nil {
 		return false, err
 	}
 	c.mu.Lock()
@@ -455,14 +507,21 @@ func (c *conn) handleRotateResult(e protocol.Envelope) (ack bool, err error) {
 	if failure == nil {
 		r, err := protocol.Decode[protocol.CredentialRotateResult](e)
 		if err == nil {
-			err = m.storePending(c.ctx, nodeID, r)
+			if m.beforeAccept != nil {
+				m.beforeAccept()
+			}
+			err = m.storePending(c.ctx, c.principal, e.ReplyTo, r)
 		} else {
 			err = errInvalidHash
 		}
 		if err == nil {
 			return true, nil
 		}
-		if !errors.Is(err, errInvalidHash) && !errors.Is(err, errCredentialRevoked) {
+		if errors.Is(err, errStaleResult) {
+			m.Log.Warn("忽略已失效连接的凭证更换结果", "node_id", nodeID)
+			return false, nil
+		}
+		if !errors.Is(err, errInvalidHash) && !errors.Is(err, errHashChanged) {
 			return false, err
 		}
 		failure = &protocol.Error{Code: protocol.ErrInvalid, Message: err.Error()}
@@ -548,32 +607,56 @@ func (c *conn) flush() error {
 	if err != nil {
 		return err
 	}
+	// 一条命令处理失败不能挡住其他命令；失败的稍后重试。
+	var failed error
+	end := func(cmdID, status string, e protocol.Error) {
+		failed = errors.Join(failed, m.closeCommand(c.ctx, nodeID, cmdID, status, e))
+	}
 	for _, cmdID := range b.expired {
-		if err := m.closeCommand(c.ctx, nodeID, cmdID, "expired", expiredError); err != nil {
-			return err
-		}
+		end(cmdID, "expired", expiredError)
 	}
 	for _, cmdID := range b.superseded {
-		if err := m.closeCommand(c.ctx, nodeID, cmdID, "expired", protocol.Error{Code: protocol.ErrSuperseded, Message: "已被更新的修订取代"}); err != nil {
-			return err
-		}
+		end(cmdID, "expired", protocol.Error{Code: protocol.ErrSuperseded, Message: "已被更新的修订取代"})
 	}
 	for _, cmd := range b.send {
-		if missing := c.missing(cmd.typ, cmd.payload); missing != "" {
-			if err := m.closeCommand(c.ctx, nodeID, cmd.id, "failed", protocol.Error{Code: protocol.ErrUnsupported, Message: "节点不支持该操作，请升级 agent（缺少 " + missing + "）"}); err != nil {
-				return err
-			}
+		if m.beforeSend != nil {
+			m.beforeSend()
+		}
+		sealed, err := m.loadPayload(c.ctx, cmd.id)
+		if err != nil {
+			return errors.Join(failed, err) // 其余命令保持顺序，稍后一起重试
+		}
+		if sealed == nil {
+			continue // 取出后已结束
+		}
+		payload, err := m.Secrets.Open(payloadContext(cmd.id), sealed)
+		if err != nil {
+			m.Log.Error("命令内容无法解密", "id", cmd.id, "error", err)
+			end(cmd.id, "failed", protocol.Error{Code: protocol.ErrInternal, Message: "面板无法读取命令内容"})
+			continue
+		}
+		if missing := c.missing(cmd.typ, payload); missing != "" {
+			end(cmd.id, "failed", protocol.Error{Code: protocol.ErrUnsupported, Message: "节点不支持该操作，请升级 agent（缺少 " + missing + "）"})
+			continue
+		}
+		// 前面的命令可能耗时较久，发送前重新核对有效期，并把剩余时间告诉 agent。0 表示不限，因此不足 1 毫秒也算过期。
+		ttl := time.Until(cmd.expiresAt).Milliseconds()
+		if ttl <= 0 {
+			end(cmd.id, "expired", expiredError)
 			continue
 		}
 		c.mu.Lock()
 		c.sent[cmd.id] = true
 		c.mu.Unlock()
-		if err := c.write(protocol.Envelope{ID: cmd.id, Type: cmd.typ, SentAt: time.Now().UTC(), Payload: cmd.payload}); err != nil {
+		if err := c.write(protocol.Envelope{ID: cmd.id, Type: cmd.typ, SentAt: time.Now().UTC(), TTLMillis: ttl, Payload: payload}); err != nil {
 			c.cancel() // 写到一半的连接不能再用；重连后重发
 			return err
 		}
 	}
-	return nil
+	if b.more {
+		c.wakeSender()
+	}
+	return failed
 }
 
 // missing 返回执行该命令所需、而 agent 没有声明的能力。
@@ -678,7 +761,7 @@ func (c *conn) watch() {
 		cancel()
 		if time.Since(saved) >= time.Minute {
 			saved = time.Now()
-			if _, err := c.m.DB.ExecContext(c.ctx, `UPDATE nodes SET last_seen_at = ? WHERE id = ?`, store.Millis(last), c.principal.NodeID); err != nil && c.ctx.Err() == nil {
+			if _, err := c.m.DB.ExecContext(c.ctx, `UPDATE nodes SET last_seen_at = MAX(COALESCE(last_seen_at, 0), ?) WHERE id = ?`, store.Millis(last), c.principal.NodeID); err != nil && c.ctx.Err() == nil {
 				c.m.Log.Error("更新最后在线时间失败", "node_id", c.principal.NodeID, "error", err)
 			}
 		}

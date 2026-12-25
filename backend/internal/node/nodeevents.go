@@ -32,7 +32,7 @@ const maxRecentEvents = 100
 
 // RecentEvents 返回最近的事件，新的在前，供总览使用。limit 限制在 1 至 100。
 func (m *Module) RecentEvents(ctx context.Context, limit int) ([]Event, error) {
-	return m.queryEvents(ctx, `ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?`, min(max(limit, 1), maxRecentEvents))
+	return m.queryEvents(ctx, `ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?`, min(max(limit, 1), maxRecentEvents))
 }
 
 func (m *Module) queryEvents(ctx context.Context, rest string, args ...any) ([]Event, error) {
@@ -88,7 +88,7 @@ func (m *Module) handleListEvents(w http.ResponseWriter, r *http.Request) error 
 	if err := m.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM node_events e `+where, args...).Scan(&total); err != nil {
 		return err
 	}
-	items, err := m.queryEvents(r.Context(), where+` ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?`, append(args, page.Size, page.Offset())...)
+	items, err := m.queryEvents(r.Context(), where+` ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ? OFFSET ?`, append(args, page.Size, page.Offset())...)
 	if err != nil {
 		return err
 	}

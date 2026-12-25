@@ -79,12 +79,14 @@ func (t Type) Durable() bool {
 
 // Envelope 是每条 WebSocket 文本消息的外层结构。
 type Envelope struct {
-	ID      string          `json:"id"`
-	Type    Type            `json:"type"`
-	ReplyTo string          `json:"reply_to,omitempty"`
-	SentAt  time.Time       `json:"sent_at"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	Error   *Error          `json:"error,omitempty"`
+	ID      string    `json:"id"`
+	Type    Type      `json:"type"`
+	ReplyTo string    `json:"reply_to,omitempty"`
+	SentAt  time.Time `json:"sent_at"`
+	// TTLMillis 仅用于持久命令：发送时的剩余有效期，0 表示不限。用时长而非绝对时间，避免两端时钟偏差。
+	TTLMillis int64           `json:"ttl_ms,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Error     *Error          `json:"error,omitempty"`
 }
 
 // NewEnvelope 组装一条消息。
@@ -135,9 +137,11 @@ const (
 	ErrInterrupted      ErrorCode = "interrupted" // agent 在执行中重启，已恢复到一致状态
 	ErrInternal         ErrorCode = "internal"
 
-	// 以下两个只由面板产生：命令没有得到 agent 的结果就结束了。
-	ErrSuperseded ErrorCode = "superseded" // 离线期间同一实例又有了更新的修订
-	ErrExpired    ErrorCode = "expired"    // 命令超过有效期
+	// ErrSuperseded 只由面板产生：没有送达就被同一实例更新的修订取代。
+	ErrSuperseded ErrorCode = "superseded"
+	// ErrExpired 由面板产生时表示有效期内没有收到结果；由 agent 产生时表示到期且没有保存的结果：
+	// 可能从未执行，也可能执行到一半时 agent 重启，因此不能据此断定没有生效。
+	ErrExpired ErrorCode = "expired"
 )
 
 type Error struct {

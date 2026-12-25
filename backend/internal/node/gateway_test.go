@@ -9,8 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -249,6 +252,8 @@ func TestApplyWaitsForUpgrade(t *testing.T) {
 	}
 	upgrade := enqueue(t, p, c.nodeID, protocol.TypeInstanceUpgrade, protocol.InstanceUpgrade{Apply: apply("i1", 1)})
 	held := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i1", 2))
+	restart := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionRestart})
+	remove := enqueue(t, p, c.nodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "i1"})
 	other := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i2", 1))
 	for range 2 {
 		conn := dialUp()
@@ -261,8 +266,10 @@ func TestApplyWaitsForUpgrade(t *testing.T) {
 	conn.recv()
 	conn.recv()
 	conn.send(protocol.TypeResult, upgrade, protocol.ApplyResult{})
-	if e := conn.recv(); e.ID != held {
-		t.Fatalf("升级结束后应发送 apply: %+v", e)
+	for _, want := range []string{held, restart, remove} { // 后面的命令不得越过被暂缓的 apply
+		if e := conn.recv(); e.ID != want {
+			t.Fatalf("升级结束后应按原顺序发送: %+v", e)
+		}
 	}
 }
 
@@ -430,6 +437,22 @@ func TestRecordEvent(t *testing.T) {
 	if err != nil || got[0].Type != e.Type || got[0].InstanceID == nil || *got[0].InstanceID != "i" || time.Since(got[0].OccurredAt) > time.Minute {
 		t.Fatalf("%+v %v", got, err)
 	}
+	// 同一毫秒内的事件按写入顺序排列。
+	at := time.Now()
+	for i := range 20 {
+		if err := p.Node.RecordEvent(t.Context(), c.nodeID, protocol.Event{Level: protocol.LevelInfo, Type: "order", Message: fmt.Sprint(i), OccurredAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = p.Node.RecentEvents(t.Context(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range got {
+		if e.Message != fmt.Sprint(19-i) {
+			t.Fatalf("第 %d 条是 %s", i, e.Message)
+		}
+	}
 	if p.Node.RecordEvent(t.Context(), "nod_x", e) == nil || p.Node.RecordEvent(t.Context(), c.nodeID, protocol.Event{Type: "x"}) == nil {
 		t.Fatal("节点不存在或级别无效应报错")
 	}
@@ -541,5 +564,249 @@ func TestRotateRejects(t *testing.T) {
 		if _, status := dial(t, p, "Bearer "+c.nodeID+"."+s); status != 401 {
 			t.Fatalf("吊销后仍可连接: %d", status)
 		}
+	}
+}
+
+// once 返回只在第一次调用时执行 f 的函数。与 sync.Once 不同，f 执行期间的其他调用不等待。
+func once(f func()) func() {
+	var called atomic.Bool
+	return func() {
+		if called.CompareAndSwap(false, true) {
+			f()
+		}
+	}
+}
+
+// 旧连接的结果已开始处理时，节点恰好重新接入：结果不得影响新的接入。
+func TestResultCrossesReEnroll(t *testing.T) {
+	t.Parallel()
+	for name, rotate := range map[string]bool{"普通命令": false, "更换凭证": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var p *nodetest.Panel
+			var old credential
+			var cmdID string
+			secret := protocol.NewSecret()
+			crossed := make(chan struct{})
+			p = newPanel(t, func(m *node.Module) {
+				m.BeforeAccept(once(func() {
+					defer close(crossed)
+					if s, out := enroll(t, p, p.Code("", old.nodeID), hashOf(t, secret)); s != 200 {
+						t.Errorf("%d %+v", s, out)
+					}
+					// 重新接入会结束未完成的更换；恢复它，以单独检验对来源凭证的核对。
+					if _, err := p.DB.Exec(`UPDATE node_commands SET status = 'sent', error_code = '', finished_at = NULL WHERE id = ?`, cmdID); err != nil {
+						t.Error(err)
+					}
+				}))
+			})
+			old = newNode(t, p, "a")
+			conn := connect(t, p, old)
+			if rotate {
+				cmdID = enqueue(t, p, old.nodeID, protocol.TypeCredentialRotate, protocol.CredentialRotate{})
+				conn.recv()
+				conn.send(protocol.TypeResult, cmdID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, protocol.NewSecret())})
+			} else {
+				cmdID = enqueue(t, p, old.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i", Action: protocol.ActionStop})
+				conn.recv()
+				conn.send(protocol.TypeResult, cmdID, protocol.InstanceReport{InstanceID: "i"})
+			}
+			<-crossed
+			fresh := connect(t, p, credential{old.nodeID, secret}) // 登记须等旧结果处理完，因此之后的状态已确定
+			if s := status(p, cmdID); s != "sent" {
+				t.Fatalf("旧连接的结果被接受: %s", s)
+			}
+			if active, pending := p.Count(`SELECT COUNT(*) FROM node_credentials WHERE status = 'active'`), p.Count(`SELECT COUNT(*) FROM node_credentials WHERE status = 'pending'`); active != 1 || pending != 0 {
+				t.Fatalf("有效凭证 %d，待启用 %d", active, pending)
+			}
+			if e := fresh.recv(); e.ID != cmdID {
+				t.Fatalf("应重发给新的接入: %+v", e)
+			}
+		})
+	}
+}
+
+// 更换命令已在处理期间结束时，迟到的结果不得再留下待启用的凭证。
+func TestRotateResultAfterCommandClosed(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	crossed := make(chan struct{})
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeAccept(once(func() {
+			defer close(crossed)
+			if _, err := p.DB.Exec(`UPDATE node_commands SET status = 'expired', finished_at = 1`); err != nil {
+				t.Error(err)
+			}
+		}))
+	})
+	c := newNode(t, p, "a")
+	conn := connect(t, p, c)
+	cmdID := enqueue(t, p, c.nodeID, protocol.TypeCredentialRotate, protocol.CredentialRotate{})
+	conn.recv()
+	conn.send(protocol.TypeResult, cmdID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, protocol.NewSecret())})
+	<-crossed
+	sync := conn.send(protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "sync"})
+	if e := conn.recv(); e.ReplyTo != sync {
+		t.Fatalf("不应确认: %+v", e)
+	}
+	if n := p.Count(`SELECT COUNT(*) FROM node_credentials`); n != 1 {
+		t.Fatalf("凭证数 %d", n)
+	}
+}
+
+// 同一次更换返回了另一个哈希：视为失败，两个新密钥都作废，旧凭证继续有效。
+func TestRotateHashChanged(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	conn := connect(t, p, c)
+	cmdID := enqueue(t, p, c.nodeID, protocol.TypeCredentialRotate, protocol.CredentialRotate{})
+	conn.recv()
+	secrets := []string{protocol.NewSecret(), protocol.NewSecret()}
+	conn.send(protocol.TypeResult, cmdID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, secrets[0])})
+	conn.recv() // ack
+	conn.send(protocol.TypeResult, cmdID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, secrets[1])})
+	eventually(t, "更换失败", func() bool { return status(p, cmdID) == "failed/invalid" })
+	for _, s := range secrets {
+		if _, code := dial(t, p, "Bearer "+c.nodeID+"."+s); code != 401 {
+			t.Fatalf("新密钥仍有效: %d", code)
+		}
+	}
+	connect(t, p, c)
+}
+
+// 新连接要等旧连接正在处理的消息完成后才登记，两代连接的处理不会交错。
+func TestReplaceWaitsForInFlight(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	var c credential
+	var early int
+	crossed := make(chan struct{})
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeAccept(once(func() {
+			defer close(crossed)
+			second := open(t, p, c)
+			second.send(protocol.TypeHello, "", hello())
+			second.recv() // welcome
+			time.Sleep(200 * time.Millisecond)
+			early = countEvents(p, c.nodeID, "node.online")
+		}))
+	})
+	c = newNode(t, p, "a")
+	first := connect(t, p, c)
+	eventually(t, "首次上线", func() bool { return countEvents(p, c.nodeID, "node.online") == 1 })
+	cmdID := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i", Action: protocol.ActionStop})
+	first.recv()
+	first.send(protocol.TypeResult, cmdID, protocol.InstanceReport{InstanceID: "i"})
+	<-crossed
+	if early != 1 {
+		t.Fatal("旧连接的消息处理完之前，新连接已登记")
+	}
+	eventually(t, "新连接上线", func() bool { return countEvents(p, c.nodeID, "node.online") == 2 })
+	if s := status(p, cmdID); s != "succeeded" {
+		t.Fatalf("取代之前已在处理的结果应生效: %s", s)
+	}
+}
+
+// 取出命令之后、发送之前到期或结束的命令不得发出，也不影响后面的命令。
+func TestCommandsRecheckedBeforeSend(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	var late, done string
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeSend(once(func() {
+			if _, err := p.DB.Exec(`UPDATE node_commands SET status = 'failed', finished_at = 1 WHERE id = ?`, done); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(1100 * time.Millisecond)
+		}))
+	})
+	c := newNode(t, p, "a")
+	restart := protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionRestart}
+	late = enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, restart)
+	done = enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, restart)
+	next := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, restart)
+	if _, err := p.DB.Exec(`UPDATE node_commands SET expires_at = ? WHERE id = ?`, time.Now().Add(time.Second).UnixMilli(), late); err != nil {
+		t.Fatal(err)
+	}
+	conn := connect(t, p, c)
+	e := conn.recv()
+	if e.ID != next {
+		t.Fatalf("发出了已到期或已结束的命令: %+v", e)
+	}
+	if ttl := time.Duration(e.TTLMillis) * time.Millisecond; ttl <= 9*time.Minute || ttl > 10*time.Minute {
+		t.Fatalf("剩余有效期 %v", ttl)
+	}
+	if s := status(p, late); s != "expired/expired" {
+		t.Fatal(s)
+	}
+	// agent 报告过期时，按过期而不是失败记录。
+	conn.sendEnvelope(protocol.Envelope{ID: id.New("res"), Type: protocol.TypeResult, ReplyTo: next, Error: &protocol.Error{Code: protocol.ErrExpired}})
+	eventually(t, "记为过期", func() bool { return status(p, next) == "expired/expired" })
+}
+
+// 一条命令无法解密不影响其他命令；超过一批的命令依次全部发送。
+func TestSendInBatches(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	var ids []string
+	for range 70 {
+		ids = append(ids, enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionStop}))
+	}
+	if _, err := p.DB.Exec(`UPDATE node_commands SET payload_enc = x'00' WHERE id = ?`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	conn := connect(t, p, c)
+	for _, want := range ids[1:] {
+		if e := conn.recv(); e.ID != want {
+			t.Fatalf("顺序不符: %s，应为 %s", e.ID, want)
+		}
+	}
+	if s := status(p, ids[0]); s != "failed/internal" {
+		t.Fatal(s)
+	}
+}
+
+// 处理跟不上时断开连接，而不是无限占用内存或让读循环停住。
+func TestInboundLimit(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ count, size int }{"条数": {1100, 1}, "字节数": {30, 700 << 10}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPanel(t, func(m *node.Module) {
+				m.Handle(protocol.TypeEvent, func(ctx context.Context, _ string, _ protocol.Envelope) error {
+					<-ctx.Done()
+					return ctx.Err()
+				})
+			})
+			conn := connect(t, p, newNode(t, p, "a"))
+			e, _ := protocol.NewEnvelope("m", protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "x", Message: strings.Repeat("x", tc.size)})
+			raw, _ := json.Marshal(e)
+			go func() {
+				for range tc.count {
+					if conn.ws.Write(t.Context(), websocket.MessageText, raw) != nil {
+						return
+					}
+				}
+			}()
+			conn.closed(websocket.StatusTryAgainLater)
+		})
+	}
+}
+
+func TestLastSeenNeverGoesBack(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	conn := connect(t, p, c)
+	later := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := p.DB.Exec(`UPDATE nodes SET last_seen_at = ?`, later); err != nil {
+		t.Fatal(err)
+	}
+	conn.ws.CloseNow()
+	eventually(t, "记录离线", func() bool { return countEvents(p, c.nodeID, "node.offline") == 1 })
+	if n := p.Count(`SELECT last_seen_at FROM nodes`); int64(n) != later {
+		t.Fatalf("%d", n)
 	}
 }

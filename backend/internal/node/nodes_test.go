@@ -1,13 +1,16 @@
 package node_test
 
 import (
+	"encoding/pem"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -157,23 +160,154 @@ func TestInstallCommand(t *testing.T) {
 		Code, Compose  string
 		InstallCommand string `json:"install_command"`
 	}
-	create := func(name string) {
+	create := func(name string, insecure bool) {
 		t.Helper()
-		if s := p.Do("POST", "/enrollments", map[string]any{"node_name": name, "role": "frpc"}, &out); s != 201 {
+		if s := p.Do("POST", "/enrollments", map[string]any{"node_name": name, "role": "frpc", "allow_insecure": insecure}, &out); s != 201 {
 			t.Fatal(s)
 		}
+		if strings.Contains(out.InstallCommand+out.Compose, out.Code) {
+			t.Fatal("命令中含有注册码")
+		}
 	}
-	create("a")
+	create("a", false)
+	if !strings.HasPrefix(out.InstallCommand, "#") || strings.Contains(out.InstallCommand, "\n") || strings.Contains(out.Compose, "INSECURE") {
+		t.Fatalf("未允许时不应生成明文命令: %s", out.InstallCommand)
+	}
+	create("b", true)
 	if !strings.Contains(out.InstallCommand, "--panel '"+p.URL+"'") || !strings.HasSuffix(out.InstallCommand, "--allow-insecure") || !strings.Contains(out.Compose, "ZFRP_ALLOW_INSECURE") {
 		t.Fatal(out.InstallCommand)
 	}
 	p.Settings.Set(settings.Settings{PublicURL: "https://x.example/a'$b/"})
-	create("b")
-	if !strings.Contains(out.InstallCommand, `--panel 'https://x.example/a'\''$b' --code '`+out.Code+`'`) || strings.Contains(out.InstallCommand, "insecure") {
+	create("c", true) // HTTPS 地址不受影响
+	if !strings.HasSuffix(out.InstallCommand, `--enroll --panel 'https://x.example/a'\''$b'`) || strings.Contains(out.InstallCommand+out.Compose, "nsecure") || strings.Contains(out.Compose, "INSECURE") {
 		t.Fatal(out.InstallCommand)
 	}
-	if !strings.Contains(out.Compose, `ZFRP_PANEL_URL: "https://x.example/a'$$b"`) {
+	if !strings.Contains(out.Compose, `ZFRP_PANEL_URL: "https://x.example/a'$$b"`) || !strings.Contains(out.Compose, `"${ZFRP_ENROLL_CODE:-}"`) {
 		t.Fatal(out.Compose)
+	}
+}
+
+// 实际执行安装命令中的下载部分：HTTPS 面板跳转到明文地址时必须失败，且不输出任何内容。
+func TestInstallCommandRefusesDowngrade(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("没有 curl")
+	}
+	p := newPanel(t, nil)
+	var downgrade atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if downgrade.Load() {
+			http.Redirect(w, r, p.URL+r.URL.Path, http.StatusFound)
+			return
+		}
+		io.WriteString(w, "script")
+	}))
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Settings.Set(settings.Settings{PublicURL: srv.URL})
+	var out struct {
+		InstallCommand string `json:"install_command"`
+	}
+	p.Do("POST", "/enrollments", map[string]any{"node_name": "a", "role": "frpc"}, &out)
+	download, _, _ := strings.Cut(out.InstallCommand, " | ")
+	run := func() (string, error) {
+		cmd := exec.Command("sh", "-c", download)
+		cmd.Env = append(os.Environ(), "CURL_CA_BUNDLE="+ca)
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	if got, err := run(); err != nil || got != "script" {
+		t.Fatalf("对照：直接下载应成功: %q %v", got, err)
+	}
+	downgrade.Store(true)
+	if got, err := run(); err == nil || got != "" {
+		t.Fatalf("跟随了降级跳转: %q", got)
+	}
+}
+
+// 下载被跳转、缺少或不符校验值时，各自报告原因，不执行下载的内容，也不改动已安装的程序。
+func TestInstallScriptRejectsDownload(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("安装脚本只支持 Linux")
+	}
+	marker := filepath.Join(t.TempDir(), "executed")
+	program := "#!/bin/sh\ntouch " + marker + "\n"
+	sum := sha256.Sum256([]byte(program))
+	good := hex.EncodeToString(sum[:])
+	var mode atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m := mode.Load().(string)
+		switch {
+		case m == "redirect" && !strings.HasPrefix(r.URL.Path, "/other"):
+			w.Header().Set("X-Checksum-Sha256", good) // 只靠校验值拦不住
+			w.Header().Set("Location", "/other"+r.URL.Path)
+			w.WriteHeader(http.StatusFound)
+		case m == "missing":
+		case m == "wrong":
+			w.Header().Set("X-Checksum-Sha256", strings.Repeat("0", 64))
+		default:
+			w.Header().Set("X-Checksum-Sha256", good)
+		}
+		if m == "error" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		io.WriteString(w, program)
+	}))
+	defer srv.Close()
+
+	tools := t.TempDir()
+	for _, name := range []string{"sh", "id", "uname", "mkdir", "dirname", "mktemp", "rm", "cat", "tr", "awk", "tail", "sha256sum", "chmod", "mv", "touch"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(tools, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, client := range []string{"curl", "wget"} {
+		path, err := exec.LookPath(client)
+		if err != nil {
+			t.Logf("没有 %s，跳过", client)
+			continue
+		}
+		link := filepath.Join(tools, client)
+		if err := os.Symlink(path, link); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ mode, want string }{{"redirect", "跳转"}, {"missing", "没有返回校验值"}, {"wrong", "校验值不符"}, {"error", "下载失败"}, {"good", ""}} {
+			root := t.TempDir()
+			bin := filepath.Join(root, "usr/local/bin/zfrp")
+			if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(bin, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			os.Remove(marker)
+			mode.Store(tc.mode)
+			cmd := exec.Command(filepath.Join(tools, "sh"), "install.sh", "--panel", srv.URL, "--allow-insecure", "--code", "abc")
+			cmd.Env = []string{"DESTDIR=" + root, "PATH=" + tools}
+			out, err := cmd.CombinedOutput()
+			got, _ := os.ReadFile(bin)
+			_, executed := os.Stat(marker)
+			if tc.want == "" { // 对照：正常下载会执行并替换
+				if err != nil || string(got) != program || executed != nil {
+					t.Fatalf("%s 正常安装失败: %v\n%s", client, err, out)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(string(out), tc.want) || string(got) != "old" || executed == nil {
+				t.Errorf("%s/%s: err=%v 旧程序=%q 已执行=%v\n%s", client, tc.mode, err, got, executed == nil, out)
+			}
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -214,7 +348,11 @@ func TestInstallScript(t *testing.T) {
 			t.Fatalf("%s: 不应安装程序", why)
 		}
 	}
-	out, err := run("--panel", p.URL+"/", "--code", "abc", "--allow-insecure")
+	file := filepath.Join(t.TempDir(), "code")
+	if err := os.WriteFile(file, []byte("abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("--panel", p.URL+"/", "--code-file", file, "--allow-insecure")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}

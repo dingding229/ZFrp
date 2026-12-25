@@ -53,13 +53,21 @@ func (m *Module) panelURL(r *http.Request) (string, error) {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-func installCommand(panel, code string) string {
-	cmd := "curl -fsSL " + shellQuote(panel+"/api/v1/agent/install.sh") + " | sudo sh -s -- --panel " + shellQuote(panel) + " --code " + shellQuote(code)
-	if strings.HasPrefix(panel, "http://") {
-		cmd += " --allow-insecure"
+// installCommand 不含注册码：命令行参数会出现在进程列表与命令历史中，由脚本在终端里提示输入。
+func installCommand(panel string, allowInsecure bool) string {
+	url := shellQuote(panel + "/api/v1/agent/install.sh")
+	switch {
+	case !isPlain(panel):
+		// 限制跳转后的协议，避免以 root 执行的脚本改走明文传输。
+		return "curl --proto '=https' --proto-redir '=https' -fsSL " + url + " | sudo sh -s -- --enroll --panel " + shellQuote(panel)
+	case allowInsecure:
+		return "curl --proto '=http' -fsS " + url + " | sudo sh -s -- --enroll --panel " + shellQuote(panel) + " --allow-insecure"
+	default:
+		return "# 面板地址使用 http://，安装程序与凭证会明文传输。请为面板配置 HTTPS，或确认网络可信后选择允许明文连接"
 	}
-	return cmd
 }
+
+func isPlain(panel string) bool { return !strings.HasPrefix(panel, "https://") }
 
 // yamlQuote 用 JSON 字符串表示 YAML 值，并避免 Compose 把 $ 当作变量。
 func yamlQuote(s string) string {
@@ -67,12 +75,13 @@ func yamlQuote(s string) string {
 	return strings.ReplaceAll(string(b), "$", "$$")
 }
 
-func composeExample(panel, code string) string {
+func composeExample(panel string, allowInsecure bool) string {
 	insecure := ""
-	if strings.HasPrefix(panel, "http://") {
+	if isPlain(panel) && allowInsecure {
 		insecure = "\n      ZFRP_ALLOW_INSECURE: \"true\""
 	}
-	return `name: zfrp-agent
+	return `# 首次启动前，在同目录的 .env 中写入 ZFRP_ENROLL_CODE=<注册码>；接入成功后即可删除该行。
+name: zfrp-agent
 services:
   agent:
     image: ${ZFRP_IMAGE:-zfrp:local}
@@ -83,7 +92,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       ZFRP_PANEL_URL: ` + yamlQuote(panel) + `
-      ZFRP_ENROLL_CODE: ` + yamlQuote(code) + insecure + `
+      ZFRP_ENROLL_CODE: "${ZFRP_ENROLL_CODE:-}"` + insecure + `
     volumes:
       - agent:/var/lib/zfrp-agent
 volumes:

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,6 +100,50 @@ func TestRevokeBeforeRegister(t *testing.T) {
 	eventually(t, "节点离线", func() bool { return !p.Node.Online(c.nodeID) })
 	if n := countEvents(p, c.nodeID, "node.online"); n != 0 {
 		t.Fatal("不应视为上线")
+	}
+}
+
+// 吊销恰好发生在登记前的核对之后：那次断开看不到本连接，须由登记后的复查拦住。
+func TestRevokeDuringRegister(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	var c credential
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeReplace(func() { p.Do("POST", "/nodes/"+c.nodeID+"/credential/revoke", nil, nil) })
+	})
+	c = newNode(t, p, "a")
+	conn := open(t, p, c)
+	conn.send(protocol.TypeHello, "", hello())
+	conn.closed(protocol.CloseCredentialRevoked)
+	eventually(t, "节点离线", func() bool { return !p.Node.Online(c.nodeID) })
+}
+
+// 旧凭证的握手停在登记之前，期间节点以新凭证重新接入：放行后旧握手不得顶掉新连接。
+func TestStaleHandshakeKeepsNewConnection(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	p := newPanel(t, func(m *node.Module) {
+		m.BeforeRegister(once(func() { close(entered); <-release }))
+	})
+	defer letGo() // 测试提前失败时，也要让面板能够停止
+	old := newNode(t, p, "a")
+	stale := open(t, p, old)
+	stale.send(protocol.TypeHello, "", hello())
+	<-entered
+	secret := protocol.NewSecret()
+	if s, _ := enroll(t, p, p.Code("", old.nodeID), hashOf(t, secret)); s != 200 {
+		t.Fatal(s)
+	}
+	fresh := connect(t, p, credential{old.nodeID, secret})
+	letGo()
+	stale.closed(protocol.CloseCredentialRevoked)
+	msgID := fresh.send(protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "x", Message: "m"})
+	if e := fresh.recv(); e.Type != protocol.TypeAck || e.ReplyTo != msgID {
+		t.Fatalf("新连接不可用: %+v", e)
+	}
+	if !p.Node.Online(old.nodeID) || countEvents(p, old.nodeID, "node.duplicate_connection") != 0 {
+		t.Fatal("新连接受到影响")
 	}
 }
 
