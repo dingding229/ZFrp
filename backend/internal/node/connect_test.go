@@ -79,7 +79,10 @@ func TestRevokeDuringHandshake(t *testing.T) {
 	conn := open(t, p, c)
 	p.Do("POST", "/nodes/"+c.nodeID+"/credential/revoke", nil, nil)
 	conn.send(protocol.TypeHello, "", hello())
-	conn.closed(protocol.CloseCredentialRevoked)
+	// 必须在 hello 的事务中拒绝，不能先回复 welcome 再由登记时的核对断开。
+	if e, err := conn.read(5 * time.Second); websocket.CloseStatus(err) != protocol.CloseCredentialRevoked {
+		t.Fatalf("应直接以 4401 关闭: %+v %v", e, err)
+	}
 	if p.Node.Online(c.nodeID) {
 		t.Fatal("不应在线")
 	}

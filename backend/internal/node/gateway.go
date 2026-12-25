@@ -24,7 +24,7 @@ import (
 const (
 	statsInterval = 60 * time.Second
 	inboundQueue  = 1024
-	inboundBytes  = 16 << 20 // 每个连接等待处理的消息总量
+	inboundBytes  = 16 << 20 // 每个连接等待处理的消息总量，须大于 agent 的在途上限
 	maxIDLen      = 64
 )
 
@@ -349,7 +349,7 @@ func (c *conn) read() error {
 		// 读循环不能等待：否则收不到 pong 与 Call 的结果，业务繁忙会被误判为断网。
 		// 正常的 agent 限制了未确认消息的数量，不会超出；超出时断开，未确认的消息在重连后重发。
 		size := int64(len(e.Payload))
-		if c.queued.Add(size) > inboundBytes || !c.enqueue(e) {
+		if c.queued.Add(size) > c.m.inboundBytes || !c.enqueue(e) {
 			c.m.Log.Warn("节点消息积压过多，断开连接", "node_id", c.principal.NodeID)
 			c.close(websocket.StatusTryAgainLater, "too many pending messages")
 			return errors.New("消息积压过多")

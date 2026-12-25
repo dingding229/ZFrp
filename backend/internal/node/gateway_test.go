@@ -771,10 +771,11 @@ func TestSendInBatches(t *testing.T) {
 // 处理跟不上时断开连接，而不是无限占用内存或让读循环停住。
 func TestInboundLimit(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct{ count, size int }{"条数": {1100, 1}, "字节数": {30, 700 << 10}} {
+	for name, tc := range map[string]struct{ count, size int }{"条数": {1100, 1}, "字节数": {30, 100 << 10}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			p := newPanel(t, func(m *node.Module) {
+				m.SetInboundBytes(1 << 20) // 条数一例不会触及
 				m.Handle(protocol.TypeEvent, func(ctx context.Context, _ string, _ protocol.Envelope) error {
 					<-ctx.Done()
 					return ctx.Err()

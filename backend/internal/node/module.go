@@ -95,12 +95,13 @@ type Module struct {
 	onConnect []ConnectHandler
 	binaries  binaries
 
-	mu      sync.Mutex
-	conns   map[string]*conn // 每个节点当前有效的连接
-	closing bool
-	wg      sync.WaitGroup // 所有连接的处理协程
-	locks   sync.Map       // 节点 ID → *sync.Mutex，保证同一节点的处理函数依次执行
-	flushes chan struct{}  // 限制同时等待写锁的协程，给其他请求留出数据库连接
+	mu           sync.Mutex
+	conns        map[string]*conn // 每个节点当前有效的连接
+	closing      bool
+	wg           sync.WaitGroup // 所有连接的处理协程
+	locks        sync.Map       // 节点 ID → *sync.Mutex，保证同一节点的处理函数依次执行
+	inboundBytes int64
+	flushes      chan struct{} // 限制同时等待写锁的协程，给其他请求留出数据库连接
 
 	stopping context.Context // 面板停止时取消，用于中断尚未完成的握手
 	stop     context.CancelFunc
@@ -120,7 +121,7 @@ var (
 
 func New(d Deps) *Module {
 	m := &Module{Deps: d, timing: defaultTiming, handlers: map[protocol.Type][]MessageHandler{},
-		conns: map[string]*conn{}, flushes: make(chan struct{}, 2), binaries: binaries{dir: d.AgentBinDir}}
+		conns: map[string]*conn{}, flushes: make(chan struct{}, 2), binaries: binaries{dir: d.AgentBinDir}, inboundBytes: inboundBytes}
 	m.stopping, m.stop = context.WithCancel(context.Background())
 	return m
 }
