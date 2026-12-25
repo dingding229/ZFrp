@@ -154,9 +154,8 @@ func (m *Module) tick(ctx context.Context, now time.Time) error {
 	passphrase, err := m.Secrets.Open(scheduleContext, encrypted)
 	defer clear(passphrase)
 	if err != nil || len(passphrase) == 0 {
-		_, err := m.DB.ExecContext(ctx, `UPDATE backups SET status='failed',error_message='无法读取定时备份口令',finished_at=? WHERE id=?`, store.Millis(now), b.ID)
-		m.changed(b.ID)
-		return errors.Join(err, errors.New("无法读取定时备份口令"))
+		b.Status, b.Error, b.Finished = "failed", "无法读取定时备份口令", &now
+		return errors.Join(m.saveResult(ctx, &b), errors.New(b.Error))
 	}
 	if err := m.finish(ctx, &b, passphrase, nil); err != nil {
 		return err
@@ -219,8 +218,28 @@ func (m *Module) cleanup(ctx context.Context) error {
 	if err := syncDir(m.Dir); err != nil {
 		return err
 	}
-	_, err = m.DB.ExecContext(ctx, `UPDATE backups SET status='failed',error_message='面板重启中断备份',finished_at=? WHERE status='running'`, store.Millis(time.Now()))
-	return err
+	var interrupted []string
+	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `UPDATE backups SET status='failed',error_message='面板重启中断备份',finished_at=? WHERE status='running' RETURNING id`, store.Millis(time.Now()))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			interrupted = append(interrupted, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	for _, id := range interrupted {
+		m.finished(id, "failed")
+	}
+	return nil
 }
 
 // Run is started by app.Runner. This worker owns queued passphrase bytes and

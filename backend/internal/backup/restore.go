@@ -238,10 +238,6 @@ func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, err
 		db.Close()
 		return nil, err
 	}
-	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now())); err != nil {
-		db.Close()
-		return nil, err
-	}
 	return candidate, nil
 }
 
@@ -249,15 +245,29 @@ func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, err
 // rotation_id for history, but revoke the credential in the same transaction
 // that expires all in-flight commands. Preserve traffic flow history and
 // cursors; only agent reconciliation is allowed to switch the current flow.
-func invalidateRestoreState(ctx context.Context, db *store.DB, now int64) error {
+func invalidateRestoreState(ctx context.Context, db *store.DB, now int64, hooks ...RestoreHook) error {
 	return db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status='revoked', revoked_at=? WHERE status='pending'`, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status='expired', error_code='restored', error_message='', finished_at=? WHERE status IN ('pending','sent')`, now); err != nil {
+			return err
+		}
+		for i, hook := range hooks {
+			if hook == nil {
+				return fmt.Errorf("恢复后处理函数 %d 未配置", i+1)
+			}
+			if err := hook(ctx, tx); err != nil {
+				return fmt.Errorf("恢复后处理函数 %d: %w", i+1, err)
+			}
+		}
 		stmts := []struct {
 			query string
 			args  []any
 		}{
-			{`DELETE FROM sessions`, nil},
-			{`UPDATE node_credentials SET status='revoked', revoked_at=? WHERE status='pending'`, []any{now}},
-			{`UPDATE node_commands SET status='expired', error_code='restored', error_message='', finished_at=? WHERE status IN ('pending','sent')`, []any{now}},
 			{`DELETE FROM enrollments`, nil},
 			{`UPDATE upgrade_job_items SET status='failed', error_code='restored', error_message='', updated_at=? WHERE status IN ('pending','downloading','verifying','switching','checking')`, []any{now}},
 			{`UPDATE upgrade_jobs SET status='failed', finished_at=? WHERE status IN ('pending','running')`, []any{now}},
@@ -361,6 +371,9 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 		return errInvalidBackup
 	} // don't log attacker-controlled SQLite details
 	defer candidate.Close()
+	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now()), m.RestoreHooks...); err != nil {
+		return err
+	}
 
 	// Seal the safety copy with the master key that will be active when
 	// the restore finishes. Its encrypted payload still contains the OLD
@@ -417,7 +430,7 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 }
 
 func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
-	if m.SensitiveOperationConfirmer == nil || m.Restart == nil {
+	if m.SensitiveOperationConfirmer == nil || m.Restart == nil || len(m.RestoreHooks) == 0 {
 		return apierr.NotImplemented(restoreAction)
 	}
 	if !m.tryLock() {

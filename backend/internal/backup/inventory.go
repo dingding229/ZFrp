@@ -107,6 +107,14 @@ func (m *Module) changed(id string) {
 	}
 }
 
+// Publish terminal results only after persisting them. Non-terminal
+// invalidations still use changed, without a status payload.
+func (m *Module) finished(id, status string) {
+	if m.Bus != nil {
+		m.Bus.Publish(events.BackupChanged, id, map[string]any{"status": status})
+	}
+}
+
 func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Backup, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -207,18 +215,31 @@ func (m *Module) finish(ctx context.Context, b *Backup, passphrase, localKey []b
 	}
 	finished := time.Now().UTC()
 	b.Finished = &finished
-	// Graceful shutdown still records the result of an interrupted operation.
-	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	_, updateErr := m.DB.ExecContext(commit, `UPDATE backups SET status=?,size_bytes=?,sha256=?,error_message=?,finished_at=? WHERE id=?`, b.Status, b.Size, b.SHA256, b.Error, store.Millis(finished), b.ID)
+	updateErr := m.saveResult(ctx, b)
 	if updateErr != nil && err == nil {
 		_ = os.Remove(filepath.Join(m.Dir, b.FileName))
 		_ = syncDir(m.Dir)
 	}
-	if updateErr == nil {
-		m.changed(b.ID)
-	}
 	return errors.Join(err, updateErr)
+}
+
+func (m *Module) saveResult(ctx context.Context, b *Backup) error {
+	// Graceful shutdown still records the result of an interrupted operation.
+	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	result, err := m.DB.ExecContext(commit, `UPDATE backups SET status=?,size_bytes=?,sha256=?,error_message=?,finished_at=? WHERE id=? AND status='running'`, b.Status, b.Size, b.SHA256, b.Error, store.Millis(*b.Finished), b.ID)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return errors.New("找不到进行中的备份记录")
+	}
+	m.finished(b.ID, b.Status)
+	return nil
 }
 
 // CreatePreMigration is for the startup owner to call under the data-directory

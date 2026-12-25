@@ -2,6 +2,7 @@
 package backup
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -29,6 +30,11 @@ type SensitiveOperationConfirmer interface {
 	ConfirmSensitiveOperation(w http.ResponseWriter, r *http.Request, password, code, action, passwordField, codeField string) error
 }
 
+// RestoreHook repairs module-specific state in the private restore transaction.
+// The querier is valid only during the call; hooks must not change live state or
+// emit external effects because the transaction and restore can still fail.
+type RestoreHook = func(ctx context.Context, q store.Querier) error
+
 type Deps struct {
 	Log                         *slog.Logger
 	DB                          *store.DB
@@ -41,6 +47,7 @@ type Deps struct {
 	Dir                         string
 	Restart                     func() // 请求面板优雅重启，使待恢复的数据生效
 	SensitiveOperationConfirmer SensitiveOperationConfirmer
+	RestoreHooks                []RestoreHook
 }
 
 type Module struct {

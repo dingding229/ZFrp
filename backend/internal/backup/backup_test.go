@@ -18,6 +18,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
+	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
 	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/store"
@@ -61,7 +62,7 @@ func fixture(t *testing.T) *Module {
 	must(t, err)
 	b, err := secret.NewBox(k)
 	must(t, err)
-	m := New(Deps{DataDir: d, Dir: filepath.Join(d, "backups"), DB: db, Secrets: b, KeyPath: filepath.Join(d, keyName), Audit: memoryAudit{}, Restart: func() {}})
+	m := New(Deps{DataDir: d, Dir: filepath.Join(d, "backups"), DB: db, Secrets: b, KeyPath: filepath.Join(d, keyName), Audit: memoryAudit{}, Restart: func() {}, RestoreHooks: []RestoreHook{func(context.Context, store.Querier) error { return nil }}})
 	m.ready.Store(true)
 	return m
 }
@@ -328,6 +329,12 @@ func TestRestoreDelegatesOptionalSecondFactor(t *testing.T) {
 		}
 		return nil // auth accepts password only when two-factor is disabled
 	})
+	hooks := m.RestoreHooks
+	m.RestoreHooks = nil
+	if got := apierr.From(m.restore(httptest.NewRecorder(), upload(t, archive, "current-password", ""))).Status; got != 501 || called {
+		t.Fatalf("unwired hooks should reject restore before confirmation: %d", got)
+	}
+	m.RestoreHooks = hooks
 	w := httptest.NewRecorder()
 	must(t, m.restore(w, upload(t, archive, "current-password", "")))
 	if !called || w.Code != 202 {
@@ -542,4 +549,141 @@ func TestRejectPreContractMigrationChecksums(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreHooksSeeCandidateAndRunInOrder(t *testing.T) {
+	src, dst := fixture(t), fixture(t)
+	sqlExec(t, src.DB, `INSERT INTO settings VALUES ('origin','"candidate"',1)`)
+	sqlExec(t, dst.DB, `INSERT INTO settings VALUES ('origin','"live"',1)`)
+	sqlExec(t, src.DB, `INSERT INTO nodes (id,name,role,created_at,updated_at) VALUES ('node','device','frps',1,1)`)
+	sqlExec(t, src.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('rotate','node','credential.rotate',x'01','sent',1,2)`)
+	sqlExec(t, src.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at,rotation_id) VALUES ('pending','node',x'01','pending',1,'rotate')`)
+	var order []int
+	dst.RestoreHooks = []RestoreHook{
+		func(ctx context.Context, q store.Querier) error {
+			order = append(order, 1)
+			var value, status, credential string
+			must(t, q.QueryRowContext(ctx, `SELECT value,(SELECT status FROM node_commands WHERE id='rotate'),(SELECT status FROM node_credentials WHERE id='pending') FROM settings WHERE key='origin'`).Scan(&value, &status, &credential))
+			if value != `"candidate"` || status != "expired" || credential != "revoked" {
+				t.Fatalf("hook saw wrong state: %s %s %s", value, status, credential)
+			}
+			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"first hook"' WHERE key='origin'`)
+			return err
+		},
+		func(ctx context.Context, q store.Querier) error {
+			order = append(order, 2)
+			var value string
+			must(t, q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='origin'`).Scan(&value))
+			if value != `"first hook"` {
+				t.Fatal("second hook could not see the first hook write")
+			}
+			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"second hook"' WHERE key='origin'`)
+			return err
+		},
+	}
+	must(t, dst.stage(t.Context(), bytes.NewReader(portable(t, src)), []byte(testPhrase)))
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("incorrect hook order %v", order)
+	}
+	scalar(t, dst.DB, `SELECT value FROM settings WHERE key='origin'`, `"live"`)
+	must(t, dst.DB.Close())
+	must(t, ApplyPending(dst.DataDir))
+	db, err := store.Open(t.Context(), filepath.Join(dst.DataDir, dbName))
+	must(t, err)
+	defer db.Close()
+	scalar(t, db, `SELECT value FROM settings WHERE key='origin'`, `"second hook"`)
+}
+
+func TestRestoreHookFailureRollsBackAndPreventsPublication(t *testing.T) {
+	src, dst := fixture(t), fixture(t)
+	sqlExec(t, src.DB, `INSERT INTO settings VALUES ('hook','"before"',1)`)
+	sqlExec(t, src.DB, `INSERT INTO sessions (id,token_hash,created_at,last_seen_at,expires_at) VALUES ('old',x'02',1,1,2)`)
+	failed := errors.New("module reconciliation failed")
+	hooks := []RestoreHook{
+		func(ctx context.Context, q store.Querier) error {
+			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"dirty"' WHERE key='hook'`)
+			return err
+		},
+		func(context.Context, store.Querier) error { return failed },
+		func(context.Context, store.Querier) error { t.Fatal("hook continued after failure"); return nil },
+	}
+	if err := invalidateRestoreState(t.Context(), src.DB, 1, hooks...); !errors.Is(err, failed) {
+		t.Fatalf("wrong hook failure: %v", err)
+	}
+	scalar(t, src.DB, `SELECT value FROM settings WHERE key='hook'`, `"before"`)
+	scalar(t, src.DB, `SELECT count(*) FROM sessions`, 1)
+	dst.RestoreHooks = hooks
+	if err := dst.stage(t.Context(), bytes.NewReader(portable(t, src)), []byte(testPhrase)); !errors.Is(err, failed) {
+		t.Fatalf("restore failure was not propagated: %v", err)
+	}
+	scalar(t, dst.DB, `SELECT count(*) FROM backups`, 0)
+	if _, err := os.Stat(filepath.Join(dst.DataDir, pendingDir)); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupTerminalEventsReflectPersistedRecords(t *testing.T) {
+	m := fixture(t)
+	m.Bus = events.NewBus()
+	m.Settings = fixedSettings{}
+	sub := m.Bus.Subscribe(8)
+	defer sub.Close()
+	next := func(id, status string) {
+		t.Helper()
+		select {
+		case event := <-sub.C:
+			if !validID(event.EntityID) || id != "" && event.EntityID != id || event.Topic != events.BackupChanged {
+				t.Fatalf("wrong event identification: %+v", event)
+			}
+			if status == "" {
+				if event.Data != nil {
+					t.Fatalf("unexpected nonterminal payload: %+v", event)
+				}
+				return
+			}
+			data, ok := event.Data.(map[string]any)
+			if !ok || len(data) != 1 || data["status"] != status {
+				t.Fatalf("unexpected terminal payload: %+v", event)
+			}
+			b, err := m.find(t.Context(), event.EntityID)
+			must(t, err)
+			if b.Status != status || b.Finished == nil {
+				t.Fatalf("terminal event without a committed record: %+v", b)
+			}
+		default:
+			t.Fatal("missing backup event")
+		}
+	}
+	succeeded, err := m.start(t.Context(), "manual", true)
+	must(t, err)
+	next(succeeded.ID, "")
+	must(t, m.finish(t.Context(), &succeeded, []byte(testPhrase), nil))
+	next(succeeded.ID, "succeeded")
+	failed, err := m.start(t.Context(), "manual", true)
+	must(t, err)
+	next(failed.ID, "")
+	key := m.KeyPath
+	m.KeyPath = filepath.Join(m.DataDir, "nonexistent-key")
+	if err := m.finish(t.Context(), &failed, []byte(testPhrase), nil); err == nil {
+		t.Fatal("expected a failed backup")
+	}
+	m.KeyPath = key
+	next(failed.ID, "failed")
+	interrupted, err := m.start(t.Context(), "manual", true)
+	must(t, err)
+	next(interrupted.ID, "")
+	must(t, m.cleanup(t.Context()))
+	next(interrupted.ID, "failed")
+	must(t, m.cleanup(t.Context()))
+	select {
+	case e := <-sub.C:
+		t.Fatalf("cleanup duplicated a terminal result: %+v", e)
+	default:
+	}
+	sqlExec(t, m.DB, `INSERT INTO backup_schedule (id,enabled,time_of_day,interval_days,keep_count,passphrase_enc,updated_at) VALUES (1,1,'02:00',1,2,x'ff',1)`)
+	if err := m.tick(t.Context(), time.Date(2026, 1, 1, 2, 0, 0, 0, time.UTC)); err == nil {
+		t.Fatal("invalid encrypted scheduled passphrase was accepted")
+	}
+	next("", "")
+	next("", "failed")
 }
