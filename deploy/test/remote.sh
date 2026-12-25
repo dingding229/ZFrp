@@ -72,6 +72,7 @@ for step in "$@"; do
   if [ "$step" = gen ]; then
     remote "tar -C '$dir/src' -czf - backend/go.mod backend/go.sum web/pnpm-lock.yaml web/src/api/schema.d.ts" | tar -xzf -
   elif [ "$step" = fmt ]; then
-    remote "cd '$dir/src' && [ ! -s ../fmt.list ] || tar -czf - -T ../fmt.list" | { tar -xzf - 2>/dev/null || true; }
+    # 列表为空时得到一个空归档。
+    remote "tar -C '$dir/src' -czf - -T '$dir/fmt.list'" | tar -xzf -
   fi
 done

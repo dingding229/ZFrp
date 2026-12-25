@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -140,13 +141,14 @@ func TestLoginRotatesSessionAndStoresOnlyHashes(t *testing.T) {
 	expectStatus(t, f.request("GET", "/auth/me", "", fixation, nil), http.StatusUnauthorized)
 	expectStatus(t, f.request("GET", "/auth/me", "", first, nil), http.StatusOK)
 	w = f.request("POST", "/auth/login", loginRequest, first, func(r *http.Request) {
+		r.TLS = &tls.ConnectionState{}
 		r.Header.Set("Origin", "https://panel.example")
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 	})
 	expectStatus(t, w, http.StatusOK)
 	second := findCookie(t, w)
 	if !second.Secure || second.Value == first.Value {
-		t.Fatal("session not rotated with Secure cookie behind TLS termination")
+		t.Fatal("session not rotated with Secure cookie over TLS")
 	}
 	expectStatus(t, f.request("GET", "/auth/me", "", first, nil), http.StatusUnauthorized)
 	var stored []byte
@@ -237,40 +239,41 @@ func TestAuditorRedactsNestedDetailsAndUsesTransaction(t *testing.T) {
 	}
 }
 
-func TestUpgradeAndProxyOriginProtection(t *testing.T) {
+func TestConfiguredPublicOriginAndSecureCookie(t *testing.T) {
 	f := fixture(t)
-	w := f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	w := f.request("POST", "/auth/setup", setupRequest, nil, func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") })
 	expectStatus(t, w, http.StatusCreated)
-	cookie := findCookie(t, w)
-	for _, tc := range []struct {
-		host, origin, site string
-		want               int
-	}{
-		{"panel.example", "https://unrelated.example", "", 403},
-		{"panel.example", "https://panel.example", "same-site", 403},
-		{"panel.example", "https://panel.example", "same-origin", 200},
-		{"panel.example:443", "https://panel.example", "same-origin", 200},
-		{"panel.example", "https://panel.example:443", "same-origin", 200},
-		{"panel.example:8443", "https://panel.example", "same-origin", 403},
-		{"panel.example:8443", "https://panel.example:8443", "same-origin", 200},
-		{"upstream.example", "https://panel.example", "same-origin", 403},
-	} {
-		w = f.request("GET", "/auth/me", "", cookie, func(r *http.Request) {
-			r.Host = tc.host
-			r.Header.Set("Upgrade", "websocket")
-			r.Header.Set("Connection", "Upgrade")
-			r.Header.Set("Origin", tc.origin)
-			r.Header.Set("Sec-Fetch-Site", tc.site)
-		})
-		expectStatus(t, w, tc.want)
-		if tc.host == "upstream.example" && !strings.Contains(w.Body.String(), "反向代理") {
-			t.Fatal(w.Body.String())
-		}
-	}
-	w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") })
-	expectStatus(t, w, http.StatusOK)
 	if findCookie(t, w).Secure {
 		t.Fatal("untrusted forwarding header influenced cookie")
+	}
+	public, err := url.Parse("https://external.example:8443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.PublicURL = public
+	f.handler, err = httpapi.New(httpapi.Options{Log: f.Log, AdminAuth: f, AgentAuth: f, Ready: f.DB.PingContext,
+		PublicURL: public, Modules: []httpapi.Module{f}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, oldOrigin := range []string{"https://panel.example", "https://external.example", "http://external.example:8443"} {
+		w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("Origin", oldOrigin)
+		})
+		expectStatus(t, w, http.StatusForbidden)
+	}
+	for _, origin := range []string{public.String(), ""} {
+		w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) {
+			r.Host = "upstream.example"
+			if origin != "" {
+				r.Header.Set("Origin", origin)
+			}
+		})
+		expectStatus(t, w, http.StatusOK)
+		if !findCookie(t, w).Secure {
+			t.Fatal("configured HTTPS address did not force Secure")
+		}
 	}
 }
 

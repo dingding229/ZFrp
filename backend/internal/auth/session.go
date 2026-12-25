@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -29,52 +28,11 @@ func randomToken(length int) string {
 	return tokenEncoding.EncodeToString(b)
 }
 
-// browserWrite 补充入口的 CrossOriginProtection，并保护 WebSocket 升级。
-// 非浏览器客户端可以省略浏览器请求头。
-func browserWrite(r *http.Request) error {
-	fetchSite := r.Header.Get("Sec-Fetch-Site")
-	if fetchSite != "" && fetchSite != "same-origin" && fetchSite != "none" {
-		return apierr.New(http.StatusForbidden, "cross_origin_denied", "拒绝跨站请求")
+func (m *Module) writeCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {
+	secure := r.TLS != nil
+	if m.PublicURL != nil {
+		secure = m.PublicURL.Scheme == "https"
 	}
-	if origins := r.Header.Values("Origin"); len(origins) != 0 {
-		if len(origins) != 1 || originScheme(r) == "" {
-			message := "拒绝跨站请求"
-			if fetchSite == "same-origin" {
-				message = "请求地址与面板 Host 不匹配；请确认反向代理保留原始 Host（含非默认端口）"
-			}
-			return apierr.New(http.StatusForbidden, "cross_origin_denied", message)
-		}
-	}
-	return nil
-}
-
-func originScheme(r *http.Request) string {
-	u, err := url.Parse(r.Header.Get("Origin"))
-	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(r.Header.Get("Origin"), "#") ||
-		(u.Scheme != "http" && u.Scheme != "https") || (r.TLS != nil && u.Scheme != "https") {
-		return ""
-	}
-	host, err := url.Parse(u.Scheme + "://" + r.Host)
-	if err != nil || host.Host != r.Host || host.User != nil || host.Hostname() == "" ||
-		!strings.EqualFold(host.Hostname(), u.Hostname()) || originPort(host) != originPort(u) {
-		return ""
-	}
-	return u.Scheme
-}
-
-func originPort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if u.Scheme == "https" {
-		return "443"
-	}
-	return "80"
-}
-
-func writeCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {
-	// TLS 终止在代理上时，浏览器 POST 自带同源的 HTTPS Origin；不信任转发头。
-	secure := r.TLS != nil || originScheme(r) == "https"
 	maxAge := int(sessionLifetime.Seconds())
 	if token == "" {
 		expires, maxAge = time.Unix(0, 0).UTC(), -1
@@ -125,11 +83,6 @@ func userAgent(r *http.Request) string {
 
 func (m *Module) AuthenticateAdmin(r *http.Request) (httpapi.Principal, error) {
 	var p httpapi.Principal
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		if err := browserWrite(r); err != nil {
-			return p, err
-		}
-	}
 	hash, ok := cookieHash(r)
 	if !ok {
 		return p, apierr.Unauthorized()
@@ -259,7 +212,7 @@ func (m *Module) revoke(w http.ResponseWriter, r *http.Request, target, action s
 		return err
 	}
 	if target == current {
-		writeCookie(w, r, "", time.Time{})
+		m.writeCookie(w, r, "", time.Time{})
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

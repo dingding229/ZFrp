@@ -4,6 +4,7 @@ package auth
 import (
 	"context"
 	"log/slog"
+	"net/url"
 
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -32,6 +33,7 @@ type Deps struct {
 	Secrets    *secret.Box
 	Bus        *events.Bus
 	SetupToken string
+	PublicURL  *url.URL // 为 nil 时按直接连接判断；规则见 docs/architecture.md 的“对外地址”
 }
 
 type Module struct {

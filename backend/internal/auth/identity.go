@@ -86,9 +86,6 @@ func readAuthJSON(r *http.Request, dst any) error {
 }
 
 func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
-	if err := browserWrite(r); err != nil {
-		return err
-	}
 	var body struct {
 		SetupToken string `json:"setup_token"`
 		Username   string `json:"username"`
@@ -137,7 +134,7 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeCookie(w, r, session.token, session.expires)
+	m.writeCookie(w, r, session.token, session.expires)
 	return httpapi.WriteJSON(w, http.StatusCreated, profile{body.Username, false, session.expires})
 }
 
@@ -146,9 +143,6 @@ func invalidCredentials() error {
 }
 
 func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
-	if err := browserWrite(r); err != nil {
-		return err
-	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -196,6 +190,6 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 	if rejected != nil {
 		return rejected
 	}
-	writeCookie(w, r, session.token, session.expires)
+	m.writeCookie(w, r, session.token, session.expires)
 	return httpapi.WriteJSON(w, http.StatusOK, profile{a.username, a.totp, session.expires})
 }
