@@ -2,6 +2,7 @@
 package frptest
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,14 +117,19 @@ func Echo(t testing.TB, name string) int {
 			if err != nil {
 				return
 			}
-			io.WriteString(c, name)
-			c.Close()
+			go func() {
+				defer c.Close()
+				io.WriteString(c, name+"\n")
+				// 等对方读完再关闭：KCP 会丢弃关闭时尚未送达的数据。
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				c.Read(make([]byte, 1))
+			}()
 		}
 	}()
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// Read 连接本地端口并读取全部内容，连不上时返回空。
+// Read 连接本地端口并读取一行，连不上时返回空。
 func Read(port int) string {
 	c, err := net.DialTimeout("tcp", (&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}).String(), time.Second)
 	if err != nil {
@@ -130,8 +137,8 @@ func Read(port int) string {
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(2 * time.Second))
-	b, _ := io.ReadAll(c)
-	return string(b)
+	line, _ := bufio.NewReader(c).ReadString('\n')
+	return strings.TrimSuffix(line, "\n")
 }
 
 // Eventually 等待条件成立。
