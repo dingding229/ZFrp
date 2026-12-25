@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { KeyRound, Link2, RefreshCw, ShieldOff } from 'lucide-vue-next'
+import { KeyRound, Link2, RefreshCw, ShieldOff, Trash2 } from 'lucide-vue-next'
 import {
+  NAlert,
   NButton,
   NCard,
   NDrawer,
@@ -24,6 +25,7 @@ import { formatDateTime, formatRelativeTime } from '@/utils/format'
 type NodeItem = Schemas['Node']
 type Frpc = Schemas['Frpc']
 type NodeEvent = Schemas['NodeEvent']
+type OrphanInstance = Schemas['OrphanInstance']
 
 const props = defineProps<{
   show: boolean
@@ -57,6 +59,11 @@ const events = ref<NodeEvent[]>([])
 const eventsLoading = ref(false)
 const eventsError = ref<unknown>(null)
 
+const orphans = ref<OrphanInstance[]>([])
+const orphansLoading = ref(false)
+const orphansError = ref<unknown>(null)
+const removingOrphanId = ref<string | null>(null)
+
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
 
 const nodeFrpcList = computed(() =>
@@ -81,6 +88,53 @@ async function loadEvents() {
   }
 }
 
+async function loadOrphans() {
+  if (!props.node) return
+  orphansLoading.value = true
+  orphansError.value = null
+  try {
+    const res = await unwrap(
+      api.GET('/nodes/{id}/orphans', {
+        params: { path: { id: props.node.id } },
+      }),
+    )
+    orphans.value = res.items
+  } catch (err) {
+    orphans.value = []
+    orphansError.value = err
+  } finally {
+    orphansLoading.value = false
+  }
+}
+
+async function handleRemoveOrphan(item: OrphanInstance) {
+  if (!props.node) return
+  const ok = await confirm({
+    title: `确认移除未记录的实例？`,
+    content: `将通知节点「${props.node.name}」停止 ${item.kind} 实例（${item.instance_id}）并删除其本地配置文件，此操作不可恢复。若节点当前离线，将在重连后执行。`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
+
+  removingOrphanId.value = item.instance_id
+  orphansError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/nodes/{id}/orphans/{instance_id}', {
+        params: { path: { id: props.node.id, instance_id: item.instance_id } },
+      }),
+    )
+    message.success('已受理移除未记录实例')
+    await loadOrphans()
+    emit('refresh')
+  } catch (err) {
+    orphansError.value = err
+  } finally {
+    removingOrphanId.value = null
+  }
+}
+
 watch(
   () => [props.show, props.node] as const,
   ([open, node]) => {
@@ -89,7 +143,7 @@ watch(
       editForm.remark = node.remark
       profileError.value = null
       credError.value = null
-      void loadEvents()
+      void Promise.all([loadEvents(), loadOrphans()])
     }
   },
 )
@@ -320,6 +374,58 @@ async function handleRevokeCredential() {
           </div>
         </NCard>
 
+        <NCard size="small" title="未记录的实例">
+          <template #header-extra>
+            <NButton size="tiny" quaternary :loading="orphansLoading" @click="loadOrphans">
+              刷新
+            </NButton>
+          </template>
+          <ErrorAlert :error="orphansError" />
+          <NSpin :show="orphansLoading">
+            <EmptyState
+              v-if="!orphansLoading && !orphansError && orphans.length === 0"
+              title="无未记录的实例"
+              description="节点上所有 frp 实例均与面板记录一致。"
+              compact
+            />
+            <div v-else-if="orphans.length > 0" class="orphan-stack">
+              <NAlert type="warning" title="这些实例尚未被面板记录">
+                节点上存在但面板数据库没有记录的 frp 实例（常见于恢复旧备份之后）。它们会继续运行，不会被自动删除。
+              </NAlert>
+              <div v-for="o in orphans" :key="o.instance_id" class="orphan-item">
+                <div class="orphan-top">
+                  <div class="orphan-title">
+                    <NTag size="small" :bordered="false">{{ o.kind }}</NTag>
+                    <span class="mono orphan-id">{{ o.instance_id }}</span>
+                  </div>
+                  <div class="orphan-badges">
+                    <StatusBadge kind="instance" :value="o.state" />
+                    <NTag v-if="o.removing" size="small" type="warning" :bordered="false">
+                      移除中
+                    </NTag>
+                  </div>
+                </div>
+                <div class="orphan-meta">
+                  <span class="mono muted">
+                    版本：{{ o.version || '未知' }} · 最近发现：{{ formatRelativeTime(o.last_seen_at) }}
+                  </span>
+                  <NButton
+                    size="tiny"
+                    type="error"
+                    secondary
+                    :disabled="o.removing"
+                    :loading="removingOrphanId === o.instance_id"
+                    @click="handleRemoveOrphan(o)"
+                  >
+                    <template #icon><NIcon :component="Trash2" /></template>
+                    {{ o.removing ? '等待节点移除' : '确认移除' }}
+                  </NButton>
+                </div>
+              </div>
+            </div>
+          </NSpin>
+        </NCard>
+
         <NCard size="small" title="最近节点事件">
           <template #header-extra>
             <NButton size="tiny" quaternary :loading="eventsLoading" @click="loadEvents">
@@ -451,6 +557,50 @@ async function handleRevokeCredential() {
 }
 
 .frpc-mini-bottom {
+  margin-top: 6px;
+}
+
+.orphan-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.orphan-item {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--zfrp-border);
+}
+
+.orphan-item:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.orphan-top,
+.orphan-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.orphan-title,
+.orphan-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.orphan-id {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.orphan-meta {
   margin-top: 6px;
 }
 

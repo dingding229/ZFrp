@@ -47,12 +47,16 @@ type NodeRole = Schemas['NodeRole']
 type Frpc = Schemas['Frpc']
 type Frps = Schemas['Frps']
 type Enrollment = Schemas['Enrollment']
+type OrphanRow = Schemas['OrphanInstance'] & {
+  node_id: string
+  node_name: string
+}
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 
-const activeTab = ref<'nodes' | 'frpc' | 'enrollments'>('nodes')
+const activeTab = ref<'nodes' | 'frpc' | 'enrollments' | 'orphans'>('nodes')
 
 // 节点列表状态
 const nodesLoading = ref(false)
@@ -79,6 +83,14 @@ const frpsList = ref<Frps[]>([])
 const enrollmentsLoading = ref(false)
 const enrollmentsError = ref<unknown>(null)
 const enrollments = ref<Enrollment[]>([])
+
+// 未记录的实例状态
+const orphansLoading = ref(false)
+const orphansError = ref<unknown>(null)
+const orphans = ref<OrphanRow[]>([])
+const deleteOrphanTarget = ref<OrphanRow | null>(null)
+const deletingOrphan = ref(false)
+const deleteOrphanError = ref<unknown>(null)
 
 // 弹窗与抽屉状态
 const enrollOpen = ref(false)
@@ -206,8 +218,49 @@ async function loadEnrollments() {
   }
 }
 
+async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
+  if (targetNodes.length === 0) {
+    orphans.value = []
+    orphansError.value = null
+    return
+  }
+  orphansLoading.value = true
+  orphansError.value = null
+  const settled = await Promise.allSettled(
+    targetNodes.map(async (node) => {
+      const res = await unwrap(
+        api.GET('/nodes/{id}/orphans', {
+          params: { path: { id: node.id } },
+        }),
+      )
+      return res.items.map((item) => ({
+        ...item,
+        node_id: node.id,
+        node_name: node.name,
+      }))
+    }),
+  )
+  const collected: OrphanRow[] = []
+  let firstError: unknown = null
+  let okCount = 0
+  for (const res of settled) {
+    if (res.status === 'fulfilled') {
+      okCount += 1
+      collected.push(...res.value)
+    } else if (!firstError) {
+      firstError = res.reason
+    }
+  }
+  orphans.value = collected
+  if (okCount === 0 && firstError) {
+    orphansError.value = firstError
+  }
+  orphansLoading.value = false
+}
+
 async function loadAll() {
   await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
+  await loadOrphans()
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
@@ -317,6 +370,31 @@ async function confirmDeleteEnrollment() {
     deleteEnrollError.value = err
   } finally {
     deletingEnroll.value = false
+  }
+}
+
+async function confirmDeleteOrphan() {
+  if (!deleteOrphanTarget.value) return
+  deletingOrphan.value = true
+  deleteOrphanError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/nodes/{id}/orphans/{instance_id}', {
+        params: {
+          path: {
+            id: deleteOrphanTarget.value.node_id,
+            instance_id: deleteOrphanTarget.value.instance_id,
+          },
+        },
+      }),
+    )
+    message.success(`已受理移除未记录实例「${deleteOrphanTarget.value.instance_id}」`)
+    deleteOrphanTarget.value = null
+    await loadOrphans()
+  } catch (err) {
+    deleteOrphanError.value = err
+  } finally {
+    deletingOrphan.value = false
   }
 }
 
@@ -633,10 +711,84 @@ const enrollmentColumns = computed<DataTableColumns<Enrollment>>(() => [
   },
 ])
 
+const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
+  {
+    title: '实例 ID / 节点',
+    key: 'instance_id',
+    minWidth: 200,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'cell-primary mono' }, row.instance_id),
+        h('span', { class: 'cell-sub' }, row.node_name),
+      ]),
+  },
+  {
+    title: '类型',
+    key: 'kind',
+    width: 90,
+    render: (row) => h(NTag, { size: 'small', bordered: false }, () => row.kind),
+  },
+  {
+    title: '状态',
+    key: 'state',
+    minWidth: 160,
+    render: (row) =>
+      h('div', { class: 'cell-badges' }, [
+        h(StatusBadge, { kind: 'instance', value: row.state }),
+        row.removing
+          ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '移除中')
+          : null,
+      ]),
+  },
+  {
+    title: 'frp 版本',
+    key: 'version',
+    width: 110,
+    render: (row) => h('span', { class: 'mono' }, row.version || '未知'),
+  },
+  {
+    title: '最近发现',
+    key: 'last_seen_at',
+    minWidth: 140,
+    render: (row) =>
+      h(
+        'span',
+        { class: 'cell-sub', title: formatDateTime(row.last_seen_at) },
+        formatRelativeTime(row.last_seen_at),
+      ),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 140,
+    render: (row) =>
+      h(
+        NButton,
+        {
+          size: 'small',
+          type: 'error',
+          secondary: true,
+          disabled: row.removing,
+          onClick: (e: MouseEvent) => {
+            e.stopPropagation()
+            deleteOrphanError.value = null
+            deleteOrphanTarget.value = row
+          },
+        },
+        { default: () => (row.removing ? '等待移除' : '确认移除') },
+      ),
+  },
+])
+
 watch(
   () => ({ ...route.query }),
   (q) => {
-    if (q.tab === 'frpc' || q.tab === 'enrollments' || q.tab === 'nodes') {
+    if (
+      q.tab === 'frpc' ||
+      q.tab === 'enrollments' ||
+      q.tab === 'nodes' ||
+      q.tab === 'orphans'
+    ) {
       activeTab.value = q.tab
     }
     if (q.action === 'enroll') {
@@ -710,6 +862,21 @@ onMounted(() => {
           <template #icon>
             <NIcon :component="ArrowRight" />
           </template>
+        </NButton>
+      </div>
+    </NAlert>
+
+    <NAlert
+      v-if="orphans.length > 0"
+      type="warning"
+      :title="`发现 ${orphans.length} 个未记录的实例`"
+    >
+      <div class="next-banner">
+        <span>
+          节点上存在但面板数据库没有记录的 frp 实例（常见于恢复旧备份之后）。它们仍在运行且不会被自动删除。
+        </span>
+        <NButton size="small" type="warning" @click="activeTab = 'orphans'">
+          查看并确认移除
         </NButton>
       </div>
     </NAlert>
@@ -998,6 +1165,76 @@ onMounted(() => {
           </template>
         </ResponsiveTable>
       </NTabPane>
+
+      <NTabPane
+        name="orphans"
+        :tab="orphans.length > 0 ? `未记录的实例 (${orphans.length})` : '未记录的实例'"
+      >
+        <NAlert type="info" class="mb-alert">
+          节点上存在但面板数据库没有记录的 frp 实例通常出现在恢复旧备份之后。它们会继续运行，需管理员确认后才会停止进程并删除本地文件。
+        </NAlert>
+
+        <ErrorAlert :error="orphansError" retryable @retry="loadOrphans()" />
+
+        <ResponsiveTable
+          :columns="orphanColumns"
+          :data="orphans"
+          :row-key="(r) => `${r.node_id}:${r.instance_id}`"
+          :loading="orphansLoading"
+          :scroll-x="820"
+        >
+          <template #empty>
+            <EmptyState
+              title="暂无未记录的实例"
+              description="当前节点上上报的所有 frp 实例均已在面板中记录。"
+            />
+          </template>
+
+          <template #card="{ item }">
+            <div class="mobile-card-body">
+              <div class="mobile-card-head">
+                <div>
+                  <strong class="mobile-card-title mono">{{ item.instance_id }}</strong>
+                  <div class="cell-sub">{{ item.node_name }} · {{ item.kind }}</div>
+                </div>
+                <div class="cell-badges">
+                  <StatusBadge kind="instance" :value="item.state" />
+                  <NTag v-if="item.removing" size="small" type="warning" :bordered="false">
+                    移除中
+                  </NTag>
+                </div>
+              </div>
+              <dl class="mobile-dl">
+                <div class="mobile-dl-row">
+                  <dt>frp 版本</dt>
+                  <dd class="mono">{{ item.version || '未知' }}</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>首次发现</dt>
+                  <dd>{{ formatDateTime(item.first_seen_at) }}</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>最近发现</dt>
+                  <dd>{{ formatRelativeTime(item.last_seen_at) }}</dd>
+                </div>
+              </dl>
+            </div>
+          </template>
+
+          <template #card-actions="{ item }">
+            <NButton
+              size="small"
+              type="error"
+              secondary
+              :disabled="item.removing"
+              @click="(deleteOrphanError = null), (deleteOrphanTarget = item)"
+            >
+              <template #icon><NIcon :component="Trash2" /></template>
+              {{ item.removing ? '等待节点移除' : '确认移除' }}
+            </NButton>
+          </template>
+        </ResponsiveTable>
+      </NTabPane>
     </NTabs>
 
     <EnrollmentModal
@@ -1070,6 +1307,22 @@ onMounted(() => {
       @update:show="(v) => !v && (deleteEnrollTarget = null)"
       @confirm="confirmDeleteEnrollment"
     />
+
+    <ConfirmDialog
+      :show="deleteOrphanTarget !== null"
+      :title="`确认移除未记录的实例「${deleteOrphanTarget?.instance_id ?? ''}」？`"
+      :description="
+        deleteOrphanTarget
+          ? `将通知节点「${deleteOrphanTarget.node_name}」停止该 ${deleteOrphanTarget.kind} 进程并删除其本地文件，操作不可恢复。若节点离线，将在重连后执行。`
+          : ''
+      "
+      confirm-text="确认移除"
+      danger
+      :loading="deletingOrphan"
+      :error="deleteOrphanError"
+      @update:show="(v) => !v && (deleteOrphanTarget = null)"
+      @confirm="confirmDeleteOrphan"
+    />
   </div>
 </template>
 
@@ -1086,6 +1339,10 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.mb-alert {
+  margin-bottom: 12px;
 }
 
 .filter-bar {
