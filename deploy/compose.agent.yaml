@@ -1,0 +1,23 @@
+# 节点程序。注意：agent 尚未实现，目前启动会报错退出（见 docs/plan.md）。
+name: zfrp-agent
+
+services:
+  agent:
+    image: ${ZFRP_IMAGE:-zfrp:local}
+    command: [agent]
+    restart: unless-stopped
+    # frps 需要直接监听公网端口，frpc 需要访问本机服务，因此使用宿主机网络。
+    network_mode: host
+    # frps 可能监听 80、443 等低位端口。
+    user: "0:0"
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ZFRP_PANEL_URL: ${ZFRP_PANEL_URL:?请填写面板地址}
+      ZFRP_ENROLL_CODE: ${ZFRP_ENROLL_CODE:-}
+      ZFRP_LOG_LEVEL: ${ZFRP_LOG_LEVEL:-info}
+    volumes:
+      # 含节点凭证、frp 配置与各版本 frp 程序。
+      - agent:/var/lib/zfrp-agent
+
+volumes:
+  agent:
