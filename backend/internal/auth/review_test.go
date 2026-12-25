@@ -278,7 +278,7 @@ func TestConfirmationAPIUsesSessionQuotaAndFieldError(t *testing.T) {
 	expectStatus(t, f.request("POST", "/test-confirm", `{"password":"fictional long password"}`, cookie, nil), 429)
 	expectStatus(t, f.request("GET", "/unused", "", nil, nil), 404)
 	var n int
-	if err := f.DB.QueryRowContext(t.Context(), `SELECT count(*) FROM audit_logs WHERE action='auth.password_confirm' AND result='failure'`).Scan(&n); err != nil || n != perSourceFailureAuditLimit {
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT count(*) FROM audit_logs WHERE action='auth.confirm.test_operation' AND result='failure'`).Scan(&n); err != nil || n != perSourceFailureAuditLimit {
 		t.Fatal(n, err)
 	}
 }
@@ -293,7 +293,7 @@ func (x testConfirmRoutes) Routes(r httpapi.Router) {
 		if err := readAuthJSON(r, &req); err != nil {
 			return err
 		}
-		if err := x.f.ConfirmPassword(w, r, req.Password); err != nil {
+		if err := x.f.ConfirmPassword(w, r, req.Password, "test_operation", "password"); err != nil {
 			return err
 		}
 		w.WriteHeader(204)

@@ -2,11 +2,11 @@ package auth
 
 import (
 	"database/sql"
-	"errors"
 	"net/http"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -61,8 +61,18 @@ func credentialField(field, code, message string) error {
 	return apierr.Validation(apierr.FieldError{Field: field, Code: code, Message: message})
 }
 
-// ConfirmPassword 在受管理员会话保护的请求中确认当前密码，不授予新权限。
-func (m *Module) ConfirmPassword(w http.ResponseWriter, r *http.Request, password string) error {
+// ConfirmPassword 确认当前密码，不授予新权限。action 与 passwordField 必须由调用方传入固定值。
+func (m *Module) ConfirmPassword(w http.ResponseWriter, r *http.Request, password, action, passwordField string) error {
+	return m.confirmOperation(w, r, password, "", action, passwordField, "", false)
+}
+
+// ConfirmSensitiveOperation 要求当前密码；开启两步验证时同时消费验证码或恢复码。
+// 动作和字段名必须是调用方的常量；成功审计及业务事务由调用方负责。
+func (m *Module) ConfirmSensitiveOperation(w http.ResponseWriter, r *http.Request, password, code, action, passwordField, codeField string) error {
+	return m.confirmOperation(w, r, password, code, action, passwordField, codeField, true)
+}
+
+func (m *Module) confirmOperation(w http.ResponseWriter, r *http.Request, password, code, action, passwordField, codeField string, sensitive bool) error {
 	ctx := r.Context()
 	if err := sessionActive(ctx, m.DB); err != nil {
 		return err
@@ -72,16 +82,37 @@ func (m *Module) ConfirmPassword(w http.ResponseWriter, r *http.Request, passwor
 		return err
 	}
 	defer a.release(ctx)
-	before, err := m.confirmPassword(w, r, a, password, "password", "auth.password_confirm")
+	action = "auth.confirm." + action
+	before, err := m.confirmPassword(w, r, a, password, passwordField, action)
 	if err != nil {
 		return err
 	}
-	after, err := readAdmin(ctx, m.DB)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && before != after) {
-		return apierr.Unauthorized()
-	}
+	var rejected error
+	var wait time.Duration
+	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		current, err := confirmedAdmin(ctx, tx, before)
+		if err != nil || !sensitive || !current.totp {
+			return err
+		}
+		if code == "" {
+			rejected = credentialField(codeField, "totp_required", "需要两步验证码或恢复码")
+			return nil
+		}
+		factor, delay, err := m.verifyFactor(ctx, tx, code)
+		wait = delay
+		if err == nil && wait == 0 && factor == "" {
+			rejected = credentialField(codeField, "invalid_totp", "验证码或恢复码无效")
+		}
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	return sessionActive(ctx, m.DB)
+	if wait > 0 {
+		return m.denyAttempt(w, sourceKey(httpapi.ClientIP(ctx)), wait)
+	}
+	if rejected != nil {
+		return m.auditedRejection(ctx, a, action, rejected)
+	}
+	return nil
 }
