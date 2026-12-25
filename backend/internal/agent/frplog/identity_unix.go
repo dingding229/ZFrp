@@ -9,7 +9,7 @@ import (
 	"syscall"
 )
 
-func fileKey(_ *os.File, info os.FileInfo) (string, error) {
+func fileKey(f *os.File, info os.FileInfo) (string, error) {
 	s, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return "", fmt.Errorf("log inode unavailable")
@@ -22,6 +22,9 @@ func fileKey(_ *os.File, info os.FileInfo) (string, error) {
 		if b := v.FieldByName(name); b.IsValid() {
 			return fmt.Sprintf("%x:%x:%v", s.Dev, s.Ino, b.Interface()), nil
 		}
+	}
+	if tag := birthTag(f); tag != "" {
+		return fmt.Sprintf("%x:%x:%s", s.Dev, s.Ino, tag), nil
 	}
 	return fmt.Sprintf("%x:%x", s.Dev, s.Ino), nil
 }

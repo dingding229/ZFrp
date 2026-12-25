@@ -12,6 +12,8 @@ type live struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	ack        chan bool
+	done       chan struct{}
+	epoch      string
 	gen        uint64
 	scan       scanner
 	level      string
@@ -49,7 +51,7 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 	if err != nil {
 		return nil, err
 	}
-	l := &live{ack: make(chan bool, 1)}
+	l := &live{ack: make(chan bool, 1), done: make(chan struct{}), epoch: snap.epoch}
 	defer func() {
 		if !run {
 			snap.close()
@@ -117,6 +119,7 @@ func (s *Service) HandleUnsubscribe(e protocol.Envelope) error {
 }
 
 func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
+	defer close(l.done)
 	defer func() {
 		l.cancel()
 		if l.keep != nil {
@@ -168,6 +171,16 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 }
 
 func (l *live) read(snap snapshot, src Source) {
+	if snap.epoch == "" {
+		return
+	}
+	if l.epoch != snap.epoch {
+		if l.keep != nil {
+			l.keep.Close()
+			l.keep = nil
+		}
+		l.gen, l.scan, l.level, l.epoch = 0, scanner{}, "", snap.epoch
+	}
 	// If an old file is no longer visible, consume its final bytes from the open
 	// inode before proceeding. With copy-truncate the anchor invalidates that inode.
 	found := false

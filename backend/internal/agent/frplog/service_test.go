@@ -152,6 +152,24 @@ func TestGenerationsAcrossRestart(t *testing.T) {
 	}
 }
 
+func closeOnCleanup(t *testing.T, s *Service, id string) {
+	t.Helper()
+	s.mu.Lock()
+	l := s.subs[id]
+	s.mu.Unlock()
+	if l == nil {
+		t.Fatal("missing live subscription")
+	}
+	t.Cleanup(func() {
+		s.Unsubscribe(id)
+		select {
+		case <-l.done:
+		case <-time.After(2 * time.Second):
+			t.Error("live reader did not stop")
+		}
+	})
+}
+
 func TestLiveBarrierPartialAndRate(t *testing.T) {
 	s, path, _ := fixture(t)
 	s.poll = 5 * time.Millisecond
@@ -168,6 +186,7 @@ func TestLiveBarrierPartialAndRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeOnCleanup(t, s, "sub_one")
 	appendTo(t, path, "XYZ\nnew line\n")
 	select {
 	case <-out:
@@ -219,5 +238,45 @@ func TestLiveBarrierPartialAndRate(t *testing.T) {
 	}
 	if l.allow(now.Add(time.Second-time.Nanosecond)) || !l.allow(now.Add(time.Second)) {
 		t.Fatal("rolling window")
+	}
+}
+
+func TestLiveRotationUsesHistoryIDs(t *testing.T) {
+	s, path, _ := fixture(t)
+	s.poll = 8 * time.Millisecond
+	put(t, path, "2026-01-01 03:00:00 [W] old\n")
+	out := make(chan protocol.LogChunk, 8)
+	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "sub_roll"}, func(ctx context.Context, c protocol.LogChunk) error {
+		select {
+		case out <- c:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOnCleanup(t, s, "sub_roll")
+	appendTo(t, path, "before rotate\n")
+	if err = os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	put(t, path, "after rotate\n")
+	ack(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var got []protocol.LogLine
+	for len(got) < 2 {
+		select {
+		case c := <-out:
+			got = append(got, c.Lines...)
+		case <-ctx.Done():
+			t.Fatalf("lost rotation output: %v", got)
+		}
+	}
+	history := query(t, s, 2, "", "", "")
+	if !reflect.DeepEqual(got, history.Lines) || got[0].Text != "before rotate" || got[1].Text != "after rotate" || got[1].Level != "warn" {
+		t.Fatalf("rotated tail=%v history=%v", got, history.Lines)
 	}
 }

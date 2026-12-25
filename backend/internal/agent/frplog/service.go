@@ -83,8 +83,11 @@ func (s *Service) snapshot(src Source) (snapshot, error) {
 	s.files.Lock()
 	defer s.files.Unlock()
 	dir := filepath.Dir(src.Path)
-	// A known instance may not yet have a log directory.
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	// A known instance may not yet have a log directory. Never create it:
+	// the supervisor owns its lifecycle, including concurrent removal.
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return snapshot{}, nil
+	} else if err != nil {
 		return snapshot{}, err
 	}
 	var idx index
