@@ -5,7 +5,6 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
-	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -25,7 +24,6 @@ type Settings struct {
 
 type Service interface {
 	Get(ctx context.Context) (Settings, error)
-	Location(ctx context.Context) (*time.Location, error)
 }
 
 type Deps struct {
