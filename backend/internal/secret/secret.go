@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,34 +64,65 @@ func (b *Box) Open(context string, sealed []byte) ([]byte, error) {
 }
 
 // LoadOrCreateKey 读取主密钥；仅当 allowCreate 为真（全新安装）时才生成。
+//
+// 已存在的密钥绝不会被覆盖：即使多个进程同时首次启动，也只有一个能发布，其余读取它的结果。
 func LoadOrCreateKey(path string, allowCreate bool) ([]byte, error) {
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		if err != nil || len(key) != keySize {
-			return nil, fmt.Errorf("主密钥文件 %s 内容无效", path)
-		}
-		return key, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	key, err := readKey(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return key, err
 	}
 	if !allowCreate {
 		return nil, ErrKeyMissing
 	}
+	if err := publishKey(path); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("创建主密钥: %w", err)
+	}
+	return readKey(path) // 始终以落盘的内容为准
+}
 
-	key := make([]byte, keySize)
-	rand.Read(key)
-	// 先写临时文件再改名，避免中途断电留下半截密钥。
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".secret-*") // CreateTemp 权限为 0600
+func readKey(path string) ([]byte, error) {
+	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("主密钥 %s 不是普通文件", path)
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("主密钥 %s 的权限为 %04o，其他用户可访问；请改为 0600", path, st.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(key) != keySize {
+		return nil, fmt.Errorf("主密钥文件 %s 内容无效", path)
+	}
+	return key, nil
+}
+
+// publishKey 生成密钥并原子地放到 path；path 已存在时返回 fs.ErrExist。
+func publishKey(path string) error {
+	key := make([]byte, keySize)
+	rand.Read(key)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".secret-*") // 权限为 0600
+	if err != nil {
+		return err
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.WriteString(base64.StdEncoding.EncodeToString(key) + "\n")
-	err = errors.Join(err, tmp.Sync(), tmp.Close())
-	if err != nil {
-		return nil, err
+	if err := errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return err
 	}
-	return key, os.Rename(tmp.Name(), path)
+	// Link 在目标存在时失败，而 Rename 会覆盖它。
+	if err := os.Link(tmp.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }

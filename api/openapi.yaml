@@ -3,8 +3,8 @@ info:
   title: ZFrp API
   version: 1.0.0
   license:
-    name: 待主人确定
-    identifier: LicenseRef-TBD
+    name: MIT
+    identifier: MIT
   description: |
     ZFrp 面板接口约定。前端只通过这里定义的接口与后端交互。
 
@@ -700,7 +700,7 @@ paths:
         '202':
           description: 已受理，后台执行
         '409':
-          description: '节点离线（`node_offline`）'
+          description: '节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`）'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -765,13 +765,16 @@ paths:
       summary: 读取 frp 日志
       description: |
         日志保存在设备上，需要节点在线。
+
+        与实时推送衔接：先订阅 `logs:<实例 ID>` 并缓存收到的实时行，等收到 `subscribed` 后再取最新一页，按 `LogLine.id` 去重合并；
+        在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连），或 `LogChunk.dropped` 大于 0 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
         - {name: cursor, in: query, schema: {type: string}, description: 上一页返回的 next_cursor；为空则取最新日志}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
-        - {name: level, in: query, schema: {type: string, enum: [trace, debug, info, warn, error]}}
-        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: 包含的文字}
+        - {name: level, in: query, schema: {type: string, enum: [trace, debug, info, warn, error]}, description: 该级别及以上，如 warn 包含 error；省略则全部。没有级别的行（如堆栈续行）沿用上一条有级别的行}
+        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: 包含的文字，不区分大小写，按纯文本匹配，不支持正则}
       responses:
         '200':
           description: 成功
@@ -820,7 +823,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
-          description: '名称或监听端口冲突（`name_conflict`、`port_conflict`）'
+          description: |
+            - `name_conflict`、`port_conflict`：名称重复，或监听端口与自身、同一节点其他 frps 冲突
+            - `tunnels_affected`：监听端口已被同一节点上的访问端占用，`error.fields` 的 `field` 为访问端 ID
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -861,7 +866,12 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
-          description: '与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道'
+          description: |
+            - `tunnels_affected`：与现有隧道或同一节点上的访问端冲突。`error.fields` 的 `field` 是隧道 ID 或访问端 ID，
+              两类 ID 不会重复，按 ID 在 `/tunnels` 与 `/visitors` 中查找即可区分；不能当作请求中的字段名
+            - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 的 `field` 是受影响的 frpc ID
+            - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+            - `name_conflict`、`deleting`
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1055,6 +1065,7 @@ paths:
       summary: 保存前检查冲突
       description: |
         只检查，不保留端口；保存时仍会再次检查。
+        口令、头的值与组密钥不在请求中，它们在组内是否一致由保存时检查。
       x-access: admin
       requestBody:
         required: true
@@ -1124,7 +1135,11 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Tunnel'}
         '409':
-          description: '冲突（`port_conflict`、`domain_conflict`、`name_conflict`）'
+          description: |
+            - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突，包括改入另一个组而与其组员不一致、组名已被其他类型占用
+            - `lb_group_mismatch`：组名未变，但会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试。
+              仅当没有其他冲突时使用；同时还有组外冲突时，错误码为 `port_conflict` 或 `domain_conflict`，`error.fields` 仍列出全部冲突
+            - `stale_object`：隧道在读取之后已被修改，需重新加载
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1243,6 +1258,9 @@ paths:
       summary: 流量曲线
       description: |
         缺少数据的时间段不返回对应点，前端不要当作 0。
+
+        `from` 向下对齐到所在时间段的起点，`to` 为不含的上界。`hour` 按整点，`day` 按面板时区的自然日；“近 7 天”是含今天在内的 7 个自然日。
+        后端负责对齐，前端也应传对齐后的值，避免把首尾时间段误当成缺失。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/From'
@@ -1520,7 +1538,7 @@ paths:
       operationId: restoreBackup
       summary: 从备份恢复
       description: |
-        先完整校验，再自动备份当前数据，最后重启面板使其生效。会话 Cookie 随之失效，需要重新登录。
+        先完整校验，再自动备份当前数据，最后重启面板使其生效。恢复成功后所有会话失效，需要重新登录。
         最大 1 GiB。
       x-access: admin
       requestBody:
@@ -1533,12 +1551,15 @@ paths:
               properties:
                 passphrase: {type: string, description: 备份口令}
                 admin_password: {type: string, description: 当前管理员密码}
+                totp_code: {type: string, description: 6 位验证码或一次性恢复码；当前管理员已启用两步验证时必填}
                 file: {type: string, format: binary}
       responses:
         '202':
           description: 已受理，后台执行
         '422':
-          description: '口令错误、文件损坏或来自更新版本（`invalid_backup`）'
+          description: |
+            - `invalid_backup`：口令错误、文件损坏或来自更新版本
+            - `validation_failed`：字段缺少或错误，`error.fields` 标明字段；两步验证缺少或错误时为 `totp_code`
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1685,7 +1706,15 @@ paths:
         - 普通主题（`node.changed`、`instance.changed`、`tunnel.changed`、`revision.changed`、`upgrade.changed`、
           `traffic.updated`、`alert.changed`、`backup.changed`、`node.event`）只作为变更通知，
           收到后按 `entity_id` 重新请求对应接口。
-        - 主题 `logs:<instance_id>` 推送实时日志，`data` 为 `LogChunk`。
+        - 主题 `logs:<instance_id>` 推送实时日志，`data` 为 `LogChunk`。订阅须带 `request_id`，并等待确认：
+          - 设备固定读取位置后，服务端发送 `subscribed`，带同样的 `topic` 与 `request_id`，且一定先于该次订阅的第一条日志。
+            同一连接重复订阅，或已有其他浏览器在订阅同一实例，也各自收到确认。
+          - 节点离线或设备报错时发送 `error`，同样带回 `topic` 与 `request_id`；此时订阅没有建立，需重新订阅。
+          - 设备断线后不再有日志。设备重新连接且重新订阅成功后，再次发送 `subscribed`，沿用原来的 `request_id`，
+            收到后须重新读取历史补齐；重新订阅失败则发送 `error`，订阅随之结束。
+          - `request_id` 与当前订阅不同的确认、失败消息来自已放弃的订阅，应忽略。
+          - 超时未收到确认时提示可重试，不能显示为没有日志。
+        - 普通主题不发送确认。
         - 事件不保证送达。收到 `resync` 或重连后，应重新请求页面上的数据。
         - 服务端每 30 秒发送 WebSocket ping。会话失效时以 4401 关闭，前端跳转登录；其他情况按 1、2、4……最多 30 秒退避重连。
       x-access: admin
@@ -2180,7 +2209,12 @@ components:
         plugin_request_headers: {type: array, items: {type: string}}
     TunnelPlugin:
       type: object
-      description: frpc 客户端插件；使用后不填 local_ip 与 local_port
+      description: |
+        frpc 客户端插件；使用后不填 local_ip 与 local_port。udp、sudp 不能使用插件，也不能与 `health_check` 同时设置。
+
+        必填项：`static_file` 为 `local_path`；`unix_domain_socket` 为 `unix_path`；
+        `http2https`、`https2http`、`https2https`、`http2http`、`tls2raw` 为 `local_addr`；`http_proxy`、`socks5` 没有。
+        填写该类型不支持的选项返回 422 `validation_failed`。
       required: [type]
       additionalProperties: false
       properties:
@@ -2192,8 +2226,8 @@ components:
         username: {type: string, description: http_proxy、static_file 的 httpUser 或 socks5 的 username；口令见 secrets.plugin_password}
         host_header_rewrite: {type: string}
         enable_http2: {type: boolean}
-        crt_path: {type: string, description: 设备上的证书路径}
-        key_path: {type: string, description: 设备上的私钥路径}
+        crt_path: {type: string, description: 设备上的证书路径；与 key_path 同时填写，或同时留空使用 frp 自签名证书}
+        key_path: {type: string, description: 设备上的私钥路径；要求同 crt_path}
     TunnelOptions:
       type: object
       additionalProperties: false
@@ -2205,6 +2239,7 @@ components:
         proxy_protocol_version: {type: string, enum: [v1, v2]}
         health_check:
           type: object
+          description: 使用插件时不能设置
           required: [type]
           additionalProperties: false
           properties:
@@ -2226,7 +2261,7 @@ components:
         secret_key: {type: string, description: stcp、sudp、xtcp；新建时省略则自动生成}
         http_password: {type: string}
         lb_group_key: {type: string}
-        plugin_password: {type: string}
+        plugin_password: {type: string, description: 设置时 options.plugin.username 必填}
         request_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，转发给内网服务时设置}
         response_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，返回给访问者时设置}
         plugin_request_headers: {$ref: '#/components/schemas/HeaderValues', description: http2https、https2http、https2https、http2http 插件}
@@ -2240,9 +2275,13 @@ components:
         remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535, description: 仅 tcp、udp}
         custom_domains: {type: array, items: {type: string}, description: http、https、tcpmux；与 subdomain 至少填一个}
         subdomain: {type: [string, 'null'], description: http、https、tcpmux；不含点和星号}
-        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名}
+        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名；同一 frps、同一类型且组名相同才是同一组。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝}
         remark: {type: string, maxLength: 500}
-        options: {$ref: '#/components/schemas/TunnelOptions'}
+        options:
+          $ref: '#/components/schemas/TunnelOptions'
+          description: |
+            修改时整体替换，不与原值合并，需提交全部要保留的选项；不提交 `options` 则保持不变。
+            提交的 `options` 中省略 `http_user` 即关闭网站认证，并清除已保存的 `http_password`
     Tunnel:
       allOf:
         - $ref: '#/components/schemas/TunnelFields'
@@ -2266,7 +2305,11 @@ components:
             status: {$ref: '#/components/schemas/TunnelStatus'}
             status_error: {type: string}
             sync: {$ref: '#/components/schemas/Sync'}
-            traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+            traffic_today:
+              description: 当日流量；尚无统计数据时为 null，不代表 0
+              oneOf:
+                - $ref: '#/components/schemas/TrafficAmount'
+                - {type: 'null'}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
     TunnelCreate:
@@ -2285,20 +2328,43 @@ components:
           minProperties: 1
           properties:
             secrets: {$ref: '#/components/schemas/TunnelSecrets'}
+            apply_to_group:
+              type: boolean
+              description: |
+                省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+                http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+                隧道必须原本就在组内；不能同时加入、退出或更换 `lb_group`，否则返回 422 `validation_failed`。
+            expected_updated_at:
+              type: string
+              format: date-time
+              description: 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
     TunnelCheckRequest:
       type: object
+      description: |
+        编辑时须带 `exclude_tunnel_id`：没有传的字段沿用原隧道的值；`remote_port`、`subdomain` 传 null 表示清空，
+        `custom_domains`、`lb_group` 用空数组、空字符串清空。`options` 存在时整体替换原值，与保存时相同。
+
+        `locations`、`route_by_http_user` 是兼容的平铺写法，只替换对应的一项；不能与 `options` 同时传，否则返回 422 `validation_failed`。
+        口令、头的值与组密钥不在请求中，因此无法预检，由保存时检查。
       required: [frpc_id, type]
       properties:
         frpc_id: {type: string}
         type: {$ref: '#/components/schemas/TunnelType'}
-        exclude_tunnel_id: {type: string, description: 编辑时排除自身}
+        exclude_tunnel_id: {type: string, description: 正在编辑的隧道，须属于同一 frpc 且类型相同；检查时排除它自身，并以它的值补全没有传的字段}
         name: {type: string}
-        remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535, description: null 表示自动分配}
         custom_domains: {type: array, items: {type: string}}
         subdomain: {type: [string, 'null']}
         lb_group: {type: string}
-        locations: {type: array, items: {type: string}}
-        route_by_http_user: {type: string}
+        options: {$ref: '#/components/schemas/TunnelOptions'}
+        locations: {type: array, items: {type: string}, description: 与 options 互斥}
+        route_by_http_user: {type: string, description: 与 options 互斥}
+        apply_to_group:
+          type: boolean
+          description: |
+            省略时为 false。为 true 时，按 `exclude_tunnel_id` 所在组整组修改后的最终状态检查，与保存时的 `apply_to_group` 对应。
+            此时 `exclude_tunnel_id` 必填，且不能加入、退出或更换 `lb_group`，否则返回 422 `validation_failed`。
+            为 false 且只与原组组员不一致时，结果为 `lb_group_mismatch`，并逐条列出受影响的隧道
     TunnelCheckResult:
       type: object
       required: [ok, conflicts]
@@ -2312,9 +2378,9 @@ components:
             required: [field, code, message]
             properties:
               field: {type: string}
-              code: {type: string, enum: [port_conflict, port_not_allowed, port_reserved, domain_conflict, domain_not_allowed, name_conflict, feature_disabled]}
+              code: {type: string, enum: [port_conflict, port_not_allowed, port_reserved, domain_conflict, domain_not_allowed, name_conflict, feature_disabled, lb_group_mismatch]}
               message: {type: string}
-              tunnel_id: {type: [string, 'null']}
+              tunnel_id: {type: [string, 'null'], description: 与之冲突的隧道；lb_group_mismatch 时为受影响的同组隧道，只在组名和类型都未变时出现}
     TunnelBatchRequest:
       type: object
       required: [action, ids]
@@ -2381,10 +2447,11 @@ components:
     # ---------- 日志 ----------
     LogLine:
       type: object
-      required: [text]
+      required: [id, text]
       properties:
+        id: {type: string, description: 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小}
         time: {type: [string, 'null'], format: date-time}
-        level: {type: string}
+        level: {type: string, description: 该行的级别；没有级别的行（如堆栈续行）为从上一条有级别的行继承的级别，无从继承时为空}
         text: {type: string, description: 已脱敏的原始文本，必须按纯文本显示}
     LogPage:
       type: object
@@ -2649,12 +2716,20 @@ components:
       properties:
         type: {type: string, enum: [subscribe, unsubscribe]}
         topics: {type: array, minItems: 1, maxItems: 50, items: {type: string}, examples: [[node.changed, 'logs:ins_01jabc']]}
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: |
+            仅 subscribe，由客户端生成，在 `subscribed` 与订阅失败的 `error` 中原样带回。`topics` 含日志主题时必填，
+            缺少时每个日志主题都返回 `error`，错误码为 `validation_failed`。一条消息含多个日志主题时，各主题分别确认，`request_id` 相同
     WsServerMessage:
       type: object
       required: [type]
       properties:
-        type: {type: string, enum: [ready, event, resync, error]}
-        topic: {type: string}
+        type: {type: string, enum: [ready, subscribed, event, resync, error], description: subscribed 只用于日志主题，表示订阅已生效}
+        topic: {type: string, description: event、subscribed 与订阅失败的 error 必有}
+        request_id: {type: string, description: subscribed 与订阅失败的 error 带回该次订阅的 request_id；订阅时没有提供则省略}
         entity_id: {type: string}
         at: {type: string, format: date-time}
         data: {description: 随主题而定；logs 主题为 LogChunk}
