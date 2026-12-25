@@ -1,21 +1,17 @@
 import type { Schemas } from '@/api/client'
 
-export type LogLineWithId = Schemas['LogLine'] & { id?: string }
-
-export interface LogChunkWithId {
-  lines: LogLineWithId[]
-  dropped: number
-}
+export type LogLine = Schemas['LogLine']
+export type LogChunk = Schemas['LogChunk']
 
 export type LogDisplayItem =
   | {
       kind: 'line'
       key: string
-      lineId: string | null
+      lineId: string
       time: string | null
       timeText: string
       level: string
-      effectiveLevel: string
+      normalizedLevel: string
       text: string
     }
   | {
@@ -56,15 +52,22 @@ export function formatLogTime(value: string | null | undefined): string {
   }).format(date)
 }
 
+/**
+ * 依据 docs/agent-protocol.md「日志」约定过滤：
+ * - level 表示该级别及以上（如 warn 包含 error）；all 不过滤。
+ * - 没有级别的行（line.level 为空）仅在不按级别过滤（all）时显示。
+ * - q 为不区分大小写的纯文本包含匹配。
+ */
 export function matchesLogFilter(
-  effectiveLevel: string,
+  normalizedLevel: string,
   text: string,
   levelFilter: string,
   keyword: string,
 ): boolean {
   if (levelFilter !== 'all') {
+    const lineRank = LEVEL_RANK[normalizedLevel]
+    if (lineRank === undefined) return false
     const minRank = LEVEL_RANK[levelFilter] ?? 0
-    const lineRank = LEVEL_RANK[normalizeLevel(effectiveLevel) || 'info'] ?? 2
     if (lineRank < minRank) return false
   }
   const kw = keyword.trim().toLowerCase()
@@ -74,47 +77,23 @@ export function matchesLogFilter(
   return true
 }
 
-/**
- * 将原始日志行转换为展示行；没有级别（如堆栈续行）的行继承上一条有级别的行。
- */
 export function buildDisplayLines(
-  lines: LogLineWithId[],
-  initialInheritedLevel: string,
-  allocSeq: () => number,
-): { items: Array<Extract<LogDisplayItem, { kind: 'line' }>>; lastLevel: string } {
-  let inherited = initialInheritedLevel
-  const items: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
-  for (const line of lines) {
-    const rawLevel = normalizeLevel(line.level)
-    if (rawLevel) {
-      inherited = rawLevel
-    }
-    const seq = allocSeq()
-    const lineId = typeof line.id === 'string' && line.id.length > 0 ? line.id : null
-    items.push({
-      kind: 'line',
-      key: lineId ? `id:${lineId}` : `seq:${seq}`,
-      lineId,
-      time: line.time ?? null,
-      timeText: formatLogTime(line.time),
-      level: line.level ?? '',
-      effectiveLevel: rawLevel || inherited || 'info',
-      text: line.text,
-    })
-  }
-  return { items, lastLevel: inherited }
-}
-
-function sameLineContent(
-  a: Extract<LogDisplayItem, { kind: 'line' }>,
-  b: Extract<LogDisplayItem, { kind: 'line' }>,
-): boolean {
-  return (a.time ?? '') === (b.time ?? '') && a.level === b.level && a.text === b.text
+  lines: LogLine[],
+): Array<Extract<LogDisplayItem, { kind: 'line' }>> {
+  return lines.map((line) => ({
+    kind: 'line',
+    key: `id:${line.id}`,
+    lineId: line.id,
+    time: line.time ?? null,
+    timeText: formatLogTime(line.time),
+    level: line.level ?? '',
+    normalizedLevel: normalizeLevel(line.level),
+    text: line.text,
+  }))
 }
 
 /**
- * 合并历史页与请求期间收到的实时缓冲行：优先按不透明行 id 去重，
- * 若协议尚未附带 id 则回退到末尾重叠序列匹配。
+ * 合并历史页与请求期间收到的实时缓冲行，严格按 LogLine.id 去重。
  */
 export function mergeHistoryAndRealtime(
   history: LogDisplayItem[],
@@ -127,37 +106,31 @@ export function mergeHistoryAndRealtime(
 
   const seenIds = new Set<string>()
   for (const item of historyLines) {
-    if (item.lineId) seenIds.add(item.lineId)
+    seenIds.add(item.lineId)
   }
 
-  if (seenIds.size > 0) {
-    const extra = buffered.filter((item) => !item.lineId || !seenIds.has(item.lineId))
-    return [...historyLines, ...extra]
-  }
+  const extra = buffered.filter((item) => !seenIds.has(item.lineId))
+  return [...historyLines, ...extra]
+}
 
-  const maxOverlap = Math.min(historyLines.length, buffered.length)
-  let overlap = 0
-  for (let len = maxOverlap; len > 0; len -= 1) {
-    let matched = true
-    for (let i = 0; i < len; i += 1) {
-      const hItem = historyLines[historyLines.length - len + i]
-      const bItem = buffered[i]
-      if (!hItem || !bItem || !sameLineContent(hItem, bItem)) {
-        matched = false
-        break
-      }
-    }
-    if (matched) {
-      overlap = len
-      break
-    }
+function appendWithGap(
+  target: LogDisplayItem[],
+  gapReason: string,
+  allocSeq: () => number,
+): void {
+  const last = target[target.length - 1]
+  if (last?.kind !== 'gap') {
+    target.push({
+      kind: 'gap',
+      key: `gap:${allocSeq()}`,
+      text: `此处有日志未显示（${gapReason}）`,
+    })
   }
-  return [...historyLines, ...buffered.slice(overlap)]
 }
 
 /**
- * 重连或发生 dropped > 0 时，把新拉取的最新历史与现有列表按 id 衔接；
- * 无法找到重叠位置时插入明确的“此处有日志未显示”提示行。
+ * 按历史顺序逐段合并：以共有的 LogLine.id 为锚点，把锚点之间缺失的历史行插回原位；
+ * 若历史最早一行之前或现有视图与最新历史之间无法衔接，则插入明确的“此处有日志未显示”提示。
  */
 export function reconcileGapFill(
   existing: LogDisplayItem[],
@@ -168,66 +141,82 @@ export function reconcileGapFill(
   if (existing.length === 0) return latestHistory
   if (latestHistory.length === 0) return existing
 
-  const existingIds = new Set<string>()
-  for (const item of existing) {
-    if (item.kind === 'line' && item.lineId) {
-      existingIds.add(item.lineId)
+  const historyIndexById = new Map<string, number>()
+  for (let i = 0; i < latestHistory.length; i += 1) {
+    const item = latestHistory[i]
+    if (item) historyIndexById.set(item.lineId, i)
+  }
+
+  const anchors: Array<{ eIdx: number; hIdx: number }> = []
+  for (let eIdx = 0; eIdx < existing.length; eIdx += 1) {
+    const item = existing[eIdx]
+    if (item?.kind !== 'line') continue
+    const hIdx = historyIndexById.get(item.lineId)
+    if (hIdx !== undefined) {
+      anchors.push({ eIdx, hIdx })
     }
   }
 
-  if (existingIds.size > 0) {
-    let lastMatchIndex = -1
-    for (let i = 0; i < latestHistory.length; i += 1) {
-      const id = latestHistory[i]?.lineId
-      if (id && existingIds.has(id)) {
-        lastMatchIndex = i
-      }
-    }
-    if (lastMatchIndex >= 0) {
-      const tail = latestHistory.slice(lastMatchIndex + 1)
-      return [...existing, ...tail]
-    }
-    const lastExisting = existing[existing.length - 1]
-    const needsGap = lastExisting?.kind !== 'gap'
-    const gapItem: LogDisplayItem = {
-      kind: 'gap',
-      key: `gap:${allocSeq()}`,
-      text: `此处有日志未显示（${gapReason}）`,
-    }
-    return needsGap ? [...existing, gapItem, ...latestHistory] : [...existing, ...latestHistory]
+  // 完全无重叠：保留已有内容，插入缺口提示后追加最新历史
+  if (anchors.length === 0) {
+    const out = [...existing]
+    appendWithGap(out, gapReason, allocSeq)
+    out.push(...latestHistory)
+    return out
   }
 
-  // 无 id 时的兜底：检测末尾重叠序列
-  const existingLines = existing.filter(
-    (item): item is Extract<LogDisplayItem, { kind: 'line' }> => item.kind === 'line',
-  )
-  const maxOverlap = Math.min(existingLines.length, latestHistory.length)
-  let overlap = 0
-  for (let len = maxOverlap; len > 0; len -= 1) {
-    let matched = true
-    for (let i = 0; i < len; i += 1) {
-      const eItem = existingLines[existingLines.length - len + i]
-      const nItem = latestHistory[i]
-      if (!eItem || !nItem || !sameLineContent(eItem, nItem)) {
-        matched = false
-        break
+  const result: LogDisplayItem[] = []
+  const first = anchors[0]!
+  const hasLinesBeforeFirstAnchor = existing
+    .slice(0, first.eIdx)
+    .some((item) => item.kind === 'line')
+
+  if (first.eIdx > 0) {
+    result.push(...existing.slice(0, first.eIdx))
+  }
+
+  if (first.hIdx > 0) {
+    // 若第一个锚点之前在现有视图中仍有更早的日志，说明最新历史最早一行与现有早期日志之间存在断档
+    if (hasLinesBeforeFirstAnchor) {
+      appendWithGap(result, gapReason, allocSeq)
+    }
+    result.push(...latestHistory.slice(0, first.hIdx))
+  }
+
+  for (let a = 0; a < anchors.length; a += 1) {
+    const cur = anchors[a]!
+    const curItem = existing[cur.eIdx]!
+    result.push(curItem)
+
+    if (a + 1 < anchors.length) {
+      const next = anchors[a + 1]!
+      if (next.hIdx > cur.hIdx + 1) {
+        result.push(...latestHistory.slice(cur.hIdx + 1, next.hIdx))
+      }
+      // 保留介于两个锚点之间但不在本页历史中的稀疏行（正常顺序下极少出现，按去重保序）
+      for (let e = cur.eIdx + 1; e < next.eIdx; e += 1) {
+        const mid = existing[e]
+        if (mid?.kind === 'line' && !historyIndexById.has(mid.lineId)) {
+          result.push(mid)
+        }
       }
     }
-    if (matched) {
-      overlap = len
-      break
+  }
+
+  const last = anchors[anchors.length - 1]!
+  if (last.hIdx + 1 < latestHistory.length) {
+    result.push(...latestHistory.slice(last.hIdx + 1))
+  }
+  for (let e = last.eIdx + 1; e < existing.length; e += 1) {
+    const tail = existing[e]
+    if (!tail) continue
+    if (tail.kind === 'gap') {
+      const prev = result[result.length - 1]
+      if (prev?.kind !== 'gap') result.push(tail)
+    } else if (!historyIndexById.has(tail.lineId)) {
+      result.push(tail)
     }
   }
-  if (overlap > 0) {
-    return [...existing, ...latestHistory.slice(overlap)]
-  }
-  const lastExisting = existing[existing.length - 1]
-  const gapItem: LogDisplayItem = {
-    kind: 'gap',
-    key: `gap:${allocSeq()}`,
-    text: `此处有日志未显示（${gapReason}）`,
-  }
-  return lastExisting?.kind === 'gap'
-    ? [...existing, ...latestHistory]
-    : [...existing, gapItem, ...latestHistory]
+
+  return result
 }

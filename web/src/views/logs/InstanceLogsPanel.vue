@@ -22,14 +22,14 @@ import {
   matchesLogFilter,
   mergeHistoryAndRealtime,
   reconcileGapFill,
-  type LogChunkWithId,
   type LogDisplayItem,
-  type LogLineWithId,
 } from './logHelpers'
 import VirtualLogViewer, { type LogDisplayLine } from './VirtualLogViewer.vue'
 
 type InstanceItem = Schemas['Instance']
 type NodeItem = Schemas['Node']
+type LogChunk = Schemas['LogChunk']
+type LogLine = Schemas['LogLine']
 
 const LEVEL_OPTIONS: SelectOption[] = [
   { label: '全部级别', value: 'all' },
@@ -46,12 +46,16 @@ const MAX_LINES_OPTIONS: SelectOption[] = [
   { label: '最多 5,000 行', value: 5000 },
 ]
 
+const WS_READY_WAIT_MS = 5000
+
 const route = useRoute()
 const router = useRouter()
 const realtime = useRealtimeStore()
 const viewerRef = ref<InstanceType<typeof VirtualLogViewer> | null>(null)
 
 const loadingMeta = ref(false)
+const waitingWsReady = ref(false)
+const wsFallbackLoaded = ref(false)
 const loadingLogs = ref(false)
 const loadingMore = ref(false)
 const metaError = ref<unknown>(null)
@@ -78,6 +82,7 @@ const pausedBufferedCount = ref(0)
 const pausedNeedsResync = ref(false)
 const historyHeldCount = ref(0)
 const inspectedLine = ref<LogDisplayLine | null>(null)
+const localSubError = ref('')
 
 let nextSeqId = 1
 const allocSeq = () => {
@@ -86,20 +91,23 @@ const allocSeq = () => {
   return id
 }
 
-// 竞态控制：任何实例、级别、关键词切换都会递增查询代次并取消旧请求
+// 竞态控制
 let activeQuerySeq = 0
 let activeAbortController: AbortController | null = null
 let metaFetchSeq = 0
 let metaRefreshTimer: ReturnType<typeof setTimeout> | null = null
-let gapFillTimer: ReturnType<typeof setTimeout> | null = null
+let wsWaitTimer: ReturnType<typeof setTimeout> | null = null
+let gapFillRunning = false
+let queuedGapReason: string | null = null
+let needsPostSubscribeReconcile = false
 let initialQueryHandled = false
 
-// 非响应式缓冲队列：高吞吐日志先写入普通数组，再按节流窗口批量过滤合并进视图
-let pendingRealtimeBuffer: LogLineWithId[] = []
+// 非响应式缓冲队列
+let pendingRealtimeBuffer: LogLine[] = []
 let duringFetchBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
+let duringGapFillBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
 let pausedHoldBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
-let lastRealtimeInheritedLevel = 'info'
 
 const selectedInstance = computed(
   () => instances.value.find((item) => item.id === selectedInstanceId.value) ?? null,
@@ -144,11 +152,14 @@ const subscriptionBadge = computed(() => {
   if (!selectedInstanceId.value || isNodeOffline.value) {
     return { type: 'default' as const, text: '未订阅实时流' }
   }
-  if (realtime.lastError) {
-    return { type: 'error' as const, text: `实时订阅异常：${realtime.lastError}` }
+  if (localSubError.value) {
+    return { type: 'error' as const, text: `实时订阅异常：${localSubError.value}` }
   }
   if (!realtime.isConnected) {
-    return { type: 'warning' as const, text: '实时连接重连中' }
+    return {
+      type: 'warning' as const,
+      text: realtime.status === 'reconnecting' ? '实时连接重连中' : '实时连接初始化中',
+    }
   }
   if (paused.value) {
     return { type: 'warning' as const, text: '实时追加已暂停' }
@@ -163,41 +174,54 @@ const lineCount = computed(
   () => displayItems.value.filter((item) => item.kind === 'line').length,
 )
 
+function clearWsWaitTimer() {
+  if (wsWaitTimer !== null) {
+    clearTimeout(wsWaitTimer)
+    wsWaitTimer = null
+  }
+}
+
 function clearPendingBuffers() {
   pendingRealtimeBuffer = []
   duringFetchBuffer = []
+  duringGapFillBuffer = []
   pausedHoldBuffer = []
   pausedBufferedCount.value = 0
   pausedNeedsResync.value = false
   historyHeldCount.value = 0
-  lastRealtimeInheritedLevel = 'info'
+  queuedGapReason = null
   if (flushTimer !== null) {
     clearTimeout(flushTimer)
     flushTimer = null
   }
-  if (gapFillTimer !== null) {
-    clearTimeout(gapFillTimer)
-    gapFillTimer = null
-  }
+}
+
+function appendGapMarker(reason: string) {
+  const last = displayItems.value[displayItems.value.length - 1]
+  if (last?.kind === 'gap') return
+  const next: LogDisplayItem[] = [
+    ...displayItems.value,
+    {
+      kind: 'gap',
+      key: `gap:${allocSeq()}`,
+      text: `此处有日志未显示（${reason}）`,
+    },
+  ]
+  displayItems.value = next.length > maxLines.value ? next.slice(-maxLines.value) : next
 }
 
 function appendFilteredWithCap(incoming: Array<Extract<LogDisplayItem, { kind: 'line' }>>) {
   if (incoming.length === 0) return
-  // 幂等去重（若带不透明 id）
   const existingIds = new Set<string>()
   for (const item of displayItems.value) {
-    if (item.kind === 'line' && item.lineId) existingIds.add(item.lineId)
+    if (item.kind === 'line') existingIds.add(item.lineId)
   }
-  const deduped =
-    existingIds.size > 0
-      ? incoming.filter((item) => !item.lineId || !existingIds.has(item.lineId))
-      : incoming
+  const deduped = incoming.filter((item) => !existingIds.has(item.lineId))
   if (deduped.length === 0) return
 
   let combined: LogDisplayItem[] = [...displayItems.value, ...deduped]
   if (combined.length > maxLines.value) {
     combined = combined.slice(-maxLines.value)
-    // 头部已发生淘汰：旧游标后面到当前窗口之间存在空洞，禁用旧游标避免无提示跳跃
     if (nextCursor.value !== null) {
       nextCursor.value = null
       truncatedAtTop.value = true
@@ -212,16 +236,9 @@ function flushRealtimeBuffer() {
   const rawBatch = pendingRealtimeBuffer
   pendingRealtimeBuffer = []
 
-  const { items: annotated, lastLevel } = buildDisplayLines(
-    rawBatch,
-    lastRealtimeInheritedLevel,
-    allocSeq,
-  )
-  lastRealtimeInheritedLevel = lastLevel
-
-  // 先按当前级别与关键词过滤，再进入容量受限的显示窗口（避免无关级别挤掉筛选结果）
+  const annotated = buildDisplayLines(rawBatch)
   const matched = annotated.filter((item) =>
-    matchesLogFilter(item.effectiveLevel, item.text, levelFilter.value, activeKeyword.value),
+    matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
   )
   if (matched.length === 0) return
 
@@ -229,6 +246,16 @@ function flushRealtimeBuffer() {
     duringFetchBuffer.push(...matched)
     if (duringFetchBuffer.length > maxLines.value) {
       duringFetchBuffer = duringFetchBuffer.slice(-maxLines.value)
+      queuedGapReason = queuedGapReason ?? '实时缓冲超出上限'
+    }
+    return
+  }
+
+  if (gapFillRunning) {
+    duringGapFillBuffer.push(...matched)
+    if (duringGapFillBuffer.length > maxLines.value) {
+      duringGapFillBuffer = duringGapFillBuffer.slice(-maxLines.value)
+      queuedGapReason = queuedGapReason ?? '补齐期间实时缓冲超出上限'
     }
     return
   }
@@ -251,64 +278,94 @@ function flushRealtimeBuffer() {
   appendFilteredWithCap(matched)
 }
 
-function enqueueRealtimeChunk(chunk: LogChunkWithId) {
+function enqueueRealtimeChunk(chunk: LogChunk) {
   let dropped = false
   if (typeof chunk.dropped === 'number' && chunk.dropped > 0) {
     droppedTotal.value += chunk.dropped
     dropped = true
   }
+
   if (Array.isArray(chunk.lines) && chunk.lines.length > 0) {
     pendingRealtimeBuffer.push(...chunk.lines)
     if (pendingRealtimeBuffer.length > maxLines.value * 2) {
       pendingRealtimeBuffer = pendingRealtimeBuffer.slice(-maxLines.value)
+      if (paused.value) {
+        pausedNeedsResync.value = true
+      } else if (!historyMode.value) {
+        requestGapFill('高吞吐缓冲截断')
+      }
     }
     if (flushTimer === null) {
       flushTimer = setTimeout(flushRealtimeBuffer, 100)
     }
   }
+
   if (dropped) {
     if (paused.value) {
       pausedNeedsResync.value = true
-    } else if (!historyMode.value && !loadingLogs.value) {
-      scheduleGapFill('实时日志触发限速丢行')
+    } else if (!historyMode.value) {
+      requestGapFill('实时日志触发限速丢行')
+    }
+    return
+  }
+
+  // R4：首次连接/切换订阅后收到首批实时行时按 id 补齐一次，消除订阅生效前一瞬的空窗
+  if (
+    needsPostSubscribeReconcile &&
+    !loadingLogs.value &&
+    !paused.value &&
+    !historyMode.value &&
+    Array.isArray(chunk.lines) &&
+    chunk.lines.length > 0
+  ) {
+    needsPostSubscribeReconcile = false
+    const existingIds = new Set<string>()
+    for (const item of displayItems.value) {
+      if (item.kind === 'line') existingIds.add(item.lineId)
+    }
+    const hasOverlap = chunk.lines.some((l) => existingIds.has(l.id))
+    if (!hasOverlap && existingIds.size > 0) {
+      requestGapFill('订阅与历史衔接补齐')
     }
   }
 }
 
-function scheduleGapFill(reason: string) {
-  if (gapFillTimer !== null) return
-  gapFillTimer = setTimeout(() => {
-    gapFillTimer = null
-    void fetchGapFillLogs(reason)
-  }, 300)
+function requestGapFill(reason: string) {
+  if (loadingLogs.value || gapFillRunning) {
+    queuedGapReason = queuedGapReason ?? reason
+    return
+  }
+  void fetchGapFillLogs(reason)
 }
 
 function togglePause() {
   paused.value = !paused.value
   if (!paused.value) {
-    if (pausedNeedsResync.value) {
-      pausedNeedsResync.value = false
-      pausedHoldBuffer = []
-      pausedBufferedCount.value = 0
-      void fetchGapFillLogs('暂停期间发生重连或限速丢行')
-      return
+    if (pendingRealtimeBuffer.length > 0) {
+      flushRealtimeBuffer()
     }
-    if (pausedHoldBuffer.length > 0) {
-      const held = pausedHoldBuffer
-      pausedHoldBuffer = []
-      pausedBufferedCount.value = 0
+    const held = pausedHoldBuffer
+    const needResync = pausedNeedsResync.value
+    pausedHoldBuffer = []
+    pausedBufferedCount.value = 0
+    pausedNeedsResync.value = false
+
+    if (held.length > 0) {
       appendFilteredWithCap(held)
+    }
+    if (needResync) {
+      requestGapFill('暂停期间发生重连或缓冲截断')
     }
   }
 }
 
 function clearDisplay() {
   displayItems.value = []
-  // 清屏后若保留旧游标会导致后续“更早日志”跳过刚清掉的内容形成空洞，因此同时清空游标
   nextCursor.value = null
   truncatedAtTop.value = false
   pausedHoldBuffer = []
   pausedBufferedCount.value = 0
+  pausedNeedsResync.value = false
   historyHeldCount.value = 0
   droppedTotal.value = 0
 }
@@ -316,7 +373,7 @@ function clearDisplay() {
 function returnToLatest() {
   historyMode.value = false
   historyHeldCount.value = 0
-  void fetchLatestLogs()
+  void startLogFlow()
 }
 
 async function fetchAllNodes(): Promise<NodeItem[]> {
@@ -381,8 +438,13 @@ function scheduleMetadataRefresh() {
   }, 800)
 }
 
-async function fetchLatestLogs() {
-  const seq = ++activeQuerySeq
+/**
+ * R4：先登记订阅并等待 WebSocket 连接就绪后再拉取最新历史；
+ * 若超时未连上则先兜底加载历史并在连上后自动补齐。
+ */
+function startLogFlow() {
+  clearWsWaitTimer()
+  activeQuerySeq += 1
   activeAbortController?.abort()
   activeAbortController = null
 
@@ -391,10 +453,12 @@ async function fetchLatestLogs() {
   historyMode.value = false
   historyHeldCount.value = 0
   truncatedAtTop.value = false
+  wsFallbackLoaded.value = false
   clearPendingBuffers()
   droppedTotal.value = 0
 
   if (!id || isNodeOffline.value) {
+    waitingWsReady.value = false
     loadingLogs.value = false
     logsError.value = null
     displayItems.value = []
@@ -402,10 +466,38 @@ async function fetchLatestLogs() {
     return
   }
 
+  needsPostSubscribeReconcile = true
+
+  if (realtime.isConnected) {
+    waitingWsReady.value = false
+    void fetchLatestLogs()
+    return
+  }
+
+  waitingWsReady.value = true
+  const waitSeq = activeQuerySeq
+  wsWaitTimer = setTimeout(() => {
+    wsWaitTimer = null
+    if (waitSeq !== activeQuerySeq || realtime.isConnected) return
+    waitingWsReady.value = false
+    wsFallbackLoaded.value = true
+    void fetchLatestLogs()
+  }, WS_READY_WAIT_MS)
+}
+
+async function fetchLatestLogs() {
+  const seq = activeQuerySeq
+  activeAbortController?.abort()
+  activeAbortController = null
+
+  const id = selectedInstanceId.value
+  if (!id || isNodeOffline.value) return
+
   const controller = new AbortController()
   activeAbortController = controller
   loadingLogs.value = true
   logsError.value = null
+  duringFetchBuffer = []
 
   try {
     const res = await unwrap(
@@ -426,22 +518,13 @@ async function fetchLatestLogs() {
     )
     if (seq !== activeQuerySeq) return
 
-    // 先将请求结束前已在 pendingRealtimeBuffer 中的实时行过滤并合入 duringFetchBuffer
     if (pendingRealtimeBuffer.length > 0) {
       flushRealtimeBuffer()
     }
 
-    const { items: historyLines, lastLevel } = buildDisplayLines(
-      res.lines as LogLineWithId[],
-      'info',
-      allocSeq,
-    )
-    if (historyLines.length > 0) {
-      lastRealtimeInheritedLevel = lastLevel
-    }
-
+    const historyLines = buildDisplayLines(res.lines)
     const filteredHistory = historyLines.filter((item) =>
-      matchesLogFilter(item.effectiveLevel, item.text, levelFilter.value, activeKeyword.value),
+      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
     )
 
     const merged = mergeHistoryAndRealtime(filteredHistory, duringFetchBuffer)
@@ -465,6 +548,11 @@ async function fetchLatestLogs() {
       if (activeAbortController === controller) {
         activeAbortController = null
       }
+      if (queuedGapReason) {
+        const pendingReason = queuedGapReason
+        queuedGapReason = null
+        void fetchGapFillLogs(pendingReason)
+      }
     }
   }
 }
@@ -472,8 +560,13 @@ async function fetchLatestLogs() {
 async function fetchGapFillLogs(reason: string) {
   const seq = activeQuerySeq
   const id = selectedInstanceId.value
-  if (!id || isNodeOffline.value || loadingLogs.value) return
+  if (!id || isNodeOffline.value || loadingLogs.value || gapFillRunning) {
+    queuedGapReason = queuedGapReason ?? reason
+    return
+  }
 
+  gapFillRunning = true
+  duringGapFillBuffer = []
   try {
     const res = await unwrap(
       api.GET('/instances/{id}/logs', {
@@ -492,18 +585,26 @@ async function fetchGapFillLogs(reason: string) {
     )
     if (seq !== activeQuerySeq) return
 
-    const { items: latestLines, lastLevel } = buildDisplayLines(
-      res.lines as LogLineWithId[],
-      'info',
-      allocSeq,
-    )
-    if (latestLines.length > 0) {
-      lastRealtimeInheritedLevel = lastLevel
+    if (pendingRealtimeBuffer.length > 0) {
+      flushRealtimeBuffer()
     }
+
+    const latestLines = buildDisplayLines(res.lines)
     const filteredLatest = latestLines.filter((item) =>
-      matchesLogFilter(item.effectiveLevel, item.text, levelFilter.value, activeKeyword.value),
+      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
     )
-    const reconciled = reconcileGapFill(displayItems.value, filteredLatest, reason, allocSeq)
+
+    let reconciled = reconcileGapFill(displayItems.value, filteredLatest, reason, allocSeq)
+    if (duringGapFillBuffer.length > 0) {
+      const seen = new Set<string>()
+      for (const item of reconciled) {
+        if (item.kind === 'line') seen.add(item.lineId)
+      }
+      const extra = duringGapFillBuffer.filter((item) => !seen.has(item.lineId))
+      reconciled = [...reconciled, ...extra]
+    }
+    duringGapFillBuffer = []
+
     if (reconciled.length > maxLines.value) {
       displayItems.value = reconciled.slice(-maxLines.value)
       if (nextCursor.value !== null) {
@@ -514,7 +615,15 @@ async function fetchGapFillLogs(reason: string) {
       displayItems.value = reconciled
     }
   } catch {
-    // 补齐失败时不覆盖当前已显示日志
+    if (seq !== activeQuerySeq) return
+    appendGapMarker(`${reason}，且补齐失败`)
+  } finally {
+    gapFillRunning = false
+    if (seq === activeQuerySeq && queuedGapReason && !paused.value && !historyMode.value) {
+      const nextReason = queuedGapReason
+      queuedGapReason = null
+      void fetchGapFillLogs(nextReason)
+    }
   }
 }
 
@@ -524,8 +633,12 @@ async function loadEarlierLogs() {
   const cursor = nextCursor.value
   if (!id || !cursor || loadingMore.value || loadingLogs.value) return
 
+  // 发出请求前即进入历史浏览态，避免请求在途期间新实时行挤掉头部导致空洞
+  historyMode.value = true
+  autoScroll.value = false
   loadingMore.value = true
   logsError.value = null
+
   try {
     const res = await unwrap(
       api.GET('/instances/{id}/logs', {
@@ -545,27 +658,16 @@ async function loadEarlierLogs() {
     )
     if (seq !== activeQuerySeq) return
 
-    const { items: olderRaw } = buildDisplayLines(
-      res.lines as LogLineWithId[],
-      'info',
-      allocSeq,
-    )
+    const olderRaw = buildDisplayLines(res.lines)
     const older = olderRaw.filter((item) =>
-      matchesLogFilter(item.effectiveLevel, item.text, levelFilter.value, activeKeyword.value),
+      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
     )
-
-    // 浏览更早历史时进入历史浏览态，暂停向窗口追加新实时行，避免刚加载的历史立刻被顶掉
-    historyMode.value = true
-    autoScroll.value = false
 
     const existingIds = new Set<string>()
     for (const item of displayItems.value) {
-      if (item.kind === 'line' && item.lineId) existingIds.add(item.lineId)
+      if (item.kind === 'line') existingIds.add(item.lineId)
     }
-    const dedupedOlder =
-      existingIds.size > 0
-        ? older.filter((item) => !item.lineId || !existingIds.has(item.lineId))
-        : older
+    const dedupedOlder = older.filter((item) => !existingIds.has(item.lineId))
 
     if (dedupedOlder.length === 0) {
       nextCursor.value = res.next_cursor
@@ -574,8 +676,10 @@ async function loadEarlierLogs() {
 
     const combined: LogDisplayItem[] = [...dedupedOlder, ...displayItems.value]
     if (combined.length > maxLines.value) {
-      // 保留最新加载出来的更早页在顶部，裁剪底部旧最新窗口并记录无法继续向后衔接
       displayItems.value = combined.slice(0, maxLines.value)
+      if (paused.value) {
+        pausedNeedsResync.value = true
+      }
     } else {
       displayItems.value = combined
     }
@@ -593,13 +697,13 @@ async function loadEarlierLogs() {
 
 function applySearch() {
   activeKeyword.value = keywordInput.value
-  void fetchLatestLogs()
+  startLogFlow()
 }
 
 function handleClearKeyword() {
   keywordInput.value = ''
   activeKeyword.value = ''
-  void fetchLatestLogs()
+  startLogFlow()
 }
 
 function handleSelectInstance(nextId: string | null) {
@@ -622,14 +726,47 @@ watch(maxLines, (limit) => {
   }
 })
 
-watch(selectedInstanceId, () => {
-  void fetchLatestLogs()
-})
+watch(
+  selectedInstanceId,
+  () => {
+    localSubError.value = ''
+    startLogFlow()
+  },
+  { flush: 'post' },
+)
+
+watch(
+  () => realtime.isConnected,
+  (connected) => {
+    if (!connected) return
+    localSubError.value = ''
+    if (waitingWsReady.value && selectedInstanceId.value && !isNodeOffline.value) {
+      clearWsWaitTimer()
+      waitingWsReady.value = false
+      void fetchLatestLogs()
+    } else if (wsFallbackLoaded.value && selectedInstanceId.value && !isNodeOffline.value) {
+      wsFallbackLoaded.value = false
+      requestGapFill('实时连接就绪补齐')
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  () => realtime.lastError,
+  (errText) => {
+    if (errText && selectedInstanceId.value && !isNodeOffline.value) {
+      localSubError.value = errText
+    }
+  },
+)
 
 watch(isNodeOffline, (offline, prevOffline) => {
   if (prevOffline && !offline && selectedInstanceId.value) {
-    void fetchLatestLogs()
+    startLogFlow()
   } else if (!prevOffline && offline) {
+    clearWsWaitTimer()
+    waitingWsReady.value = false
     activeQuerySeq += 1
     activeAbortController?.abort()
     activeAbortController = null
@@ -645,7 +782,8 @@ useRealtimeSubscription(activeTopics, {
       return
     }
     if (selectedInstanceId.value && event.topic === `logs:${selectedInstanceId.value}`) {
-      const payload = event.data as LogChunkWithId | undefined
+      localSubError.value = ''
+      const payload = event.data as LogChunk | undefined
       if (payload) enqueueRealtimeChunk(payload)
     }
   },
@@ -657,7 +795,7 @@ useRealtimeSubscription(activeTopics, {
       return
     }
     if (!historyMode.value) {
-      scheduleGapFill('实时连接重连')
+      requestGapFill('实时连接重连')
     }
   },
 })
@@ -667,6 +805,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearWsWaitTimer()
   activeAbortController?.abort()
   activeAbortController = null
   if (metaRefreshTimer !== null) {
@@ -699,7 +838,7 @@ onUnmounted(() => {
           :options="LEVEL_OPTIONS"
           aria-label="日志级别"
           class="filter-level"
-          @update:value="fetchLatestLogs"
+          @update:value="startLogFlow"
         />
 
         <NInput
@@ -729,7 +868,7 @@ onUnmounted(() => {
 
         <NButton
           size="small"
-          :disabled="!nextCursor || isNodeOffline || loadingLogs"
+          :disabled="!nextCursor || isNodeOffline || loadingLogs || waitingWsReady"
           :loading="loadingMore"
           @click="loadEarlierLogs"
         >
@@ -770,9 +909,9 @@ onUnmounted(() => {
 
         <NButton
           size="small"
-          :loading="loadingLogs"
+          :loading="loadingLogs || waitingWsReady"
           :disabled="!selectedInstanceId || isNodeOffline"
-          @click="fetchLatestLogs"
+          @click="startLogFlow"
         >
           <template #icon>
             <NIcon :component="RefreshCw" />
@@ -807,6 +946,14 @@ onUnmounted(() => {
       </NTag>
     </div>
 
+    <NAlert v-if="waitingWsReady" type="info" class="truncated-alert">
+      正在等待实时日志连接就绪后再加载历史，确保历史与实时衔接不丢行…
+    </NAlert>
+
+    <NAlert v-else-if="wsFallbackLoaded && !realtime.isConnected" type="warning" class="truncated-alert">
+      实时连接尚未就绪，已先加载当前历史日志；连接建立后将自动按行号补齐期间新增日志。
+    </NAlert>
+
     <NAlert v-if="truncatedAtTop" type="info" class="truncated-alert">
       已达到保留行数上限（{{ maxLines }} 行），较早日志已从顶部移除；如需重新翻阅更早记录，请点击「刷新」从最新一页开始向前翻页。
     </NAlert>
@@ -827,7 +974,7 @@ onUnmounted(() => {
       v-else-if="logsError"
       :error="logsError"
       retryable
-      @retry="fetchLatestLogs"
+      @retry="startLogFlow"
     />
 
     <EmptyState
@@ -842,13 +989,15 @@ onUnmounted(() => {
       v-model:auto-scroll="autoScroll"
       :items="displayItems"
       :reset-tick="resetTick"
-      :loading="loadingLogs"
+      :loading="loadingLogs || waitingWsReady"
       :empty-text="
         isNodeOffline || isLogsOfflineError
           ? '设备离线，暂无可显示的日志'
-          : loadingLogs
-            ? '正在加载日志…'
-            : '暂无匹配的日志记录'
+          : waitingWsReady
+            ? '等待实时连接就绪…'
+            : loadingLogs
+              ? '正在加载日志…'
+              : '暂无匹配的日志记录'
       "
       @select-line="(line) => (inspectedLine = line)"
     />
@@ -864,7 +1013,7 @@ onUnmounted(() => {
         <div class="line-detail-meta">
           <span v-if="inspectedLine.time" class="mono">时间：{{ formatDateTime(inspectedLine.time) }}</span>
           <NTag v-if="inspectedLine.level" size="small">{{ inspectedLine.level.toUpperCase() }}</NTag>
-          <span v-else class="mono">续行（沿用级别 {{ inspectedLine.effectiveLevel.toUpperCase() }}）</span>
+          <span v-else class="mono">无级别（仅在“全部级别”下显示）</span>
         </div>
         <pre class="line-detail-pre mono">{{ inspectedLine.text }}</pre>
         <NSpace justify="end">
