@@ -389,11 +389,20 @@ func (c *conn) process() {
 }
 
 func (c *conn) reconcile() error {
+	ctx, leave := c.enter()
+	defer leave()
 	for _, h := range c.m.onConnect {
 		if c.retired.Load() {
 			return nil
 		}
-		if err := guard(func() error { return h(c.ctx, c.principal.NodeID, c.hello) }); err != nil {
+		err := guard(func() error { return h(ctx, c.principal.NodeID, c.hello) })
+		if _, ok := errors.AsType[optionalError](err); ok {
+			if c.ctx.Err() == nil {
+				c.m.Log.Error("非核心模块对账失败，下次连接时重试", "node_id", c.principal.NodeID, "error", err)
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -421,13 +430,13 @@ func (c *conn) handle(e protocol.Envelope) {
 	case protocol.TypeProgress:
 		var t protocol.Type
 		if t, err = c.openCommand(e.ReplyTo); err == nil && t != "" {
-			_, err = m.invoke(c.ctx, nodeID, e)
+			_, err = c.invoke(e)
 		}
 	case protocol.TypeHello, protocol.TypeWelcome, protocol.TypeAck:
 		log.Warn("忽略不应出现的消息")
 	default:
 		var handled bool
-		handled, err = m.invoke(c.ctx, nodeID, e)
+		handled, err = c.invoke(e)
 		// 没有处理函数时不确认样本，由 agent 继续保留。
 		ack = handled && e.Type == protocol.TypeStatsBatch
 	}
@@ -461,13 +470,13 @@ func (c *conn) handleEvent(e protocol.Envelope) (ack bool, err error) {
 	if err := c.m.saveEvent(c.ctx, c.principal.NodeID, e.ID, v); err != nil {
 		return false, err
 	}
-	_, err = c.m.invoke(c.ctx, c.principal.NodeID, e)
+	_, err = c.invoke(e)
 	return err == nil, err
 }
 
 // handleResult 只接受本节点尚未结束的命令，重复或伪造的结果直接忽略。
 func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
-	m, nodeID := c.m, c.principal.NodeID
+	m := c.m
 	t, err := c.openCommand(e.ReplyTo)
 	if err != nil || t == "" {
 		return false, err
@@ -475,7 +484,7 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	if t == protocol.TypeCredentialRotate {
 		return c.handleRotateResult(e)
 	}
-	if _, err := m.invoke(c.ctx, nodeID, e); err != nil {
+	if _, err := c.invoke(e); err != nil {
 		return false, err
 	}
 	if m.beforeAccept != nil {
@@ -527,6 +536,48 @@ func (c *conn) handleRotateResult(e protocol.Envelope) (ack bool, err error) {
 		failure = &protocol.Error{Code: protocol.ErrInvalid, Message: err.Error()}
 	}
 	return false, m.failRotate(c.ctx, nodeID, e.ReplyTo, "failed", *failure)
+}
+
+// scope 是一次处理函数调用，随 ctx 传递。调用期间网关一直持有节点锁。
+type scope struct {
+	c    *conn
+	done atomic.Bool
+}
+
+type scopeKey struct{}
+
+// enter 返回交给处理函数的 ctx。须在持有节点锁时调用，并在解锁前调用 leave。
+func (c *conn) enter() (ctx context.Context, leave func()) {
+	s := &scope{c: c}
+	return context.WithValue(c.ctx, scopeKey{}, s), func() { s.done.Store(true) }
+}
+
+func (c *conn) invoke(e protocol.Envelope) (bool, error) {
+	ctx, leave := c.enter()
+	defer leave()
+	return c.m.invoke(ctx, c.principal.NodeID, e)
+}
+
+var errNotCurrent = errors.New("消息不是来自节点当前的连接")
+
+// WithCurrentConnection 确认 ctx 所属的连接仍是节点当前的有效连接，再执行 fn；否则返回错误，不执行 fn。
+//
+// 只能在 Handle、OnConnect 注册的处理函数中同步调用，并使用它收到的 ctx。此时网关已持有节点锁，这里不再加锁，
+// 所以可以嵌套。fn 返回之前，新的连接不会登记，也不会有同一节点的其他处理函数运行。
+//
+// 锁不可重入，处理函数与 fn 中不得等待同一节点的其他消息或新连接。吊销不等待节点锁：它可能在 fn 执行期间提交，
+// 但之后的新连接仍要等 fn 结束。
+func (m *Module) WithCurrentConnection(ctx context.Context, nodeID string, fn func() error) error {
+	s, _ := ctx.Value(scopeKey{}).(*scope)
+	if s == nil || s.done.Load() || s.c.retired.Load() || m.current(nodeID) != s.c {
+		return errNotCurrent
+	}
+	if ok, err := credentialActive(ctx, m.DB, s.c.principal.CredentialID); err != nil {
+		return err
+	} else if !ok {
+		return errNotCurrent
+	}
+	return fn()
 }
 
 // invoke 依次调用处理函数，返回是否有处理函数。

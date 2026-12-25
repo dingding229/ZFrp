@@ -1,17 +1,20 @@
 package link
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/agent/state"
+	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 )
 
@@ -24,118 +27,39 @@ func openTestOutbox(t *testing.T, dir string) *outbox {
 	return o
 }
 
-func TestOutboxStats(t *testing.T) {
+// 发送 hello 时向采集模块取得 frps 的流 ID；取不到只影响流量统计，不妨碍接入。
+func TestHelloStreams(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	o := openTestOutbox(t, dir)
-	put := func(instance, day, epoch string, in int64) {
-		t.Helper()
-		if err := o.putStats(protocol.StatsBatch{InstanceID: instance, ServerDay: day, Epoch: epoch, Proxies: []protocol.ProxySample{{TodayIn: in}}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var ids []string
-	due := func(resend time.Duration) (got []string) {
-		t.Helper()
-		ids = nil
-		for _, e := range o.due(resend) {
-			v, err := protocol.Decode[protocol.StatsBatch](e)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ids = append(ids, e.ID)
-			got = append(got, fmt.Sprintf("%s%d#%d", v.InstanceID, v.Proxies[0].TodayIn, v.Sequence))
-		}
-		return got
-	}
-	expect := func(why string, got []string, want ...string) {
-		t.Helper()
-		if !slices.Equal(got, want) {
-			t.Fatalf("%s: %v，期望 %v", why, got, want)
-		}
-	}
-	put("a", "d1", "e1", 1)
-	put("a", "d1", "e1", 2)
-	put("b", "d1", "e1", 3)
-	put("a", "d1", "e2", 4) // 重启前的最后一份保留
-	put("a", "d2", "e2", 5) // 跨日前的最后一份保留
-	put("a", "d2", "e2", 6)
-	if err := os.WriteFile(filepath.Join(dir, "outbox", "bad.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stream := o.last["a"].ID
-	o = openTestOutbox(t, dir) // 重启后仍在
-
-	expect("每个实例只发最早一份", due(time.Minute), "a2#2", "b3#1")
-	expect("确认前不发后一份", due(time.Minute))
-	put("a", "d2", "e2", 7)
-	expect("未确认的重发", due(0), "a2#2", "b3#1")
-	for _, want := range []string{"a4#3", "a7#6"} {
-		for _, msgID := range ids {
-			o.ack(msgID)
-		}
-		expect("确认后发下一份", due(time.Minute), want)
-	}
-	put("a", "d2", "e2", 8) // 前一份已发出，不合并
-	expect("等待确认", due(time.Minute))
-	o.ack(ids0(o))
-	expect("确认后", due(time.Minute), "a8#7")
-	o.ack(ids[0])
-	if files, _ := os.ReadDir(filepath.Join(dir, "outbox")); len(files) != 0 {
-		t.Fatalf("确认后残留 %d 个文件", len(files))
-	}
-
-	o = openTestOutbox(t, dir)
-	put("a", "d2", "e2", 9)
-	expect("全部确认并重启后序号继续", due(time.Minute), "a9#8")
-	if o.last["a"].ID != stream || stream == "" || stream == o.last["b"].ID {
-		t.Fatal("stream_id 应按实例区分且重启不变")
-	}
-}
-
-// 本地流记录丢失后换用新的流：旧流的样本丢弃，事件保留；新流的 ID 在 hello 中上报且之后不变。
-func TestStreamReplaced(t *testing.T) {
-	t.Parallel()
-	d := newDevice(t, "", "", nil)
-	l := newLink(t, d.dir, "http://127.0.0.1:1", "")
-	reports := func(l *Link) (string, string) {
-		t.Helper()
-		l.Reports(func() []protocol.InstanceReport {
-			return []protocol.InstanceReport{{InstanceID: "s", Kind: protocol.KindFRPS}, {InstanceID: "c", Kind: protocol.KindFRPC}}
+	var mu sync.Mutex
+	var got []protocol.InstanceReport
+	p := nodetest.New(t, func(m *node.Module) {
+		m.OnConnect(func(_ context.Context, _ string, h protocol.Hello) error {
+			mu.Lock()
+			defer mu.Unlock()
+			got = h.Instances
+			return nil
 		})
-		r, err := l.instanceReports()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r[0].StreamID, r[1].StreamID
-	}
-	old, frpc := reports(l) // 还没有样本时也要上报
-	if old == "" || frpc != "" {
-		t.Fatalf("frps %q，frpc %q", old, frpc)
-	}
-	l.ReportStats(protocol.StatsBatch{InstanceID: "s"})
-	l.Emit(protocol.Event{Type: "x"})
-	first, err := protocol.Decode[protocol.StatsBatch](l.outbox.items[0].Envelope)
-	if err != nil || first.StreamID != old || first.Sequence != 1 {
-		t.Fatalf("%+v %v", first, err)
-	}
-	l = newLink(t, d.dir, "http://127.0.0.1:1", "")
-	if again, _ := reports(l); again != old || len(l.outbox.items) != 2 {
-		t.Fatal("重启后流不应变化，待发消息应保留")
-	}
-	if err := os.Remove(d.dir.Path("streams.json")); err != nil {
-		t.Fatal(err)
-	}
-	l = newLink(t, d.dir, "http://127.0.0.1:1", "")
-	if len(l.outbox.items) != 1 || l.outbox.items[0].Envelope.Type != protocol.TypeEvent {
-		t.Fatalf("应只丢弃旧流的样本，剩余 %d 条", len(l.outbox.items))
-	}
-	if next, _ := reports(l); next == old || next == "" {
-		t.Fatal("应换用新的流")
+	})
+	newDevice(t, p.URL, p.Code("a", ""), func(l *Link) {
+		l.Reports(func() []protocol.InstanceReport {
+			return []protocol.InstanceReport{{InstanceID: "s", Kind: protocol.KindFRPS}, {InstanceID: "bad", Kind: protocol.KindFRPS}, {InstanceID: "c", Kind: protocol.KindFRPC}}
+		})
+		l.Streams(func(instanceID string) (string, error) {
+			if instanceID == "bad" {
+				return "", errors.New("磁盘错误")
+			}
+			return "str_" + instanceID, nil
+		})
+	}).start().online(p)
+	eventually(t, "收到 hello", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 3
+	})
+	if got[0].StreamID != "str_s" || got[1].StreamID != "" || got[2].StreamID != "" {
+		t.Fatalf("%+v", got)
 	}
 }
-
-func ids0(o *outbox) string { return o.items[0].Envelope.ID }
 
 func TestOutboxEventLimit(t *testing.T) {
 	t.Parallel()

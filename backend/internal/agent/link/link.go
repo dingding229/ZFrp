@@ -58,7 +58,7 @@ var defaultTiming = timing{
 	resend: time.Minute, status: time.Minute,
 }
 
-// Link 是与面板的连接。Handle、Capability、Reports 只能在 Run 之前调用，其余方法可并发使用。
+// Link 是与面板的连接。Handle、Capability、Reports、Streams 只能在 Run 之前调用，其余方法可并发使用。
 type Link struct {
 	opts   Options
 	log    *slog.Logger
@@ -69,6 +69,7 @@ type Link struct {
 	handlers map[protocol.Type]CommandFunc
 	caps     []string
 	reports  func() []protocol.InstanceReport
+	stream   func(instanceID string) (string, error)
 
 	journal *journal
 	outbox  *outbox
@@ -121,6 +122,10 @@ func (l *Link) Capability(names ...string) { l.caps = append(l.caps, names...) }
 // Reports 设置全部实例状态的来源，用于 hello 和每分钟一次的全量上报。StreamID 由 link 填写。
 func (l *Link) Reports(f func() []protocol.InstanceReport) { l.reports = f }
 
+// Streams 设置 frps 实例流量流 ID 的来源，由流量采集模块提供。发送 hello 和全量状态前对每个 frps 调用；
+// 还没有流时应当场建立并写盘后再返回，使面板在收到第一个样本之前就知道当前流。
+func (l *Link) Streams(f func(instanceID string) (string, error)) { l.stream = f }
+
 // Send 立即发送一条不需要确认的消息，例如状态变化和实时日志；离线时返回 ErrOffline。
 func (l *Link) Send(t protocol.Type, payload any) error {
 	return l.send(t, "", payload)
@@ -133,13 +138,6 @@ func (l *Link) Emit(e protocol.Event) {
 	}
 	if err := l.outbox.putEvent(e); err != nil {
 		l.log.Error("保存事件失败", "type", e.Type, "error", err)
-	}
-}
-
-// ReportStats 可靠上报一份流量样本，StreamID 与 Sequence 由这里分配。
-func (l *Link) ReportStats(b protocol.StatsBatch) {
-	if err := l.outbox.putStats(b); err != nil {
-		l.log.Error("保存流量样本失败", "instance_id", b.InstanceID, "error", err)
 	}
 }
 
@@ -327,19 +325,24 @@ func instanceOf(cmd protocol.Envelope) string {
 }
 
 // instanceReports 返回全部实例状态，并为 frps 补上流量流的 ID：面板只在 hello 中据此更换当前流。
-func (l *Link) instanceReports() ([]protocol.InstanceReport, error) {
+// 取不到流 ID 只影响流量统计，不妨碍接入。
+func (l *Link) instanceReports() []protocol.InstanceReport {
 	reports := append([]protocol.InstanceReport{}, l.reports()...)
+	if l.stream == nil {
+		return reports
+	}
 	for i, r := range reports {
 		if r.Kind != protocol.KindFRPS {
 			continue
 		}
-		streamID, err := l.outbox.streamID(r.InstanceID)
+		streamID, err := l.stream(r.InstanceID)
 		if err != nil {
-			return nil, fmt.Errorf("保存流量流 ID: %w", err)
+			l.log.Error("读取流量流 ID 失败", "instance_id", r.InstanceID, "error", err)
+			continue
 		}
 		reports[i].StreamID = streamID
 	}
-	return reports, nil
+	return reports
 }
 
 func (l *Link) capabilities() []string {

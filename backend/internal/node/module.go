@@ -39,11 +39,25 @@ type (
 	// 同一节点的消息依次处理，不同节点并行。消息可能重复送达，处理函数必须幂等。返回错误表示暂时无法处理：
 	// 事件、样本与命令结果稍后会再次送达；内容无效、重试也没用的消息应自行记录日志并返回 nil。
 	// 消息内容来自 agent，使用其中的 instance_id 前须核对该实例属于 nodeID。
+	// 调用期间网关持有该节点的锁，见 Module.WithCurrentConnection。
 	MessageHandler func(ctx context.Context, nodeID string, e protocol.Envelope) error
 	// ConnectHandler 在握手完成后调用，用于按上报的实际状态对账。返回后才开始发送排队的命令；
-	// 返回错误会断开连接，agent 退避后重连再次对账。
+	// 返回错误会断开连接，agent 退避后重连再次对账。非核心模块应以 Optional 包装后注册。
 	ConnectHandler func(ctx context.Context, nodeID string, h protocol.Hello) error
 )
+
+type optionalError struct{ error }
+
+// Optional 包装非核心模块（如流量统计）的对账：失败或 panic 只记录日志，不断开节点，也不影响其他模块。
+// 失败后要到下次连接才会再次对账。
+func Optional(h ConnectHandler) ConnectHandler {
+	return func(ctx context.Context, nodeID string, hello protocol.Hello) error {
+		if err := guard(func() error { return h(ctx, nodeID, hello) }); err != nil {
+			return optionalError{err}
+		}
+		return nil
+	}
+}
 
 // Gateway 是其他模块与 agent 通信的唯一入口。
 type Gateway interface {

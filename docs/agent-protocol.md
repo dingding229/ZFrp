@@ -217,8 +217,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 /var/lib/zfrp-agent/
 ├── identity.json                 节点 ID、当前密钥、待启用密钥
 ├── commands.json                 持久命令的最终结果
-├── outbox/                       待确认的事件与样本
-├── streams.json                  各 frps 实例的 stream_id 与最后序号
+├── outbox/                       待确认的事件
+├── streams.json                  各 frps 实例的 stream_id、最后序号与待确认的样本，由流量采集模块维护
 ├── tombstones.json               正在移除和已移除实例的墓碑
 ├── versions/<版本>/{frps,frpc}
 └── instances/<实例 ID>/

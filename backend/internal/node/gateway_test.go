@@ -359,6 +359,101 @@ func TestOnConnect(t *testing.T) {
 	eventually(t, "旧修订作废", func() bool { return status(p, stale) == "expired/superseded" })
 }
 
+// 非核心模块对账失败或 panic 时，节点保持连接，其他模块照常对账。
+func TestOptionalOnConnect(t *testing.T) {
+	t.Parallel()
+	var core atomic.Int32
+	p := newPanel(t, func(m *node.Module) {
+		m.OnConnect(node.Optional(func(context.Context, string, protocol.Hello) error { return errors.New("失败") }))
+		m.OnConnect(node.Optional(func(context.Context, string, protocol.Hello) error { panic("意外") }))
+		m.OnConnect(func(context.Context, string, protocol.Hello) error { core.Add(1); return nil })
+	})
+	c := newNode(t, p, "a")
+	cmdID := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i", 1))
+	if e := connect(t, p, c).recv(); e.ID != cmdID || core.Load() != 1 {
+		t.Fatalf("%+v，核心对账 %d 次", e, core.Load())
+	}
+}
+
+// 只有处理函数执行期间、来自当前连接的调用才能通过。
+func TestWithCurrentConnection(t *testing.T) {
+	t.Parallel()
+	var p *nodetest.Panel
+	var ran atomic.Int32
+	var saved context.Context
+	try := func(ctx context.Context, nodeID string) error {
+		return p.Node.WithCurrentConnection(ctx, nodeID, func() error { ran.Add(1); return nil })
+	}
+	revoke := false
+	p = newPanel(t, func(m *node.Module) {
+		m.OnConnect(func(ctx context.Context, nodeID string, _ protocol.Hello) error {
+			return m.WithCurrentConnection(ctx, nodeID, func() error { return try(ctx, nodeID) }) // 可以嵌套
+		})
+		m.Handle(protocol.TypeStatsBatch, func(ctx context.Context, nodeID string, _ protocol.Envelope) error {
+			if revoke {
+				if _, err := p.DB.Exec(`UPDATE node_credentials SET status = 'revoked', revoked_at = 1`); err != nil {
+					t.Error(err)
+				}
+				return try(ctx, nodeID)
+			}
+			saved = ctx
+			if try(ctx, "nod_other") == nil || try(context.Background(), nodeID) == nil {
+				t.Error("其他节点或没有连接的调用应被拒绝")
+			}
+			return try(ctx, nodeID)
+		})
+	})
+	c := newNode(t, p, "a")
+	conn := connect(t, p, c)
+	msgID := conn.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	if e := conn.recv(); e.Type != protocol.TypeAck || e.ReplyTo != msgID || ran.Load() != 2 {
+		t.Fatalf("%+v，执行 %d 次", e, ran.Load())
+	}
+	if try(saved, c.nodeID) == nil {
+		t.Error("处理函数返回后应拒绝")
+	}
+	revoke = true
+	conn.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	conn.silent() // 凭证已失效：不执行，也不确认
+	if ran.Load() != 2 {
+		t.Fatalf("执行了 %d 次", ran.Load())
+	}
+}
+
+// 处理期间新的连接不能登记，也不能开始对账。
+func TestReplaceWaitsForCurrentConnection(t *testing.T) {
+	t.Parallel()
+	var connects atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	defer letGo()
+	p := newPanel(t, func(m *node.Module) {
+		m.OnConnect(func(context.Context, string, protocol.Hello) error { connects.Add(1); return nil })
+		m.Handle(protocol.TypeStatsBatch, func(ctx context.Context, nodeID string, _ protocol.Envelope) error {
+			return m.WithCurrentConnection(ctx, nodeID, func() error {
+				close(entered)
+				<-release
+				return m.WithCurrentConnection(ctx, nodeID, func() error { return nil }) // 仍是当前连接，否则不会确认
+			})
+		})
+	})
+	c := newNode(t, p, "a")
+	old := connect(t, p, c)
+	msgID := old.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	<-entered
+	connect(t, p, c) // 已收到 welcome，但登记须等待
+	time.Sleep(100 * time.Millisecond)
+	if n := connects.Load(); n != 1 {
+		t.Fatalf("处理期间已对账 %d 次", n)
+	}
+	letGo()
+	if e := old.recv(); e.Type != protocol.TypeAck || e.ReplyTo != msgID {
+		t.Fatalf("%+v", e)
+	}
+	old.closed(protocol.CloseReplaced)
+	eventually(t, "新连接对账", func() bool { return connects.Load() == 2 })
+}
+
 func TestEvents(t *testing.T) {
 	t.Parallel()
 	var r results
