@@ -1,0 +1,1126 @@
+<script setup lang="ts">
+import { CheckCircle2, Plus, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import {
+  NAlert,
+  NButton,
+  NCheckbox,
+  NCollapse,
+  NCollapseItem,
+  NDynamicTags,
+  NForm,
+  NFormItem,
+  NIcon,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSelect,
+  NSpace,
+  NSwitch,
+  type SelectOption,
+} from 'naive-ui'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { ErrorAlert } from '@/components'
+import {
+  getTunnelTypeMeta,
+  PLUGIN_TYPES,
+  TUNNEL_TYPES,
+  type Tunnel,
+  type TunnelPluginType,
+  type TunnelType,
+} from './tunnelMeta'
+
+type Frpc = Schemas['Frpc']
+type TunnelCheckResult = Schemas['TunnelCheckResult']
+type TunnelOptions = Schemas['TunnelOptions']
+type TunnelSecrets = Schemas['TunnelSecrets']
+
+const props = defineProps<{
+  show: boolean
+  editing: Tunnel | null
+  frpcList: Frpc[]
+  defaultFrpcId?: string
+}>()
+
+const emit = defineEmits<{
+  'update:show': [value: boolean]
+  saved: [tunnel: Tunnel, created: boolean]
+}>()
+
+const router = useRouter()
+
+const saving = ref(false)
+const checking = ref(false)
+const submitError = ref<unknown>(null)
+const checkError = ref<unknown>(null)
+const checkResult = ref<TunnelCheckResult | null>(null)
+
+const fieldErrors = computed(() => getFieldErrors(submitError.value))
+
+interface HeaderPair {
+  key: string
+  value: string
+}
+
+const form = reactive({
+  frpc_id: '',
+  type: 'tcp' as TunnelType,
+  name: '',
+  enabled: true,
+  local_ip: '127.0.0.1',
+  local_port: null as number | null,
+  remote_port: null as number | null,
+  custom_domains: [] as string[],
+  subdomain: '',
+  lb_group: '',
+  remark: '',
+  // 敏感字段 + 清除标记
+  secret_key: '',
+  clear_secret_key: false,
+  http_password: '',
+  clear_http_password: false,
+  lb_group_key: '',
+  clear_lb_group_key: false,
+  plugin_password: '',
+  clear_plugin_password: false,
+  // 特定类型 options
+  locations: [] as string[],
+  http_user: '',
+  host_header_rewrite: '',
+  route_by_http_user: '',
+  // 高级 options
+  use_encryption: false,
+  use_compression: false,
+  bandwidth_limit: '',
+  bandwidth_limit_mode: 'client' as 'client' | 'server',
+  proxy_protocol_version: '' as '' | 'v1' | 'v2',
+  health_check_type: '' as '' | 'tcp' | 'http',
+  health_check_timeout: null as number | null,
+  health_check_max_failed: null as number | null,
+  health_check_interval: null as number | null,
+  health_check_path: '',
+  request_headers: [] as HeaderPair[],
+  response_headers: [] as HeaderPair[],
+  // 客户端插件
+  use_plugin: false,
+  plugin_type: 'http_proxy' as TunnelPluginType,
+  plugin_local_addr: '',
+  plugin_local_path: '',
+  plugin_strip_prefix: '',
+  plugin_unix_path: '',
+  plugin_username: '',
+  plugin_host_header_rewrite: '',
+  plugin_enable_http2: false,
+  plugin_crt_path: '',
+  plugin_key_path: '',
+  plugin_request_headers: [] as HeaderPair[],
+})
+
+const isEdit = computed(() => props.editing !== null)
+const typeMeta = computed(() => getTunnelTypeMeta(form.type))
+
+const frpcOptions = computed<SelectOption[]>(() =>
+  props.frpcList.map((c) => ({
+    label: `${c.name}（目标 frps：${c.frps_name}）`,
+    value: c.id,
+  })),
+)
+
+const typeOptions = computed<SelectOption[]>(() =>
+  TUNNEL_TYPES.map((t) => ({
+    label: `${t.label} — ${t.description}`,
+    value: t.value,
+  })),
+)
+
+const pluginTypeOptions = computed<SelectOption[]>(() =>
+  PLUGIN_TYPES.map((p) => ({ label: p.label, value: p.value })),
+)
+
+const proxyProtocolOptions: SelectOption[] = [
+  { label: '不启用', value: '' },
+  { label: 'v1', value: 'v1' },
+  { label: 'v2', value: 'v2' },
+]
+
+const bandwidthModeOptions: SelectOption[] = [
+  { label: '客户端限速（client）', value: 'client' },
+  { label: '服务端限速（server）', value: 'server' },
+]
+
+const healthCheckOptions: SelectOption[] = [
+  { label: '不启用', value: '' },
+  { label: 'TCP 端口探测', value: 'tcp' },
+  { label: 'HTTP 状态探测', value: 'http' },
+]
+
+function hasSecretSet(name: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password'): boolean {
+  return props.editing?.secrets_set?.includes(name) ?? false
+}
+
+function mapToPairs(obj?: Record<string, string>): HeaderPair[] {
+  if (!obj) return []
+  return Object.entries(obj).map(([key, value]) => ({ key, value }))
+}
+
+function pairsToMap(pairs: HeaderPair[]): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  for (const p of pairs) {
+    const k = p.key.trim()
+    if (k) out[k] = p.value
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function resetForm() {
+  submitError.value = null
+  checkError.value = null
+  checkResult.value = null
+
+  if (props.editing) {
+    const e = props.editing
+    form.frpc_id = e.frpc_id
+    form.type = e.type
+    form.name = e.name ?? ''
+    form.enabled = e.enabled
+    form.local_ip = e.local_ip || '127.0.0.1'
+    form.local_port = e.local_port ?? null
+    form.remote_port = e.remote_port ?? null
+    form.custom_domains = [...(e.custom_domains ?? [])]
+    form.subdomain = e.subdomain ?? ''
+    form.lb_group = e.lb_group ?? ''
+    form.remark = e.remark ?? ''
+
+    form.secret_key = ''
+    form.clear_secret_key = false
+    form.http_password = ''
+    form.clear_http_password = false
+    form.lb_group_key = ''
+    form.clear_lb_group_key = false
+    form.plugin_password = ''
+    form.clear_plugin_password = false
+
+    const opts = e.options ?? {}
+    form.locations = [...(opts.locations ?? [])]
+    form.http_user = opts.http_user ?? ''
+    form.host_header_rewrite = opts.host_header_rewrite ?? ''
+    form.route_by_http_user = opts.route_by_http_user ?? ''
+
+    form.use_encryption = opts.use_encryption ?? false
+    form.use_compression = opts.use_compression ?? false
+    form.bandwidth_limit = opts.bandwidth_limit ?? ''
+    form.bandwidth_limit_mode = opts.bandwidth_limit_mode ?? 'client'
+    form.proxy_protocol_version = opts.proxy_protocol_version ?? ''
+
+    form.health_check_type = opts.health_check?.type ?? ''
+    form.health_check_timeout = opts.health_check?.timeout_seconds ?? null
+    form.health_check_max_failed = opts.health_check?.max_failed ?? null
+    form.health_check_interval = opts.health_check?.interval_seconds ?? null
+    form.health_check_path = opts.health_check?.path ?? ''
+
+    form.request_headers = mapToPairs(opts.request_headers)
+    form.response_headers = mapToPairs(opts.response_headers)
+
+    if (opts.plugin) {
+      form.use_plugin = true
+      form.plugin_type = opts.plugin.type
+      form.plugin_local_addr = opts.plugin.local_addr ?? ''
+      form.plugin_local_path = opts.plugin.local_path ?? ''
+      form.plugin_strip_prefix = opts.plugin.strip_prefix ?? ''
+      form.plugin_unix_path = opts.plugin.unix_path ?? ''
+      form.plugin_username = opts.plugin.username ?? ''
+      form.plugin_host_header_rewrite = opts.plugin.host_header_rewrite ?? ''
+      form.plugin_enable_http2 = opts.plugin.enable_http2 ?? false
+      form.plugin_crt_path = opts.plugin.crt_path ?? ''
+      form.plugin_key_path = opts.plugin.key_path ?? ''
+      form.plugin_request_headers = mapToPairs(opts.plugin.request_headers)
+    } else {
+      form.use_plugin = false
+      form.plugin_type = 'http_proxy'
+      form.plugin_local_addr = ''
+      form.plugin_local_path = ''
+      form.plugin_strip_prefix = ''
+      form.plugin_unix_path = ''
+      form.plugin_username = ''
+      form.plugin_host_header_rewrite = ''
+      form.plugin_enable_http2 = false
+      form.plugin_crt_path = ''
+      form.plugin_key_path = ''
+      form.plugin_request_headers = []
+    }
+  } else {
+    form.frpc_id = props.defaultFrpcId || props.frpcList[0]?.id || ''
+    form.type = 'tcp'
+    form.name = ''
+    form.enabled = true
+    form.local_ip = '127.0.0.1'
+    form.local_port = null
+    form.remote_port = null
+    form.custom_domains = []
+    form.subdomain = ''
+    form.lb_group = ''
+    form.remark = ''
+
+    form.secret_key = ''
+    form.clear_secret_key = false
+    form.http_password = ''
+    form.clear_http_password = false
+    form.lb_group_key = ''
+    form.clear_lb_group_key = false
+    form.plugin_password = ''
+    form.clear_plugin_password = false
+
+    form.locations = []
+    form.http_user = ''
+    form.host_header_rewrite = ''
+    form.route_by_http_user = ''
+
+    form.use_encryption = false
+    form.use_compression = false
+    form.bandwidth_limit = ''
+    form.bandwidth_limit_mode = 'client'
+    form.proxy_protocol_version = ''
+    form.health_check_type = ''
+    form.health_check_timeout = null
+    form.health_check_max_failed = null
+    form.health_check_interval = null
+    form.health_check_path = ''
+    form.request_headers = []
+    form.response_headers = []
+
+    form.use_plugin = false
+    form.plugin_type = 'http_proxy'
+    form.plugin_local_addr = ''
+    form.plugin_local_path = ''
+    form.plugin_strip_prefix = ''
+    form.plugin_unix_path = ''
+    form.plugin_username = ''
+    form.plugin_host_header_rewrite = ''
+    form.plugin_enable_http2 = false
+    form.plugin_crt_path = ''
+    form.plugin_key_path = ''
+    form.plugin_request_headers = []
+  }
+}
+
+watch(
+  () => props.show,
+  (open) => {
+    if (open) resetForm()
+  },
+)
+
+// 字段变化时清理上次冲突检查结果，避免陈旧状态误导
+watch(
+  () => [
+    form.frpc_id,
+    form.type,
+    form.name,
+    form.remote_port,
+    form.custom_domains.join(','),
+    form.subdomain,
+    form.lb_group,
+    form.locations.join(','),
+    form.route_by_http_user,
+  ],
+  () => {
+    checkResult.value = null
+  },
+)
+
+function buildOptions(): TunnelOptions {
+  const opts: TunnelOptions = {}
+  if (form.use_encryption) opts.use_encryption = true
+  if (form.use_compression) opts.use_compression = true
+  if (form.bandwidth_limit.trim()) {
+    opts.bandwidth_limit = form.bandwidth_limit.trim()
+    opts.bandwidth_limit_mode = form.bandwidth_limit_mode
+  }
+  if (form.proxy_protocol_version) {
+    opts.proxy_protocol_version = form.proxy_protocol_version
+  }
+  if (form.health_check_type) {
+    const hc: NonNullable<TunnelOptions['health_check']> = {
+      type: form.health_check_type,
+    }
+    if (form.health_check_timeout !== null) hc.timeout_seconds = form.health_check_timeout
+    if (form.health_check_max_failed !== null) hc.max_failed = form.health_check_max_failed
+    if (form.health_check_interval !== null) hc.interval_seconds = form.health_check_interval
+    if (form.health_check_type === 'http' && form.health_check_path.trim()) {
+      hc.path = form.health_check_path.trim()
+    }
+    opts.health_check = hc
+  }
+  if (typeMeta.value.supportsLocations && form.locations.length > 0) {
+    opts.locations = form.locations.map((s) => s.trim()).filter(Boolean)
+  }
+  if (typeMeta.value.supportsHttpAuth) {
+    if (form.http_user.trim()) opts.http_user = form.http_user.trim()
+    if (form.route_by_http_user.trim()) opts.route_by_http_user = form.route_by_http_user.trim()
+  }
+  if (typeMeta.value.supportsHostRewrite) {
+    if (form.host_header_rewrite.trim()) {
+      opts.host_header_rewrite = form.host_header_rewrite.trim()
+    }
+    const reqH = pairsToMap(form.request_headers)
+    if (reqH) opts.request_headers = reqH
+    const respH = pairsToMap(form.response_headers)
+    if (respH) opts.response_headers = respH
+  }
+  if (form.use_plugin) {
+    const plugin: NonNullable<TunnelOptions['plugin']> = {
+      type: form.plugin_type,
+    }
+    if (form.plugin_local_addr.trim()) plugin.local_addr = form.plugin_local_addr.trim()
+    if (form.plugin_local_path.trim()) plugin.local_path = form.plugin_local_path.trim()
+    if (form.plugin_strip_prefix.trim()) plugin.strip_prefix = form.plugin_strip_prefix.trim()
+    if (form.plugin_unix_path.trim()) plugin.unix_path = form.plugin_unix_path.trim()
+    if (form.plugin_username.trim()) plugin.username = form.plugin_username.trim()
+    if (form.plugin_host_header_rewrite.trim()) {
+      plugin.host_header_rewrite = form.plugin_host_header_rewrite.trim()
+    }
+    if (form.plugin_enable_http2) plugin.enable_http2 = true
+    if (form.plugin_crt_path.trim()) plugin.crt_path = form.plugin_crt_path.trim()
+    if (form.plugin_key_path.trim()) plugin.key_path = form.plugin_key_path.trim()
+    const pHeaders = pairsToMap(form.plugin_request_headers)
+    if (pHeaders) plugin.request_headers = pHeaders
+    opts.plugin = plugin
+  }
+  return opts
+}
+
+function buildSecrets(): TunnelSecrets | undefined {
+  const secrets: TunnelSecrets = {}
+  if (typeMeta.value.isPrivate) {
+    if (form.clear_secret_key) secrets.secret_key = ''
+    else if (form.secret_key.trim()) secrets.secret_key = form.secret_key.trim()
+  }
+  if (typeMeta.value.supportsHttpAuth) {
+    if (form.clear_http_password) secrets.http_password = ''
+    else if (form.http_password.trim()) secrets.http_password = form.http_password.trim()
+  }
+  if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
+    if (form.clear_lb_group_key) secrets.lb_group_key = ''
+    else if (form.lb_group_key.trim()) secrets.lb_group_key = form.lb_group_key.trim()
+  }
+  if (form.use_plugin) {
+    if (form.clear_plugin_password) secrets.plugin_password = ''
+    else if (form.plugin_password.trim()) secrets.plugin_password = form.plugin_password.trim()
+  }
+  return Object.keys(secrets).length > 0 ? secrets : undefined
+}
+
+async function runConflictCheck(): Promise<TunnelCheckResult | null> {
+  if (!form.frpc_id) {
+    checkError.value = new Error('请先选择所属 frpc 连接')
+    return null
+  }
+  checking.value = true
+  checkError.value = null
+  try {
+    const body: Schemas['TunnelCheckRequest'] = {
+      frpc_id: form.frpc_id,
+      type: form.type,
+    }
+    if (props.editing) body.exclude_tunnel_id = props.editing.id
+    if (form.name.trim()) body.name = form.name.trim()
+    if (typeMeta.value.supportsRemotePort) {
+      body.remote_port = form.remote_port
+    }
+    if (typeMeta.value.supportsDomain) {
+      if (form.custom_domains.length > 0) body.custom_domains = form.custom_domains
+      body.subdomain = form.subdomain.trim() || null
+    }
+    if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
+      body.lb_group = form.lb_group.trim()
+    }
+    if (typeMeta.value.supportsLocations && form.locations.length > 0) {
+      body.locations = form.locations
+    }
+    if (typeMeta.value.supportsHttpAuth && form.route_by_http_user.trim()) {
+      body.route_by_http_user = form.route_by_http_user.trim()
+    }
+
+    const res = await unwrap(api.POST('/tunnels/check', { body }))
+    checkResult.value = res
+    return res
+  } catch (err) {
+    checkError.value = err
+    return null
+  } finally {
+    checking.value = false
+  }
+}
+
+function applySuggestedPort() {
+  if (checkResult.value?.suggested_port) {
+    form.remote_port = checkResult.value.suggested_port
+  }
+}
+
+function validateBasicFields(): string | null {
+  if (!isEdit.value && !form.frpc_id) return '请选择所属 frpc 连接'
+  if (!form.name.trim()) return '请填写隧道名称'
+  if (!form.use_plugin && !form.local_port) {
+    return '未启用客户端插件时，请填写本地端口（local_port）'
+  }
+  if (typeMeta.value.supportsDomain && form.custom_domains.length === 0 && !form.subdomain.trim()) {
+    return `${form.type.toUpperCase()} 隧道需要至少填写自定义域名或子域名之一`
+  }
+  if (form.health_check_type === 'http' && !form.health_check_path.trim()) {
+    return '启用 HTTP 健康检查时请填写探测路径（path）'
+  }
+  if (form.bandwidth_limit.trim() && !/^\d+(\.\d+)?(KB|MB)$/.test(form.bandwidth_limit.trim())) {
+    return '限速格式应为数字加 KB 或 MB，例如 1MB、512KB'
+  }
+  return null
+}
+
+async function handleSubmit() {
+  submitError.value = null
+  const invalidMsg = validateBasicFields()
+  if (invalidMsg) {
+    submitError.value = new Error(invalidMsg)
+    return
+  }
+
+  // 保存前执行冲突检查（若冲突接口返回 501 则不阻断直接尝试提交由后端判断）
+  const checked = await runConflictCheck()
+  if (checked && !checked.ok) {
+    submitError.value = new Error('保存前冲突检查未通过，请根据下方提示修正后再保存')
+    return
+  }
+
+  saving.value = true
+  try {
+    const common: Schemas['TunnelFields'] = {
+      name: form.name.trim(),
+      enabled: form.enabled,
+      local_ip: form.use_plugin ? '' : form.local_ip.trim() || '127.0.0.1',
+      local_port: form.use_plugin ? null : form.local_port,
+      remark: form.remark.trim(),
+      options: buildOptions(),
+    }
+    if (typeMeta.value.supportsRemotePort) {
+      common.remote_port = form.remote_port
+    }
+    if (typeMeta.value.supportsDomain) {
+      common.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
+      common.subdomain = form.subdomain.trim() || null
+    }
+    if (typeMeta.value.supportsLbGroup) {
+      common.lb_group = form.lb_group.trim()
+    }
+
+    const secrets = buildSecrets()
+
+    let saved: Tunnel
+    if (isEdit.value && props.editing) {
+      const body: Schemas['TunnelPatch'] = { ...common }
+      if (secrets) body.secrets = secrets
+      saved = await unwrap(
+        api.PATCH('/tunnels/{id}', {
+          params: { path: { id: props.editing.id } },
+          body,
+        }),
+      )
+      emit('saved', saved, false)
+    } else {
+      const body: Schemas['TunnelCreate'] = {
+        ...common,
+        frpc_id: form.frpc_id,
+        name: form.name.trim(),
+        type: form.type,
+      }
+      if (secrets) body.secrets = secrets
+      saved = await unwrap(api.POST('/tunnels', { body }))
+      emit('saved', saved, true)
+    }
+    emit('update:show', false)
+  } catch (err) {
+    submitError.value = err
+  } finally {
+    saving.value = false
+  }
+}
+
+function close() {
+  if (saving.value) return
+  emit('update:show', false)
+}
+
+function goConnectFrps() {
+  emit('update:show', false)
+  void router.push({ name: 'devices', query: { action: 'connect' } })
+}
+</script>
+
+<template>
+  <NModal
+    :show="show"
+    preset="card"
+    :title="isEdit ? `编辑隧道：${editing?.name}` : '新建隧道'"
+    :mask-closable="!saving"
+    :close-on-esc="!saving"
+    :closable="!saving"
+    style="width: min(720px, calc(100vw - 24px))"
+    @update:show="(v) => !v && close()"
+  >
+    <div class="tunnel-form-wrap">
+      <NAlert
+        v-if="!isEdit && frpcList.length === 0"
+        type="info"
+        title="尚无可用的 frpc 连接"
+      >
+        <div class="inline-tip">
+          <span>请先在「设备」页面让一台内网设备连接到 frps 服务端，再为其新建隧道。</span>
+          <NButton size="small" type="primary" secondary @click="goConnectFrps">去连接 frps</NButton>
+        </div>
+      </NAlert>
+
+      <ErrorAlert :error="submitError" />
+      <ErrorAlert :error="checkError" />
+
+      <NAlert
+        v-if="checkResult && checkResult.ok"
+        type="success"
+        title="冲突检查通过"
+      >
+        <template #icon>
+          <NIcon :component="CheckCircle2" />
+        </template>
+        <div class="check-ok-row">
+          <span>未发现名称、端口或域名冲突。</span>
+          <div v-if="checkResult.suggested_port && !form.remote_port" class="suggest-port">
+            <span>可用建议端口：<strong class="mono">{{ checkResult.suggested_port }}</strong></span>
+            <NButton size="tiny" type="primary" secondary @click="applySuggestedPort">
+              填入此端口
+            </NButton>
+          </div>
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-else-if="checkResult && !checkResult.ok"
+        type="error"
+        title="检测到配置冲突"
+      >
+        <ul class="conflict-list">
+          <li v-for="(c, idx) in checkResult.conflicts" :key="idx">
+            <span class="mono">{{ c.field }}</span>（{{ c.code }}）：{{ c.message }}
+          </li>
+        </ul>
+      </NAlert>
+
+      <NForm label-placement="top" :disabled="saving" @submit.prevent="handleSubmit">
+        <div class="form-row-2">
+          <NFormItem
+            label="所属设备连接（frpc）"
+            required
+            :validation-status="fieldErrors.frpc_id ? 'error' : undefined"
+            :feedback="fieldErrors.frpc_id || (isEdit ? '创建后不可修改所属 frpc' : undefined)"
+          >
+            <NSelect
+              v-model:value="form.frpc_id"
+              :options="frpcOptions"
+              :disabled="isEdit"
+              placeholder="选择设备连接"
+              filterable
+            />
+          </NFormItem>
+
+          <NFormItem
+            label="隧道类型（type）"
+            required
+            :validation-status="fieldErrors.type ? 'error' : undefined"
+            :feedback="fieldErrors.type || (isEdit ? '创建后不可修改类型' : typeMeta.description)"
+          >
+            <NSelect v-model:value="form.type" :options="typeOptions" :disabled="isEdit" />
+          </NFormItem>
+        </div>
+
+        <div class="form-row-2">
+          <NFormItem
+            label="隧道名称"
+            required
+            :validation-status="fieldErrors.name ? 'error' : undefined"
+            :feedback="fieldErrors.name"
+          >
+            <NInput v-model:value="form.name" placeholder="例如：办公室 SSH / NAS Web" maxlength="64" />
+          </NFormItem>
+
+          <NFormItem label="启用状态">
+            <div class="switch-row">
+              <NSwitch v-model:value="form.enabled" />
+              <span class="switch-label">{{ form.enabled ? '启用（下发到设备）' : '停用（仅保留记录，仍占用固定端口）' }}</span>
+            </div>
+          </NFormItem>
+        </div>
+
+        <!-- 本地目标或插件开关 -->
+        <NFormItem label="本地服务映射方式">
+          <div class="switch-row">
+            <NSwitch v-model:value="form.use_plugin" />
+            <span class="switch-label">
+              {{ form.use_plugin ? '使用 frpc 客户端插件（无需填写本地 IP 和端口）' : '映射本地 IP 与端口' }}
+            </span>
+          </div>
+        </NFormItem>
+
+        <div v-if="!form.use_plugin" class="form-row-2">
+          <NFormItem
+            label="本地地址（local_ip）"
+            :validation-status="fieldErrors.local_ip ? 'error' : undefined"
+            :feedback="fieldErrors.local_ip"
+          >
+            <NInput v-model:value="form.local_ip" placeholder="127.0.0.1" />
+          </NFormItem>
+
+          <NFormItem
+            label="本地端口（local_port）"
+            required
+            :validation-status="fieldErrors.local_port ? 'error' : undefined"
+            :feedback="fieldErrors.local_port"
+          >
+            <NInputNumber
+              v-model:value="form.local_port"
+              :min="1"
+              :max="65535"
+              placeholder="例如 22 / 8080"
+              style="width: 100%"
+            />
+          </NFormItem>
+        </div>
+
+        <div v-else class="plugin-box">
+          <div class="form-row-2">
+            <NFormItem label="插件类型（plugin.type）" required>
+              <NSelect v-model:value="form.plugin_type" :options="pluginTypeOptions" />
+            </NFormItem>
+            <NFormItem
+              v-if="['http2https', 'https2http', 'https2https', 'http2http', 'tls2raw'].includes(form.plugin_type)"
+              label="目标本地地址（local_addr）"
+            >
+              <NInput v-model:value="form.plugin_local_addr" placeholder="如 127.0.0.1:8443" />
+            </NFormItem>
+            <NFormItem v-else-if="form.plugin_type === 'static_file'" label="本地目录（local_path）">
+              <NInput v-model:value="form.plugin_local_path" placeholder="如 /srv/files" />
+            </NFormItem>
+            <NFormItem v-else-if="form.plugin_type === 'unix_domain_socket'" label="Unix 套接字路径（unix_path）">
+              <NInput v-model:value="form.plugin_unix_path" placeholder="如 /var/run/docker.sock" />
+            </NFormItem>
+          </div>
+
+          <div
+            v-if="['http_proxy', 'socks5', 'static_file'].includes(form.plugin_type)"
+            class="form-row-2"
+          >
+            <NFormItem label="插件用户名（username）">
+              <NInput v-model:value="form.plugin_username" placeholder="可选" />
+            </NFormItem>
+            <NFormItem label="插件口令（secrets.plugin_password）">
+              <div class="secret-col">
+                <NInput
+                  v-model:value="form.plugin_password"
+                  type="password"
+                  show-password-on="click"
+                  :disabled="form.clear_plugin_password"
+                  :placeholder="hasSecretSet('plugin_password') ? '已设置（留空保持不变）' : '可选'"
+                />
+                <NCheckbox v-if="isEdit && hasSecretSet('plugin_password')" v-model:checked="form.clear_plugin_password">
+                  清除已设置的口令
+                </NCheckbox>
+              </div>
+            </NFormItem>
+          </div>
+
+          <div v-if="form.plugin_type === 'static_file'" class="form-row-2">
+            <NFormItem label="URL 前缀裁剪（strip_prefix）">
+              <NInput v-model:value="form.plugin_strip_prefix" placeholder="可选，如 static" />
+            </NFormItem>
+          </div>
+
+          <div
+            v-if="['https2http', 'https2https', 'tls2raw'].includes(form.plugin_type)"
+            class="form-row-2"
+          >
+            <NFormItem label="设备端证书路径（crt_path）">
+              <NInput v-model:value="form.plugin_crt_path" placeholder="/etc/certs/server.crt" />
+            </NFormItem>
+            <NFormItem label="设备端私钥路径（key_path）">
+              <NInput v-model:value="form.plugin_key_path" placeholder="/etc/certs/server.key" />
+            </NFormItem>
+          </div>
+
+          <div
+            v-if="['http2https', 'https2http', 'https2https', 'http2http'].includes(form.plugin_type)"
+            class="form-row-2"
+          >
+            <NFormItem label="Host 重写（host_header_rewrite）">
+              <NInput v-model:value="form.plugin_host_header_rewrite" placeholder="可选" />
+            </NFormItem>
+            <NFormItem label="启用 HTTP/2（enable_http2）">
+              <NSwitch v-model:value="form.plugin_enable_http2" />
+            </NFormItem>
+          </div>
+        </div>
+
+        <!-- TCP / UDP 专属字段 -->
+        <div v-if="typeMeta.supportsRemotePort" class="form-row-2">
+          <NFormItem
+            label="远程端口（remote_port）"
+            :validation-status="fieldErrors.remote_port ? 'error' : undefined"
+            :feedback="fieldErrors.remote_port || '留空由面板在允许范围内自动分配固定端口'"
+          >
+            <NInputNumber
+              v-model:value="form.remote_port"
+              :min="1"
+              :max="65535"
+              clearable
+              placeholder="留空自动分配"
+              style="width: 100%"
+            />
+          </NFormItem>
+
+          <NFormItem label="备注">
+            <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
+          </NFormItem>
+        </div>
+
+        <!-- HTTP / HTTPS / TCPMux 专属字段 -->
+        <template v-if="typeMeta.supportsDomain">
+          <div class="form-row-2">
+            <NFormItem
+              label="自定义域名（custom_domains）"
+              :validation-status="fieldErrors.custom_domains ? 'error' : undefined"
+              :feedback="fieldErrors.custom_domains || '输入域名后按回车添加；与子域名至少填一项'"
+            >
+              <NDynamicTags v-model:value="form.custom_domains" />
+            </NFormItem>
+
+            <NFormItem
+              label="子域名（subdomain）"
+              :validation-status="fieldErrors.subdomain ? 'error' : undefined"
+              :feedback="fieldErrors.subdomain || '仅填前缀，不含点和星号；需 frps 已配置 subdomain_host'"
+            >
+              <NInput v-model:value="form.subdomain" placeholder="例如：app" />
+            </NFormItem>
+          </div>
+
+          <div v-if="typeMeta.supportsLocations" class="form-row-2">
+            <NFormItem
+              label="URL 路径前缀（locations）"
+              :feedback="'仅 http 支持；输入路径如 /api 后按回车'"
+            >
+              <NDynamicTags v-model:value="form.locations" />
+            </NFormItem>
+
+            <NFormItem label="Host 重写（host_header_rewrite）">
+              <NInput v-model:value="form.host_header_rewrite" placeholder="可选，如 localhost" />
+            </NFormItem>
+          </div>
+
+          <div v-if="typeMeta.supportsHttpAuth" class="form-row-3">
+            <NFormItem label="HTTP 基本认证用户">
+              <NInput v-model:value="form.http_user" placeholder="可选" />
+            </NFormItem>
+            <NFormItem label="HTTP 基本认证密码">
+              <div class="secret-col">
+                <NInput
+                  v-model:value="form.http_password"
+                  type="password"
+                  show-password-on="click"
+                  :disabled="form.clear_http_password"
+                  :placeholder="hasSecretSet('http_password') ? '已设置（留空保持不变）' : '可选'"
+                />
+                <NCheckbox v-if="isEdit && hasSecretSet('http_password')" v-model:checked="form.clear_http_password">
+                  清除密码
+                </NCheckbox>
+              </div>
+            </NFormItem>
+            <NFormItem label="按 HTTP 用户路由（route_by_http_user）">
+              <NInput v-model:value="form.route_by_http_user" placeholder="可选" />
+            </NFormItem>
+          </div>
+        </template>
+
+        <!-- STCP / SUDP / XTCP 专属字段 -->
+        <template v-if="typeMeta.isPrivate">
+          <NAlert type="info" class="mb-alert">
+            {{ form.type.toUpperCase() }} 隧道不会在 frps 上直接暴露公网端口，创建后请为访问端设备配置「访问端（Visitor）」。
+          </NAlert>
+          <div class="form-row-2">
+            <NFormItem
+              label="访问密钥（secrets.secret_key）"
+              :feedback="hasSecretSet('secret_key') ? '已设置，留空保持不变' : '新建时留空则自动生成'"
+            >
+              <div class="secret-col">
+                <NInput
+                  v-model:value="form.secret_key"
+                  type="password"
+                  show-password-on="click"
+                  :disabled="form.clear_secret_key"
+                  :placeholder="hasSecretSet('secret_key') ? '已设置（留空保持不变）' : '留空自动生成'"
+                />
+                <NCheckbox v-if="isEdit && hasSecretSet('secret_key')" v-model:checked="form.clear_secret_key">
+                  清除密钥
+                </NCheckbox>
+              </div>
+            </NFormItem>
+            <NFormItem label="备注">
+              <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
+            </NFormItem>
+          </div>
+        </template>
+
+        <!-- 负载均衡与非私有协议备注 -->
+        <div v-if="typeMeta.supportsLbGroup" class="form-row-2">
+          <NFormItem label="负载均衡组（lb_group）" :feedback="'同组隧道可共用端口或域名'">
+            <NInput v-model:value="form.lb_group" placeholder="可选，如 web-cluster" />
+          </NFormItem>
+          <NFormItem
+            v-if="form.lb_group.trim()"
+            label="负载均衡组密钥（secrets.lb_group_key）"
+          >
+            <div class="secret-col">
+              <NInput
+                v-model:value="form.lb_group_key"
+                type="password"
+                show-password-on="click"
+                :disabled="form.clear_lb_group_key"
+                :placeholder="hasSecretSet('lb_group_key') ? '已设置（留空保持不变）' : '同组需一致'"
+              />
+              <NCheckbox v-if="isEdit && hasSecretSet('lb_group_key')" v-model:checked="form.clear_lb_group_key">
+                清除组密钥
+              </NCheckbox>
+            </div>
+          </NFormItem>
+          <NFormItem v-else-if="!typeMeta.supportsRemotePort" label="备注">
+            <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
+          </NFormItem>
+        </div>
+
+        <NFormItem
+          v-if="!typeMeta.supportsRemotePort && !typeMeta.isPrivate && form.lb_group.trim()"
+          label="备注"
+        >
+          <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
+        </NFormItem>
+
+        <!-- 高级选项默认收起 -->
+        <NCollapse class="advanced-collapse">
+          <NCollapseItem title="高级选项（加密、压缩、限速、健康检查、请求头）" name="advanced">
+            <div class="form-row-2">
+              <NFormItem label="传输加密（use_encryption）">
+                <NSwitch v-model:value="form.use_encryption" />
+              </NFormItem>
+              <NFormItem label="传输压缩（use_compression）">
+                <NSwitch v-model:value="form.use_compression" />
+              </NFormItem>
+            </div>
+
+            <div class="form-row-3">
+              <NFormItem label="带宽限制（如 1MB / 512KB）">
+                <NInput v-model:value="form.bandwidth_limit" placeholder="留空不限速" />
+              </NFormItem>
+              <NFormItem label="限速端（bandwidth_limit_mode）">
+                <NSelect v-model:value="form.bandwidth_limit_mode" :options="bandwidthModeOptions" />
+              </NFormItem>
+              <NFormItem label="Proxy Protocol 版本">
+                <NSelect v-model:value="form.proxy_protocol_version" :options="proxyProtocolOptions" />
+              </NFormItem>
+            </div>
+
+            <div class="form-row-2">
+              <NFormItem label="健康检查类型（health_check.type）">
+                <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" />
+              </NFormItem>
+              <NFormItem v-if="form.health_check_type === 'http'" label="HTTP 探测路径（path）" required>
+                <NInput v-model:value="form.health_check_path" placeholder="例如 /healthz" />
+              </NFormItem>
+            </div>
+
+            <div v-if="form.health_check_type" class="form-row-3">
+              <NFormItem label="超时时间（秒）">
+                <NInputNumber v-model:value="form.health_check_timeout" :min="1" clearable style="width: 100%" />
+              </NFormItem>
+              <NFormItem label="最大失败次数">
+                <NInputNumber v-model:value="form.health_check_max_failed" :min="1" clearable style="width: 100%" />
+              </NFormItem>
+              <NFormItem label="检查间隔（秒）">
+                <NInputNumber v-model:value="form.health_check_interval" :min="1" clearable style="width: 100%" />
+              </NFormItem>
+            </div>
+
+            <template v-if="typeMeta.supportsHostRewrite">
+              <NFormItem label="自定义请求头（request_headers）">
+                <div class="kv-list">
+                  <div v-for="(pair, idx) in form.request_headers" :key="idx" class="kv-row">
+                    <NInput v-model:value="pair.key" placeholder="Header 名称" />
+                    <NInput v-model:value="pair.value" placeholder="Header 值" />
+                    <NButton quaternary type="error" aria-label="删除请求头" @click="form.request_headers.splice(idx, 1)">
+                      <template #icon><NIcon :component="Trash2" /></template>
+                    </NButton>
+                  </div>
+                  <NButton size="small" secondary @click="form.request_headers.push({ key: '', value: '' })">
+                    <template #icon><NIcon :component="Plus" /></template>
+                    添加请求头
+                  </NButton>
+                </div>
+              </NFormItem>
+
+              <NFormItem label="自定义响应头（response_headers）">
+                <div class="kv-list">
+                  <div v-for="(pair, idx) in form.response_headers" :key="idx" class="kv-row">
+                    <NInput v-model:value="pair.key" placeholder="Header 名称" />
+                    <NInput v-model:value="pair.value" placeholder="Header 值" />
+                    <NButton quaternary type="error" aria-label="删除响应头" @click="form.response_headers.splice(idx, 1)">
+                      <template #icon><NIcon :component="Trash2" /></template>
+                    </NButton>
+                  </div>
+                  <NButton size="small" secondary @click="form.response_headers.push({ key: '', value: '' })">
+                    <template #icon><NIcon :component="Plus" /></template>
+                    添加响应头
+                  </NButton>
+                </div>
+              </NFormItem>
+            </template>
+          </NCollapseItem>
+        </NCollapse>
+      </NForm>
+    </div>
+
+    <template #footer>
+      <div class="modal-footer-bar">
+        <NButton
+          secondary
+          :loading="checking"
+          :disabled="saving || !form.frpc_id"
+          @click="runConflictCheck"
+        >
+          <template #icon>
+            <NIcon :component="ShieldCheck" />
+          </template>
+          检查冲突
+        </NButton>
+        <NSpace>
+          <NButton :disabled="saving" @click="close">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="saving"
+            :disabled="!isEdit && frpcList.length === 0"
+            @click="handleSubmit"
+          >
+            {{ isEdit ? '保存修改' : '创建隧道' }}
+          </NButton>
+        </NSpace>
+      </div>
+    </template>
+  </NModal>
+</template>
+
+<style scoped>
+.tunnel-form-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inline-tip,
+.check-ok-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.suggest-port {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.conflict-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.form-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+}
+
+.form-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+}
+
+@media (max-width: 640px) {
+  .form-row-2,
+  .form-row-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+}
+
+.switch-label {
+  font-size: 13px;
+  color: var(--zfrp-text-muted);
+}
+
+.plugin-box {
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--zfrp-border);
+  background-color: var(--zfrp-surface-muted);
+}
+
+.secret-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.mb-alert {
+  margin-bottom: 10px;
+}
+
+.kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.kv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.advanced-collapse {
+  margin-top: 4px;
+}
+
+.modal-footer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+</style>

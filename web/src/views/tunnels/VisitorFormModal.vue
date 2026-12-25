@@ -1,0 +1,384 @@
+<script setup lang="ts">
+import {
+  NAlert,
+  NButton,
+  NCollapse,
+  NCollapseItem,
+  NForm,
+  NFormItem,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSelect,
+  NSpace,
+  NSwitch,
+  type SelectOption,
+} from 'naive-ui'
+import { computed, reactive, ref, watch } from 'vue'
+import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { ErrorAlert } from '@/components'
+import type { Tunnel } from './tunnelMeta'
+
+type Visitor = Schemas['Visitor']
+type Frpc = Schemas['Frpc']
+type VisitorOptions = Schemas['VisitorOptions']
+
+const props = defineProps<{
+  show: boolean
+  editing: Visitor | null
+  tunnels: Tunnel[]
+  frpcList: Frpc[]
+  defaultTunnelId?: string
+}>()
+
+const emit = defineEmits<{
+  'update:show': [value: boolean]
+  saved: [visitor: Visitor, created: boolean]
+}>()
+
+const saving = ref(false)
+const submitError = ref<unknown>(null)
+const fieldErrors = computed(() => getFieldErrors(submitError.value))
+
+const form = reactive({
+  tunnel_id: '',
+  frpc_id: '',
+  name: '',
+  enabled: true,
+  bind_addr: '127.0.0.1',
+  bind_port: null as number | null,
+  use_encryption: false,
+  use_compression: false,
+  protocol: '' as '' | 'quic' | 'kcp',
+  keep_tunnel_open: false,
+  max_retries_an_hour: null as number | null,
+  min_retry_interval: null as number | null,
+})
+
+const isEdit = computed(() => props.editing !== null)
+
+const privateTunnels = computed(() =>
+  props.tunnels.filter((t) => t.type === 'stcp' || t.type === 'sudp' || t.type === 'xtcp'),
+)
+
+const selectedTunnel = computed(
+  () => privateTunnels.value.find((t) => t.id === form.tunnel_id) ?? null,
+)
+
+const isXtcp = computed(() => {
+  if (props.editing) return props.editing.type === 'xtcp'
+  return selectedTunnel.value?.type === 'xtcp'
+})
+
+const tunnelOptions = computed<SelectOption[]>(() =>
+  privateTunnels.value.map((t) => ({
+    label: `${t.name}（${t.type.toUpperCase()} · frps：${t.frps_name}）`,
+    value: t.id,
+  })),
+)
+
+// 必须与目标隧道在同一台 frps 上
+const eligibleFrpcOptions = computed<SelectOption[]>(() => {
+  const frpsId = selectedTunnel.value?.frps_id
+  const filtered = frpsId
+    ? props.frpcList.filter((c) => c.frps_id === frpsId)
+    : props.frpcList
+  return filtered.map((c) => ({
+    label: `${c.name}（frps：${c.frps_name}）`,
+    value: c.id,
+  }))
+})
+
+const xtcpProtocolOptions: SelectOption[] = [
+  { label: '默认（quic）', value: '' },
+  { label: 'quic', value: 'quic' },
+  { label: 'kcp', value: 'kcp' },
+]
+
+watch(
+  () => props.show,
+  (open) => {
+    if (!open) return
+    submitError.value = null
+    if (props.editing) {
+      const e = props.editing
+      form.tunnel_id = e.tunnel_id
+      form.frpc_id = e.frpc_id
+      form.name = e.name ?? ''
+      form.enabled = e.enabled
+      form.bind_addr = e.bind_addr || '127.0.0.1'
+      form.bind_port = e.bind_port ?? null
+      const opts = e.options ?? {}
+      form.use_encryption = opts.use_encryption ?? false
+      form.use_compression = opts.use_compression ?? false
+      form.protocol = opts.protocol ?? ''
+      form.keep_tunnel_open = opts.keep_tunnel_open ?? false
+      form.max_retries_an_hour = opts.max_retries_an_hour ?? null
+      form.min_retry_interval = opts.min_retry_interval ?? null
+    } else {
+      const tid = props.defaultTunnelId || privateTunnels.value[0]?.id || ''
+      form.tunnel_id = tid
+      const t = privateTunnels.value.find((item) => item.id === tid)
+      const matchedFrpc = t
+        ? props.frpcList.find((c) => c.frps_id === t.frps_id && c.id !== t.frpc_id) ??
+          props.frpcList.find((c) => c.frps_id === t.frps_id)
+        : props.frpcList[0]
+      form.frpc_id = matchedFrpc?.id ?? ''
+      form.name = t ? `${t.name}-visitor` : ''
+      form.enabled = true
+      form.bind_addr = '127.0.0.1'
+      form.bind_port = null
+      form.use_encryption = false
+      form.use_compression = false
+      form.protocol = ''
+      form.keep_tunnel_open = false
+      form.max_retries_an_hour = null
+      form.min_retry_interval = null
+    }
+  },
+)
+
+watch(
+  () => form.tunnel_id,
+  (tid) => {
+    if (isEdit.value || !tid) return
+    const t = privateTunnels.value.find((item) => item.id === tid)
+    if (!t) return
+    const valid = props.frpcList.some((c) => c.id === form.frpc_id && c.frps_id === t.frps_id)
+    if (!valid) {
+      const matched = props.frpcList.find((c) => c.frps_id === t.frps_id)
+      form.frpc_id = matched?.id ?? ''
+    }
+  },
+)
+
+function buildOptions(): VisitorOptions {
+  const opts: VisitorOptions = {}
+  if (form.use_encryption) opts.use_encryption = true
+  if (form.use_compression) opts.use_compression = true
+  if (isXtcp.value) {
+    if (form.protocol) opts.protocol = form.protocol
+    if (form.keep_tunnel_open) opts.keep_tunnel_open = true
+    if (form.max_retries_an_hour !== null) opts.max_retries_an_hour = form.max_retries_an_hour
+    if (form.min_retry_interval !== null) opts.min_retry_interval = form.min_retry_interval
+  }
+  return opts
+}
+
+async function handleSubmit() {
+  submitError.value = null
+  if (!isEdit.value && (!form.tunnel_id || !form.frpc_id)) {
+    submitError.value = new Error('请选择目标安全隧道以及同一 frps 下的访问端 frpc')
+    return
+  }
+  if (!form.name.trim()) {
+    submitError.value = new Error('请填写访问端名称')
+    return
+  }
+  if (!form.bind_port) {
+    submitError.value = new Error('请填写本地绑定端口（bind_port）')
+    return
+  }
+
+  saving.value = true
+  try {
+    let saved: Visitor
+    if (isEdit.value && props.editing) {
+      const patchFields: Schemas['VisitorFields'] = {
+        name: form.name.trim(),
+        enabled: form.enabled,
+        bind_addr: form.bind_addr.trim() || '127.0.0.1',
+        bind_port: form.bind_port,
+        options: buildOptions(),
+      }
+      saved = await unwrap(
+        api.PATCH('/visitors/{id}', {
+          params: { path: { id: props.editing.id } },
+          body: patchFields as Schemas['VisitorPatch'],
+        }),
+      )
+      emit('saved', saved, false)
+    } else {
+      saved = await unwrap(
+        api.POST('/visitors', {
+          body: {
+            frpc_id: form.frpc_id,
+            tunnel_id: form.tunnel_id,
+            name: form.name.trim(),
+            enabled: form.enabled,
+            bind_addr: form.bind_addr.trim() || '127.0.0.1',
+            bind_port: form.bind_port,
+            options: buildOptions(),
+          },
+        }),
+      )
+      emit('saved', saved, true)
+    }
+    emit('update:show', false)
+  } catch (err) {
+    submitError.value = err
+  } finally {
+    saving.value = false
+  }
+}
+
+function close() {
+  if (saving.value) return
+  emit('update:show', false)
+}
+</script>
+
+<template>
+  <NModal
+    :show="show"
+    preset="card"
+    :title="isEdit ? `编辑访问端：${editing?.name}` : '新建访问端（Visitor）'"
+    :mask-closable="!saving"
+    :close-on-esc="!saving"
+    :closable="!saving"
+    style="width: min(560px, calc(100vw - 24px))"
+    @update:show="(v) => !v && close()"
+  >
+    <div class="visitor-form-wrap">
+      <NAlert v-if="!isEdit && privateTunnels.length === 0" type="info">
+        当前没有 stcp、sudp 或 xtcp 隧道。请先创建此类安全隧道后再添加访问端。
+      </NAlert>
+
+      <ErrorAlert :error="submitError" />
+
+      <NForm label-placement="top" :disabled="saving" @submit.prevent="handleSubmit">
+        <template v-if="!isEdit">
+          <NFormItem
+            label="目标安全隧道（stcp / sudp / xtcp）"
+            required
+            :validation-status="fieldErrors.tunnel_id ? 'error' : undefined"
+            :feedback="fieldErrors.tunnel_id"
+          >
+            <NSelect
+              v-model:value="form.tunnel_id"
+              :options="tunnelOptions"
+              placeholder="选择目标隧道"
+              filterable
+            />
+          </NFormItem>
+
+          <NFormItem
+            label="访问端所属 frpc（必须连接同一台 frps）"
+            required
+            :validation-status="fieldErrors.frpc_id ? 'error' : undefined"
+            :feedback="fieldErrors.frpc_id"
+          >
+            <NSelect
+              v-model:value="form.frpc_id"
+              :options="eligibleFrpcOptions"
+              placeholder="选择访问端设备连接"
+              filterable
+            />
+          </NFormItem>
+        </template>
+
+        <div class="form-row-2">
+          <NFormItem
+            label="访问端名称"
+            required
+            :validation-status="fieldErrors.name ? 'error' : undefined"
+            :feedback="fieldErrors.name"
+          >
+            <NInput v-model:value="form.name" placeholder="例如：本地访问 SSH" maxlength="64" />
+          </NFormItem>
+
+          <NFormItem label="启用状态">
+            <NSwitch v-model:value="form.enabled" />
+          </NFormItem>
+        </div>
+
+        <div class="form-row-2">
+          <NFormItem label="本地监听地址（bind_addr）">
+            <NInput v-model:value="form.bind_addr" placeholder="127.0.0.1" />
+          </NFormItem>
+
+          <NFormItem
+            label="本地监听端口（bind_port）"
+            required
+            :validation-status="fieldErrors.bind_port ? 'error' : undefined"
+            :feedback="fieldErrors.bind_port"
+          >
+            <NInputNumber
+              v-model:value="form.bind_port"
+              :min="1"
+              :max="65535"
+              placeholder="如 16000"
+              style="width: 100%"
+            />
+          </NFormItem>
+        </div>
+
+        <NCollapse>
+          <NCollapseItem title="高级选项（加密、压缩、XTCP 参数）" name="advanced">
+            <div class="form-row-2">
+              <NFormItem label="传输加密（use_encryption）">
+                <NSwitch v-model:value="form.use_encryption" />
+              </NFormItem>
+              <NFormItem label="传输压缩（use_compression）">
+                <NSwitch v-model:value="form.use_compression" />
+              </NFormItem>
+            </div>
+
+            <template v-if="isXtcp">
+              <div class="form-row-2">
+                <NFormItem label="XTCP 传输协议">
+                  <NSelect v-model:value="form.protocol" :options="xtcpProtocolOptions" />
+                </NFormItem>
+                <NFormItem label="保持隧道常开（keep_tunnel_open）">
+                  <NSwitch v-model:value="form.keep_tunnel_open" />
+                </NFormItem>
+              </div>
+              <div class="form-row-2">
+                <NFormItem label="每小时最大重试次数">
+                  <NInputNumber v-model:value="form.max_retries_an_hour" :min="1" clearable style="width: 100%" />
+                </NFormItem>
+                <NFormItem label="最小重试间隔（秒）">
+                  <NInputNumber v-model:value="form.min_retry_interval" :min="1" clearable style="width: 100%" />
+                </NFormItem>
+              </div>
+            </template>
+          </NCollapseItem>
+        </NCollapse>
+      </NForm>
+    </div>
+
+    <template #footer>
+      <NSpace justify="end">
+        <NButton :disabled="saving" @click="close">取消</NButton>
+        <NButton
+          type="primary"
+          :loading="saving"
+          :disabled="!isEdit && (privateTunnels.length === 0 || eligibleFrpcOptions.length === 0)"
+          @click="handleSubmit"
+        >
+          {{ isEdit ? '保存修改' : '创建访问端' }}
+        </NButton>
+      </NSpace>
+    </template>
+  </NModal>
+</template>
+
+<style scoped>
+.visitor-form-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.form-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+@media (max-width: 640px) {
+  .form-row-2 {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
