@@ -2,9 +2,11 @@ package auth
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -19,11 +21,12 @@ func (m *Module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err := validPassword("new_password", body.New); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	attempt, err := m.reserveAttempt(w, r, "")
 	if err != nil {
 		return err
 	}
-	a, err := m.confirmPassword(w, r, body.Current)
+	defer attempt.release(r.Context())
+	a, err := m.confirmPassword(w, r, attempt, body.Current, "current_password", "auth.password_change")
 	if err != nil {
 		return err
 	}
@@ -45,9 +48,6 @@ func (m *Module) changePassword(w http.ResponseWriter, r *http.Request) error {
 		if err := revokeOtherRows(ctx, tx); err != nil {
 			return err
 		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
-		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.password_change", TargetType: "admin"})
 	})
 	if err != nil {
@@ -55,4 +55,33 @@ func (m *Module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+func credentialField(field, code, message string) error {
+	return apierr.Validation(apierr.FieldError{Field: field, Code: code, Message: message})
+}
+
+// ConfirmPassword 在受管理员会话保护的请求中确认当前密码，不授予新权限。
+func (m *Module) ConfirmPassword(w http.ResponseWriter, r *http.Request, password string) error {
+	ctx := r.Context()
+	if err := sessionActive(ctx, m.DB); err != nil {
+		return err
+	}
+	a, err := m.reserveAttempt(w, r, "")
+	if err != nil {
+		return err
+	}
+	defer a.release(ctx)
+	before, err := m.confirmPassword(w, r, a, password, "password", "auth.password_confirm")
+	if err != nil {
+		return err
+	}
+	after, err := readAdmin(ctx, m.DB)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && before != after) {
+		return apierr.Unauthorized()
+	}
+	if err != nil {
+		return err
+	}
+	return sessionActive(ctx, m.DB)
 }

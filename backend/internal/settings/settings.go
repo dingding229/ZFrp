@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,7 +48,7 @@ func (s *Settings) ptr(field string) any {
 	}
 }
 
-func load(ctx context.Context, q store.Querier) (Settings, error) {
+func (m *Module) load(ctx context.Context, q store.Querier) (Settings, error) {
 	s := defaults()
 	rows, err := q.QueryContext(ctx, `SELECT key, value FROM settings WHERE key >= 'general.' AND key < 'general/'`)
 	if err != nil {
@@ -62,10 +61,15 @@ func load(ctx context.Context, q store.Querier) (Settings, error) {
 			return Settings{}, err
 		}
 		field := strings.TrimPrefix(key, prefix)
-		if dest := s.ptr(field); dest != nil {
+		candidate := s
+		if dest := candidate.ptr(field); dest != nil {
 			if err := decodeField(field, []byte(value), dest); err != nil {
-				return Settings{}, errors.New("数据库中的通用设置无效：" + field)
+				if m.Log != nil {
+					m.Log.WarnContext(ctx, "忽略无效的存量设置并使用默认值", "field", field)
+				}
+				continue
 			}
+			s = candidate
 		}
 	}
 	return s, rows.Err()
@@ -73,7 +77,7 @@ func load(ctx context.Context, q store.Querier) (Settings, error) {
 
 // Get 返回生效设置；仅供服务调用的安装地址会回退到启动配置。
 func (m *Module) Get(ctx context.Context) (Settings, error) {
-	s, err := load(ctx, m.DB)
+	s, err := m.load(ctx, m.DB)
 	if err == nil && s.PublicURL == "" && m.PublicURL != nil {
 		s.PublicURL = m.PublicURL.String()
 	}
@@ -91,7 +95,7 @@ func (m *Module) Location(ctx context.Context) (*time.Location, error) {
 
 func (m *Module) get(w http.ResponseWriter, r *http.Request) error {
 	// 管理界面读取存储值，空字符串表示使用启动配置。
-	s, err := load(r.Context(), m.DB)
+	s, err := m.load(r.Context(), m.DB)
 	if err != nil {
 		return err
 	}
@@ -169,7 +173,7 @@ func (m *Module) patch(w http.ResponseWriter, r *http.Request) error {
 	var s Settings
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		s, err = load(ctx, tx)
+		s, err = m.load(ctx, tx)
 		if err != nil {
 			return err
 		}

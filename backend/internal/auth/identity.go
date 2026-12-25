@@ -122,13 +122,14 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	attempt, err := m.reserveAttempt(w, r, "setup")
 	if err != nil {
 		return err
 	}
+	defer attempt.release(r.Context())
 	got, want := sha256.Sum256([]byte(body.SetupToken)), sha256.Sum256([]byte(m.setupCode))
 	if !m.validSetupCode() || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-		return apierr.New(http.StatusForbidden, "invalid_setup_token", "初始化码无效")
+		return m.auditedRejection(r.Context(), attempt, "auth.setup", apierr.New(http.StatusForbidden, "invalid_setup_token", "初始化码无效"))
 	}
 	if strings.TrimSpace(body.Username) == "" || utf8.RuneCountInString(body.Username) > 64 {
 		return fieldError("username", "用户名须为 1–64 字符且不能仅含空白")
@@ -161,9 +162,6 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
-		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.setup", TargetType: "admin"})
 	})
 	if err != nil {
@@ -186,11 +184,23 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	ctx := r.Context()
+	source := sourceKey(httpapi.ClientIP(ctx))
+	challengeKey := "challenge:" + source
+	if body.TOTPCode == "" {
+		window, err := attemptBlock(ctx, m.DB, challengeKey, time.Now())
+		if err != nil {
+			return err
+		}
+		if window > 0 {
+			return m.denyAttempt(w, source, window)
+		}
+	}
+	attempt, err := m.reserveAttempt(w, r, "")
 	if err != nil {
 		return err
 	}
-	ctx := r.Context()
+	defer attempt.release(ctx)
 	a, err := readAdmin(ctx, m.DB)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -204,50 +214,71 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 	var session issuedSession
 	var rejected error
 	var omitted bool
+	var wait time.Duration
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		current, err := readAdmin(ctx, tx)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if matched != 1 || current != a {
-			rejected = invalidCredentials()
-			omitted, err = m.recordLoginFailure(ctx, tx)
+		fail := func(action string, failure error, count bool) error {
+			rejected = failure
+			if count {
+				if err := attempt.retain(ctx, tx); err != nil {
+					return err
+				}
+			}
+			var err error
+			omitted, err = m.recordAuthFailure(ctx, tx, action)
 			return err
 		}
+		if matched != 1 {
+			return fail("auth.login", invalidCredentials(), true)
+		}
+		if current != a {
+			rejected = invalidCredentials()
+			return nil
+		}
+		detail := map[string]any{}
 		if current.totp {
 			if body.TOTPCode == "" {
-				rejected = apierr.New(http.StatusUnauthorized, "totp_required", "需要两步验证码")
-				// 正确的密码进入验证码步骤，不算一次失败。
-				_, err := tx.ExecContext(ctx, `DELETE FROM login_attempts WHERE id = ?`, attempt)
+				now := time.Now()
+				wait, err = attemptBlock(ctx, tx, challengeKey, now)
+				if err != nil || wait > 0 {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO login_attempts(ip,success,created_at) VALUES(?,0,?)`, challengeKey, store.Millis(now)); err != nil {
+					return err
+				}
+				return fail("auth.login_challenge", apierr.New(http.StatusUnauthorized, "totp_required", "需要两步验证码"), false)
+			}
+			factor, delay, err := m.verifyFactor(ctx, tx, body.TOTPCode)
+			wait = delay
+			if err != nil || wait > 0 {
 				return err
 			}
-			ok, err := m.consumeFactor(ctx, tx, body.TOTPCode, m.factorTime())
-			if err != nil {
-				return err
+			if factor == "" {
+				return fail("auth.login", invalidFactor(), true)
 			}
-			if !ok {
-				rejected = invalidFactor()
-				omitted, err = m.recordLoginFailure(ctx, tx)
-				return err
-			}
-		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
+			detail["factor"] = factor
 		}
 		session, err = issueSession(r, tx)
 		if err != nil {
 			return err
 		}
-		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.login", TargetType: "session", TargetID: session.id})
+		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.login", TargetType: "session", TargetID: session.id, Detail: detail})
 	})
 	if err != nil {
 		return err
 	}
+	if wait > 0 {
+		return m.denyAttempt(w, source, wait)
+	}
 	if rejected != nil {
+		attempt.settled = attempt.kept
 		if omitted {
-			m.throttle.note(httpapi.ClientIP(ctx), false)
+			m.throttle.note(source, false)
 		}
-		if apierr.From(rejected).Code != "totp_required" && m.Bus != nil {
+		if attempt.kept && m.Bus != nil {
 			m.Bus.Publish(events.LoginFailed, "", nil)
 		}
 		return rejected

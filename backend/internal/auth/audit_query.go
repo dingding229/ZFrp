@@ -70,7 +70,12 @@ func (m *Module) listAuditLogs(w http.ResponseWriter, r *http.Request) error {
 	out := httpapi.Page[auditView]{Items: make([]auditView, 0), Page: page.Page, PageSize: page.Size}
 	ctx := r.Context()
 	// 同一快照读取总数和当前页；所有过滤值通过 SQL 参数传递。
-	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	tx, err := m.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	err = func() error {
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)`+condition, args...).Scan(&out.Total); err != nil {
 			return err
 		}
@@ -103,8 +108,11 @@ func (m *Module) listAuditLogs(w http.ResponseWriter, r *http.Request) error {
 			out.Items = append(out.Items, item)
 		}
 		return rows.Err()
-	})
+	}()
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, out)

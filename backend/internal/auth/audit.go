@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -41,9 +42,9 @@ func (m *Module) Record(ctx context.Context, q store.Querier, e AuditEntry) erro
 		result = "failure"
 	}
 	_, err = q.ExecContext(ctx, `INSERT INTO audit_logs
-		(id, actor, action, target_type, target_id, ip, request_id, result, detail, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id.New(id.Audit), e.Actor, e.Action,
-		e.TargetType, e.TargetID, httpapi.ClientIP(ctx), httpapi.RequestID(ctx), result, string(encoded), store.Millis(time.Now()))
+		(id, actor, action, target_type, target_id, ip, request_id, result, detail, created_at, source_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id.New(id.Audit), e.Actor, e.Action,
+		e.TargetType, e.TargetID, httpapi.ClientIP(ctx), httpapi.RequestID(ctx), result, string(encoded), store.Millis(time.Now()), sourceKey(httpapi.ClientIP(ctx)))
 	return err
 }
 
@@ -76,29 +77,29 @@ const (
 	globalFailureAuditLimit    = 120
 )
 
-// recordLoginFailure 只限量失败记录；不影响真正的限速、失败事件或成功审计。
+// recordAuthFailure 只限量失败记录；不影响真正的限速、失败事件或成功审计。
 // 返回是否省略，调用方应在事务提交后更新汇总。
-func (m *Module) recordLoginFailure(ctx context.Context, q store.Querier) (bool, error) {
+func (m *Module) recordAuthFailure(ctx context.Context, q store.Querier, action string) (bool, error) {
 	var recent int
 	now := time.Now()
 	start, end := store.Millis(now.Add(-time.Minute)), store.Millis(now)
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs
-		WHERE action = 'auth.login' AND result = 'failure' AND ip = ? AND created_at > ? AND created_at <= ? LIMIT ?)`,
-		httpapi.ClientIP(ctx), start, end, perSourceFailureAuditLimit).Scan(&recent); err != nil {
+		WHERE action LIKE 'auth.%' AND action <> 'auth.failure_summary' AND result = 'failure' AND source_key = ? AND created_at > ? AND created_at <= ? LIMIT ?)`,
+		sourceKey(httpapi.ClientIP(ctx)), start, end, perSourceFailureAuditLimit).Scan(&recent); err != nil {
 		return false, err
 	}
 	if recent >= perSourceFailureAuditLimit {
 		return true, nil
 	}
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs
-		WHERE action = 'auth.login' AND result = 'failure' AND created_at > ? AND created_at <= ? LIMIT ?)`,
+		WHERE action LIKE 'auth.%' AND action <> 'auth.failure_summary' AND result = 'failure' AND created_at > ? AND created_at <= ? LIMIT ?)`,
 		start, end, globalFailureAuditLimit).Scan(&recent); err != nil {
 		return false, err
 	}
 	if recent >= globalFailureAuditLimit {
 		return true, nil
 	}
-	return false, m.Record(ctx, q, AuditEntry{Actor: "admin", Action: "auth.login", Failed: true})
+	return false, m.Record(ctx, q, AuditEntry{Actor: "admin", Action: action, Failed: true})
 }
 
 // PruneAuditBefore 删除一个小批次，以便保留策略可以释放写锁后再继续。
@@ -109,4 +110,26 @@ func (m *Module) PruneAuditBefore(ctx context.Context, q store.Querier, cutoff t
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// 记录已经完成但被拒绝的验证；绝不带凭证内容。
+func (m *Module) auditedRejection(ctx context.Context, attempt *attemptReservation, action string, rejected error) error {
+	attempt.kept = true
+	var omitted bool
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := attempt.retain(ctx, tx); err != nil {
+			return err
+		}
+		var err error
+		omitted, err = m.recordAuthFailure(ctx, tx, action)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	attempt.settled = true
+	if omitted {
+		m.throttle.note(sourceKey(httpapi.ClientIP(ctx)), false)
+	}
+	return rejected
 }

@@ -17,7 +17,7 @@ func (m *Module) pruneAudit(ctx context.Context, p auditPruner, now time.Time) e
 	for range 10 { // 每次运行有固定批次数量，批间释放 SQLite 写锁。
 		var removed int64
 		err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
-			s, err := load(ctx, tx)
+			s, err := m.load(ctx, tx)
 			if err != nil {
 				return err
 			}

@@ -154,3 +154,17 @@ func TestInstallURLFallsBackToStartupPublicURL(t *testing.T) {
 		t.Fatalf("fallback not restored: %+v %v", s, err)
 	}
 }
+
+func TestInvalidStoredSettingFallsBackAndCanBeRepaired(t *testing.T) {
+	m, h := settingFixture(t)
+	if _, err := m.DB.ExecContext(t.Context(), `INSERT INTO settings(key,value,updated_at) VALUES ('general.audit_retention_days','null',0),('general.timezone','"Never/AZone"',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := m.Get(t.Context()); err != nil || s.AuditRetentionDays != defaults().AuditRetentionDays || s.Timezone != "UTC" {
+		t.Fatalf("default fallback: %+v %v", s, err)
+	}
+	requireStatus(t, settingsRequest(t.Context(), h, http.MethodPatch, `{"timezone":"Asia/Shanghai","audit_retention_days":14}`), 200)
+	if s, err := m.Get(t.Context()); err != nil || s.AuditRetentionDays != 14 || s.Timezone != "Asia/Shanghai" {
+		t.Fatalf("repair not persisted: %+v %v", s, err)
+	}
+}

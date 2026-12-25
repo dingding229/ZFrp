@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,7 +19,7 @@ import (
 )
 
 func remote(ip string) func(*http.Request) {
-	return func(r *http.Request) { r.RemoteAddr = ip + ":8080" }
+	return func(r *http.Request) { r.RemoteAddr = net.JoinHostPort(ip, "8080") }
 }
 
 func readReply[T any](t *testing.T, data []byte) T {
@@ -163,7 +164,8 @@ func TestPasswordChangeRevokesOthersAndRequiresOldPassword(t *testing.T) {
 		return fmt.Sprintf(`{"current_password":%q,"new_password":"new fictional long password"}`, old)
 	}
 	w = f.request("POST", "/auth/password", makeBody("wrong password"), current, nil)
-	expectStatus(t, w, http.StatusUnauthorized)
+	requireField(t, w, "current_password", "invalid_credentials")
+	expectStatus(t, f.request("GET", "/auth/me", "", current, nil), http.StatusOK)
 	expectStatus(t, f.request("GET", "/auth/me", "", other, nil), http.StatusOK)
 	expectStatus(t, f.request("POST", "/auth/password", makeBody("fictional long password"), current, nil), http.StatusNoContent)
 	expectStatus(t, f.request("GET", "/auth/me", "", other, nil), http.StatusUnauthorized)
@@ -188,7 +190,7 @@ func TestTOTPAndRecoverySingleUseWithEncryptedStorage(t *testing.T) {
 	expectStatus(t, w, http.StatusOK)
 	other := findCookie(t, w)
 	w = f.request("POST", "/auth/totp/setup", `{"password":"wrong password"}`, cookie, nil)
-	expectStatus(t, w, http.StatusUnauthorized)
+	requireField(t, w, "password", "invalid_credentials")
 	w = f.request("POST", "/auth/totp/setup", fmt.Sprintf(`{"password":%q}`, pass), cookie, nil)
 	expectStatus(t, w, http.StatusOK)
 	issued := readReply[map[string]string](t, w.Body.Bytes())

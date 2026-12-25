@@ -122,7 +122,7 @@ func TestSetupRequiresCodeAndHasSingleWinner(t *testing.T) {
 	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != 1 {
 		t.Fatal(counts)
 	}
-	for _, table := range []string{"admin", "sessions", "audit_logs"} {
+	for _, table := range []string{"admin", "sessions", "audit_logs WHERE action='auth.setup' AND result='success'"} {
 		var n int
 		if err := f.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("%s: count %d, err %v", table, n, err)

@@ -100,6 +100,38 @@ func (m *Module) consumeFactor(ctx context.Context, tx *sql.Tx, code string, now
 	return changed(tx.ExecContext(ctx, `UPDATE admin SET totp_last_step = ? WHERE id = 1 AND totp_last_step < ?`, step, step))
 }
 
+// 全局退避仅覆盖可猜测的短验证码；高熵一次性恢复码可用于恢复访问。
+func (m *Module) verifyFactor(ctx context.Context, tx *sql.Tx, code string) (string, time.Duration, error) {
+	method := "totp"
+	short := len(code) == 6 && strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) == -1
+	if len(code) == tokenEncoding.EncodedLen(16) {
+		method = "recovery_code"
+	}
+	now := time.Now()
+	var b factorBackoff
+	var err error
+	if short {
+		b, err = readFactorBackoff(ctx, tx, now)
+		if err != nil {
+			return "", 0, err
+		}
+		if wait := b.delay(now); wait > 0 {
+			return "", wait, nil
+		}
+	}
+	ok, err := m.consumeFactor(ctx, tx, code, m.factorTime())
+	if err != nil {
+		return "", 0, err
+	}
+	if !ok {
+		if short {
+			err = b.fail(ctx, tx, now)
+		}
+		return "", 0, err
+	}
+	return method, 0, resetFactorBackoff(ctx, tx)
+}
+
 func changed(result sql.Result, err error) (bool, error) {
 	if err != nil {
 		return false, err
@@ -122,11 +154,12 @@ func (m *Module) setupTOTP(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	attempt, err := m.reserveAttempt(w, r, "")
 	if err != nil {
 		return err
 	}
-	a, err := m.confirmPassword(w, r, body.Password)
+	defer attempt.release(r.Context())
+	a, err := m.confirmPassword(w, r, attempt, body.Password, "password", "auth.totp_setup")
 	if err != nil {
 		return err
 	}
@@ -151,9 +184,6 @@ func (m *Module) setupTOTP(w http.ResponseWriter, r *http.Request) error {
 			httpapi.PrincipalFrom(ctx).SessionID, store.Millis(now.Add(pendingLifetime)), store.Millis(now)); err != nil {
 			return err
 		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
-		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.totp_setup", TargetType: "admin"})
 	})
 	if err != nil {
@@ -173,11 +203,13 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	attempt, err := m.reserveAttempt(w, r, "")
 	if err != nil {
 		return err
 	}
 	ctx := r.Context()
+	defer attempt.release(ctx)
+	var factorInvalid bool
 	codes := make([]string, recoveryCount)
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := sessionActive(ctx, tx); err != nil {
@@ -205,7 +237,8 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 		defer clear(key)
 		step, ok := matchTOTP(key, body.Code, m.factorTime(), 0)
 		if !ok {
-			return invalidFactor()
+			factorInvalid = true
+			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE admin SET totp_secret_enc = ?, totp_enabled = 1, totp_last_step = ?,
 			totp_pending_enc = NULL, totp_pending_session_id = NULL, totp_pending_until = NULL, updated_at = ? WHERE id = 1`,
@@ -225,13 +258,13 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 		if err := revokeOtherRows(ctx, tx); err != nil {
 			return err
 		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
-		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.totp_enable", TargetType: "admin"})
 	})
 	if err != nil {
 		return err
+	}
+	if factorInvalid {
+		return m.auditedRejection(ctx, attempt, "auth.totp_enable", credentialField("code", "invalid_totp", "验证码无效"))
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]string{"codes": codes})
 }
@@ -244,15 +277,18 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r)
+	attempt, err := m.reserveAttempt(w, r, "")
 	if err != nil {
 		return err
 	}
-	a, err := m.confirmPassword(w, r, body.Password)
+	defer attempt.release(r.Context())
+	a, err := m.confirmPassword(w, r, attempt, body.Password, "password", "auth.totp_disable")
 	if err != nil {
 		return err
 	}
 	ctx := r.Context()
+	var factorInvalid bool
+	var wait time.Duration
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		current, err := confirmedAdmin(ctx, tx, a)
 		if err != nil {
@@ -261,12 +297,14 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 		if !current.totp {
 			return totpConflict(false)
 		}
-		ok, err := m.consumeFactor(ctx, tx, body.Code, m.factorTime())
-		if err != nil {
+		factor, delay, err := m.verifyFactor(ctx, tx, body.Code)
+		wait = delay
+		if err != nil || wait > 0 {
 			return err
 		}
-		if !ok {
-			return invalidFactor()
+		if factor == "" {
+			factorInvalid = true
+			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE admin SET totp_enabled = 0, totp_last_step = 0, totp_secret_enc = NULL,
 			totp_pending_enc = NULL, totp_pending_session_id = NULL, totp_pending_until = NULL, updated_at = ? WHERE id = 1`, store.Millis(time.Now())); err != nil {
@@ -278,19 +316,22 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 		if err := revokeOtherRows(ctx, tx); err != nil {
 			return err
 		}
-		if err := acceptAttempt(ctx, tx, attempt); err != nil {
-			return err
-		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.totp_disable", TargetType: "admin"})
 	})
 	if err != nil {
 		return err
 	}
+	if wait > 0 {
+		return m.denyAttempt(w, sourceKey(httpapi.ClientIP(ctx)), wait)
+	}
+	if factorInvalid {
+		return m.auditedRejection(ctx, attempt, "auth.totp_disable", credentialField("code", "invalid_totp", "验证码或恢复码无效"))
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
-func (m *Module) confirmPassword(w http.ResponseWriter, r *http.Request, password string) (administrator, error) {
+func (m *Module) confirmPassword(w http.ResponseWriter, r *http.Request, attempt *attemptReservation, password, field, action string) (administrator, error) {
 	ctx := r.Context()
 	a, err := readAdmin(ctx, m.DB)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -302,7 +343,7 @@ func (m *Module) confirmPassword(w http.ResponseWriter, r *http.Request, passwor
 	ok := checkPassword(a.hash, password)
 	m.releasePassword()
 	if ok != 1 {
-		return a, invalidCredentials()
+		return a, m.auditedRejection(ctx, attempt, action, credentialField(field, "invalid_credentials", "当前密码错误"))
 	}
 	return a, nil
 }
