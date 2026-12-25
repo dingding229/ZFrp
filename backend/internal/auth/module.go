@@ -39,6 +39,7 @@ type Module struct {
 	setupCode          string
 	generatedSetupCode bool
 	passwordSlots      chan struct{}
+	passwordAdmission  chan struct{}
 }
 
 var (
@@ -53,7 +54,7 @@ func New(d Deps) *Module {
 	if code == "" {
 		code = randomToken(24)
 	}
-	return &Module{Deps: d, setupCode: code, generatedSetupCode: generated, passwordSlots: make(chan struct{}, 2)}
+	return &Module{Deps: d, setupCode: code, generatedSetupCode: generated, passwordSlots: make(chan struct{}, 2), passwordAdmission: make(chan struct{}, 10)}
 }
 
 func (m *Module) Routes(r httpapi.Router) {

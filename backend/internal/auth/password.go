@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
@@ -58,12 +60,34 @@ func checkPassword(hash, password string) int {
 }
 
 func (m *Module) acquirePassword(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	busy := apierr.New(http.StatusServiceUnavailable, "auth_busy", "登录服务繁忙，请稍后再试")
+	select {
+	case m.passwordAdmission <- struct{}{}:
+	default:
+		return busy
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
 	case m.passwordSlots <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			m.releasePassword()
+			return err
+		}
 		return nil
+	case <-timer.C:
+		<-m.passwordAdmission
+		return busy
 	case <-ctx.Done():
+		<-m.passwordAdmission
 		return ctx.Err()
 	}
 }
 
-func (m *Module) releasePassword() { <-m.passwordSlots }
+func (m *Module) releasePassword() {
+	<-m.passwordSlots
+	<-m.passwordAdmission
+}

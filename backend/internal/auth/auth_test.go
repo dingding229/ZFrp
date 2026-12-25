@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -197,7 +198,7 @@ func TestExpiredSessionAndCrossSiteLoginDenied(t *testing.T) {
 		expectStatus(t, w, http.StatusForbidden)
 	}
 	w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") })
-	expectStatus(t, w, http.StatusUnsupportedMediaType)
+	expectStatus(t, w, http.StatusBadRequest)
 	if _, err := f.DB.ExecContext(t.Context(), `UPDATE sessions SET expires_at = ?`, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
@@ -233,5 +234,166 @@ func TestAuditorRedactsNestedDetailsAndUsesTransaction(t *testing.T) {
 	}
 	if strings.Contains(detail, "fake ") || strings.Count(detail, "[已脱敏]") != 4 || !strings.Contains(detail, `"count":1`) {
 		t.Fatal(detail)
+	}
+}
+
+func TestUpgradeAndProxyOriginProtection(t *testing.T) {
+	f := fixture(t)
+	w := f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	expectStatus(t, w, http.StatusCreated)
+	cookie := findCookie(t, w)
+	for _, tc := range []struct {
+		host, origin, site string
+		want               int
+	}{
+		{"panel.example", "https://unrelated.example", "", 403},
+		{"panel.example", "https://panel.example", "same-site", 403},
+		{"panel.example", "https://panel.example", "same-origin", 200},
+		{"panel.example:443", "https://panel.example", "same-origin", 200},
+		{"panel.example", "https://panel.example:443", "same-origin", 200},
+		{"panel.example:8443", "https://panel.example", "same-origin", 403},
+		{"panel.example:8443", "https://panel.example:8443", "same-origin", 200},
+		{"upstream.example", "https://panel.example", "same-origin", 403},
+	} {
+		w = f.request("GET", "/auth/me", "", cookie, func(r *http.Request) {
+			r.Host = tc.host
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+		})
+		expectStatus(t, w, tc.want)
+		if tc.host == "upstream.example" && !strings.Contains(w.Body.String(), "反向代理") {
+			t.Fatal(w.Body.String())
+		}
+	}
+	w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") })
+	expectStatus(t, w, http.StatusOK)
+	if findCookie(t, w).Secure {
+		t.Fatal("untrusted forwarding header influenced cookie")
+	}
+}
+
+func TestAuditRedactsContractWriteOnlyFields(t *testing.T) {
+	for _, field := range []string{"auth_token", "secret_key", "http_password", "lb_group_key", "plugin_password", "bot_token", "password", "url", "signing_secret", "passphrase", "request_headers", "response_headers", "X-Auth-Key", "private-key", "recoveryCodes"} {
+		t.Run(field, func(t *testing.T) {
+			data := map[string]any{field: "sample credential"}
+			redactDetail(data)
+			if data[field] != "[已脱敏]" {
+				t.Fatal("sensitive field wasn't redacted")
+			}
+		})
+	}
+}
+
+func TestAuditFailureRollsBackSetupAndLogin(t *testing.T) {
+	f := fixture(t)
+	denyAudit := func() {
+		t.Helper()
+		if _, err := f.DB.ExecContext(t.Context(), `CREATE TRIGGER reject_audit BEFORE INSERT ON audit_logs
+			BEGIN SELECT RAISE(ABORT, 'test audit failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	denyAudit()
+	w := f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	expectStatus(t, w, http.StatusInternalServerError)
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("failed setup issued cookie")
+	}
+	found, err := f.initialized(t.Context())
+	if err != nil || found {
+		t.Fatalf("failed setup left admin: %v %v", found, err)
+	}
+	if _, err := f.DB.ExecContext(t.Context(), `DROP TRIGGER reject_audit`); err != nil {
+		t.Fatal(err)
+	}
+	w = f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	expectStatus(t, w, http.StatusCreated)
+	cookie := findCookie(t, w)
+	denyAudit()
+	w = f.request("POST", "/auth/login", loginRequest, cookie, nil)
+	expectStatus(t, w, http.StatusInternalServerError)
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("failed login issued cookie")
+	}
+	expectStatus(t, f.request("GET", "/auth/me", "", cookie, nil), http.StatusOK)
+}
+
+func TestSetupCodeOutputAndStrength(t *testing.T) {
+	f := fixture(t)
+	m := New(Deps{DB: f.DB, Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))})
+	var out bytes.Buffer
+	if err := m.announceSetup(t.Context(), &out); err != nil || !strings.Contains(out.String(), m.setupCode) {
+		t.Fatalf("generated setup code not printed at error log level: %v", err)
+	}
+	out.Reset()
+	if err := f.announceSetup(t.Context(), &out); err != nil || out.Len() != 0 {
+		t.Fatal("configured code printed")
+	}
+	f.setupCode = "short"
+	if err := f.announceSetup(t.Context(), &out); err == nil || strings.Contains(err.Error(), f.setupCode) {
+		t.Fatal("weak code not rejected safely")
+	}
+	w := f.request("POST", "/auth/setup", strings.Replace(setupRequest, "fixture-initialization", "short", 1), nil, nil)
+	expectStatus(t, w, http.StatusForbidden)
+}
+
+func TestPasswordQueueLimitAndTimeout(t *testing.T) {
+	m := New(Deps{})
+	for range cap(m.passwordSlots) {
+		if err := m.acquirePassword(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range cap(m.passwordAdmission) - cap(m.passwordSlots) {
+		m.passwordAdmission <- struct{}{}
+	}
+	if got := apierr.From(m.acquirePassword(t.Context())).Code; got != "auth_busy" {
+		t.Fatalf("admission limit: %s", got)
+	}
+	<-m.passwordAdmission
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if got := apierr.From(m.acquirePassword(ctx)).Code; got != "auth_busy" {
+		t.Fatalf("queue wait timeout: %s", got)
+	}
+	if len(m.passwordAdmission) != cap(m.passwordAdmission)-1 {
+		t.Fatal("admission slot leaked")
+	}
+}
+
+func TestRevokeOnlySelectedSessions(t *testing.T) {
+	f := fixture(t)
+	w := f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	expectStatus(t, w, http.StatusCreated)
+	current := findCookie(t, w)
+	w = f.request("POST", "/auth/login", loginRequest, nil, nil)
+	expectStatus(t, w, http.StatusOK)
+	other := findCookie(t, w)
+	w = f.request("POST", "/auth/login", loginRequest, nil, nil)
+	expectStatus(t, w, http.StatusOK)
+	third := findCookie(t, w)
+	sidHash := sha256.Sum256([]byte(other.Value))
+	var sid string
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT id FROM sessions WHERE token_hash = ?`, sidHash[:]).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	expectStatus(t, f.request("DELETE", "/auth/sessions/"+sid, "", current, nil), http.StatusNoContent)
+	expectStatus(t, f.request("GET", "/auth/me", "", other, nil), http.StatusUnauthorized)
+	expectStatus(t, f.request("GET", "/auth/me", "", third, nil), http.StatusOK)
+	expectStatus(t, f.request("DELETE", "/auth/sessions", "", current, nil), http.StatusNoContent)
+	expectStatus(t, f.request("GET", "/auth/me", "", third, nil), http.StatusUnauthorized)
+	expectStatus(t, f.request("GET", "/auth/me", "", current, nil), http.StatusOK)
+}
+
+func TestPasswordLengthBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		length int
+		valid  bool
+	}{{9, false}, {10, true}, {128, true}, {129, false}} {
+		if got := validPassword("password", strings.Repeat("界", tc.length)) == nil; got != tc.valid {
+			t.Fatalf("length %d: %v", tc.length, got)
+		}
 	}
 }

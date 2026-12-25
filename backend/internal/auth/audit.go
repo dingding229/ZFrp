@@ -56,7 +56,9 @@ func redactDetail(value any) {
 				strings.Contains(normalized, "password") || strings.Contains(normalized, "passwd") ||
 				strings.Contains(normalized, "recovery") || strings.Contains(normalized, "passphrase") ||
 				strings.Contains(normalized, "enrollcode") || strings.Contains(normalized, "setupcode") ||
-				strings.Contains(normalized, "sessionkey") || normalized == "code" || normalized == "otp" || normalized == "key" {
+				strings.HasSuffix(normalized, "key") || strings.HasSuffix(normalized, "url") ||
+				strings.HasSuffix(normalized, "header") || strings.HasSuffix(normalized, "headers") ||
+				normalized == "code" || normalized == "otp" {
 				v[key] = logging.Redacted
 			} else {
 				redactDetail(item)
@@ -67,4 +69,19 @@ func redactDetail(value any) {
 			redactDetail(item)
 		}
 	}
+}
+
+// recordLoginFailure 限制攻击者借失败请求扩大审计表。调用方持有写事务；
+// 同一滚动分钟最多保留 12 笔失败登录，正常业务审计不受影响。
+func (m *Module) recordLoginFailure(ctx context.Context, q store.Querier) error {
+	var recent int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs
+		WHERE created_at > ? AND action = 'auth.login' AND result = 'failure' LIMIT 12)`,
+		store.Millis(time.Now().Add(-time.Minute))).Scan(&recent); err != nil {
+		return err
+	}
+	if recent >= 12 {
+		return nil
+	}
+	return m.Record(ctx, q, AuditEntry{Actor: "admin", Action: "auth.login", Failed: true})
 }

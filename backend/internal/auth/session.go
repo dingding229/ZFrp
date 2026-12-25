@@ -38,7 +38,11 @@ func browserWrite(r *http.Request) error {
 	}
 	if origins := r.Header.Values("Origin"); len(origins) != 0 {
 		if len(origins) != 1 || originScheme(r) == "" {
-			return apierr.New(http.StatusForbidden, "cross_origin_denied", "拒绝跨站请求")
+			message := "拒绝跨站请求"
+			if fetchSite == "same-origin" {
+				message = "请求地址与面板 Host 不匹配；请确认反向代理保留原始 Host（含非默认端口）"
+			}
+			return apierr.New(http.StatusForbidden, "cross_origin_denied", message)
 		}
 	}
 	return nil
@@ -46,12 +50,26 @@ func browserWrite(r *http.Request) error {
 
 func originScheme(r *http.Request) string {
 	u, err := url.Parse(r.Header.Get("Origin"))
-	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		!strings.EqualFold(u.Host, r.Host) || (u.Scheme != "http" && u.Scheme != "https") ||
-		(r.TLS != nil && u.Scheme != "https") {
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(r.Header.Get("Origin"), "#") ||
+		(u.Scheme != "http" && u.Scheme != "https") || (r.TLS != nil && u.Scheme != "https") {
+		return ""
+	}
+	host, err := url.Parse(u.Scheme + "://" + r.Host)
+	if err != nil || host.Host != r.Host || host.User != nil || host.Hostname() == "" ||
+		!strings.EqualFold(host.Hostname(), u.Hostname()) || originPort(host) != originPort(u) {
 		return ""
 	}
 	return u.Scheme
+}
+
+func originPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func writeCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {
@@ -129,9 +147,8 @@ func (m *Module) AuthenticateAdmin(r *http.Request) (httpapi.Principal, error) {
 	}
 	cut := store.Millis(now.Add(-time.Minute))
 	if seen <= cut {
-		if _, err := m.DB.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at <= ?`, store.Millis(now), sid, cut); err != nil {
-			return p, err
-		}
+		// 最后活动时间仅作展示。写入失败（如磁盘满）不应阻止已认证的读取。
+		_, _ = m.DB.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at <= ?`, store.Millis(now), sid, cut)
 	}
 	return httpapi.Principal{SessionID: sid}, nil
 }
