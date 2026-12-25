@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a selected committed ref remotely; never exposes a host port.
 set -Eeuo pipefail
+{ # Read the whole script before executing so edits do not alter an in-flight run.
 cd "$(dirname "$0")/../../.."
 . "${ZFRP_TEST_ENV:-deploy/test/.env}"
 : "${ZFRP_TEST_HOST:?}" "${ZFRP_TEST_PORT:?}" "${ZFRP_TEST_USER:?}" "${ZFRP_TEST_KEY:?}" "${ZFRP_TEST_ROOT:?}"
@@ -20,3 +21,5 @@ tar_flags=()
 if tar --version | grep -q bsdtar; then tar_flags=(--no-xattrs --no-mac-metadata); fi
 COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \
   "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'if [ -f \"\$d/.cleanup-ok\" ]; then rm -rf -- \"\$d\"; else echo \"Test directory retained for cleanup: \$d\" >&2; fi' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\" '$suite'"
+
+}
