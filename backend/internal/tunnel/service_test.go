@@ -36,6 +36,16 @@ func (s fakeServers) Get(_ context.Context, _ store.Querier, id string) (frps.Se
 	}
 	return s.server, nil
 }
+func (s fakeServers) ListByNode(ctx context.Context, q store.Querier, id string) ([]frps.Server, error) {
+	if id != s.server.NodeID {
+		return nil, nil
+	}
+	server, err := s.Get(ctx, q, s.server.ID)
+	if err != nil {
+		return nil, err
+	}
+	return []frps.Server{server}, nil
+}
 func (fakeServers) RegisterTunnelChecker(frps.TunnelChecker) {}
 
 type fakeClients struct {
@@ -72,13 +82,32 @@ func (f fakeInstances) Get(ctx context.Context, id string) (instance.Instance, e
 	return instance.Instance{ID: c.ID, NodeID: c.NodeID, Name: c.Name, NodeName: c.NodeID, Sync: instance.Sync{Status: "pending"}}, err
 }
 
+func (f fakeInstances) Lookup(ctx context.Context, q store.Querier, id string) (instance.Instance, error) {
+	if _, ok := q.(*sql.Tx); !ok {
+		return instance.Instance{}, errors.New("status lookup is not transactional")
+	}
+	i, err := f.Get(ctx, id)
+	if err != nil {
+		return i, err
+	}
+	err = q.QueryRowContext(ctx, `SELECT status,latest,applied FROM test_sync WHERE id=?`, id).Scan(&i.Sync.Status, &i.Sync.LatestRevision, &i.Sync.AppliedRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return i, err
+}
+
 type fakeAudit struct{ fail bool }
 
 func (a fakeAudit) Record(ctx context.Context, q store.Querier, e auth.AuditEntry) error {
 	if a.fail {
 		return errors.New("audit unavailable")
 	}
-	_, err := q.ExecContext(ctx, `INSERT INTO test_audits (action,target) VALUES (?,?)`, e.Action, e.TargetID)
+	detail, err := json.Marshal(e.Detail)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO test_audits (action,target,detail) VALUES (?,?,?)`, e.Action, e.TargetID, string(detail))
 	return err
 }
 
@@ -108,7 +137,8 @@ func newFixture(t *testing.T) fixture {
  INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('s','frps.example.test',7000,x'00',0,0);
  INSERT INTO frpc_clients (id,node_id,frps_id,created_at,updated_at) VALUES ('a','na','s',0,0),('b','nb','s',0,0);
  CREATE TABLE test_deploys (instance_id TEXT NOT NULL, reason TEXT NOT NULL);
- CREATE TABLE test_audits (action TEXT NOT NULL, target TEXT NOT NULL);`)
+ CREATE TABLE test_audits (action TEXT NOT NULL, target TEXT NOT NULL,detail TEXT NOT NULL);
+ CREATE TABLE test_sync (id TEXT PRIMARY KEY,status TEXT NOT NULL,latest INTEGER NOT NULL,applied INTEGER NOT NULL);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +146,7 @@ func newFixture(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := frps.Server{ID: "s", Name: "服务端", PublicHost: "frps.example.test", BindPort: 7000, KCPBindPort: 7001, QUICBindPort: 7002, VhostHTTPPort: 8080, VhostHTTPSPort: 8443, TCPMuxConnectPort: 8000, SubdomainHost: "sub.example.test", AllowPorts: []frps.PortRange{{Start: 7000, End: 9999}}}
+	srv := frps.Server{ID: "s", NodeID: "ns", Name: "服务端", PublicHost: "frps.example.test", BindPort: 7000, KCPBindPort: 7001, QUICBindPort: 7002, VhostHTTPPort: 8080, VhostHTTPSPort: 8443, TCPMuxConnectPort: 8000, SubdomainHost: "sub.example.test", AllowPorts: []frps.PortRange{{Start: 7000, End: 9999}}}
 	clients := fakeClients{clients: map[string]frpc.Client{"a": {ID: "a", FrpsID: "s", NodeID: "na", Name: "客户甲"}, "b": {ID: "b", FrpsID: "s", NodeID: "nb", Name: "客户乙"}}}
 	mod := New(Deps{DB: db, Secrets: box, Servers: fakeServers{server: srv}, Clients: clients, Instances: fakeInstances{clients: clients}, Audit: fakeAudit{}})
 	return fixture{mod, path, ctx, srv}
@@ -325,6 +355,14 @@ func TestRenameSecretsVisitorCascadeAndAtomicRollback(t *testing.T) {
 	if !reflect.DeepEqual(clients, []string{"a", "b"}) {
 		t.Fatalf("cascaded deployment: %v", clients)
 	}
+	var detail string
+	if err := f.DB.QueryRowContext(f.ctx, `SELECT detail FROM test_audits WHERE action='tunnel.delete' AND target=?`, original.ID).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail, "新名称") || !strings.Contains(detail, "stcp") || strings.Contains(detail, "test-private-key") {
+		t.Fatalf("unexpected audit detail %s", detail)
+	}
+
 }
 
 func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
@@ -410,42 +448,83 @@ func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
 
 }
 
-func TestReportsScopedAndOutOfOrder(t *testing.T) {
+func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 	f := newFixture(t)
-	r := create(t, f, request("a", "tcp", "代理", ptr(9070)))
-	rep := protocol.InstanceStatus{Instances: []protocol.InstanceReport{{InstanceID: "a", Kind: protocol.KindFRPC, State: protocol.StateRunning, Proxies: []protocol.ProxyStatus{{Name: r.ID, Type: "tcp", Status: "running"}}}}}
+	row := create(t, f, request("a", "tcp", "代理", ptr(9070)))
+	report := protocol.InstanceReport{InstanceID: "a", Kind: protocol.KindFRPC, State: protocol.StateRunning, AppliedRevision: 1, Proxies: []protocol.ProxyStatus{{Name: row.ID, Type: "tcp", Status: "running"}}}
+	setSync := func(status string, latest, applied int) {
+		t.Helper()
+		_, err := f.DB.ExecContext(f.ctx, `INSERT INTO test_sync VALUES ('a',?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,latest=excluded.latest,applied=excluded.applied`, status, latest, applied)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	read := func(want string) {
 		t.Helper()
-		got, err := getTunnel(f.ctx, f.DB, r.ID)
-		if err != nil || got.Status != want {
-			t.Fatalf("status=%s err=%v want=%s", got.Status, err, want)
+		r, err := getTunnel(f.ctx, f.DB, row.ID)
+		if err != nil || r.Status != want {
+			t.Fatalf("status=%s err=%v want=%s", r.Status, err, want)
 		}
-		if strings.Contains(got.StatusError, "not-public") {
+		if strings.Contains(r.StatusError, "not-public") {
 			t.Fatal("raw diagnostic leaked")
 		}
 	}
-	now := time.Now()
-	if err := f.applyStatus(f.ctx, "nb", rep, now); err != nil {
+	send := func(node string, at time.Time, r protocol.InstanceReport) {
+		t.Helper()
+		e, err := protocol.NewEnvelope("status", protocol.TypeInstanceStatus, "", protocol.InstanceStatus{Instances: []protocol.InstanceReport{r}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.SentAt = at
+		if err := f.handleStatus(f.ctx, node, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(24 * time.Hour)
+	setSync("synced", 1, 1)
+	send("nb", later, report)
+	read("waiting")
+	send("na", later, report)
+	read("running")
+	port := tunnelPatch{RemotePort: fieldPatch[*int]{true, ptr(9071)}}
+	if _, err := f.tunnelMutation(f.ctx, "tunnel.update", row.ID, nil, &port); err != nil {
 		t.Fatal(err)
 	}
 	read("waiting")
-	if err := f.applyStatus(f.ctx, "na", rep, now); err != nil {
-		t.Fatal(err)
+	setSync("pending", 1, 1)
+	send("na", later.Add(time.Minute), report)
+	read("waiting") // queued but not assigned
+	setSync("failed", 2, 1)
+	send("na", later.Add(time.Hour), report)
+	read("waiting") // rollback retains old proxy
+	setSync("synced", 2, 2)
+	report.AppliedRevision = 2
+	send("na", later.Add(-24*time.Hour), report)
+	read("running") // NTP stepped backwards
+	report.Proxies[0].Error = "port already used not-public"
+	report.AppliedRevision = 1
+	send("na", later.Add(48*time.Hour), report)
+	read("running") // a late old revision must not override
+	report.AppliedRevision = 2
+	send("na", later.Add(-25*time.Hour), report)
+	read("error") // same revision can change health despite clock rollback
+	r, err := getTunnel(f.ctx, f.DB, row.ID)
+	if err != nil || !strings.Contains(r.StatusError, "端口") {
+		t.Fatalf("safe diagnostic: %v %s", err, r.StatusError)
 	}
-	read("running")
-	rep.Instances[0].Proxies[0].Error = "not-public"
-	if err := f.applyStatus(f.ctx, "na", rep, now.Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	read("running")
-	if err := f.applyStatus(f.ctx, "na", rep, now.Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	read("error")
-	if err := f.applyStatus(f.ctx, "na", protocol.InstanceStatus{Full: true}, now.Add(2*time.Second)); err != nil {
+	if err := f.applyStatus(f.ctx, "na", protocol.InstanceStatus{Full: true}); err != nil {
 		t.Fatal(err)
 	}
 	read("offline")
+	report.Proxies[0].Error = ""
+	report.Proxies[0].Status = "running"
+	if err := f.onConnect(f.ctx, "na", protocol.Hello{Instances: []protocol.InstanceReport{report}}); err != nil {
+		t.Fatal(err)
+	}
+	read("running") // restart/reconnect needs no clock baseline
+	report.Proxies[0].Status = "check failed"
+	send("na", later.Add(-26*time.Hour), report)
+	read("error")
 }
 
 func TestBatchPartialAndVisitorBindClaims(t *testing.T) {

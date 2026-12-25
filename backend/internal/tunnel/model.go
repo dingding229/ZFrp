@@ -120,17 +120,19 @@ type secretPatch struct {
 	PluginRequestHeaders fieldPatch[map[string]*string] `json:"plugin_request_headers"`
 }
 type tunnelPatch struct {
-	Name          fieldPatch[string]      `json:"name"`
-	Enabled       fieldPatch[bool]        `json:"enabled"`
-	LocalIP       fieldPatch[string]      `json:"local_ip"`
-	LocalPort     fieldPatch[*int]        `json:"local_port"`
-	RemotePort    fieldPatch[*int]        `json:"remote_port"`
-	CustomDomains fieldPatch[[]string]    `json:"custom_domains"`
-	Subdomain     fieldPatch[*string]     `json:"subdomain"`
-	LBGroup       fieldPatch[string]      `json:"lb_group"`
-	Remark        fieldPatch[string]      `json:"remark"`
-	Options       fieldPatch[options]     `json:"options"`
-	Secrets       fieldPatch[secretPatch] `json:"secrets"`
+	ApplyToGroup      fieldPatch[bool]        `json:"apply_to_group"`
+	ExpectedUpdatedAt fieldPatch[time.Time]   `json:"expected_updated_at"`
+	Name              fieldPatch[string]      `json:"name"`
+	Enabled           fieldPatch[bool]        `json:"enabled"`
+	LocalIP           fieldPatch[string]      `json:"local_ip"`
+	LocalPort         fieldPatch[*int]        `json:"local_port"`
+	RemotePort        fieldPatch[*int]        `json:"remote_port"`
+	CustomDomains     fieldPatch[[]string]    `json:"custom_domains"`
+	Subdomain         fieldPatch[*string]     `json:"subdomain"`
+	LBGroup           fieldPatch[string]      `json:"lb_group"`
+	Remark            fieldPatch[string]      `json:"remark"`
+	Options           fieldPatch[options]     `json:"options"`
+	Secrets           fieldPatch[secretPatch] `json:"secrets"`
 }
 
 func (p secretPatch) apply(s *secrets) error {
@@ -170,7 +172,7 @@ func (p secretPatch) apply(s *secrets) error {
 	return nil
 }
 func (p tunnelPatch) apply(t *tunnelRow) (bool, error) {
-	changed := p.Secrets.set
+	changed := p.Secrets.set || p.ApplyToGroup.set || p.ExpectedUpdatedAt.set
 	for _, v := range []bool{p.Name.apply(&t.Name), p.Enabled.apply(&t.Enabled), p.LocalIP.apply(&t.LocalIP), p.LocalPort.apply(&t.LocalPort), p.RemotePort.apply(&t.RemotePort), p.CustomDomains.apply(&t.CustomDomains), p.Subdomain.apply(&t.Subdomain), p.LBGroup.apply(&t.LBGroup), p.Remark.apply(&t.Remark), p.Options.apply(&t.Options)} {
 		changed = changed || v
 	}
@@ -182,6 +184,7 @@ type tunnelRow struct {
 	fields
 	Secrets              secrets
 	sealed               []byte
+	secretsLoaded        bool
 	Status, StatusError  string
 	CreatedAt, UpdatedAt int64
 }

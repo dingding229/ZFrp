@@ -48,8 +48,10 @@ type Deps struct {
 type Module struct{ Deps }
 
 var (
-	_ Service          = (*Module)(nil)
-	_ frpc.ProxySource = (*Module)(nil)
+	_ Service            = (*Module)(nil)
+	_ frpc.ProxySource   = (*Module)(nil)
+	_ frpc.TunnelCounter = (*Module)(nil)
+	_ frps.TunnelChecker = (*Module)(nil)
 )
 
 func New(d Deps) *Module {

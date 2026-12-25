@@ -245,7 +245,11 @@ func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	cs, p, err := m.analyze(s, t, others, false)
+	blocked, err := m.localVisitorPorts(ctx, m.DB, s, t.Type)
+	if err != nil {
+		return err
+	}
+	cs, p, err := m.analyze(s, t, others, blocked, false, false)
 	if err != nil {
 		return err
 	}

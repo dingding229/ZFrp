@@ -33,6 +33,9 @@ func domainName(s string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
 }
 func validDomain(s string) bool {
+	if s == "*" {
+		return true
+	}
 	s = strings.TrimPrefix(s, "*.")
 	if len(s) > 253 {
 		return false
@@ -97,6 +100,9 @@ func checkShape(t *tunnelRow, preflight bool) error {
 	if t.Type != "http" && (len(o.Locations) > 0 || o.HostHeaderRewrite != "" || len(t.Secrets.RequestHeaders) > 0 || len(t.Secrets.ResponseHeaders) > 0) {
 		return invalid("options", "路径和 HTTP 头设置仅适用于 HTTP")
 	}
+	if t.Secrets.HTTPPassword != "" && o.HTTPUser == "" {
+		return invalid("secrets.http_password", "设置访问口令时必须填写 HTTP 用户名")
+	}
 	if t.Type != "http" && t.Type != "tcpmux" && (o.HTTPUser != "" || o.RouteByHTTPUser != "" || t.Secrets.HTTPPassword != "") {
 		return invalid("options", "HTTP 用户认证仅适用于 HTTP 和 TCPMux")
 	}
@@ -150,6 +156,12 @@ func checkShape(t *tunnelRow, preflight bool) error {
 			return invalid("secrets.plugin_password", "未指定客户端插件")
 		}
 	} else {
+		if t.Type == "udp" || t.Type == "sudp" {
+			return invalid("options.plugin", "frp 不支持为 UDP 或 SUDP 代理设置客户端插件")
+		}
+		if o.HealthCheck != nil {
+			return invalid("options.health_check", "frp 不会执行插件代理的健康检查")
+		}
 		if t.LocalPort != nil || t.LocalIP != "" {
 			return invalid("local_port", "使用插件时不能指定本地地址或端口")
 		}
@@ -186,12 +198,18 @@ func checkPlugin(p pluginOptions, password string, headers map[string]string) er
 		required = []string{"localAddr"}
 	case "https2http", "https2https":
 		allowed = []string{"localAddr", "hostHeaderRewrite", "requestHeaders", "enableHTTP2", "crtPath", "keyPath"}
-		required = []string{"localAddr", "crtPath", "keyPath"}
+		required = []string{"localAddr"}
 	case "tls2raw":
 		allowed = []string{"localAddr", "crtPath", "keyPath"}
-		required = allowed
+		required = []string{"localAddr"}
 	default:
 		return invalid("options.plugin.type", "不支持的客户端插件")
+	}
+	if (p.CRTPath == "") != (p.KeyPath == "") {
+		return invalid("options.plugin", "证书和私钥必须同时填写，或同时留空使用 frp 自签名证书")
+	}
+	if password != "" && p.Username == "" {
+		return invalid("secrets.plugin_password", "设置插件口令时必须填写用户名")
 	}
 	if password != "" && p.Type != "http_proxy" && p.Type != "socks5" && p.Type != "static_file" {
 		return invalid("secrets.plugin_password", "该插件不支持口令")
@@ -226,7 +244,11 @@ func issue(field, code, msg, id string) conflict {
 func conflictError(cs []conflict) error {
 	e := apierr.Conflict(cs[0].Code, cs[0].Message)
 	for _, c := range cs {
-		e.Fields = append(e.Fields, apierr.FieldError{Field: c.Field, Code: c.Code, Message: c.Message})
+		field := c.Field
+		if c.Code == "lb_group_mismatch" && c.TunnelID != nil {
+			field = *c.TunnelID
+		}
+		e.Fields = append(e.Fields, apierr.FieldError{Field: field, Code: c.Code, Message: c.Message})
 	}
 	return e
 }
@@ -324,13 +346,27 @@ func intersect(a, b map[routeKey]bool) bool {
 
 // analyze runs on the same immediate write transaction as the eventual mutation.
 // The partial unique index is a second guard for ungrouped remote ports.
-func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, checkKeys bool) ([]conflict, *int, error) {
+func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blockedPorts map[int]string, checkKeys, groupUpdate bool) ([]conflict, *int, error) {
 	out := append([]conflict{}, serverIssues(s, t)...)
+	groupIssue := func(code, msg, id string) conflict {
+		if groupUpdate {
+			code = "lb_group_mismatch"
+		}
+		return issue("lb_group", code, msg, id)
+	}
+
 	routes := effectiveRoutes(s, t)
 	if t.LBGroup != "" && isDomain(t.Type) && len(routes) != 1 {
 		out = append(out, issue("lb_group", "domain_conflict", "域名负载均衡组只支持一个域名和路径组合", ""))
 	}
 	taken := map[int]bool{}
+	for port := range blockedPorts {
+		taken[port] = true
+	}
+	if t.RemotePort != nil && taken[*t.RemotePort] {
+		out = append(out, issue("remote_port", "port_conflict", "frps 所在节点的监听端口已被访问端使用", ""))
+	}
+
 	var groupPort *int
 	for _, other := range others {
 		if other.ID == t.ID {
@@ -346,7 +382,7 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, checkKe
 				if isPort(t.Type) {
 					code = "port_conflict"
 				}
-				out = append(out, issue("lb_group", code, "同一负载均衡组的隧道类型必须一致", other.ID))
+				out = append(out, groupIssue(code, "同一负载均衡组的隧道类型必须一致", other.ID))
 			}
 			continue
 		}
@@ -365,7 +401,7 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, checkKe
 					groupPort = other.RemotePort
 				}
 				if !sameKey || *groupPort != p || t.RemotePort != nil && *t.RemotePort != p {
-					out = append(out, issue("lb_group", "port_conflict", "同一负载均衡组的端口及组密钥必须一致", other.ID))
+					out = append(out, groupIssue("port_conflict", "同一负载均衡组的端口及组密钥必须一致", other.ID))
 				}
 			}
 			if !sameKey {
@@ -378,8 +414,9 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, checkKe
 			otherRoutes := effectiveRoutes(s, other)
 			if sameGroup {
 				sameAuth := !checkKeys || t.Options.HTTPUser == other.Options.HTTPUser && t.Secrets.HTTPPassword == other.Secrets.HTTPPassword
-				if !sameKey || !sameAuth || !maps.Equal(routes, otherRoutes) {
-					out = append(out, issue("lb_group", "domain_conflict", "同组隧道的域名、路径、认证及组密钥必须一致", other.ID))
+				sameHTTP := !checkKeys || t.Type != "http" || t.Options.HostHeaderRewrite == other.Options.HostHeaderRewrite && maps.Equal(t.Secrets.RequestHeaders, other.Secrets.RequestHeaders) && maps.Equal(t.Secrets.ResponseHeaders, other.Secrets.ResponseHeaders)
+				if !sameKey || !sameAuth || !sameHTTP || !maps.Equal(routes, otherRoutes) {
+					out = append(out, groupIssue("domain_conflict", "同组的域名、路径、认证、头设置及组密钥必须一致", other.ID))
 				}
 			} else if intersect(routes, otherRoutes) {
 				out = append(out, issue("custom_domains", "domain_conflict", "域名与路径或路由用户组合已被其他隧道使用", other.ID))
@@ -429,6 +466,28 @@ func (m *Module) CheckServerChange(ctx context.Context, q store.Querier, propose
 		return err
 	}
 	e := apierr.Conflict("tunnels_affected", "frps 设置与现有隧道冲突")
+	visitors, err := m.localVisitorSockets(ctx, q, proposed.NodeID)
+	if err != nil {
+		return err
+	}
+	_, proxy := listenerIPs(proposed)
+	for _, v := range visitors {
+		for _, r := range proposed.ReservedPorts() {
+			if r.Protocol == v.protocol && r.Port == v.port && bindOverlap(v.ip, serverOwnSocket(proposed, r)) {
+				e.Fields = append(e.Fields, apierr.FieldError{Field: v.id, Code: "port_reserved", Message: "修改后 frps 自身端口与本机访问端冲突"})
+				break
+			}
+		}
+		if bindOverlap(v.ip, proxy) {
+			for _, t := range ts {
+				if t.Type == v.protocol && t.RemotePort != nil && *t.RemotePort == v.port {
+					e.Fields = append(e.Fields, apierr.FieldError{Field: t.ID, Code: "port_conflict", Message: "修改后隧道的监听地址与本机访问端冲突"})
+					break
+				}
+			}
+		}
+	}
+
 	for _, t := range ts {
 		for _, c := range serverIssues(proposed, t) {
 			e.Fields = append(e.Fields, apierr.FieldError{Field: t.ID, Code: c.Code, Message: c.Message})

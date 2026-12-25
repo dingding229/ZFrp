@@ -74,7 +74,11 @@ func getVisitor(ctx context.Context, q store.Querier, id string) (visitorRow, er
 }
 
 func (m *Module) open(t *tunnelRow) error {
+	if t.secretsLoaded {
+		return nil
+	}
 	if len(t.sealed) == 0 {
+		t.secretsLoaded = true
 		return nil
 	}
 	p, err := m.Secrets.Open("tunnels.secrets:"+t.ID, t.sealed)
@@ -86,6 +90,7 @@ func (m *Module) open(t *tunnelRow) error {
 		return err
 	}
 	t.Secrets = decoded
+	t.secretsLoaded = true
 	return nil
 }
 func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t *tunnelRow, create bool) error {

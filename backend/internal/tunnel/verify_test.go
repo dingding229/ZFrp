@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/frpc"
 )
 
 // The release asset digest comes from fatedier/frp's v0.72.1 GitHub release.
@@ -151,19 +153,55 @@ func TestOfficialFRPCVerify(t *testing.T) {
 				if len(cfg.Proxies)+len(cfg.Visitors) == 0 {
 					continue
 				}
-				b, err := json.Marshal(object{"serverAddr": "frps.example.test", "serverPort": 7000, "proxies": cfg.Proxies, "visitors": cfg.Visitors})
-				if err != nil {
-					t.Fatal(err)
-				}
-				file := filepath.Join(t.TempDir(), "frpc.json")
-				if err := os.WriteFile(file, b, 0600); err != nil {
-					t.Fatal(err)
-				}
-				out, err := exec.CommandContext(t.Context(), bin, "verify", "-c", file).CombinedOutput()
-				if err != nil {
-					t.Fatalf("official verify for %s client %s: %v\n%s", typ, client, err, out)
-				}
+				verifyConfig(t, bin, cfg)
+
 			}
 		})
+	}
+	for _, plugin := range []pluginOptions{
+		{Type: "http_proxy", Username: "example"},
+		{Type: "static_file", LocalPath: "/example", StripPrefix: "/assets"},
+		{Type: "unix_domain_socket", UnixPath: "/example.sock"},
+		{Type: "http2https", LocalAddr: "127.0.0.1:9443"},
+		{Type: "https2http", LocalAddr: "127.0.0.1:9080"},
+		{Type: "https2https", LocalAddr: "127.0.0.1:9443"},
+		{Type: "tls2raw", LocalAddr: "127.0.0.1:9080"},
+	} {
+		t.Run("plugin_"+plugin.Type, func(t *testing.T) {
+			f := newFixture(t)
+			in := request("a", "tcp", "插件", nil)
+			in.LocalPort = nil
+			in.Options.Plugin = &plugin
+			if plugin.Username != "" {
+				in.Secrets.PluginPassword = set("example-password")
+			}
+			if headerPlugin(plugin.Type) {
+				in.Secrets.PluginRequestHeaders = set(map[string]*string{"X-Test": ptr("plugin-value")})
+			}
+			create(t, f, in)
+			cfg, err := f.ProxiesFor(f.ctx, f.DB, "a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Proxies) != 1 {
+				t.Fatal("missing plugin proxy")
+			}
+			verifyConfig(t, bin, cfg)
+		})
+	}
+}
+func verifyConfig(t *testing.T, bin string, cfg frpc.Proxies) {
+	t.Helper()
+	b, err := json.Marshal(object{"serverAddr": "frps.example.test", "serverPort": 7000, "proxies": cfg.Proxies, "visitors": cfg.Visitors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "frpc.json")
+	if err := os.WriteFile(file, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), bin, "verify", "-c", file).CombinedOutput()
+	if err != nil {
+		t.Fatalf("official verify: %v\n%s", err, out)
 	}
 }

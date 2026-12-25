@@ -1,0 +1,294 @@
+package tunnel
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/frps"
+	"github.com/dingding229/ZFrp/backend/internal/store"
+)
+
+func set[T any](v T) fieldPatch[T] { return fieldPatch[T]{true, v} }
+func decodePatch(t *testing.T, raw string) tunnelPatch {
+	t.Helper()
+	var p tunnelPatch
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+func TestAtomicGroupUpdateAndStaleObject(t *testing.T) {
+	f := newFixture(t)
+	in := request("a", "http", "站点 A", nil)
+	in.LBGroup = "shared"
+	in.Options.HTTPUser = "old"
+	in.Options.Locations = []string{"/old"}
+	in.Secrets.HTTPPassword = set("old-password")
+	in.Secrets.LBGroupKey = set("old-group-key")
+	a := create(t, f, in)
+	in.FrpcID = "b"
+	in.Name = "站点 B"
+	in.LocalPort = ptr(9011)
+	b := create(t, f, in)
+	ext := request("a", "http", "无关站点", nil)
+	ext.CustomDomains = []string{"occupied.example.test"}
+	ext.Options.Locations = []string{"/new"}
+	create(t, f, ext)
+	_, err := f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, ptr(decodePatch(t, `{"secrets":{"request_headers":{"Authorization":"different"}}}`)))
+	expectCode(t, err, "lb_group_mismatch")
+	if fs := apierr.From(err).Fields; len(fs) != 1 || fs[0].Field != b.ID {
+		t.Fatalf("expected peer ID in fields: %+v", fs)
+	}
+	p := decodePatch(t, `{"apply_to_group":true,"custom_domains":["occupied.example.test"],"options":{"locations":["/new"],"http_user":"new","host_header_rewrite":"upstream.example.test"},"secrets":{"http_password":"new-password","lb_group_key":"new-key","request_headers":{"Authorization":"header-token"},"response_headers":{"X-Route":"blue"}}}`)
+	_, err = f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, &p)
+	expectCode(t, err, "domain_conflict")
+	fromDB := func(id string) tunnelRow {
+		t.Helper()
+		r, err := getTunnel(f.ctx, f.DB, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.open(&r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if got := fromDB(b.ID); got.Secrets.LBGroupKey != "old-group-key" || got.UpdatedAt != b.UpdatedAt {
+		t.Fatal("failed edit leaked into peer")
+	}
+	p.CustomDomains = set([]string{"new.example.test"})
+	p.ExpectedUpdatedAt = set(store.FromMillis(a.UpdatedAt))
+	if _, err = f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, &p); err != nil {
+		t.Fatal(err)
+	}
+	x, y := fromDB(a.ID), fromDB(b.ID)
+	if x.FrpcID != "a" || y.FrpcID != "b" || *y.LocalPort != 9011 || y.Name != "站点 B" || x.UpdatedAt <= a.UpdatedAt || y.UpdatedAt <= b.UpdatedAt || !reflect.DeepEqual(groupFields(x), groupFields(y)) || y.Secrets.RequestHeaders["Authorization"] != "header-token" || y.Secrets.HTTPPassword != "new-password" || y.Secrets.LBGroupKey != "new-key" || y.Options.HostHeaderRewrite != "upstream.example.test" {
+		t.Fatalf("shared config not updated atomically or non-shared fields changed")
+	}
+	var n int
+	if err := f.DB.QueryRowContext(f.ctx, `SELECT count(DISTINCT instance_id) FROM test_deploys WHERE reason='tunnel.update'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("expected deploy for both group clients: %d %v", n, err)
+	}
+	_, err = f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, &p)
+	expectCode(t, err, "stale_object")
+}
+
+func TestEditedCredentialsDoNotSurviveScopeChange(t *testing.T) {
+	f := newFixture(t)
+	modify := func(id, raw string) tunnelRow {
+		t.Helper()
+		p := decodePatch(t, raw)
+		r, err := f.tunnelMutation(f.ctx, "tunnel.update", id, nil, &p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	for _, explicit := range []bool{false, true} {
+		in := request("a", "tcp", "插件隧道", nil)
+		if explicit {
+			in.Name = "显式清除"
+		}
+		in.LocalPort = nil
+		in.Options.Plugin = &pluginOptions{Type: "socks5", Username: "old"}
+		in.LBGroup = in.Name
+		in.Secrets.LBGroupKey = set("group-secret")
+		in.Secrets.PluginPassword = set("plugin-secret")
+		row := create(t, f, in)
+		raw := `{"lb_group":"","options":{"plugin":{"type":"http_proxy","username":"new"}}}`
+		if explicit {
+			raw = `{"lb_group":"","options":{"plugin":{"type":"http_proxy","username":"new"}},"secrets":{"lb_group_key":"","plugin_password":""}}`
+		}
+		r := modify(row.ID, raw)
+		if r.Secrets.LBGroupKey != "" || r.Secrets.PluginPassword != "" {
+			t.Fatal("old credentials survived group leave or plugin change")
+		}
+		modify(row.ID, `{"secrets":{"plugin_password":"new-password"}}`)
+		r = modify(row.ID, `{"options":{},"local_port":9010}`)
+		if r.Options.Plugin != nil || r.Secrets.PluginPassword != "" {
+			t.Fatal("disabling plugin retained its password")
+		}
+	}
+	h := request("a", "http", "认证", nil)
+	h.Options.HTTPUser = "name"
+	h.Secrets.HTTPPassword = set("previous")
+	h.Options.Plugin = &pluginOptions{Type: "http2http", LocalAddr: "127.0.0.1:8081"}
+	h.LocalPort = nil
+	h.Secrets.PluginRequestHeaders = set(map[string]*string{"Authorization": ptr("old-plugin-header")})
+	row := create(t, f, h)
+	r := modify(row.ID, `{"options":{"plugin":{"type":"http2https","local_addr":"127.0.0.1:8443"}},"secrets":{"plugin_request_headers":{"X-New":"replacement"}}}`)
+	if r.Secrets.HTTPPassword != "" || len(r.Secrets.PluginRequestHeaders) != 1 || r.Secrets.PluginRequestHeaders["X-New"] != "replacement" {
+		t.Fatal("old site password or plugin headers survived")
+	}
+}
+
+func TestRejectedFrpCombinationsAndWildcard(t *testing.T) {
+	f := newFixture(t)
+	makePlugin := func(typ string) tunnelInput {
+		in := request("a", typ, "插件", nil)
+		in.LocalPort = nil
+		in.Options.Plugin = &pluginOptions{Type: "socks5"}
+		return in
+	}
+	for _, typ := range []string{"udp", "sudp"} {
+		p := makePlugin(typ)
+		_, err := f.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+		expectCode(t, err, "validation_failed")
+	}
+	p := makePlugin("tcp")
+	p.Options.HealthCheck = &healthCheck{Type: "tcp"}
+	_, err := f.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+	expectCode(t, err, "validation_failed")
+	p.Options.HealthCheck = nil
+	p.Secrets.PluginPassword = set("opaque")
+	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+	expectCode(t, err, "validation_failed")
+	h := request("a", "http", "空认证", nil)
+	h.Secrets.HTTPPassword = set("opaque")
+	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &h, nil)
+	expectCode(t, err, "validation_failed")
+	h.Secrets = secretPatch{}
+	h.CustomDomains = []string{"*"}
+	create(t, f, h)
+	h.Name = "具体域名"
+	h.CustomDomains = []string{"site.example.test"}
+	create(t, f, h)
+	p = makePlugin("tcp")
+	p.Options.Plugin = &pluginOptions{Type: "https2https", LocalAddr: "127.0.0.1:8443", CRTPath: "/test/cert.pem"}
+	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+	expectCode(t, err, "validation_failed")
+}
+
+type sqlServerPorts struct{ fakeServers }
+
+func (s sqlServerPorts) Get(ctx context.Context, q store.Querier, id string) (frps.Server, error) {
+	out, err := s.fakeServers.Get(ctx, q, id)
+	if err != nil {
+		return out, err
+	}
+	err = q.QueryRowContext(ctx, `SELECT bind_port FROM frps_servers WHERE id=?`, id).Scan(&out.BindPort)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = apierr.NotFound("frps")
+	}
+	return out, err
+}
+func concurrently(t *testing.T, f fixture, run func(int, *Module) error) []error {
+	t.Helper()
+	other, err := store.Open(f.ctx, f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	duplicate := *f.Module
+	duplicate.DB = other
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i, m := range []*Module{f.Module, &duplicate} {
+		go func(i int, m *Module) { ready <- struct{}{}; <-start; results <- run(i, m) }(i, m)
+	}
+	<-ready
+	<-ready
+	close(start)
+	return []error{<-results, <-results}
+}
+func onlyOne(t *testing.T, results []error, acceptedCodes ...string) {
+	t.Helper()
+	good := 0
+	for _, r := range results {
+		if r == nil {
+			good++
+			continue
+		}
+		ok := false
+		for _, c := range acceptedCodes {
+			ok = ok || apierr.From(r).Code == c
+		}
+		if !ok {
+			t.Fatalf("unexpected race error: %v", r)
+		}
+	}
+	if good != 1 {
+		t.Fatalf("want one winner, got %d: %v", good, results)
+	}
+}
+func TestConcurrentUpdatesVisitorAndServerClaims(t *testing.T) {
+	t.Run("two updates", func(t *testing.T) {
+		f := newFixture(t)
+		a := create(t, f, request("a", "tcp", "原 A", ptr(9100)))
+		b := create(t, f, request("b", "tcp", "原 B", ptr(9101)))
+		errs := concurrently(t, f, func(i int, m *Module) error {
+			p := tunnelPatch{RemotePort: set(ptr(9102))}
+			_, err := m.tunnelMutation(f.ctx, "tunnel.update", []string{a.ID, b.ID}[i], nil, &p)
+			return err
+		})
+		onlyOne(t, errs, "port_conflict")
+		var n int
+		if err := f.DB.QueryRowContext(f.ctx, `SELECT count(*) FROM tunnels WHERE remote_port=9102`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("persisted=%d err=%v", n, err)
+		}
+	})
+	t.Run("frps patch versus create", func(t *testing.T) {
+		f := newFixture(t)
+		f.Servers = sqlServerPorts{fakeServers{server: f.server}}
+		errs := concurrently(t, f, func(i int, m *Module) error {
+			if i == 0 {
+				p := request("a", "tcp", "代理", ptr(9100))
+				_, err := m.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+				return err
+			}
+			return m.DB.Tx(f.ctx, func(tx *sql.Tx) error {
+				p, err := m.Servers.Get(f.ctx, tx, "s")
+				if err != nil {
+					return err
+				}
+				p.BindPort = 9100
+				if err = m.CheckServerChange(f.ctx, tx, p); err != nil {
+					return err
+				}
+				_, err = tx.ExecContext(f.ctx, `UPDATE frps_servers SET bind_port=9100 WHERE id='s'`)
+				return err
+			})
+		})
+		onlyOne(t, errs, "port_reserved", "tunnels_affected")
+	})
+	t.Run("two visitors", func(t *testing.T) {
+		f := newFixture(t)
+		r := create(t, f, request("a", "stcp", "私有目标", nil))
+		errs := concurrently(t, f, func(i int, m *Module) error {
+			v := visitorInput{FrpcID: "b", TunnelID: r.ID, visitorFields: visitorFields{Name: []string{"一", "二"}[i], Enabled: true, BindPort: 9800}}
+			_, err := m.visitorMutation(f.ctx, "visitor.create", "", &v, nil)
+			return err
+		})
+		onlyOne(t, errs, "port_conflict")
+		var n int
+		if err := f.DB.QueryRowContext(f.ctx, `SELECT count(*) FROM visitors WHERE bind_port=9800`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("persisted=%d err=%v", n, err)
+		}
+	})
+}
+func TestVisitorAndFRPSOnSameNode(t *testing.T) {
+	f := newFixture(t)
+	f.server.NodeID = "nb"
+	f.Servers = fakeServers{server: f.server}
+	r := create(t, f, request("a", "stcp", "私有目标", nil))
+	create(t, f, request("a", "tcp", "本机远程端口", ptr(9100)))
+	v := visitorInput{FrpcID: "b", TunnelID: r.ID, visitorFields: visitorFields{Name: "本机访问端", Enabled: true, BindAddr: "0.0.0.0", BindPort: f.server.BindPort}}
+	_, err := f.visitorMutation(f.ctx, "visitor.create", "", &v, nil)
+	expectCode(t, err, "port_reserved")
+	v.BindPort = 9100
+	_, err = f.visitorMutation(f.ctx, "visitor.create", "", &v, nil)
+	expectCode(t, err, "port_conflict")
+	v.BindPort = 9101
+	if _, err = f.visitorMutation(f.ctx, "visitor.create", "", &v, nil); err != nil {
+		t.Fatal(err)
+	}
+	in := request("a", "tcp", "不能反向占用访问端口", ptr(9101))
+	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &in, nil)
+	expectCode(t, err, "port_conflict")
+}

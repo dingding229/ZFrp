@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/id"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -59,6 +61,9 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 			}
 			t = previous
 			if p != nil {
+				if p.ExpectedUpdatedAt.set && !store.FromMillis(previous.UpdatedAt).Equal(p.ExpectedUpdatedAt.value) {
+					return apierr.Conflict("stale_object", "隧道已被其他请求修改，请重新加载后再提交")
+				}
 				changed, err := p.apply(&t)
 				if err != nil {
 					return err
@@ -66,11 +71,14 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				if !changed {
 					return invalid("body", "至少填写一个要修改的字段")
 				}
+				if err := cleanEditedSecrets(previous, &t, *p); err != nil {
+					return err
+				}
+				if p.Options.set && t.Options.Plugin != nil && previous.Options.Plugin == nil && !p.LocalIP.set {
+					t.LocalIP = ""
+				}
 			}
 
-			if p != nil && p.Options.set && t.Options.Plugin != nil && previous.Options.Plugin == nil && !p.LocalIP.set {
-				t.LocalIP = ""
-			}
 		}
 		toDeploy := map[string]bool{}
 		if action == "tunnel.delete" {
@@ -96,43 +104,175 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 			if err != nil {
 				return err
 			}
-			cs, port, err := m.analyze(s, t, others, true)
-			if err != nil {
+			var peers map[int]tunnelRow
+			if p != nil && p.ApplyToGroup.value {
+				if previous.LBGroup == "" || previous.LBGroup != t.LBGroup {
+					return invalid("apply_to_group", "仅可就地修改已有组的共享字段；不能同时改变组成员资格")
+				}
+				peers = map[int]tunnelRow{}
+				nongroup := make([]tunnelRow, 0, len(others))
+				for i, other := range others {
+					if other.LBGroup != t.LBGroup || other.Type != t.Type {
+						nongroup = append(nongroup, other)
+						continue
+					}
+					if err := m.open(&other); err != nil {
+						return err
+					}
+					peers[i] = other
+				}
+				// Preview the complete resulting group, not a sequence of intermediate
+				// states. In particular a requested null TCP port allocates once for all.
+				if t.Type == "tcp" && t.RemotePort == nil {
+					if err := m.assignAndCheck(ctx, tx, s, &t, nongroup, true); err != nil {
+						return err
+					}
+				}
+				for i, member := range peers {
+					others[i] = member
+					copySharedFields(&others[i], t)
+					if err := checkShape(&others[i], false); err != nil {
+						return err
+					}
+				}
+			}
+			if err := m.assignAndCheck(ctx, tx, s, &t, others, !create); err != nil {
 				return err
 			}
-			if len(cs) > 0 {
-				return conflictError(cs)
-			}
-			if isPort(t.Type) && t.RemotePort == nil {
-				t.RemotePort = port
-			}
-			renderChanged := proxyChanged(previous, t)
-			if renderChanged {
-				toDeploy[t.FrpcID] = true
-				t.Status = "waiting"
-				t.StatusError = ""
-			}
-			if !t.Enabled {
-				t.Status = "unknown"
-				t.StatusError = ""
-			}
-			if !create && (renderChanged || previous.Name != t.Name) {
-				if err := m.dependentVisitors(ctx, tx, t.ID, renderChanged, toDeploy, changedIDs); err != nil {
+			for i, old := range peers {
+				next := &others[i]
+				if reflect.DeepEqual(groupFields(old), groupFields(*next)) {
+					continue
+				}
+				if err := m.persistMutation(ctx, tx, old, next, false, toDeploy, changedIDs); err != nil {
+					return err
+				}
+				if err := m.recordMutation(ctx, tx, action, "tunnel", next.ID, next.Name, next.Type, next.FrpcID); err != nil {
 					return err
 				}
 			}
-			t.UpdatedAt = nowMillis()
-			if err := m.writeTunnel(ctx, tx, &t, create); err != nil {
+			if err := m.persistMutation(ctx, tx, previous, &t, create, toDeploy, changedIDs); err != nil {
 				return err
 			}
+
 		}
 		changedIDs[t.ID] = true
-		return m.commitEffects(ctx, tx, action, "tunnel", t.ID, toDeploy)
+		return m.commitEffects(ctx, tx, action, "tunnel", t.ID, t.Name, t.Type, t.FrpcID, toDeploy)
 	})
 	if err == nil {
 		m.publish(changedIDs)
 	}
 	return t, err
+}
+
+func (m *Module) recordMutation(ctx context.Context, q store.Querier, action, target, id, name, typ, frpcID string) error {
+	return m.Audit.Record(ctx, q, auth.AuditEntry{Actor: "admin", Action: action, TargetType: target, TargetID: id, Detail: map[string]any{"name": name, "type": typ, "frpc_id": frpcID}})
+}
+
+func pluginType(p *pluginOptions) string {
+	if p == nil {
+		return ""
+	}
+	return p.Type
+}
+func passwordPlugin(typ string) bool {
+	return typ == "http_proxy" || typ == "socks5" || typ == "static_file"
+}
+func headerPlugin(typ string) bool {
+	return typ == "http2http" || typ == "http2https" || typ == "https2http" || typ == "https2https"
+}
+func cleanEditedSecrets(old tunnelRow, t *tunnelRow, p tunnelPatch) error {
+	delta := p.Secrets.value
+	if t.LBGroup == "" || (old.LBGroup != t.LBGroup && !delta.LBGroupKey.set) {
+		t.Secrets.LBGroupKey = ""
+	}
+	if p.Options.set && old.Options.HTTPUser != "" && t.Options.HTTPUser == "" && !delta.HTTPPassword.set {
+		t.Secrets.HTTPPassword = ""
+	}
+	before, after := pluginType(old.Options.Plugin), pluginType(t.Options.Plugin)
+	if before != after {
+		if !passwordPlugin(after) || !delta.PluginPassword.set {
+			t.Secrets.PluginPassword = ""
+		}
+		t.Secrets.PluginRequestHeaders = nil
+		if headerPlugin(after) {
+			// Apply only explicit new values, never carry credentials across plugins.
+			change := secretPatch{PluginRequestHeaders: delta.PluginRequestHeaders}
+			if err := change.apply(&t.Secrets); err != nil {
+				return err
+			}
+		}
+	} else if p.Options.set && old.Options.Plugin != nil && old.Options.Plugin.Username != "" && t.Options.Plugin.Username == "" && !delta.PluginPassword.set {
+		t.Secrets.PluginPassword = ""
+	}
+	return nil
+}
+
+type sharedFields struct {
+	RemotePort                           *int
+	Domains                              []string
+	Subdomain                            *string
+	Locations                            []string
+	RouteUser, User, Password, Host, Key string
+	Request, Response                    map[string]string
+}
+
+func groupFields(t tunnelRow) sharedFields {
+	o, s := t.Options, t.Secrets
+	return sharedFields{t.RemotePort, t.CustomDomains, t.Subdomain, o.Locations, o.RouteByHTTPUser, o.HTTPUser, s.HTTPPassword, o.HostHeaderRewrite, s.LBGroupKey, s.RequestHeaders, s.ResponseHeaders}
+}
+func copySharedFields(dst *tunnelRow, src tunnelRow) {
+	f := groupFields(src)
+	dst.RemotePort = f.RemotePort
+	dst.CustomDomains = slices.Clone(f.Domains)
+	dst.Subdomain = f.Subdomain
+	dst.Options.Locations = slices.Clone(f.Locations)
+	dst.Options.RouteByHTTPUser = f.RouteUser
+	dst.Options.HTTPUser = f.User
+	dst.Options.HostHeaderRewrite = f.Host
+	dst.Secrets.HTTPPassword = f.Password
+	dst.Secrets.LBGroupKey = f.Key
+	dst.Secrets.RequestHeaders = maps.Clone(f.Request)
+	dst.Secrets.ResponseHeaders = maps.Clone(f.Response)
+}
+
+func (m *Module) assignAndCheck(ctx context.Context, q store.Querier, s frps.Server, t *tunnelRow, others []tunnelRow, update bool) error {
+	blocked, err := m.localVisitorPorts(ctx, q, s, t.Type)
+	if err != nil {
+		return err
+	}
+	cs, port, err := m.analyze(s, *t, others, blocked, true, update)
+	if err != nil {
+		return err
+	}
+	if len(cs) > 0 {
+		return conflictError(cs)
+	}
+	if isPort(t.Type) && t.RemotePort == nil {
+		t.RemotePort = port
+	}
+	return nil
+}
+
+func (m *Module) persistMutation(ctx context.Context, q store.Querier, previous tunnelRow, t *tunnelRow, create bool, toDeploy, changedIDs map[string]bool) error {
+	renderChanged := proxyChanged(previous, *t)
+	if renderChanged {
+		toDeploy[t.FrpcID] = true
+		t.Status = "waiting"
+		t.StatusError = ""
+	}
+	if !t.Enabled {
+		t.Status = "unknown"
+		t.StatusError = ""
+	}
+	if !create && (renderChanged || previous.Name != t.Name) {
+		if err := m.dependentVisitors(ctx, q, t.ID, renderChanged, toDeploy, changedIDs); err != nil {
+			return err
+		}
+	}
+	t.UpdatedAt = max(nowMillis(), previous.UpdatedAt+1)
+	changedIDs[t.ID] = true
+	return m.writeTunnel(ctx, q, t, create)
 }
 
 func proxyChanged(a, b tunnelRow) bool {
@@ -159,13 +299,13 @@ func (m *Module) dependentVisitors(ctx context.Context, q store.Querier, target 
 	}
 	return nil
 }
-func (m *Module) commitEffects(ctx context.Context, q store.Querier, action, target, id string, toDeploy map[string]bool) error {
+func (m *Module) commitEffects(ctx context.Context, q store.Querier, action, target, id, name, typ, frpcID string, toDeploy map[string]bool) error {
 	for _, c := range slices.Sorted(maps.Keys(toDeploy)) {
 		if err := m.Instances.RequestDeploy(ctx, q, c, action); err != nil {
 			return err
 		}
 	}
-	return m.Audit.Record(ctx, q, auth.AuditEntry{Actor: "admin", Action: action, TargetType: target, TargetID: id})
+	return m.recordMutation(ctx, q, action, target, id, name, typ, frpcID)
 }
 func (m *Module) publish(ids map[string]bool) {
 	if m.Bus != nil {
@@ -227,7 +367,7 @@ func (m *Module) visitorMutation(ctx context.Context, action, visitorID string, 
 				toDeploy[v.FrpcID] = true
 			}
 		}
-		return m.commitEffects(ctx, tx, action, "visitor", v.ID, toDeploy)
+		return m.commitEffects(ctx, tx, action, "visitor", v.ID, v.Name, v.Type, v.FrpcID, toDeploy)
 	})
 	if err == nil {
 		m.publish(map[string]bool{v.ID: true, v.TunnelID: true})
@@ -263,6 +403,9 @@ func (m *Module) checkVisitor(ctx context.Context, q store.Querier, v *visitorRo
 	}
 	c, err := m.Clients.Get(ctx, q, v.FrpcID)
 	if err != nil {
+		return err
+	}
+	if err := m.checkVisitorServerSockets(ctx, q, *v, c.NodeID, ip); err != nil {
 		return err
 	}
 	candidates, err := readRows(ctx, q, scanVisitor, visitorSelect+` WHERE v.id<>? AND ((v.frpc_id=? AND v.name=?) OR v.bind_port=?) ORDER BY v.id`, v.ID, v.FrpcID, v.Name, v.BindPort)
