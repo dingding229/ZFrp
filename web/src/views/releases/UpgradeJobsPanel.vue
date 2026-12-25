@@ -40,6 +40,8 @@ const lastUpdatedAt = ref<string | null>(null)
 
 let listFetchSeq = 0
 let listAbortCtrl: AbortController | null = null
+let inFlightList = false
+let queuedEventRefresh = false
 let listEpoch = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -68,11 +70,18 @@ function progressStatus(item: UpgradeJobItem): 'default' | 'success' | 'warning'
   return 'default'
 }
 
-async function fetchJobs(silent = false) {
+async function fetchJobs(silent = false, fromEvent = false) {
+  // 已有列表请求在途时，跳过静默轮询（避免慢于 3s 时不断自取消）；若是事件驱动则记下待补刷一次
+  if (silent && inFlightList) {
+    if (fromEvent) queuedEventRefresh = true
+    return
+  }
+
   const seq = ++listFetchSeq
   listAbortCtrl?.abort()
   const controller = new AbortController()
   listAbortCtrl = controller
+  inFlightList = true
 
   if (!silent) {
     loading.value = true
@@ -107,8 +116,13 @@ async function fetchJobs(silent = false) {
     }
   } finally {
     if (seq === listFetchSeq) {
-      if (!silent) loading.value = false
+      loading.value = false
+      inFlightList = false
       if (listAbortCtrl === controller) listAbortCtrl = null
+      if (queuedEventRefresh) {
+        queuedEventRefresh = false
+        void fetchJobs(true)
+      }
     }
   }
 }
@@ -122,7 +136,6 @@ async function refreshSingleJob(jobId: string) {
         params: { path: { id: jobId } },
       }),
     )
-    // 若在途期间全量列表刚完成刷新，放弃陈旧单任务响应避免进度倒退
     if (listEpoch !== startEpoch) return
     const idx = jobs.value.findIndex((j) => j.id === jobId)
     if (idx >= 0) {
@@ -170,11 +183,11 @@ useRealtimeSubscription(['upgrade.changed'], {
     if (event.entityId && jobs.value.some((j) => j.id === event.entityId)) {
       void refreshSingleJob(event.entityId)
     } else if (page.value === 1) {
-      void fetchJobs(true)
+      void fetchJobs(true, true)
     }
   },
   onResync() {
-    void fetchJobs(true)
+    void fetchJobs(true, true)
   },
 })
 
@@ -185,6 +198,7 @@ onMounted(() => {
 onUnmounted(() => {
   listAbortCtrl?.abort()
   listAbortCtrl = null
+  inFlightList = false
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
