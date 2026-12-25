@@ -9,6 +9,13 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
+// Location returns the timezone currently used to build traffic day buckets.
+// Read settings on each call so changes apply without restarting the panel.
+func (m *Module) Location(ctx context.Context) (*time.Location, error) {
+	loc, _, err := m.policy(ctx)
+	return loc, err
+}
+
 func (m *Module) policy(ctx context.Context) (*time.Location, settings.Settings, error) {
 	cfg, err := m.Settings.Get(ctx)
 	if err != nil {

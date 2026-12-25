@@ -274,3 +274,25 @@ func TestCounterRegressionStartsFreshBaseline(t *testing.T) {
 		t.Fatalf("reset delta = %+v", v)
 	}
 }
+
+type settingsFunc func(context.Context) (settings.Settings, error)
+
+func (get settingsFunc) Get(ctx context.Context) (settings.Settings, error) { return get(ctx) }
+
+func TestLocationReflectsCurrentSettings(t *testing.T) {
+	zone := "America/New_York"
+	m := New(Deps{Settings: settingsFunc(func(context.Context) (settings.Settings, error) {
+		return settings.Settings{Timezone: zone}, nil
+	})})
+	for _, want := range []string{"America/New_York", "Asia/Kathmandu"} {
+		zone = want
+		got, err := m.Location(t.Context())
+		if err != nil || got.String() != want {
+			t.Fatalf("Location = %v, %v; want %s", got, err, want)
+		}
+	}
+	zone = "invalid-zone"
+	if _, err := m.Location(t.Context()); err == nil {
+		t.Fatal("invalid timezone did not return an error")
+	}
+}

@@ -28,6 +28,12 @@ type Service interface {
 	Total(ctx context.Context, s Scope, from, to time.Time) (Traffic, error)
 }
 
+// LocationService lets callers align their calendar windows with traffic buckets.
+// It is separate from Service so existing total-only consumers stay compatible.
+type LocationService interface {
+	Location(ctx context.Context) (*time.Location, error)
+}
+
 // ConnectionGate is supplied by the node gateway. It verifies that ctx
 // identifies the current authenticated connection for nodeID, and prevents a
 // replacement or revocation during fn (including its database commit). A stale
@@ -64,6 +70,7 @@ type Module struct{ Deps }
 
 var (
 	_ Service         = (*Module)(nil)
+	_ LocationService = (*Module)(nil)
 	_ MeasuredService = (*Module)(nil)
 )
 
