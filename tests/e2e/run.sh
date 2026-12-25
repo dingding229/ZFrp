@@ -42,6 +42,8 @@ cleanup() {
   shield 10s "${D[@]}" logs --no-color > "$ARTIFACTS/compose.log" 2>&1 || echo 'WARN: log collection failed' >&2
   shield 45s "${D[@]}" down --remove-orphans > "$ARTIFACTS/cleanup.log" 2>&1 || down_rc=$?
   # Repeat to catch an in-flight Docker create from a cancelled client.
+  if ((down_rc)); then echo "WARN: first cleanup failed ($down_rc); retrying" >&2; fi
+
   if shield 45s "${D[@]}" down --remove-orphans >> "$ARTIFACTS/cleanup.log" 2>&1; then down_rc=0; else down_rc=$?; fi
   if ((down_rc)); then
     echo "FAIL: project cleanup failed ($down_rc); configuration retained in $E2E_RUNTIME; see $ARTIFACTS/cleanup.log" >&2
