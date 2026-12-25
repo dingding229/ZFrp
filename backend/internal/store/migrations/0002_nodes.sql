@@ -25,7 +25,9 @@ CREATE TABLE node_credentials (
     created_at   INTEGER NOT NULL,
     activated_at INTEGER,
     last_used_at INTEGER,
-    revoked_at   INTEGER
+    revoked_at   INTEGER,
+    rotation_id  TEXT,                                 -- 产生它的 credential.rotate 命令 ID；注册得到的为空
+    CHECK (status <> 'pending' OR rotation_id IS NOT NULL)
 ) STRICT;
 CREATE UNIQUE INDEX uq_node_credentials_active ON node_credentials (node_id) WHERE status = 'active';
 CREATE UNIQUE INDEX uq_node_credentials_pending ON node_credentials (node_id) WHERE status = 'pending';
