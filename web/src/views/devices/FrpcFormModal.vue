@@ -30,8 +30,6 @@ type NodeItem = Schemas['Node']
 const props = defineProps<{
   show: boolean
   editing: Frpc | null
-  nodes: NodeItem[]
-  frpsList: Frps[]
   defaultNodeId?: string
   defaultFrpsId?: string
 }>()
@@ -47,6 +45,10 @@ const confirm = useConfirm()
 const saving = ref(false)
 const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
+const allEligibleNodes = ref<NodeItem[]>([])
+const allFrpsList = ref<Frps[]>([])
+const refsLoading = ref(false)
+let refsSeq = 0
 
 const form = reactive({
   node_id: '',
@@ -68,9 +70,7 @@ const form = reactive({
 
 const isEdit = computed(() => props.editing !== null)
 
-const eligibleNodes = computed(() =>
-  props.nodes.filter((n) => n.role === 'frpc' || n.role === 'hybrid'),
-)
+const eligibleNodes = computed(() => allEligibleNodes.value)
 
 const nodeOptions = computed<SelectOption[]>(() =>
   eligibleNodes.value.map((n) => ({
@@ -80,11 +80,54 @@ const nodeOptions = computed<SelectOption[]>(() =>
 )
 
 const frpsOptions = computed<SelectOption[]>(() =>
-  props.frpsList.map((f) => ({
+  allFrpsList.value.map((f) => ({
     label: `${f.name}（${f.public_host}:${f.bind_port}）`,
     value: f.id,
   })),
 )
+
+async function fetchNodesByRole(role: 'frpc' | 'hybrid'): Promise<NodeItem[]> {
+  const list: NodeItem[] = []
+  let page = 1
+  while (true) {
+    const res = await unwrap(
+      api.GET('/nodes', { params: { query: { role, page, page_size: 100 } } }),
+    )
+    list.push(...res.items)
+    if (list.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return list
+}
+
+async function loadOptions() {
+  const seq = ++refsSeq
+  refsLoading.value = true
+  try {
+    const [frpcNodes, hybridNodes, frpsRes] = await Promise.all([
+      fetchNodesByRole('frpc'),
+      fetchNodesByRole('hybrid'),
+      unwrap(api.GET('/frps')),
+    ])
+    if (seq !== refsSeq) return
+    const merged = new Map<string, NodeItem>()
+    for (const n of [...frpcNodes, ...hybridNodes]) merged.set(n.id, n)
+    allEligibleNodes.value = [...merged.values()]
+    allFrpsList.value = frpsRes.items
+    if (!isEdit.value) {
+      if (!form.node_id) {
+        form.node_id = props.defaultNodeId || allEligibleNodes.value[0]?.id || ''
+      }
+      if (!form.frps_id) {
+        form.frps_id = props.defaultFrpsId || allFrpsList.value[0]?.id || ''
+      }
+    }
+  } catch {
+    // 选项加载失败时不覆盖已有输入
+  } finally {
+    if (seq === refsSeq) refsLoading.value = false
+  }
+}
 
 const transportOptions: SelectOption[] = [
   { label: 'tcp（默认）', value: 'tcp' },
@@ -127,7 +170,7 @@ watch(
       form.log_max_days = opts.log_max_days ?? null
     } else {
       form.node_id = props.defaultNodeId || eligibleNodes.value[0]?.id || ''
-      form.frps_id = props.defaultFrpsId || props.frpsList[0]?.id || ''
+      form.frps_id = props.defaultFrpsId || allFrpsList.value[0]?.id || ''
       form.name = ''
       form.transport_protocol = 'tcp'
       form.frp_version = ''
@@ -140,8 +183,10 @@ watch(
       form.heartbeat_timeout = null
       form.log_level = null
       form.log_max_days = null
+      void loadOptions()
     }
   },
+  { immediate: true },
 )
 
 function buildOptions(): FrpcOptions {
@@ -256,7 +301,7 @@ function goCreateFrps() {
       </NAlert>
 
       <NAlert
-        v-if="!isEdit && frpsList.length === 0"
+        v-if="!isEdit && !refsLoading && allFrpsList.length === 0"
         type="info"
         title="尚无可用的 frps 服务端"
       >
@@ -279,6 +324,7 @@ function goCreateFrps() {
             <NSelect
               v-model:value="form.node_id"
               :options="nodeOptions"
+              :loading="refsLoading"
               placeholder="选择要连接的设备"
               filterable
             />
@@ -293,6 +339,7 @@ function goCreateFrps() {
             <NSelect
               v-model:value="form.frps_id"
               :options="frpsOptions"
+              :loading="refsLoading"
               placeholder="选择服务端"
               filterable
             />
@@ -347,19 +394,19 @@ function goCreateFrps() {
 
             <div class="form-row-2">
               <NFormItem label="连接池数量（pool_count）">
-                <NInputNumber v-model:value="form.pool_count" :min="0" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.pool_count" :min="0" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="拨号超时（dial_server_timeout）">
-                <NInputNumber v-model:value="form.dial_server_timeout" :min="1" clearable placeholder="秒" style="width: 100%" />
+                <NInputNumber v-model:value="form.dial_server_timeout" :min="1" :precision="0" clearable placeholder="秒" style="width: 100%" />
               </NFormItem>
             </div>
 
             <div class="form-row-2">
               <NFormItem label="心跳间隔（heartbeat_interval）">
-                <NInputNumber v-model:value="form.heartbeat_interval" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.heartbeat_interval" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="心跳超时（heartbeat_timeout）">
-                <NInputNumber v-model:value="form.heartbeat_timeout" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.heartbeat_timeout" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
             </div>
 
@@ -372,7 +419,7 @@ function goCreateFrps() {
                 />
               </NFormItem>
               <NFormItem label="日志保留天数（1–90）">
-                <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
             </div>
           </NCollapseItem>
@@ -386,7 +433,7 @@ function goCreateFrps() {
         <NButton
           type="primary"
           :loading="saving"
-          :disabled="!isEdit && (eligibleNodes.length === 0 || frpsList.length === 0)"
+          :disabled="!isEdit && (eligibleNodes.length === 0 || allFrpsList.length === 0)"
           @click="handleSubmit"
         >
           {{ isEdit ? '保存并重启 frpc' : '建立连接' }}

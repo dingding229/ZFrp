@@ -9,6 +9,7 @@ import {
   NIcon,
   NModal,
   NSpin,
+  NTag,
   useMessage,
 } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
@@ -52,6 +53,9 @@ const configLoading = ref(false)
 const configError = ref<unknown>(null)
 const revisionDetail = ref<RevisionDetail | null>(null)
 
+let revisionsSeq = 0
+let configSeq = 0
+
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
 
 const syncHelpText = computed(() => {
@@ -63,8 +67,14 @@ const syncHelpText = computed(() => {
     case 'applying':
       return '设备正在校验并加载配置，请稍候。'
     case 'failed':
+      if (ins.sync.applied_revision === 0) {
+        return '首次配置下发失败，当前尚无已生效修订。请核对失败原因并修复后点击「重新下发」。'
+      }
       return `最近一次配置下发失败，设备仍在运行修订 #${ins.sync.applied_revision}。请核对失败原因（如本地配置格式、端口冲突或 frp 版本不兼容），修复后点击「重新下发」。`
     case 'synced':
+      if (ins.last_error) {
+        return `配置修订 #${ins.sync.applied_revision} 已下发，但进程最近运行出错，请排查下方实例错误信息。`
+      }
       return `设备已生效最新修订 #${ins.sync.applied_revision}。`
     default:
       return ''
@@ -73,6 +83,8 @@ const syncHelpText = computed(() => {
 
 async function loadRevisions() {
   if (!props.frpc) return
+  const targetId = props.frpc.id
+  const seq = ++revisionsSeq
   revisionsLoading.value = true
   revisionsError.value = null
   try {
@@ -81,22 +93,30 @@ async function loadRevisions() {
         params: { path: { id: props.frpc.instance.id }, query: { page: 1, page_size: 20 } },
       }),
     )
+    if (seq !== revisionsSeq || props.frpc?.id !== targetId) return
     revisions.value = res.items
   } catch (err) {
+    if (seq !== revisionsSeq || props.frpc?.id !== targetId) return
     revisionsError.value = err
   } finally {
-    revisionsLoading.value = false
+    if (seq === revisionsSeq) revisionsLoading.value = false
   }
 }
 
 watch(
-  () => [props.show, props.frpc?.id] as const,
-  ([open, id]) => {
+  [() => props.show, () => props.frpc?.id] as const,
+  ([open, id], prev) => {
+    const [prevOpen, prevId] = prev ?? [false, undefined]
+    if (open === prevOpen && id === prevId) return
+    actionError.value = null
     if (open && id) {
-      actionError.value = null
       void loadRevisions()
+    } else {
+      revisions.value = []
+      revisionsError.value = null
     }
   },
+  { immediate: true },
 )
 
 async function handleControl(action: 'start' | 'stop' | 'restart') {
@@ -158,20 +178,25 @@ async function handleRedeploy() {
 
 async function viewRevisionConfig(rev: number) {
   if (!props.frpc) return
+  const targetId = props.frpc.id
+  const seq = ++configSeq
   configModalOpen.value = true
   configLoading.value = true
   configError.value = null
   revisionDetail.value = null
   try {
-    revisionDetail.value = await unwrap(
+    const detail = await unwrap(
       api.GET('/instances/{id}/revisions/{revision}', {
         params: { path: { id: props.frpc.instance.id, revision: rev } },
       }),
     )
+    if (seq !== configSeq || props.frpc?.id !== targetId) return
+    revisionDetail.value = detail
   } catch (err) {
+    if (seq !== configSeq || props.frpc?.id !== targetId) return
     configError.value = err
   } finally {
-    configLoading.value = false
+    if (seq === configSeq) configLoading.value = false
   }
 }
 
@@ -210,6 +235,9 @@ function goTunnels() {
               <span class="status-label">进程状态</span>
               <div class="status-val">
                 <StatusBadge kind="instance" :value="frpc.instance.state" />
+                <NTag v-if="frpc.instance.deleting" size="small" type="warning" :bordered="false">
+                  等待节点移除
+                </NTag>
                 <span class="mono muted">
                   期望：{{ frpc.instance.desired_state === 'running' ? '运行' : '停止' }}
                 </span>
@@ -245,7 +273,13 @@ function goTunnels() {
                 <strong>处理办法：</strong>{{ syncHelpText }}
               </p>
               <div>
-                <NButton size="small" type="primary" :loading="actionLoading" @click="handleRedeploy">
+                <NButton
+                  size="small"
+                  type="primary"
+                  :loading="actionLoading"
+                  :disabled="Boolean(frpc.instance.deleting)"
+                  @click="handleRedeploy"
+                >
                   <template #icon>
                     <NIcon :component="RefreshCw" />
                   </template>
@@ -261,7 +295,10 @@ function goTunnels() {
               size="small"
               secondary
               :loading="actionLoading"
-              :disabled="frpc.instance.desired_state === 'running' && frpc.instance.state === 'running'"
+              :disabled="
+                Boolean(frpc.instance.deleting) ||
+                (frpc.instance.desired_state === 'running' && frpc.instance.state === 'running')
+              "
               @click="handleControl('start')"
             >
               <template #icon>
@@ -273,7 +310,7 @@ function goTunnels() {
               size="small"
               secondary
               :loading="actionLoading"
-              :disabled="nodeOnline === false"
+              :disabled="Boolean(frpc.instance.deleting) || nodeOnline === false"
               @click="handleControl('restart')"
             >
               <template #icon>
@@ -286,7 +323,7 @@ function goTunnels() {
               secondary
               type="error"
               :loading="actionLoading"
-              :disabled="frpc.instance.desired_state === 'stopped'"
+              :disabled="Boolean(frpc.instance.deleting) || frpc.instance.desired_state === 'stopped'"
               @click="handleControl('stop')"
             >
               <template #icon>
@@ -294,13 +331,25 @@ function goTunnels() {
               </template>
               停止
             </NButton>
-            <NButton size="small" secondary :loading="actionLoading" @click="handleRedeploy">
+            <NButton
+              size="small"
+              secondary
+              :loading="actionLoading"
+              :disabled="Boolean(frpc.instance.deleting)"
+              @click="handleRedeploy"
+            >
               <template #icon>
                 <NIcon :component="RefreshCw" />
               </template>
               重新下发
             </NButton>
-            <NButton size="small" type="primary" secondary @click="goTunnels">
+            <NButton
+              size="small"
+              type="primary"
+              secondary
+              :disabled="Boolean(frpc.instance.deleting)"
+              @click="goTunnels"
+            >
               新建隧道
               <template #icon>
                 <NIcon :component="ArrowRight" />
@@ -336,7 +385,7 @@ function goTunnels() {
 
         <NCard size="small" title="配置修订历史">
           <template #header-extra>
-            <NButton size="tiny" quaternary :loading="revisionsLoading" @click="loadRevisions">
+            <NButton size="small" quaternary :loading="revisionsLoading" @click="loadRevisions">
               刷新
             </NButton>
           </template>
@@ -355,7 +404,7 @@ function goTunnels() {
                     <StatusBadge kind="revision" :value="rev.status" />
                     <span class="mono muted">{{ rev.frp_version }}</span>
                   </div>
-                  <NButton size="tiny" secondary @click="viewRevisionConfig(rev.revision)">
+                  <NButton size="small" secondary @click="viewRevisionConfig(rev.revision)">
                     <template #icon>
                       <NIcon :component="Eye" />
                     </template>

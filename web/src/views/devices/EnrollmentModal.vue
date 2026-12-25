@@ -61,8 +61,12 @@ watch(
         form.role = props.defaultRole ?? 'frpc'
       }
       form.expires_in_minutes = 30
+    } else {
+      result.value = null
+      submitError.value = null
     }
   },
+  { immediate: true },
 )
 
 const nextStepGuidance = computed(() => {
@@ -118,11 +122,14 @@ async function handleCreate() {
 
 function close() {
   if (submitting.value) return
+  result.value = null
+  submitError.value = null
   emit('update:show', false)
 }
 
 function goNextRoute() {
   if (!nextStepGuidance.value.to) return
+  result.value = null
   emit('update:show', false)
   void router.push(nextStepGuidance.value.to)
 }
@@ -139,8 +146,8 @@ function goNextRoute() {
           ? `重新接入节点：${targetNode?.name}`
           : '创建节点注册码'
     "
-    :mask-closable="!submitting"
-    :close-on-esc="!submitting"
+    :mask-closable="!submitting && !result"
+    :close-on-esc="!submitting && !result"
     :closable="!submitting"
     style="width: min(640px, calc(100vw - 24px))"
     @update:show="(v) => !v && close()"
@@ -190,6 +197,7 @@ function goNextRoute() {
             v-model:value="form.expires_in_minutes"
             :min="5"
             :max="1440"
+            :precision="0"
             style="width: 100%"
           />
         </NFormItem>

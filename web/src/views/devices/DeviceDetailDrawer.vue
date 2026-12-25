@@ -31,6 +31,7 @@ const props = defineProps<{
   show: boolean
   node: NodeItem | null
   frpcList: Frpc[]
+  eventRefreshTick?: number
 }>()
 
 const emit = defineEmits<{
@@ -64,6 +65,9 @@ const orphansLoading = ref(false)
 const orphansError = ref<unknown>(null)
 const removingOrphanId = ref<string | null>(null)
 
+let eventsSeq = 0
+let orphansSeq = 0
+
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
 
 const nodeFrpcList = computed(() =>
@@ -72,38 +76,46 @@ const nodeFrpcList = computed(() =>
 
 async function loadEvents() {
   if (!props.node) return
+  const targetId = props.node.id
+  const seq = ++eventsSeq
   eventsLoading.value = true
   eventsError.value = null
   try {
     const res = await unwrap(
       api.GET('/events', {
-        params: { query: { node_id: props.node.id, page: 1, page_size: 10 } },
+        params: { query: { node_id: targetId, page: 1, page_size: 10 } },
       }),
     )
+    if (seq !== eventsSeq || props.node?.id !== targetId) return
     events.value = res.items
   } catch (err) {
+    if (seq !== eventsSeq || props.node?.id !== targetId) return
     eventsError.value = err
   } finally {
-    eventsLoading.value = false
+    if (seq === eventsSeq) eventsLoading.value = false
   }
 }
 
 async function loadOrphans() {
   if (!props.node) return
+  const targetId = props.node.id
+  const seq = ++orphansSeq
   orphansLoading.value = true
   orphansError.value = null
   try {
     const res = await unwrap(
       api.GET('/nodes/{id}/orphans', {
-        params: { path: { id: props.node.id } },
+        params: { path: { id: targetId } },
       }),
     )
+    if (seq !== orphansSeq || props.node?.id !== targetId) return
     orphans.value = res.items
   } catch (err) {
+    if (seq !== orphansSeq || props.node?.id !== targetId) return
     orphans.value = []
     orphansError.value = err
   } finally {
-    orphansLoading.value = false
+    if (seq === orphansSeq) orphansLoading.value = false
   }
 }
 
@@ -136,13 +148,28 @@ async function handleRemoveOrphan(item: OrphanInstance) {
 }
 
 watch(
-  () => [props.show, props.node] as const,
-  ([open, node]) => {
-    if (open && node) {
-      editForm.name = node.name
-      editForm.remark = node.remark
+  [() => props.show, () => props.node?.id] as const,
+  ([open, nodeId], prev) => {
+    const [prevOpen, prevNodeId] = prev ?? [false, undefined]
+    if (open === prevOpen && nodeId === prevNodeId) return
+    if (open && nodeId && props.node) {
+      editForm.name = props.node.name
+      editForm.remark = props.node.remark
       profileError.value = null
       credError.value = null
+      void Promise.all([loadEvents(), loadOrphans()])
+    } else if (!open) {
+      events.value = []
+      orphans.value = []
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.eventRefreshTick,
+  () => {
+    if (props.show && props.node?.id) {
       void Promise.all([loadEvents(), loadOrphans()])
     }
   },
@@ -341,7 +368,7 @@ async function handleRevokeCredential() {
           title="已连接的 frps（frpc 实例）"
         >
           <template #header-extra>
-            <NButton size="tiny" type="primary" secondary @click="emit('connectFrps', node)">
+            <NButton size="small" type="primary" secondary @click="emit('connectFrps', node)">
               <template #icon>
                 <NIcon :component="Link2" />
               </template>
@@ -364,11 +391,14 @@ async function handleRevokeCredential() {
                 <div class="frpc-mini-badges">
                   <StatusBadge kind="instance" :value="c.instance.state" />
                   <StatusBadge kind="sync" :value="c.instance.sync.status" />
+                  <NTag v-if="c.instance.deleting" size="small" type="warning" :bordered="false">
+                    等待节点移除
+                  </NTag>
                 </div>
               </div>
               <div class="frpc-mini-bottom">
                 <span class="mono muted">隧道 {{ c.tunnel_count }} 条</span>
-                <NButton size="tiny" secondary @click="emit('inspectFrpc', c)">查看详情</NButton>
+                <NButton size="small" secondary @click="emit('inspectFrpc', c)">查看详情</NButton>
               </div>
             </div>
           </div>
@@ -376,7 +406,7 @@ async function handleRevokeCredential() {
 
         <NCard size="small" title="未记录的实例">
           <template #header-extra>
-            <NButton size="tiny" quaternary :loading="orphansLoading" @click="loadOrphans">
+            <NButton size="small" quaternary :loading="orphansLoading" @click="loadOrphans">
               刷新
             </NButton>
           </template>
@@ -410,7 +440,7 @@ async function handleRevokeCredential() {
                     版本：{{ o.version || '未知' }} · 最近发现：{{ formatRelativeTime(o.last_seen_at) }}
                   </span>
                   <NButton
-                    size="tiny"
+                    size="small"
                     type="error"
                     secondary
                     :disabled="o.removing"
@@ -428,7 +458,7 @@ async function handleRevokeCredential() {
 
         <NCard size="small" title="最近节点事件">
           <template #header-extra>
-            <NButton size="tiny" quaternary :loading="eventsLoading" @click="loadEvents">
+            <NButton size="small" quaternary :loading="eventsLoading" @click="loadEvents">
               刷新
             </NButton>
           </template>

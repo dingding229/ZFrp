@@ -24,9 +24,9 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, unwrap, type Schemas } from '@/api/client'
+import { api, getErrorMessage, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import {
   ConfirmDialog,
@@ -88,6 +88,8 @@ const enrollments = ref<Enrollment[]>([])
 const orphansLoading = ref(false)
 const orphansError = ref<unknown>(null)
 const orphans = ref<OrphanRow[]>([])
+const failedOrphanNodes = ref<Array<{ id: string; name: string; message: string }>>([])
+const orphanCheckedCount = ref(0)
 const deleteOrphanTarget = ref<OrphanRow | null>(null)
 const deletingOrphan = ref(false)
 const deleteOrphanError = ref<unknown>(null)
@@ -124,6 +126,19 @@ const deleteEnrollError = ref<unknown>(null)
 // 下一步引导提示
 const createdFrpcBanner = ref<Frpc | null>(null)
 
+// 请求序号与合并刷新状态，避免旧响应覆盖新响应和事件风暴
+let nodesSeq = 0
+let frpcSeq = 0
+let enrollmentsSeq = 0
+let orphansSeq = 0
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+const pendingTopics = new Set<string>()
+const eventRefreshTick = ref(0)
+
+// 缓存当前打开抽屉的对象，避免筛选/翻页导致抽屉空白
+const cachedSelectedNode = ref<NodeItem | null>(null)
+const cachedSelectedFrpc = ref<Frpc | null>(null)
+
 const nodeMap = computed(() => {
   const m = new Map<string, NodeItem>()
   for (const n of nodes.value) m.set(n.id, n)
@@ -131,10 +146,10 @@ const nodeMap = computed(() => {
 })
 
 const selectedNode = computed(
-  () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null,
+  () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? cachedSelectedNode.value,
 )
 const selectedFrpc = computed(
-  () => frpcList.value.find((c) => c.id === selectedFrpcId.value) ?? null,
+  () => frpcList.value.find((c) => c.id === selectedFrpcId.value) ?? cachedSelectedFrpc.value,
 )
 
 const roleFilterOptions: SelectOption[] = [
@@ -150,9 +165,12 @@ const onlineFilterOptions: SelectOption[] = [
   { label: '仅离线', value: 'false' },
 ]
 
-function getNodeInfo(nodeId: string) {
-  const n = nodeMap.value.get(nodeId)
-  return { name: n?.name ?? nodeId, online: n?.online ?? null }
+function getFrpcNodeInfo(frpc: Frpc) {
+  const n = nodeMap.value.get(frpc.node_id)
+  return {
+    name: n?.name ?? frpc.instance.node_name,
+    online: n ? n.online : null,
+  }
 }
 
 function nodeFrpcCount(nodeId: string): number {
@@ -160,6 +178,7 @@ function nodeFrpcCount(nodeId: string): number {
 }
 
 async function loadNodes() {
+  const seq = ++nodesSeq
   nodesLoading.value = true
   nodesError.value = null
   try {
@@ -179,16 +198,28 @@ async function loadNodes() {
     if (nodeFilters.q.trim()) query.q = nodeFilters.q.trim()
 
     const res = await unwrap(api.GET('/nodes', { params: { query } }))
+    if (seq !== nodesSeq) return
+    if (res.items.length === 0 && nodesPagination.page > 1 && res.total > 0) {
+      nodesPagination.page -= 1
+      await loadNodes()
+      return
+    }
     nodes.value = res.items
     nodesPagination.total = res.total
+    if (selectedNodeId.value) {
+      const fresh = res.items.find((n) => n.id === selectedNodeId.value)
+      if (fresh) cachedSelectedNode.value = fresh
+    }
   } catch (err) {
+    if (seq !== nodesSeq) return
     nodesError.value = err
   } finally {
-    nodesLoading.value = false
+    if (seq === nodesSeq) nodesLoading.value = false
   }
 }
 
 async function loadFrpcAndFrps() {
+  const seq = ++frpcSeq
   frpcLoading.value = true
   frpcError.value = null
   try {
@@ -196,32 +227,44 @@ async function loadFrpcAndFrps() {
       unwrap(api.GET('/frpc')),
       unwrap(api.GET('/frps')).catch(() => ({ items: [] as Frps[] })),
     ])
+    if (seq !== frpcSeq) return
     frpcList.value = frpcRes.items
     frpsList.value = frpsRes.items
+    if (selectedFrpcId.value) {
+      const fresh = frpcRes.items.find((c) => c.id === selectedFrpcId.value)
+      if (fresh) cachedSelectedFrpc.value = fresh
+    }
   } catch (err) {
+    if (seq !== frpcSeq) return
     frpcError.value = err
   } finally {
-    frpcLoading.value = false
+    if (seq === frpcSeq) frpcLoading.value = false
   }
 }
 
 async function loadEnrollments() {
+  const seq = ++enrollmentsSeq
   enrollmentsLoading.value = true
   enrollmentsError.value = null
   try {
     const res = await unwrap(api.GET('/enrollments'))
+    if (seq !== enrollmentsSeq) return
     enrollments.value = res.items
   } catch (err) {
+    if (seq !== enrollmentsSeq) return
     enrollmentsError.value = err
   } finally {
-    enrollmentsLoading.value = false
+    if (seq === enrollmentsSeq) enrollmentsLoading.value = false
   }
 }
 
 async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
+  const seq = ++orphansSeq
+  orphanCheckedCount.value = targetNodes.length
   if (targetNodes.length === 0) {
     orphans.value = []
     orphansError.value = null
+    failedOrphanNodes.value = []
     return
   }
   orphansLoading.value = true
@@ -240,18 +283,28 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
       }))
     }),
   )
+  if (seq !== orphansSeq) return
+
   const collected: OrphanRow[] = []
+  const failed: Array<{ id: string; name: string; message: string }> = []
   let firstError: unknown = null
   let okCount = 0
-  for (const res of settled) {
+  settled.forEach((res, idx) => {
+    const node = targetNodes[idx]!
     if (res.status === 'fulfilled') {
       okCount += 1
       collected.push(...res.value)
-    } else if (!firstError) {
-      firstError = res.reason
+    } else {
+      if (!firstError) firstError = res.reason
+      failed.push({
+        id: node.id,
+        name: node.name,
+        message: getErrorMessage(res.reason),
+      })
     }
-  }
+  })
   orphans.value = collected
+  failedOrphanNodes.value = failed
   if (okCount === 0 && firstError) {
     orphansError.value = firstError
   }
@@ -261,6 +314,33 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
 async function loadAll() {
   await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
   await loadOrphans()
+}
+
+function scheduleTopicRefresh(topic: string) {
+  pendingTopics.add(topic)
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    const topics = new Set(pendingTopics)
+    pendingTopics.clear()
+    refreshTimer = null
+
+    const needNodes = topics.has('*') || topics.has('node.changed')
+    const needFrpc =
+      topics.has('*') || topics.has('instance.changed') || topics.has('revision.changed')
+    const needOrphans = needNodes || topics.has('instance.changed')
+
+    const tasks: Array<Promise<void>> = []
+    if (needNodes) tasks.push(loadNodes())
+    if (needFrpc) tasks.push(loadFrpcAndFrps())
+    if (topics.has('*')) tasks.push(loadEnrollments())
+
+    void Promise.all(tasks).then(() => {
+      if (needOrphans) return loadOrphans()
+    })
+    if (topics.has('node.event') && nodeDetailOpen.value) {
+      eventRefreshTick.value += 1
+    }
+  }, 250)
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
@@ -283,11 +363,13 @@ function openEditFrpc(frpc: Frpc) {
 
 function openNodeDetail(node: NodeItem) {
   selectedNodeId.value = node.id
+  cachedSelectedNode.value = node
   nodeDetailOpen.value = true
 }
 
 function openFrpcDetail(frpc: Frpc) {
   selectedFrpcId.value = frpc.id
+  cachedSelectedFrpc.value = frpc
   frpcDetailOpen.value = true
 }
 
@@ -410,9 +492,10 @@ function goCreateTunnel(frpc: Frpc) {
   void router.push({ name: 'tunnels', query: { action: 'create', frpc_id: frpc.id } })
 }
 
-function applyNodeFilters() {
+async function applyNodeFilters() {
   nodesPagination.page = 1
-  void loadNodes()
+  await loadNodes()
+  await loadOrphans()
 }
 
 const nodeColumns = computed<DataTableColumns<NodeItem>>(() => [
@@ -529,7 +612,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
     key: 'name',
     minWidth: 180,
     render: (row) => {
-      const node = getNodeInfo(row.node_id)
+      const node = getFrpcNodeInfo(row)
       return h('div', { class: 'cell-stack' }, [
         h('span', { class: 'cell-primary' }, row.name),
         h('div', { class: 'cell-badges' }, [
@@ -566,6 +649,9 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
           h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+          row.instance.deleting
+            ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
+            : null,
         ]),
         row.instance.sync.status === 'failed' && row.instance.sync.error
           ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
@@ -600,6 +686,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
             size: 'small',
             type: 'primary',
             secondary: true,
+            disabled: Boolean(row.instance.deleting),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               goCreateTunnel(row)
@@ -612,6 +699,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
           {
             size: 'small',
             secondary: true,
+            disabled: Boolean(row.instance.deleting),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               openEditFrpc(row)
@@ -626,6 +714,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
                 size: 'small',
                 type: 'warning',
                 secondary: true,
+                disabled: Boolean(row.instance.deleting),
                 onClick: (e: MouseEvent) => {
                   e.stopPropagation()
                   void handleRedeployFrpc(row)
@@ -640,6 +729,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
             size: 'small',
             type: 'error',
             quaternary: true,
+            disabled: Boolean(row.instance.deleting),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               deleteFrpcError.value = null
@@ -795,26 +885,34 @@ watch(
       const role =
         q.role === 'frps' || q.role === 'frpc' || q.role === 'hybrid' ? q.role : 'frpc'
       openEnrollModal(null, role)
+      const { action: _a, role: _r, ...rest } = route.query
+      void router.replace({ query: rest })
     } else if (q.action === 'connect') {
       activeTab.value = 'frpc'
       const frpsId = typeof q.frps_id === 'string' ? q.frps_id : ''
       openConnectFrps(undefined, frpsId)
+      const { action: _a, frps_id: _f, ...rest } = route.query
+      void router.replace({ query: rest })
     }
   },
   { immediate: true },
 )
 
 useRealtimeSubscription(['node.changed', 'instance.changed', 'revision.changed', 'node.event'], {
-  onEvent: () => {
-    void loadAll()
+  onEvent: (ev) => {
+    scheduleTopicRefresh(ev.topic)
   },
   onResync: () => {
-    void loadAll()
+    scheduleTopicRefresh('*')
   },
 })
 
 onMounted(() => {
   void loadAll()
+})
+
+onUnmounted(() => {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
 })
 </script>
 
@@ -921,12 +1019,12 @@ onMounted(() => {
           :pagination="nodesPagination"
           :scroll-x="1000"
           @row-click="openNodeDetail"
-          @update:page="(p) => ((nodesPagination.page = p), loadNodes())"
+          @update:page="(p) => ((nodesPagination.page = p), void loadNodes().then(() => loadOrphans()))"
           @update:page-size="
             (s) => {
               nodesPagination.pageSize = s
               nodesPagination.page = 1
-              loadNodes()
+              void loadNodes().then(() => loadOrphans())
             }
           "
         >
@@ -1031,11 +1129,14 @@ onMounted(() => {
               <div class="mobile-card-head">
                 <div>
                   <strong class="mobile-card-title">{{ item.name }}</strong>
-                  <div class="cell-sub">{{ getNodeInfo(item.node_id).name }} → {{ item.frps_name }}</div>
+                  <div class="cell-sub">{{ getFrpcNodeInfo(item).name }} → {{ item.frps_name }}</div>
                 </div>
                 <div class="cell-badges">
                   <StatusBadge kind="instance" :value="item.instance.state" />
                   <StatusBadge kind="sync" :value="item.instance.sync.status" />
+                  <NTag v-if="item.instance.deleting" size="small" type="warning" :bordered="false">
+                    等待节点移除
+                  </NTag>
                 </div>
               </div>
               <dl class="mobile-dl">
@@ -1071,10 +1172,21 @@ onMounted(() => {
               </template>
               详情
             </NButton>
-            <NButton size="small" type="primary" secondary @click="goCreateTunnel(item)">
+            <NButton
+              size="small"
+              type="primary"
+              secondary
+              :disabled="Boolean(item.instance.deleting)"
+              @click="goCreateTunnel(item)"
+            >
               建隧道
             </NButton>
-            <NButton size="small" secondary @click="openEditFrpc(item)">
+            <NButton
+              size="small"
+              secondary
+              :disabled="Boolean(item.instance.deleting)"
+              @click="openEditFrpc(item)"
+            >
               <template #icon>
                 <NIcon :component="Edit3" />
               </template>
@@ -1085,6 +1197,7 @@ onMounted(() => {
               size="small"
               type="warning"
               secondary
+              :disabled="Boolean(item.instance.deleting)"
               @click="handleRedeployFrpc(item)"
             >
               重试
@@ -1093,6 +1206,7 @@ onMounted(() => {
               size="small"
               type="error"
               quaternary
+              :disabled="Boolean(item.instance.deleting)"
               @click="(deleteFrpcError = null), (deleteFrpcTarget = item)"
             >
               <template #icon>
@@ -1172,9 +1286,25 @@ onMounted(() => {
       >
         <NAlert type="info" class="mb-alert">
           节点上存在但面板数据库没有记录的 frp 实例通常出现在恢复旧备份之后。它们会继续运行，需管理员确认后才会停止进程并删除本地文件。
+          <span v-if="orphanCheckedCount > 0">
+            （当前检查范围：设备列表本页筛选结果共 {{ orphanCheckedCount }} 台设备。）
+          </span>
         </NAlert>
 
         <ErrorAlert :error="orphansError" retryable @retry="loadOrphans()" />
+
+        <NAlert
+          v-if="!orphansError && failedOrphanNodes.length > 0"
+          type="warning"
+          :title="`有 ${failedOrphanNodes.length} 台设备未能查询未记录的实例`"
+          class="mb-alert"
+        >
+          <ul class="fail-list">
+            <li v-for="item in failedOrphanNodes" :key="item.id">
+              {{ item.name }}：{{ item.message }}
+            </li>
+          </ul>
+        </NAlert>
 
         <ResponsiveTable
           :columns="orphanColumns"
@@ -1185,8 +1315,16 @@ onMounted(() => {
         >
           <template #empty>
             <EmptyState
-              title="暂无未记录的实例"
-              description="当前节点上上报的所有 frp 实例均已在面板中记录。"
+              :title="
+                failedOrphanNodes.length > 0
+                  ? '已查询成功的节点暂无未记录的实例'
+                  : '暂无未记录的实例'
+              "
+              :description="
+                failedOrphanNodes.length > 0
+                  ? `另有 ${failedOrphanNodes.length} 台设备查询失败，请查看上方提示或重试。`
+                  : `当前检查范围（本页 ${orphanCheckedCount} 台设备）上上报的 frp 实例均已在面板中记录。`
+              "
             />
           </template>
 
@@ -1247,8 +1385,6 @@ onMounted(() => {
     <FrpcFormModal
       v-model:show="frpcFormOpen"
       :editing="editingFrpc"
-      :nodes="nodes"
-      :frps-list="frpsList"
       :default-node-id="defaultFrpcNodeId"
       :default-frps-id="defaultFrpcFrpsId"
       @saved="handleFrpcSaved"
@@ -1258,6 +1394,7 @@ onMounted(() => {
       v-model:show="nodeDetailOpen"
       :node="selectedNode"
       :frpc-list="frpcList"
+      :event-refresh-tick="eventRefreshTick"
       @refresh="loadAll"
       @re-enroll="(n) => openEnrollModal(n)"
       @connect-frps="(n) => openConnectFrps(n)"
@@ -1267,8 +1404,8 @@ onMounted(() => {
     <FrpcDetailDrawer
       v-model:show="frpcDetailOpen"
       :frpc="selectedFrpc"
-      :node-name="selectedFrpc ? getNodeInfo(selectedFrpc.node_id).name : ''"
-      :node-online="selectedFrpc ? getNodeInfo(selectedFrpc.node_id).online : null"
+      :node-name="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).name : ''"
+      :node-online="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).online : null"
       @refresh="loadAll"
     />
 
@@ -1343,6 +1480,12 @@ onMounted(() => {
 
 .mb-alert {
   margin-bottom: 12px;
+}
+
+.fail-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
 }
 
 .filter-bar {
