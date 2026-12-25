@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -46,8 +47,9 @@ func WithMaxBody(n int64) Option { return func(r *route) { r.maxBody = n } }
 
 // Principal 是通过鉴权的调用者。
 type Principal struct {
-	SessionID string // Admin
-	NodeID    string // Agent
+	SessionID    string // Admin
+	NodeID       string // Agent
+	CredentialID string // Agent
 }
 
 // AdminAuthenticator 由 auth 模块实现。
@@ -66,6 +68,7 @@ type Options struct {
 	AdminAuth      AdminAuthenticator
 	AgentAuth      AgentAuthenticator
 	TrustedProxies []netip.Prefix
+	PublicURL      *url.URL // 可为 nil
 	WebDir         string
 	Ready          func(ctx context.Context) error
 	Modules        []Module

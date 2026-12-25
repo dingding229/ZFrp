@@ -12,6 +12,30 @@ func TestLoadServer(t *testing.T) {
 	if _, err := LoadServer(env(map[string]string{"ZFRP_TRUSTED_PROXIES": "nope"})); err == nil {
 		t.Fatal("应拒绝无效 CIDR")
 	}
+	if _, err := LoadServer(env(map[string]string{"ZFRP_SETUP_TOKEN": "short"})); err == nil {
+		t.Fatal("应拒绝过短的初始化码")
+	}
+}
+
+func TestPublicURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://Panel.example.com/":     "https://panel.example.com",
+		"https://panel.example.com:443":  "https://panel.example.com",
+		"http://127.0.0.1:8080":          "http://127.0.0.1:8080",
+		"panel.example.com":              "",
+		"https://panel.example.com/zfrp": "",
+		"https://u:p@panel.example.com":  "",
+		"ftp://panel.example.com":        "",
+	} {
+		c, err := LoadServer(env(map[string]string{"ZFRP_PUBLIC_URL": raw}))
+		if want == "" {
+			if err == nil {
+				t.Errorf("应拒绝 %q", raw)
+			}
+		} else if err != nil || c.PublicURL.String() != want {
+			t.Errorf("%q: %v %v", raw, c.PublicURL, err)
+		}
+	}
 }
 
 func TestLoadAgentRequiresTLS(t *testing.T) {
