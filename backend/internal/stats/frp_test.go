@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,23 +42,26 @@ func TestOfficialFRPTraffic(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5a}, requestSize)
 	response := bytes.Repeat([]byte{0xa5}, responseSize)
 	echo := listener(t)
-	echoErr := make(chan error, 1)
 	go func() {
-		conn, err := echo.Accept()
-		if err != nil {
-			echoErr <- err
-			return
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+				v := make([]byte, requestSize)
+				if _, err := io.ReadFull(conn, v); err != nil || !bytes.Equal(v, payload) {
+					return
+				}
+				if _, err := io.Copy(conn, bytes.NewReader(response)); err != nil {
+					return
+				}
+				// Hold the TCP work connection open after both payloads are received.
+				_, _ = io.Copy(io.Discard, conn)
+			}()
 		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-		v := make([]byte, requestSize)
-		if _, err = io.ReadFull(conn, v); err == nil && !bytes.Equal(v, payload) {
-			err = fmt.Errorf("目标服务收到的请求内容错误")
-		}
-		if err == nil {
-			_, err = io.Copy(conn, bytes.NewReader(response))
-		}
-		echoErr <- err
 	}()
 	bind, web, proxy := listener(t), listener(t), listener(t)
 	bp, wp, pp := port(bind), port(web), port(proxy)
@@ -65,15 +70,22 @@ func TestOfficialFRPTraffic(t *testing.T) {
 	_ = proxy.Close()
 	const user = "test-user"
 	const password = "test-password"
-	startFRP(t, bins["frps"], map[string]any{"bindAddr": "127.0.0.1", "bindPort": bp, "proxyBindAddr": "127.0.0.1",
-		"webServer": map[string]any{"addr": "127.0.0.1", "port": wp, "user": user, "password": password}})
+	// A per-process fixed-offset TZif crosses midnight during this test,
+	// without modifying the server's timezone or system clock.
+	rollover := time.Now().UTC().Truncate(time.Second).Add(15 * time.Second)
+	zoneFile, zone := testFRPZone(t, rollover)
+	serverCfg := map[string]any{"bindAddr": "127.0.0.1", "bindPort": bp, "proxyBindAddr": "127.0.0.1",
+		"webServer": map[string]any{"addr": "127.0.0.1", "port": wp, "user": user, "password": password}}
+	stopServer := startFRP(t, bins["frps"], serverCfg, zoneFile)
 	startFRP(t, bins["frpc"], map[string]any{"serverAddr": "127.0.0.1", "serverPort": bp, "loginFailExit": false,
-		"proxies": []any{map[string]any{"name": "t1", "type": "tcp", "localIP": "127.0.0.1", "localPort": port(echo), "remotePort": pp}}})
+		"proxies": []any{map[string]any{"name": "t1", "type": "tcp", "localIP": "127.0.0.1", "localPort": port(echo), "remotePort": pp}}}, "UTC")
+
 	q, err := collector.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := collector.Collector{Source: fixedTargets{{InstanceID: "s1", Epoch: "official-run", Address: fmt.Sprintf("127.0.0.1:%d", wp), User: user, Password: password, Location: time.UTC}}, Queue: q}
+	targets := fixedTargets{{InstanceID: "s1", Epoch: "official-run", Address: fmt.Sprintf("127.0.0.1:%d", wp), User: user, Password: password, Location: zone}}
+	c := collector.Collector{Source: targets, Queue: q}
 	poll := func() error {
 		if err := c.Poll(t.Context()); err != nil {
 			return err
@@ -100,57 +112,113 @@ func TestOfficialFRPTraffic(t *testing.T) {
 		}
 		return v, ok
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		err := poll()
-		if err == nil {
-			if v, ok := total(); ok {
-				if v != (Traffic{}) {
-					t.Fatalf("nonzero baseline: %+v", v)
-				}
-				break
+	await := func(what string, condition func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			err := poll()
+			if err == nil && condition() {
+				return
 			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %v", what, err)
+			}
+			time.Sleep(150 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("frpc TCP 代理未就绪: %v", err)
-		}
-		time.Sleep(150 * time.Millisecond)
 	}
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pp), 3*time.Second)
-	if err != nil {
+	assertTotal := func(mult int64) {
+		t.Helper()
+		v, ok := total()
+		if !ok || v != (Traffic{mult * requestSize, mult * responseSize}) {
+			t.Fatalf("traffic %+v measured=%v want multiplier %d", v, ok, mult)
+		}
+	}
+	transfer := func() net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pp), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.Copy(conn, bytes.NewReader(payload)); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, responseSize)
+		if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, response) {
+			t.Fatalf("通过 frp 收到错误内容: %v", err)
+		}
+		return conn
+	}
+	cursorIs := func(epoch, day string, in, out int64) bool {
+		var gotEpoch, gotDay string
+		var gotIn, gotOut int64
+		var present bool
+		err := m.DB.QueryRowContext(t.Context(), `SELECT epoch,server_day,last_in,last_out,present FROM traffic_cursors WHERE frps_id='s1' AND proxy_name='t1'`).Scan(&gotEpoch, &gotDay, &gotIn, &gotOut, &present)
+		return err == nil && present && gotEpoch == epoch && gotDay == day && gotIn == in && gotOut == out
+	}
+	oldDay := rollover.Add(-time.Second).In(zone).Format(time.DateOnly)
+	newDay := rollover.In(zone).Format(time.DateOnly)
+	await("frpc TCP 代理未就绪", func() bool { return cursorIs("official-run", oldDay, 0, 0) })
+	conn := transfer()
+	if err := poll(); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.Copy(conn, bytes.NewReader(payload)); err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(conn)
-	if err != nil || !bytes.Equal(got, response) {
-		t.Fatalf("通过 frp 收到 %d 字节: %v", len(got), err)
-	}
+	assertTotal(0) // Live bytes are invisible until frps's TCP copy closes.
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-echoErr; err != nil {
-		t.Fatal(err)
-	}
 	const cycle = 3 * time.Second
-	time.Sleep(cycle) // The first sample after one configured sampling interval.
+	time.Sleep(cycle)
 	if err := poll(); err != nil {
 		t.Fatal(err)
 	}
-	v, ok := total()
-	if !ok || v != (Traffic{requestSize, responseSize}) {
-		t.Fatalf("传输一个采样周期后得到 %+v，需要 in=%d out=%d", v, requestSize, responseSize)
+	assertTotal(1)
+	if !cursorIs("official-run", oldDay, requestSize, responseSize) {
+		t.Fatal("first transfer did not complete before frps local midnight")
 	}
+	if sleep := time.Until(rollover) + 100*time.Millisecond; sleep > 0 {
+		time.Sleep(sleep)
+	}
+	await("跨午夜后 frps 当日计数未归零", func() bool { return cursorIs("official-run", newDay, 0, 0) })
+	assertTotal(1)
+	_ = transfer().Close()
+	await("跨午夜后第二笔传输未计入", func() bool { return cursorIs("official-run", newDay, requestSize, responseSize) })
+	assertTotal(2)
+	unclosed := transfer()
 	if err := poll(); err != nil {
 		t.Fatal(err)
 	}
-	if more, _ := total(); more != v {
-		t.Fatalf("无额外传输但累计变化: %+v → %+v", v, more)
+	assertTotal(2)
+	stopServer() // SIGKILL: frps never accounts for the still-open connection.
+	_ = unclosed.Close()
+	targets[0].Epoch = "official-restart"
+	startFRP(t, bins["frps"], serverCfg, zoneFile)
+	await("frps 重启后代理未恢复或计数未归零", func() bool { return cursorIs("official-restart", newDay, 0, 0) })
+	assertTotal(2)
+	_ = transfer().Close()
+	await("重启后的真实流量未计入", func() bool { return cursorIs("official-restart", newDay, requestSize, responseSize) })
+	assertTotal(3)
+	t.Logf("官方 frp v0.72.1：长连接关闭后一个 %s 周期内误差 0 B，实际跨日和进程重启回归通过", cycle)
+}
+
+func testFRPZone(t *testing.T, rollover time.Time) (string, *time.Location) {
+	t.Helper()
+	offset := int((86400 - rollover.Unix()%86400) % 86400)
+	if offset > 43200 {
+		offset -= 86400
 	}
-	t.Logf("frp v0.72.1 实传 in=%d out=%d，%s 后第一个样本误差 0 字节", v.BytesIn, v.BytesOut, cycle)
+	raw := make([]byte, 54)
+	copy(raw, "TZif")
+	binary.BigEndian.PutUint32(raw[36:40], 1)
+	binary.BigEndian.PutUint32(raw[40:44], 4)
+	binary.BigEndian.PutUint32(raw[44:48], uint32(int32(offset)))
+	copy(raw[50:], "TST\x00")
+	file := filepath.Join(t.TempDir(), "tzif")
+	if err := os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return file, time.FixedZone("TST", offset)
 }
 
 func listener(t *testing.T) net.Listener {
@@ -164,7 +232,7 @@ func listener(t *testing.T) net.Listener {
 }
 func port(l net.Listener) int { return l.Addr().(*net.TCPAddr).Port }
 
-func startFRP(t *testing.T, bin string, config any) {
+func startFRP(t *testing.T, bin string, config any, tz string) func() {
 	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "config.json")
@@ -180,23 +248,24 @@ func startFRP(t *testing.T, bin string, config any) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), bin, "-c", file)
-	cmd.Env = append(os.Environ(), "TZ=UTC")
+	cmd.Env = append(os.Environ(), "TZ="+tz)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
 		f.Close()
 		t.Fatal(err)
 	}
+	var once sync.Once
+	stop := func() { once.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait(); _ = f.Close() }) }
 	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = f.Close()
+		stop()
 		if t.Failed() {
 			if log, err := os.ReadFile(f.Name()); err == nil {
 				t.Logf("%s: %s", filepath.Base(bin), log)
 			}
 		}
 	})
+	return stop
 }
 
 func officialFRP(t *testing.T) map[string]string {

@@ -1,13 +1,13 @@
 package stats
 
 import (
+	"cmp"
 	"context"
- "cmp"
- "slices"
 	"fmt"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +49,6 @@ func firstInstant(label string, loc *time.Location) time.Time {
 		cursor = end
 	}
 	return utc.In(loc)
-
 }
 
 func fullDays(from, to time.Time, loc *time.Location) bool {
@@ -105,64 +104,102 @@ func (m *Module) Total(ctx context.Context, s Scope, from, to time.Time) (Traffi
 }
 
 // Range reports the effective bucket coverage, not whether any data was observed.
- type Range struct {
- Granularity string
- From, To time.Time
- }
-
-func selectedTable(from,to,now time.Time,loc *time.Location,hourDays int,preferDay,autoDays bool)bucketTable {
- if preferDay||hour(from).Before(hourCutoff(now,hourDays))||autoDays&&fullDays(from,to,loc){return dayBuckets}
- return hourBuckets
+type Range struct {
+	Granularity string
+	From, To    time.Time
+	Saturated   bool
 }
 
-func effectiveRange(bt bucketTable,from,to time.Time,loc *time.Location)Range{
- if bt==dayBuckets {
-  start:=from.In(loc).Format(time.DateOnly)
-  end:=to.In(loc).Format(time.DateOnly)
-  endAt:=firstInstant(end,loc)
-  if !endAt.Equal(to){date,_:=time.Parse(time.DateOnly,end);endAt=firstInstant(date.AddDate(0,0,1).Format(time.DateOnly),loc)}
-  return Range{Granularity:"day",From:firstInstant(start,loc),To:endAt}
- }
- end:=hour(to)
- if !end.Equal(to){end=end.Add(time.Hour)}
- return Range{Granularity:"hour",From:hour(from),To:end}
+func selectedTable(from, to, now time.Time, loc *time.Location, hourDays int, preferDay, autoDays bool) bucketTable {
+	if preferDay || hour(from).Before(hourCutoff(now, hourDays)) || autoDays && fullDays(from, to, loc) {
+		return dayBuckets
+	}
+	return hourBuckets
 }
 
-func (r Range) headers(w http.ResponseWriter){
- w.Header().Set("X-Stats-Granularity",r.Granularity)
- w.Header().Set("X-Stats-From",r.From.Format(time.RFC3339))
- w.Header().Set("X-Stats-To",r.To.Format(time.RFC3339))
+func effectiveRange(bt bucketTable, from, to time.Time, loc *time.Location) Range {
+	if bt == dayBuckets {
+		start := from.In(loc).Format(time.DateOnly)
+		end := to.In(loc).Format(time.DateOnly)
+		endAt := firstInstant(end, loc)
+		if !endAt.Equal(to) {
+			date, _ := time.Parse(time.DateOnly, end)
+			endAt = firstInstant(date.AddDate(0, 0, 1).Format(time.DateOnly), loc)
+		}
+		return Range{Granularity: "day", From: firstInstant(start, loc), To: endAt}
+	}
+	end := hour(to)
+	if !end.Equal(to) {
+		end = end.Add(time.Hour)
+	}
+	return Range{Granularity: "hour", From: hour(from), To: end}
 }
 
-func addBytes(a,b int64)int64{
- if b<=0{return a}
- if b>math.MaxInt64-a{return math.MaxInt64}
- return a+b
+func (r Range) headers(w http.ResponseWriter) {
+	w.Header().Set("X-Stats-Granularity", r.Granularity)
+	w.Header().Set("X-Stats-From", r.From.UTC().Format(time.RFC3339))
+	w.Header().Set("X-Stats-To", r.To.UTC().Format(time.RFC3339))
+	if r.Saturated {
+		w.Header().Set("X-Stats-Saturated", "true")
+	}
 }
 
-func (t *Traffic) add(u Traffic){t.BytesIn=addBytes(t.BytesIn,u.BytesIn);t.BytesOut=addBytes(t.BytesOut,u.BytesOut)}
+func addBytes(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func (t *Traffic) add(u Traffic) bool {
+	saturated := u.BytesIn > math.MaxInt64-t.BytesIn || u.BytesOut > math.MaxInt64-t.BytesOut
+	t.BytesIn = addBytes(t.BytesIn, u.BytesIn)
+	t.BytesOut = addBytes(t.BytesOut, u.BytesOut)
+	return saturated
+}
 
 // TotalMeasured reports whether at least one bucket was observed.
-func (m *Module) TotalMeasured(ctx context.Context,s Scope,from,to time.Time)(Traffic,bool,error){
- v,ok,_,err:=m.TotalWithRange(ctx,s,from,to)
- return v,ok,err
+func (m *Module) TotalMeasured(ctx context.Context, s Scope, from, to time.Time) (Traffic, bool, error) {
+	v, ok, _, err := m.TotalWithRange(ctx, s, from, to)
+	return v, ok, err
 }
 
 // TotalWithRange also returns the actual bucket range and resolution used.
-func (m *Module) TotalWithRange(ctx context.Context,s Scope,from,to time.Time)(Traffic,bool,Range,error){
- if err:=m.readiness();err!=nil{return Traffic{},false,Range{},err}
- loc,cfg,err:=m.policy(ctx)
- if err!=nil{return Traffic{},false,Range{},err}
- bt:=selectedTable(from,to,time.Now(),loc,cfg.HourlyStatsDays,false,true)
- a,b,err:=bounds(bt,from,to,loc)
- if err!=nil{return Traffic{},false,Range{},err}
- cond,args:=where(bt,a,b,s)
- rows,err:=m.DB.QueryContext(ctx,`SELECT bytes_in,bytes_out FROM `+bt.table+cond,args...)
- if err!=nil{return Traffic{},false,Range{},err};defer rows.Close()
- var total Traffic
- var measured bool
- for rows.Next(){var v Traffic;if err:=rows.Scan(&v.BytesIn,&v.BytesOut);err!=nil{return Traffic{},false,Range{},err};total.add(v);measured=true}
- return total,measured,effectiveRange(bt,from,to,loc),rows.Err()
+func (m *Module) TotalWithRange(ctx context.Context, s Scope, from, to time.Time) (Traffic, bool, Range, error) {
+	if err := m.readiness(); err != nil {
+		return Traffic{}, false, Range{}, err
+	}
+	loc, cfg, err := m.policy(ctx)
+	if err != nil {
+		return Traffic{}, false, Range{}, err
+	}
+	bt := selectedTable(from, to, time.Now(), loc, cfg.HourlyStatsDays, false, true)
+	a, b, err := bounds(bt, from, to, loc)
+	if err != nil {
+		return Traffic{}, false, Range{}, err
+	}
+	cond, args := where(bt, a, b, s)
+	rows, err := m.DB.QueryContext(ctx, `SELECT bytes_in,bytes_out FROM `+bt.table+cond, args...)
+	if err != nil {
+		return Traffic{}, false, Range{}, err
+	}
+	defer rows.Close()
+	var total Traffic
+	var measured, saturated bool
+	for rows.Next() {
+		var v Traffic
+		if err := rows.Scan(&v.BytesIn, &v.BytesOut); err != nil {
+			return Traffic{}, false, Range{}, err
+		}
+		saturated = total.add(v) || saturated
+		measured = true
+	}
+	span := effectiveRange(bt, from, to, loc)
+	span.Saturated = saturated
+	return total, measured, span, rows.Err()
 }
 
 type point struct {
@@ -175,6 +212,7 @@ type series struct {
 	Granularity string  `json:"granularity"`
 	Total       Traffic `json:"total"`
 	Points      []point `json:"points"`
+	saturated   bool
 }
 
 func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Scope, loc *time.Location) (series, error) {
@@ -193,6 +231,8 @@ func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Sc
 		return out, err
 	}
 	defer rows.Close()
+	var prevDay string
+	var prevMS int64
 	for rows.Next() {
 		var p point
 		var ms int64
@@ -204,17 +244,21 @@ func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Sc
 		if err := rows.Scan(key, &p.BytesIn, &p.BytesOut, &p.MaxConns); err != nil {
 			return out, err
 		}
-		if bt == dayBuckets {
-			p.At = firstInstant(d, loc)
-		} else {
-			p.At = store.FromMillis(ms)
+		n := len(out.Points)
+		if n == 0 || ms != prevMS || d != prevDay {
+			if bt == dayBuckets {
+				p.At = firstInstant(d, loc)
+			} else {
+				p.At = store.FromMillis(ms)
+			}
+			out.Points = append(out.Points, point{At: p.At})
+			prevMS, prevDay = ms, d
+			n++
 		}
-  n:=len(out.Points)
-  if n==0||!out.Points[n-1].At.Equal(p.At){out.Points=append(out.Points,point{At:p.At});n++}
-  out.Points[n-1].Traffic.add(p.Traffic)
-  out.Points[n-1].MaxConns=max(out.Points[n-1].MaxConns,p.MaxConns)
-  out.Total.add(p.Traffic)
- }
+		out.Points[n-1].Traffic.add(p.Traffic)
+		out.Points[n-1].MaxConns = max(out.Points[n-1].MaxConns, p.MaxConns)
+		out.saturated = out.Total.add(p.Traffic) || out.saturated
+	}
 
 	return out, rows.Err()
 }
@@ -248,7 +292,9 @@ func queryRange(q url.Values, g string, now time.Time, loc *time.Location) (from
 }
 
 func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
- if err:=m.readiness();err!=nil{return err}
+	if err := m.readiness(); err != nil {
+		return err
+	}
 	q := r.URL.Query()
 	g := q.Get("granularity")
 	if g == "" {
@@ -261,8 +307,8 @@ func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	now:=time.Now()
- from, to, err := queryRange(q, g, now, loc)
+	now := time.Now()
+	from, to, err := queryRange(q, g, now, loc)
 	if err != nil {
 		return err
 	}
@@ -272,31 +318,40 @@ func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
 			return apierr.BadRequest("流量筛选 ID 过长")
 		}
 	}
-	bt:=selectedTable(from,to,now,loc,cfg.HourlyStatsDays,g=="day",false)
- span:=effectiveRange(bt,from,to,loc)
- out, err := m.traffic(r.Context(), span.Granularity, from, to, s, loc)
+	bt := selectedTable(from, to, now, loc, cfg.HourlyStatsDays, g == "day", false)
+	span := effectiveRange(bt, from, to, loc)
+	out, err := m.traffic(r.Context(), span.Granularity, from, to, s, loc)
 	if err != nil {
 		return err
 	}
+	span.Saturated = out.saturated
 	span.headers(w)
- return httpapi.WriteJSON(w, http.StatusOK, out)
+	return httpapi.WriteJSON(w, http.StatusOK, out)
 }
 
 type topItem struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Deleted bool   `json:"deleted"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Deleted   bool   `json:"deleted"`
+	saturated bool
 	Traffic
 }
 
 func (m *Module) top(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location) ([]topItem, error) {
- _,cfg,err:=m.policy(ctx);if err!=nil{return nil,err}
- return m.topWithTable(ctx,by,limit,from,to,loc,selectedTable(from,to,time.Now(),loc,cfg.HourlyStatsDays,false,true))
+	_, cfg, err := m.policy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.topWithTable(ctx, by, limit, from, to, loc, selectedTable(from, to, time.Now(), loc, cfg.HourlyStatsDays, false, true))
 }
 
-func (m *Module) topWithTable(ctx context.Context,by string,limit int,from,to time.Time,loc *time.Location,bt bucketTable)([]topItem,error){
- if limit<1||limit>50{return nil,apierr.BadRequest("limit 必须在 1–50 之间")}
- if by=="node"&&m.Nodes==nil{return nil,apierr.NotImplemented("stats.node_names")}
+func (m *Module) topWithTable(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location, bt bucketTable) ([]topItem, error) {
+	if limit < 1 || limit > 50 {
+		return nil, apierr.BadRequest("limit 必须在 1–50 之间")
+	}
+	if by == "node" && m.Nodes == nil {
+		return nil, apierr.NotImplemented("stats.node_names")
+	}
 	a, b, err := bounds(bt, from, to, loc)
 	if err != nil {
 		return nil, err
@@ -327,33 +382,59 @@ func (m *Module) topWithTable(ctx context.Context,by string,limit int,from,to ti
 	return out, nil
 }
 
-func (m *Module) rank(ctx context.Context,bt bucketTable,by,cond string,args []any,limit int)([]topItem,error){
- var col string
- switch by{case "node":col="node_id";case "frps":col="frps_id";case "tunnel":col="tunnel_id";default:return nil,apierr.BadRequest("无效的流量排行维度")}
- rows,err:=m.DB.QueryContext(ctx,fmt.Sprintf(`SELECT %[1]s,bytes_in,bytes_out FROM %[2]s%[3]s ORDER BY %[1]s`,col,bt.table,cond),args...)
- if err!=nil{return nil,err};defer rows.Close()
- out:=make([]topItem,0,limit)
- var group topItem
- compare:=func(a,b topItem)int{
-  aTotal:=uint64(a.BytesIn)+uint64(a.BytesOut);bTotal:=uint64(b.BytesIn)+uint64(b.BytesOut)
-  if aTotal!=bTotal{return cmp.Compare(bTotal,aTotal)}
-  return cmp.Compare(a.ID,b.ID)
- }
- finish:=func(){
-  if group.ID==""{return}
-  at,_:=slices.BinarySearchFunc(out,group,compare)
-  if at>=limit{return}
-  if len(out)==limit{out=out[:limit-1]}
-  out=slices.Insert(out,at,group)
- }
- for rows.Next(){
-  var v topItem
-  if err:=rows.Scan(&v.ID,&v.BytesIn,&v.BytesOut);err!=nil{return nil,err}
-  if v.ID!=group.ID{finish();group=topItem{ID:v.ID}}
-  group.Traffic.add(v.Traffic)
- }
- finish()
- return out,rows.Err()
+func (m *Module) rank(ctx context.Context, bt bucketTable, by, cond string, args []any, limit int) ([]topItem, error) {
+	var col string
+	switch by {
+	case "node":
+		col = "node_id"
+	case "frps":
+		col = "frps_id"
+	case "tunnel":
+		col = "tunnel_id"
+	default:
+		return nil, apierr.BadRequest("无效的流量排行维度")
+	}
+	rows, err := m.DB.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s,bytes_in,bytes_out FROM %[2]s%[3]s ORDER BY %[1]s`, col, bt.table, cond), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]topItem, 0, limit)
+	var group topItem
+	compare := func(a, b topItem) int {
+		aTotal := uint64(a.BytesIn) + uint64(a.BytesOut)
+		bTotal := uint64(b.BytesIn) + uint64(b.BytesOut)
+		if aTotal != bTotal {
+			return cmp.Compare(bTotal, aTotal)
+		}
+		return cmp.Compare(a.ID, b.ID)
+	}
+	finish := func() {
+		if group.ID == "" {
+			return
+		}
+		at, _ := slices.BinarySearchFunc(out, group, compare)
+		if at >= limit {
+			return
+		}
+		if len(out) == limit {
+			out = out[:limit-1]
+		}
+		out = slices.Insert(out, at, group)
+	}
+	for rows.Next() {
+		var v topItem
+		if err := rows.Scan(&v.ID, &v.BytesIn, &v.BytesOut); err != nil {
+			return nil, err
+		}
+		if v.ID != group.ID {
+			finish()
+			group = topItem{ID: v.ID}
+		}
+		group.saturated = group.Traffic.add(v.Traffic) || group.saturated
+	}
+	finish()
+	return out, rows.Err()
 }
 
 func (m *Module) names(ctx context.Context, by string, ids []string) (map[string]string, error) {
@@ -400,7 +481,9 @@ func (m *Module) names(ctx context.Context, by string, ids []string) (map[string
 }
 
 func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
- if err:=m.readiness();err!=nil{return err}
+	if err := m.readiness(); err != nil {
+		return err
+	}
 	q := r.URL.Query()
 	by := q.Get("by")
 	if by == "" {
@@ -421,18 +504,22 @@ func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	now:=time.Now()
- from, to, err := queryRange(q, "hour", now, loc)
+	now := time.Now()
+	from, to, err := queryRange(q, "hour", now, loc)
 	if err != nil {
 		return err
 	}
-	bt:=selectedTable(from,to,now,loc,cfg.HourlyStatsDays,false,true)
- items, err := m.topWithTable(r.Context(), by, limit, from, to, loc,bt)
+	bt := selectedTable(from, to, now, loc, cfg.HourlyStatsDays, false, true)
+	items, err := m.topWithTable(r.Context(), by, limit, from, to, loc, bt)
 	if err != nil {
 		return err
 	}
-	effectiveRange(bt,from,to,loc).headers(w)
- return httpapi.WriteJSON(w, http.StatusOK, struct {
+	span := effectiveRange(bt, from, to, loc)
+	for _, item := range items {
+		span.Saturated = span.Saturated || item.saturated
+	}
+	span.headers(w)
+	return httpapi.WriteJSON(w, http.StatusOK, struct {
 		Items []topItem `json:"items"`
 	}{items})
 }

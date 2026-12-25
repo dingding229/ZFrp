@@ -4,11 +4,11 @@ package stats
 import (
 	"context"
 	"log/slog"
- "sync"
+	"sync"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
- "github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -36,12 +36,10 @@ type LocationService interface {
 	Location(ctx context.Context) (*time.Location, error)
 }
 
-// ConnectionGate is supplied by the node gateway. It verifies that ctx
-// identifies the current authenticated connection for nodeID, and prevents a
-// replacement or revocation during fn (including its database commit). A stale
-// connection must return an error, without invoking fn or sending an ACK.
-// If the gateway already holds the non-reentrant node lock around the
-// callback, the adapter MUST NOT acquire it a second time.
+// ConnectionGate is supplied by the node gateway. Use it synchronously in a
+// registered handler with exactly its received ctx; it verifies current
+// connection and credential, and keeps replacement out through commit. O1
+// already holds the non-reentrant node lock and MUST NOT acquire it again.
 type ConnectionGate interface {
 	WithCurrentConnection(ctx context.Context, nodeID string, fn func() error) error
 }
@@ -70,16 +68,18 @@ type Deps struct {
 }
 
 type Module struct {
- Deps
- warningMu sync.Mutex
- warningAt map[[2]string]time.Time
+	Deps
+	warningMu sync.Mutex
+	warningAt map[[2]string]time.Time
+	pendingMu sync.Mutex
+	pending   map[string]*pendingHello
 }
 
 func (m *Module) readiness() error {
- if m.Connections == nil || m.Servers == nil || m.Settings == nil || m.Tunnels == nil || m.DB == nil {
-  return apierr.NotImplemented("stats.dependencies")
- }
- return nil
+	if m.Connections == nil || m.Servers == nil || m.Settings == nil || m.Tunnels == nil || m.DB == nil {
+		return apierr.NotImplemented("stats.dependencies")
+	}
+	return nil
 }
 
 var (
@@ -98,12 +98,12 @@ func New(d Deps) *Module {
 	if d.Nodes == nil {
 		d.Nodes, _ = d.Gateway.(node.Service)
 	}
-	m := &Module{Deps:d}
- if m.readiness()!=nil && m.Log!=nil {
-  m.Log.Error("流量统计未接线", "connection_gate", d.Connections!=nil, "frps",d.Servers!=nil,"settings",d.Settings!=nil,"tunnels",d.Tunnels!=nil,"database",d.DB!=nil)
- }
+	m := &Module{Deps: d}
+	if m.readiness() != nil && m.Log != nil {
+		m.Log.Error("流量统计未接线", "connection_gate", d.Connections != nil, "frps", d.Servers != nil, "settings", d.Settings != nil, "tunnels", d.Tunnels != nil, "database", d.DB != nil)
+	}
 	if d.Gateway != nil {
-		d.Gateway.OnConnect(m.handleConnect)
+		d.Gateway.OnConnect(m.optionalConnect)
 		d.Gateway.Handle(protocol.TypeStatsBatch, m.handleBatch)
 	}
 	return m

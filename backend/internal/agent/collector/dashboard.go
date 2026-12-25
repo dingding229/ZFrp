@@ -57,7 +57,7 @@ func readProxies(ctx context.Context, t Target) ([]protocol.ProxySample, error) 
 				return nil, errors.New("frps dashboard 代理列表不完整或超限")
 			}
 			seen[p.Name] = true
-			out = append(out, protocol.ProxySample{Name: p.Name, TodayIn: *p.In, TodayOut: *p.Out, CurrentConns: max(0,*p.Conns)})
+			out = append(out, protocol.ProxySample{Name: p.Name, TodayIn: *p.In, TodayOut: *p.Out, CurrentConns: max(0, *p.Conns)})
 		}
 	}
 	return out, nil

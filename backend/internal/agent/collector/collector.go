@@ -5,9 +5,9 @@ package collector
 import (
 	"context"
 	"errors"
- "strconv"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,9 +36,9 @@ type Collector struct {
 	Queue    *Queue
 	Log      *slog.Logger
 	Interval time.Duration
- // EmitWarning must persist the event to link outbox before returning nil.
- EmitWarning func(protocol.Event) error
- lastNotice time.Time
+	// EmitWarning must persist the event to link outbox before returning nil.
+	EmitWarning func(protocol.Event) error
+	lastNotice  time.Time
 }
 
 func (c *Collector) Run(ctx context.Context) error {
@@ -63,7 +63,11 @@ func (c *Collector) Run(ctx context.Context) error {
 // Poll uses a complete snapshot or no snapshot. An unavailable endpoint must
 // not produce a zero sample or an artificial disappearance.
 func (c *Collector) Poll(ctx context.Context) (err error) {
- defer func(){if ctx.Err()==nil{err=errors.Join(err,c.emitDrops())}}()
+	defer func() {
+		if ctx.Err() == nil {
+			err = errors.Join(err, c.emitDrops())
+		}
+	}()
 	targets, err := c.Source.FrpsTargets(ctx)
 	if err != nil {
 		return err
@@ -112,12 +116,21 @@ func (c *Collector) sample(ctx context.Context, t Target) (protocol.StatsBatch, 
 	return protocol.StatsBatch{InstanceID: t.InstanceID, Epoch: t.Epoch, ServerDay: day, SampledAt: after.UTC(), Proxies: samples}, nil
 }
 
-func(c *Collector) emitDrops()error{
- if c.EmitWarning==nil{return nil}
- now:=time.Now()
- if !c.lastNotice.IsZero()&&now.Sub(c.lastNotice)<5*time.Minute{return nil}
- total,n:=c.Queue.dropNotice();if n==0{return nil}
- c.lastNotice=now
- if err:=c.EmitWarning(protocol.Event{Level:protocol.LevelWarning,Type:"stats.buffer_dropped",Message:"流量离线缓冲区已满，已丢弃部分未发送样本",Detail:map[string]string{"dropped":strconv.FormatUint(n,10)},OccurredAt:now.UTC()});err!=nil{return err}
- return c.Queue.markDropNotice(total)
+func (c *Collector) emitDrops() error {
+	if c.EmitWarning == nil {
+		return nil
+	}
+	now := time.Now()
+	if !c.lastNotice.IsZero() && now.Sub(c.lastNotice) < 5*time.Minute {
+		return nil
+	}
+	total, n := c.Queue.dropNotice()
+	if n == 0 {
+		return nil
+	}
+	c.lastNotice = now
+	if err := c.EmitWarning(protocol.Event{Level: protocol.LevelWarning, Type: "stats.buffer_dropped", Message: "流量离线缓冲区已满，已丢弃部分未发送样本", Detail: map[string]string{"dropped": strconv.FormatUint(n, 10)}, OccurredAt: now.UTC()}); err != nil {
+		return err
+	}
+	return c.Queue.markDropNotice(total)
 }

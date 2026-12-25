@@ -83,7 +83,9 @@ func TestHelloSwitchReconnectAndLateSamples(t *testing.T) {
 	}
 	// A frps created after the handshake may establish its first stream via a sample.
 	must(send(conn(1), "old", 4, 100, 30))
-	must(send(conn(1), "unannounced", 1, 500, 500)) // current connection: ACK and discard, never switch
+	if err := send(conn(1), "unannounced", 1, 500, 500); !errors.Is(err, errUnconfirmedStream) {
+		t.Fatalf("unknown stream should remain unacknowledged, got %v", err)
+	}
 	assertStream("old", 4, false)
 	var count int
 	if err := m.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM traffic_streams`).Scan(&count); err != nil || count != 1 {
@@ -98,7 +100,7 @@ func TestHelloSwitchReconnectAndLateSamples(t *testing.T) {
 	if err := send(conn(1), "old", 5, 999, 999); !errors.Is(err, errStaleConnection) {
 		t.Fatalf("old connection could ACK: %v", err)
 	}
-	if err := hello(conn(1), "server", "stale-hello"); !errors.Is(err, errStaleConnection) {
+	if err := m.handleConnect(conn(1), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "stale-hello")}}); !errors.Is(err, errStaleConnection) {
 		t.Fatalf("old hello could reconcile: %v", err)
 	}
 	must(send(conn(2), "old", 5, 999, 999)) // unexpected stream on live connection is ACKed but not counted
@@ -115,7 +117,7 @@ func TestHelloSwitchReconnectAndLateSamples(t *testing.T) {
 	if err != nil || !measured || got != (Traffic{180, 95}) {
 		t.Fatalf("same-process stream changes miscounted: %+v, %v, %v", got, measured, err)
 	}
-	if len(warnings) != 3 || warnings[0].Type != "stats.stream_mismatch" || warnings[1].Type != "stats.stream_mismatch" || warnings[2].Type != "stats.retired_stream" {
+	if len(warnings) != 2 || warnings[0].Type != "stats.stream_mismatch" || warnings[1].Type != "stats.retired_stream" {
 		t.Fatalf("warnings: %+v", warnings)
 	}
 }
@@ -135,5 +137,48 @@ func TestHelloRollsBackRetirementIfNewStreamCannotBeInserted(t *testing.T) {
 	var id string
 	if err := m.DB.QueryRowContext(t.Context(), `SELECT stream_id FROM traffic_streams WHERE frps_id='s1' AND retired_at IS NULL`).Scan(&id); err != nil || id != "first" {
 		t.Fatalf("current stream=%s err=%v", id, err)
+	}
+}
+
+func TestFailedOptionalHelloRetriesWithoutLosingSample(t *testing.T) {
+	seed, _ := testModule(t, "UTC")
+	d := seed.Deps
+	g := &testGateway{}
+	d.Gateway = g
+	m := New(d)
+	now := time.Now().UTC()
+	b := protocol.StatsBatch{InstanceID: "s1", StreamID: "old", Sequence: 1, Epoch: "p", ServerDay: now.Format(time.DateOnly), SampledAt: now, Proxies: []protocol.ProxySample{{Name: "t1", TodayIn: 30}}}
+	send := func() error {
+		e, err := protocol.NewEnvelope("sample", protocol.TypeStatsBatch, "", b)
+		if err != nil {
+			return err
+		}
+		return g.batch(t.Context(), "server", e)
+	}
+	if err := send(); err != nil {
+		t.Fatal(err)
+	}
+	sqlOK(t, m, `CREATE TRIGGER stop_hello BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='new' BEGIN SELECT RAISE(ABORT,'offline write'); END`)
+	if err := g.hello(t.Context(), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}}); err != nil {
+		t.Fatalf("optional handshake disconnected node: %v", err)
+	}
+	b.StreamID = "new"
+	b.Proxies[0].TodayIn = 75
+	if err := send(); err == nil {
+		t.Fatal("unreconciled sample would be ACKed and lost")
+	}
+	sqlOK(t, m, `DROP TRIGGER stop_hello`)
+	for range 2 {
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, err := m.Total(t.Context(), Scope{}, now.Add(-time.Second), now.Add(time.Second))
+	if err != nil || v.BytesIn != 75 {
+		t.Fatalf("failed hello lost/doubled data: %+v %v", v, err)
+	}
+	var active string
+	if err := m.DB.QueryRowContext(t.Context(), `SELECT stream_id FROM traffic_streams WHERE frps_id='s1' AND retired_at IS NULL`).Scan(&active); err != nil || active != "new" {
+		t.Fatalf("reconciliation did not settle: %s %v", active, err)
 	}
 }

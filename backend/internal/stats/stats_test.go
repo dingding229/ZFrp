@@ -53,7 +53,7 @@ func (s testServers) Get(_ context.Context, _ store.Querier, id string) (frps.Se
 	if !ok {
 		return frps.Server{}, apierr.NotFound("frps")
 	}
-	return frps.Server{ID: id, NodeID: owner}, nil
+	return frps.Server{ID: id, NodeID: owner, Name: "name-" + id}, nil
 }
 
 type warningFunc func(string, protocol.Event)
