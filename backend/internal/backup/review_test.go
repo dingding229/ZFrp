@@ -2,9 +2,12 @@ package backup
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,9 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/auth"
+	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 	"github.com/dingding229/ZFrp/backend/internal/version"
@@ -347,4 +353,52 @@ func TestPreMigrationSnapshotDoesNotRequireBackupsTable(t *testing.T) {
 	}
 	_, err = os.Stat(filepath.Join(m.Dir, b.FileName))
 	must(t, err)
+}
+
+type noAgentAuth struct{}
+
+func (noAgentAuth) AuthenticateAgent(*http.Request) (httpapi.Principal, error) {
+	return httpapi.Principal{}, apierr.Unauthorized()
+}
+
+func TestRestoreWithRealS1Confirmation(t *testing.T) {
+	src, dst := fixture(t), fixture(t)
+	archive := portable(t, src)
+	log := slog.New(slog.DiscardHandler)
+	au := auth.New(auth.Deps{DB: dst.DB, Secrets: dst.Secrets, Log: log, Bus: events.NewBus(), SetupToken: "fixture-initialization"})
+	dst.SensitiveOperationConfirmer = au
+	dst.Audit = au
+	handler, err := httpapi.New(httpapi.Options{Log: log, AdminAuth: au, AgentAuth: noAgentAuth{}, Ready: dst.DB.PingContext, Modules: []httpapi.Module{au, dst}})
+	must(t, err)
+	setup := httptest.NewRequest("POST", httpapi.Prefix+"/auth/setup", strings.NewReader(`{"setup_token":"fixture-initialization","username":"owner","password":"test-current-password"}`))
+	setup.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, setup)
+	if w.Code != 201 || len(w.Result().Cookies()) == 0 {
+		t.Fatalf("setup failed: %d %s", w.Code, w.Body.String())
+	}
+	cookie := w.Result().Cookies()[0]
+	recovery := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x5f}, 16))
+	digest := sha256.Sum256([]byte(recovery))
+	sqlExec(t, dst.DB, `UPDATE admin SET totp_enabled=1 WHERE id=1`)
+	sqlExec(t, dst.DB, `INSERT INTO admin_recovery_codes (code_hash) VALUES (?)`, digest[:])
+	send := func(code string) *httptest.ResponseRecorder {
+		r := upload(t, archive, "test-current-password", code)
+		r.URL.Path = httpapi.Prefix + "/backups/restore"
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	w = send("")
+	if w.Code != 422 || !strings.Contains(w.Body.String(), `"field":"totp_code"`) || !strings.Contains(w.Body.String(), "totp_required") {
+		t.Fatalf("missing real factor wasn't rejected: %d %s", w.Code, w.Body.String())
+	}
+	scalar(t, dst.DB, `SELECT count(*) FROM backups`, 0)
+	w = send(recovery)
+	if w.Code != 202 {
+		t.Fatalf("real S1 recovery code declined: %d %s", w.Code, w.Body.String())
+	}
+	scalar(t, dst.DB, `SELECT count(*) FROM admin_recovery_codes WHERE used_at IS NOT NULL`, 1)
+	scalar(t, dst.DB, `SELECT count(*) FROM audit_logs WHERE action='backup.restore' AND result='success'`, 1)
 }
