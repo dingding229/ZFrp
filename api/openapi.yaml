@@ -2206,7 +2206,11 @@ components:
             status: {$ref: '#/components/schemas/TunnelStatus'}
             status_error: {type: string}
             sync: {$ref: '#/components/schemas/Sync'}
-            traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+            traffic_today:
+              description: 当日流量；尚无统计数据时为 null，不代表 0
+              oneOf:
+                - $ref: '#/components/schemas/TrafficAmount'
+                - {type: 'null'}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
     TunnelCreate:

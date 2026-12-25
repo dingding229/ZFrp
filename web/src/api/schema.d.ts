@@ -1687,7 +1687,8 @@ export interface components {
             status: components["schemas"]["TunnelStatus"];
             status_error: string;
             sync: components["schemas"]["Sync"];
-            traffic_today: components["schemas"]["TrafficAmount"];
+            /** @description 当日流量；尚无统计数据时为 null，不代表 0 */
+            traffic_today: components["schemas"]["TrafficAmount"] | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
