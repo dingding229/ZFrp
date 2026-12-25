@@ -20,6 +20,14 @@ type Service interface {
 	FiringCount(ctx context.Context) (int, error)
 }
 
+// OrphanRef identifies an unrecorded process on a specific node. The source
+// includes processes awaiting removal acknowledgement.
+type OrphanRef struct{ NodeID, InstanceID string }
+
+// Outcome is a durable snapshot of a backup or upgrade, not its provider error.
+// Status is failed, succeeded, rolled_back (upgrade only), or a nonterminal status.
+type Outcome struct{ ID, Status string }
+
 type Deps struct {
 	Log       *slog.Logger
 	DB        *store.DB
@@ -30,6 +38,12 @@ type Deps struct {
 	Instances instance.Service
 	Tunnels   tunnel.Service
 	Stats     stats.Service
+
+	// Adapters must read authoritative module state, including across restarts.
+	// Nil adapters are explicitly reported when the runner starts.
+	Orphans  func(context.Context) ([]OrphanRef, error)
+	Backups  func(context.Context) ([]Outcome, error)
+	Upgrades func(context.Context) ([]Outcome, error)
 }
 
 type Module struct {

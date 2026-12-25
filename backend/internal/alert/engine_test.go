@@ -14,6 +14,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
+	"github.com/dingding229/ZFrp/backend/internal/stats"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -122,7 +123,7 @@ func TestDebounceRecoveryRestart(t *testing.T) {
 func TestLoginPolicyAndPointSignals(t *testing.T) {
 	m := fixture(t)
 	create(t, m.createRule, `{"type":"login_failed","name":"logins","channel_ids":[],"params":{"failure_count":5}}`)
-	create(t, m.createRule, `{"type":"upgrade_failed","name":"upgrades","channel_ids":[]}`)
+	create(t, m.createRule, `{"type":"deploy_failed","name":"deployments","channel_ids":[]}`)
 	now := time.Now().Truncate(time.Millisecond)
 	ctx := t.Context()
 	record := func(e events.Event) {
@@ -144,12 +145,73 @@ func TestLoginPolicyAndPointSignals(t *testing.T) {
 	check(now)
 	count(t, m, `SELECT count(*) FROM alert_events`, 0)
 	record(events.Event{Topic: events.LoginFailed, At: now})
-	record(events.Event{Topic: events.UpgradeChanged, EntityID: "job_1", At: now, Data: map[string]any{"status": "failed", "error": "provider secret"}})
+	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now, Data: map[string]any{"status": "failed", "error": "provider secret"}})
 	check(now)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 2)
-	record(events.Event{Topic: events.UpgradeChanged, EntityID: "job_1", At: now, Data: map[string]any{"status": "succeeded"}})
-	record(events.Event{Topic: events.UpgradeChanged, EntityID: "job_1", At: now.Add(-time.Second), Data: map[string]any{"status": "failed"}})
+	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now, Data: map[string]any{"status": "applied"}})
+	record(events.Event{Topic: events.RevisionChanged, EntityID: "ins_1", At: now.Add(-time.Second), Data: map[string]any{"status": "failed"}})
 	check(now.Add(time.Minute * 10))
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 2)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE message LIKE '%secret%'`, 0)
+}
+
+func TestOrphanAndOutcomesReconcileWithoutEvents(t *testing.T) {
+	m := fixture(t)
+	create(t, m.createRule, `{"type":"instance_down","name":"orphan","channel_ids":[]}`)
+	create(t, m.createRule, `{"type":"upgrade_failed","name":"upgrade","channel_ids":[]}`)
+	create(t, m.createRule, `{"type":"backup_failed","name":"backup","channel_ids":[]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	orphans := []OrphanRef{{NodeID: "nod_a", InstanceID: "ins_1"}, {NodeID: "nod_b", InstanceID: "ins_1"}}
+	backups := []Outcome{{ID: "bak_bad", Status: "failed"}, {ID: "bak_good", Status: "succeeded"}}
+	upgrades := []Outcome{{ID: "job_rollback", Status: "rolled_back"}}
+	m.Orphans = func(context.Context) ([]OrphanRef, error) { return orphans, nil }
+	m.Backups = func(context.Context) ([]Outcome, error) { return backups, nil }
+	m.Upgrades = func(context.Context) ([]Outcome, error) { return upgrades, nil }
+	m.Bus = nil // There is no event delivery or memory of previous producers.
+	if err := m.reconcile(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 4)
+	count(t, m, `SELECT count(*) FROM alert_events WHERE target_type='orphan_instance' AND message LIKE '发现未记录的实例%'`, 2)
+	m = New(m.Deps)
+	orphans = orphans[1:]
+	backups[0].Status = "succeeded"
+	upgrades[0].Status = "succeeded"
+	if err := m.reconcile(t.Context(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 3)
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing' AND target_id='nod_b/ins_1'`, 1)
+}
+
+type fakeTraffic struct {
+	loc         *time.Location
+	gotScope    stats.Scope
+	from, until time.Time
+	total       stats.Traffic
+}
+
+func (f *fakeTraffic) Location(context.Context) (*time.Location, error) { return f.loc, nil }
+func (f *fakeTraffic) Total(_ context.Context, s stats.Scope, from, until time.Time) (stats.Traffic, error) {
+	f.gotScope, f.from, f.until = s, from, until
+	return f.total, nil
+}
+func TestTrafficUsesStatisticsCalendar(t *testing.T) {
+	m := fixture(t)
+	source := &fakeTraffic{loc: time.FixedZone("configured", 8*60*60), total: stats.Traffic{BytesIn: 40, BytesOut: 60}}
+	m.Stats = source
+	create(t, m.createRule, `{"type":"traffic_threshold","name":"traffic","channel_ids":[],"params":{"traffic_bytes":100,"traffic_period":"month","target_ids":["tun_1"]}}`)
+	at := time.Date(2026, 3, 31, 16, 1, 0, 0, time.UTC)
+	if err := m.reconcile(t.Context(), at); err != nil {
+		t.Fatal(err)
+	}
+	if source.gotScope.TunnelID != "tun_1" || !source.from.Equal(time.Date(2026, 3, 31, 16, 0, 0, 0, time.UTC)) || !source.until.Equal(time.Date(2026, 4, 30, 16, 0, 0, 0, time.UTC)) {
+		t.Fatal("wrong configured month window")
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing' AND target_id='tun_1'`, 1)
+	source.total = stats.Traffic{BytesIn: 30, BytesOut: 40}
+	if err := m.reconcile(t.Context(), source.until); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 1)
 }

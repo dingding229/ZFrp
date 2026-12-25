@@ -232,6 +232,9 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 			return err
 		}
 		now := time.Now().UTC().Truncate(time.Millisecond)
+		if !now.After(r.UpdatedAt) {
+			now = r.UpdatedAt.Add(time.Millisecond)
+		}
 		r.UpdatedAt = now
 		if err = saveRule(ctx, tx, r, false); err != nil {
 			return err

@@ -154,6 +154,21 @@ func (m *Module) wakeRules() {
 }
 
 func (m *Module) Run(ctx context.Context) error {
+	if m.Orphans == nil {
+		m.warn("未接入未记录实例数据源；此类实例告警不可用", instanceDown)
+	}
+	if _, ok := m.Stats.(trafficClock); !ok {
+		m.warn("未接入流量统计时区；流量告警不可用", trafficThreshold)
+	}
+	if m.Upgrades == nil {
+		m.warn("未接入升级状态查询；升级告警不可用", upgradeFailed)
+	}
+	if m.Backups == nil {
+		m.warn("未接入备份状态查询；备份告警不可用", backupFailed)
+	}
+	if m.Bus == nil {
+		m.warn("未接入事件总线；登录失败和配置下发告警不可用", "")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var ch <-chan events.Event
@@ -174,8 +189,8 @@ func (m *Module) Run(ctx context.Context) error {
 				return
 			case e := <-ch:
 				switch e.Topic {
-				case events.NodeChanged, events.InstanceChanged, events.TunnelChanged, events.TrafficUpdated, events.NodeEvent:
-				case events.LoginFailed, events.RevisionChanged, events.UpgradeChanged, events.BackupChanged:
+				case events.InstanceChanged, events.TunnelChanged, events.TrafficUpdated, events.NodeEvent, events.UpgradeChanged, events.BackupChanged:
+				case events.LoginFailed, events.RevisionChanged, events.NodeChanged:
 					if err := m.recordSignal(ctx, e, time.Now()); err != nil {
 						m.warn("无法保存告警信号", "")
 						continue
