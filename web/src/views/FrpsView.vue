@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ArrowRight, Edit3, Eye, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { NAlert, NButton, NIcon, NSpace, useMessage, type DataTableColumns } from 'naive-ui'
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { NAlert, NButton, NIcon, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -14,6 +14,7 @@ import {
   ResponsiveTable,
   StatusBadge,
 } from '@/components'
+import { useConfirm } from '@/composables/useConfirm'
 import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
 import FrpsFormModal from './frps/FrpsFormModal.vue'
 
@@ -23,11 +24,15 @@ type NodeItem = Schemas['Node']
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const confirm = useConfirm()
 
 const loading = ref(false)
 const loadError = ref<unknown>(null)
 const items = ref<Frps[]>([])
 const nodes = ref<NodeItem[]>([])
+
+let loadSeq = 0
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
 
 const formOpen = ref(false)
 const editingFrps = ref<Frps | null>(null)
@@ -53,10 +58,12 @@ const selectedFrps = computed(
   () => items.value.find((item) => item.id === selectedFrpsId.value) ?? null,
 )
 
-function getNodeInfo(nodeId: string): { name: string; online: boolean | null } {
-  const n = nodeMap.value.get(nodeId)
-  if (!n) return { name: nodeId, online: null }
-  return { name: n.name, online: n.online }
+function getNodeInfo(frps: Frps): { name: string; online: boolean | null } {
+  const n = nodeMap.value.get(frps.node_id)
+  return {
+    name: n?.name ?? frps.instance.node_name,
+    online: n ? n.online : null,
+  }
 }
 
 function formatPortsSummary(frps: Frps): string {
@@ -68,6 +75,7 @@ function formatPortsSummary(frps: Frps): string {
 }
 
 async function loadAll() {
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = null
   try {
@@ -77,13 +85,23 @@ async function loadAll() {
         items: [] as NodeItem[],
       })),
     ])
+    if (seq !== loadSeq) return
     items.value = frpsRes.items
     nodes.value = nodesRes.items
   } catch (err) {
+    if (seq !== loadSeq) return
     loadError.value = err
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function scheduleRefresh() {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void loadAll()
+  }, 250)
 }
 
 function openCreate() {
@@ -131,6 +149,13 @@ async function confirmDelete() {
 }
 
 async function handleRedeploy(frps: Frps) {
+  const ok = await confirm({
+    title: '确认重新下发配置并重启 frps？',
+    content: `重新下发会生成新修订并重启「${frps.name}」，当前关联的 ${frps.frpc_count} 个客户端与 ${frps.tunnel_count} 条隧道将短暂中断。确认继续？`,
+    confirmText: '确认重新下发',
+  })
+  if (!ok) return
+
   try {
     await unwrap(
       api.POST('/instances/{id}/redeploy', {
@@ -162,7 +187,7 @@ const columns = computed<DataTableColumns<Frps>>(() => [
     key: 'name',
     minWidth: 180,
     render: (row) => {
-      const node = getNodeInfo(row.node_id)
+      const node = getNodeInfo(row)
       return h('div', { class: 'cell-stack' }, [
         h('span', { class: 'cell-primary' }, row.name),
         h('div', { class: 'cell-sub-row' }, [
@@ -224,6 +249,9 @@ const columns = computed<DataTableColumns<Frps>>(() => [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
           h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+          row.instance.deleting
+            ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
+            : null,
         ]),
         row.instance.sync.status === 'failed' && row.instance.sync.error
           ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
@@ -257,6 +285,7 @@ const columns = computed<DataTableColumns<Frps>>(() => [
           {
             size: 'small',
             secondary: true,
+            disabled: Boolean(row.instance.deleting),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               openEdit(row)
@@ -271,6 +300,7 @@ const columns = computed<DataTableColumns<Frps>>(() => [
                 size: 'small',
                 type: 'warning',
                 secondary: true,
+                disabled: Boolean(row.instance.deleting),
                 onClick: (e: MouseEvent) => {
                   e.stopPropagation()
                   void handleRedeploy(row)
@@ -285,6 +315,7 @@ const columns = computed<DataTableColumns<Frps>>(() => [
             size: 'small',
             type: 'error',
             quaternary: true,
+            disabled: Boolean(row.instance.deleting),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               openDelete(row)
@@ -301,6 +332,8 @@ watch(
   (action) => {
     if (action === 'create') {
       openCreate()
+      const { action: _ignored, ...rest } = route.query
+      void router.replace({ query: rest })
     }
   },
   { immediate: true },
@@ -308,15 +341,19 @@ watch(
 
 useRealtimeSubscription(['instance.changed', 'revision.changed', 'node.changed'], {
   onEvent: () => {
-    void loadAll()
+    scheduleRefresh()
   },
   onResync: () => {
-    void loadAll()
+    scheduleRefresh()
   },
 })
 
 onMounted(() => {
   void loadAll()
+})
+
+onUnmounted(() => {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
 })
 </script>
 
@@ -394,11 +431,14 @@ onMounted(() => {
           <div class="mobile-card-head">
             <div class="mobile-card-title-wrap">
               <strong class="mobile-card-title">{{ item.name }}</strong>
-              <span class="cell-sub">{{ getNodeInfo(item.node_id).name }}</span>
+              <span class="cell-sub">{{ getNodeInfo(item).name }}</span>
             </div>
             <div class="cell-badges">
               <StatusBadge kind="instance" :value="item.instance.state" />
               <StatusBadge kind="sync" :value="item.instance.sync.status" />
+              <NTag v-if="item.instance.deleting" size="small" type="warning" :bordered="false">
+                等待节点移除
+              </NTag>
             </div>
           </div>
 
@@ -439,7 +479,7 @@ onMounted(() => {
           </template>
           详情
         </NButton>
-        <NButton size="small" secondary @click="openEdit(item)">
+        <NButton size="small" secondary :disabled="Boolean(item.instance.deleting)" @click="openEdit(item)">
           <template #icon>
             <NIcon :component="Edit3" />
           </template>
@@ -450,11 +490,12 @@ onMounted(() => {
           size="small"
           type="warning"
           secondary
+          :disabled="Boolean(item.instance.deleting)"
           @click="handleRedeploy(item)"
         >
           重试下发
         </NButton>
-        <NButton size="small" type="error" quaternary @click="openDelete(item)">
+        <NButton size="small" type="error" quaternary :disabled="Boolean(item.instance.deleting)" @click="openDelete(item)">
           <template #icon>
             <NIcon :component="Trash2" />
           </template>
@@ -466,15 +507,14 @@ onMounted(() => {
     <FrpsFormModal
       v-model:show="formOpen"
       :editing="editingFrps"
-      :nodes="nodes"
       @saved="handleSaved"
     />
 
     <FrpsDetailDrawer
       v-model:show="detailOpen"
       :frps="selectedFrps"
-      :node-name="selectedFrps ? getNodeInfo(selectedFrps.node_id).name : ''"
-      :node-online="selectedFrps ? getNodeInfo(selectedFrps.node_id).online : null"
+      :node-name="selectedFrps ? getNodeInfo(selectedFrps).name : ''"
+      :node-online="selectedFrps ? getNodeInfo(selectedFrps).online : null"
       @refresh="loadAll"
     />
 

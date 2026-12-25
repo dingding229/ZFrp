@@ -21,6 +21,7 @@ import {
   NModal,
   NSpace,
   NSpin,
+  NTag,
   useMessage,
 } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
@@ -67,6 +68,9 @@ const configLoading = ref(false)
 const configError = ref<unknown>(null)
 const revisionDetail = ref<RevisionDetail | null>(null)
 
+let revisionsSeq = 0
+let configSeq = 0
+
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 580))
 
 const syncHelpText = computed(() => {
@@ -78,8 +82,14 @@ const syncHelpText = computed(() => {
     case 'applying':
       return '节点正在校验并重启 frps 以应用新配置，请稍候刷新或等待实时状态更新。'
     case 'failed':
+      if (ins.sync.applied_revision === 0) {
+        return '首次配置下发失败，当前尚无已生效修订。请核对下方失败原因（如端口冲突、参数不兼容或节点连接问题），修改配置或排查节点后重新下发。'
+      }
       return `最近一次配置下发失败，设备上仍在运行修订 #${ins.sync.applied_revision}。请核对下方失败原因（如端口冲突、参数不兼容或节点连接问题），必要时修改配置后重新下发。`
     case 'synced':
+      if (ins.last_error) {
+        return `配置修订 #${ins.sync.applied_revision} 已下发，但进程最近运行出错，请结合下方实例错误信息排查端口占用、权限或配置问题。`
+      }
       return `设备已生效最新修订 #${ins.sync.applied_revision}。`
     default:
       return ''
@@ -88,6 +98,8 @@ const syncHelpText = computed(() => {
 
 async function loadRevisions() {
   if (!props.frps) return
+  const targetId = props.frps.id
+  const seq = ++revisionsSeq
   revisionsLoading.value = true
   revisionsError.value = null
   try {
@@ -96,23 +108,37 @@ async function loadRevisions() {
         params: { path: { id: props.frps.instance.id }, query: { page: 1, page_size: 20 } },
       }),
     )
+    if (seq !== revisionsSeq || props.frps?.id !== targetId) return
     revisions.value = res.items
   } catch (err) {
+    if (seq !== revisionsSeq || props.frps?.id !== targetId) return
     revisionsError.value = err
   } finally {
-    revisionsLoading.value = false
+    if (seq === revisionsSeq) revisionsLoading.value = false
   }
 }
 
+function resetRotateState() {
+  rotateOpen.value = false
+  customToken.value = ''
+  rotateError.value = null
+}
+
 watch(
-  () => [props.show, props.frps?.id] as const,
-  ([open, id]) => {
+  [() => props.show, () => props.frps?.id] as const,
+  ([open, id], prev) => {
+    const [prevOpen, prevId] = prev ?? [false, undefined]
+    if (open === prevOpen && id === prevId) return
+    resetRotateState()
+    actionError.value = null
     if (open && id) {
-      actionError.value = null
-      rotateOpen.value = false
       void loadRevisions()
+    } else {
+      revisions.value = []
+      revisionsError.value = null
     }
   },
+  { immediate: true },
 )
 
 async function handleControl(action: 'start' | 'stop' | 'restart') {
@@ -154,6 +180,13 @@ async function handleControl(action: 'start' | 'stop' | 'restart') {
 
 async function handleRedeploy() {
   if (!props.frps) return
+  const ok = await confirm({
+    title: '确认重新下发配置并重启 frps？',
+    content: `重新下发会生成新修订并重启「${props.frps.name}」，当前关联的 ${props.frps.frpc_count} 个客户端与 ${props.frps.tunnel_count} 条隧道将短暂中断。确认继续？`,
+    confirmText: '确认重新下发',
+  })
+  if (!ok) return
+
   actionLoading.value = true
   actionError.value = null
   try {
@@ -214,20 +247,25 @@ async function handleRotateToken() {
 
 async function viewRevisionConfig(rev: number) {
   if (!props.frps) return
+  const targetId = props.frps.id
+  const seq = ++configSeq
   configModalOpen.value = true
   configLoading.value = true
   configError.value = null
   revisionDetail.value = null
   try {
-    revisionDetail.value = await unwrap(
+    const detail = await unwrap(
       api.GET('/instances/{id}/revisions/{revision}', {
         params: { path: { id: props.frps.instance.id, revision: rev } },
       }),
     )
+    if (seq !== configSeq || props.frps?.id !== targetId) return
+    revisionDetail.value = detail
   } catch (err) {
+    if (seq !== configSeq || props.frps?.id !== targetId) return
     configError.value = err
   } finally {
-    configLoading.value = false
+    if (seq === configSeq) configLoading.value = false
   }
 }
 </script>
@@ -256,6 +294,9 @@ async function viewRevisionConfig(rev: number) {
               <span class="status-label">进程状态</span>
               <div class="status-val">
                 <StatusBadge kind="instance" :value="frps.instance.state" />
+                <NTag v-if="frps.instance.deleting" size="small" type="warning" :bordered="false">
+                  等待节点移除
+                </NTag>
                 <span class="mono muted">
                   期望：{{ frps.instance.desired_state === 'running' ? '运行' : '停止' }}
                 </span>
@@ -300,7 +341,13 @@ async function viewRevisionConfig(rev: number) {
                 <strong>处理办法：</strong>{{ syncHelpText }}
               </p>
               <div>
-                <NButton size="small" type="primary" :loading="actionLoading" @click="handleRedeploy">
+                <NButton
+                  size="small"
+                  type="primary"
+                  :loading="actionLoading"
+                  :disabled="Boolean(frps.instance.deleting)"
+                  @click="handleRedeploy"
+                >
                   <template #icon>
                     <NIcon :component="RefreshCw" />
                   </template>
@@ -316,7 +363,10 @@ async function viewRevisionConfig(rev: number) {
               size="small"
               secondary
               :loading="actionLoading"
-              :disabled="frps.instance.desired_state === 'running' && frps.instance.state === 'running'"
+              :disabled="
+                Boolean(frps.instance.deleting) ||
+                (frps.instance.desired_state === 'running' && frps.instance.state === 'running')
+              "
               @click="handleControl('start')"
             >
               <template #icon>
@@ -328,7 +378,7 @@ async function viewRevisionConfig(rev: number) {
               size="small"
               secondary
               :loading="actionLoading"
-              :disabled="nodeOnline === false"
+              :disabled="Boolean(frps.instance.deleting) || nodeOnline === false"
               @click="handleControl('restart')"
             >
               <template #icon>
@@ -341,7 +391,7 @@ async function viewRevisionConfig(rev: number) {
               secondary
               type="error"
               :loading="actionLoading"
-              :disabled="frps.instance.desired_state === 'stopped'"
+              :disabled="Boolean(frps.instance.deleting) || frps.instance.desired_state === 'stopped'"
               @click="handleControl('stop')"
             >
               <template #icon>
@@ -349,13 +399,25 @@ async function viewRevisionConfig(rev: number) {
               </template>
               停止
             </NButton>
-            <NButton size="small" secondary :loading="actionLoading" @click="handleRedeploy">
+            <NButton
+              size="small"
+              secondary
+              :loading="actionLoading"
+              :disabled="Boolean(frps.instance.deleting)"
+              @click="handleRedeploy"
+            >
               <template #icon>
                 <NIcon :component="RefreshCw" />
               </template>
               重新下发
             </NButton>
-            <NButton size="small" secondary type="warning" @click="rotateOpen = !rotateOpen">
+            <NButton
+              size="small"
+              secondary
+              type="warning"
+              :disabled="Boolean(frps.instance.deleting)"
+              @click="rotateOpen ? resetRotateState() : (rotateOpen = true)"
+            >
               <template #icon>
                 <NIcon :component="KeyRound" />
               </template>
@@ -378,7 +440,7 @@ async function viewRevisionConfig(rev: number) {
               placeholder="可选：输入新 token（至少 16 位），留空则自动生成"
             />
             <NSpace justify="end">
-              <NButton size="small" @click="rotateOpen = false">取消</NButton>
+              <NButton size="small" @click="resetRotateState">取消</NButton>
               <NButton size="small" type="warning" :loading="rotating" @click="handleRotateToken">
                 确认更换 token
               </NButton>
@@ -436,7 +498,7 @@ async function viewRevisionConfig(rev: number) {
 
         <NCard size="small" title="配置修订历史">
           <template #header-extra>
-            <NButton size="tiny" quaternary :loading="revisionsLoading" @click="loadRevisions">
+            <NButton size="small" quaternary :loading="revisionsLoading" @click="loadRevisions">
               刷新
             </NButton>
           </template>
@@ -455,7 +517,7 @@ async function viewRevisionConfig(rev: number) {
                     <StatusBadge kind="revision" :value="rev.status" />
                     <span class="mono muted">{{ rev.frp_version }}</span>
                   </div>
-                  <NButton size="tiny" secondary @click="viewRevisionConfig(rev.revision)">
+                  <NButton size="small" secondary @click="viewRevisionConfig(rev.revision)">
                     <template #icon>
                       <NIcon :component="Eye" />
                     </template>

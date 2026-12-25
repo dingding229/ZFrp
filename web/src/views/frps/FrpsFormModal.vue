@@ -29,7 +29,6 @@ type FrpsOptions = Schemas['FrpsOptions']
 const props = defineProps<{
   show: boolean
   editing: Frps | null
-  nodes: NodeItem[]
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +42,9 @@ const confirm = useConfirm()
 const saving = ref(false)
 const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
+const allEligibleNodes = ref<NodeItem[]>([])
+const nodesLoading = ref(false)
+let nodesSeq = 0
 
 const form = reactive({
   node_id: '' as string,
@@ -77,9 +79,43 @@ const form = reactive({
 
 const isEdit = computed(() => props.editing !== null)
 
-const eligibleNodes = computed(() =>
-  props.nodes.filter((n) => n.role === 'frps' || n.role === 'hybrid'),
-)
+const eligibleNodes = computed(() => allEligibleNodes.value)
+
+async function fetchNodesByRole(role: 'frps' | 'hybrid'): Promise<NodeItem[]> {
+  const list: NodeItem[] = []
+  let page = 1
+  while (true) {
+    const res = await unwrap(
+      api.GET('/nodes', { params: { query: { role, page, page_size: 100 } } }),
+    )
+    list.push(...res.items)
+    if (list.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return list
+}
+
+async function loadEligibleNodes() {
+  const seq = ++nodesSeq
+  nodesLoading.value = true
+  try {
+    const [frpsNodes, hybridNodes] = await Promise.all([
+      fetchNodesByRole('frps'),
+      fetchNodesByRole('hybrid'),
+    ])
+    if (seq !== nodesSeq) return
+    const merged = new Map<string, NodeItem>()
+    for (const n of [...frpsNodes, ...hybridNodes]) merged.set(n.id, n)
+    allEligibleNodes.value = [...merged.values()]
+    if (!isEdit.value && !form.node_id && allEligibleNodes.value.length > 0) {
+      form.node_id = allEligibleNodes.value[0]!.id
+    }
+  } catch {
+    // 节点列表加载失败时不覆盖已有表单内容
+  } finally {
+    if (seq === nodesSeq) nodesLoading.value = false
+  }
+}
 
 const nodeOptions = computed<SelectOption[]>(() =>
   eligibleNodes.value.map((n) => ({
@@ -181,8 +217,17 @@ function resetForm() {
 watch(
   () => props.show,
   (open) => {
-    if (open) resetForm()
+    if (open) {
+      resetForm()
+      if (!isEdit.value) {
+        void loadEligibleNodes()
+      }
+    } else {
+      form.auth_token = ''
+      submitError.value = null
+    }
   },
+  { immediate: true },
 )
 
 function addPortRange() {
@@ -217,6 +262,7 @@ function buildOptions(): FrpsOptions {
 
 function close() {
   if (saving.value) return
+  form.auth_token = ''
   emit('update:show', false)
 }
 
@@ -238,6 +284,27 @@ async function handleSubmit() {
   if (!form.bind_port) {
     submitError.value = new Error('请填写主监听端口（bind_port）')
     return
+  }
+
+  for (let i = 0; i < form.allow_ports.length; i += 1) {
+    const r = form.allow_ports[i]!
+    if (
+      r.start === null ||
+      r.start === undefined ||
+      r.end === null ||
+      r.end === undefined ||
+      !Number.isInteger(r.start) ||
+      !Number.isInteger(r.end) ||
+      r.start < 1 ||
+      r.end > 65535
+    ) {
+      submitError.value = new Error(`第 ${i + 1} 段允许端口无效，请填写 1–65535 的整数`)
+      return
+    }
+    if (r.start > r.end) {
+      submitError.value = new Error(`第 ${i + 1} 段允许端口起始值（${r.start}）不能大于结束值（${r.end}）`)
+      return
+    }
   }
 
   if (isEdit.value && props.editing) {
@@ -329,7 +396,7 @@ function goEnrollFrpsNode() {
       </NAlert>
 
       <NAlert
-        v-if="!isEdit && eligibleNodes.length === 0"
+        v-if="!isEdit && !nodesLoading && eligibleNodes.length === 0"
         type="info"
         title="尚无可用的服务端节点"
         class="form-alert"
@@ -355,6 +422,7 @@ function goEnrollFrpsNode() {
           <NSelect
             v-model:value="form.node_id"
             :options="nodeOptions"
+            :loading="nodesLoading"
             placeholder="选择角色为 frps 或 hybrid 的节点"
             filterable
           />
@@ -395,7 +463,7 @@ function goEnrollFrpsNode() {
             :validation-status="fieldErrors.bind_port ? 'error' : undefined"
             :feedback="fieldErrors.bind_port"
           >
-            <NInputNumber v-model:value="form.bind_port" :min="1" :max="65535" style="width: 100%" />
+            <NInputNumber v-model:value="form.bind_port" :min="1" :max="65535" :precision="0" style="width: 100%" />
           </NFormItem>
         </div>
 
@@ -440,6 +508,7 @@ function goEnrollFrpsNode() {
               v-model:value="form.tcpmux_connect_port"
               :min="1"
               :max="65535"
+              :precision="0"
               clearable
               placeholder="可选"
               style="width: 100%"
@@ -449,16 +518,16 @@ function goEnrollFrpsNode() {
 
         <div class="form-row-4">
           <NFormItem label="HTTP 端口" :validation-status="fieldErrors.vhost_http_port ? 'error' : undefined" :feedback="fieldErrors.vhost_http_port">
-            <NInputNumber v-model:value="form.vhost_http_port" :min="1" :max="65535" clearable placeholder="如 80" style="width: 100%" />
+            <NInputNumber v-model:value="form.vhost_http_port" :min="1" :max="65535" :precision="0" clearable placeholder="如 80" style="width: 100%" />
           </NFormItem>
           <NFormItem label="HTTPS 端口" :validation-status="fieldErrors.vhost_https_port ? 'error' : undefined" :feedback="fieldErrors.vhost_https_port">
-            <NInputNumber v-model:value="form.vhost_https_port" :min="1" :max="65535" clearable placeholder="如 443" style="width: 100%" />
+            <NInputNumber v-model:value="form.vhost_https_port" :min="1" :max="65535" :precision="0" clearable placeholder="如 443" style="width: 100%" />
           </NFormItem>
           <NFormItem label="KCP 端口" :validation-status="fieldErrors.kcp_bind_port ? 'error' : undefined" :feedback="fieldErrors.kcp_bind_port">
-            <NInputNumber v-model:value="form.kcp_bind_port" :min="1" :max="65535" clearable placeholder="可选" style="width: 100%" />
+            <NInputNumber v-model:value="form.kcp_bind_port" :min="1" :max="65535" :precision="0" clearable placeholder="可选" style="width: 100%" />
           </NFormItem>
           <NFormItem label="QUIC 端口" :validation-status="fieldErrors.quic_bind_port ? 'error' : undefined" :feedback="fieldErrors.quic_bind_port">
-            <NInputNumber v-model:value="form.quic_bind_port" :min="1" :max="65535" clearable placeholder="可选" style="width: 100%" />
+            <NInputNumber v-model:value="form.quic_bind_port" :min="1" :max="65535" :precision="0" clearable placeholder="可选" style="width: 100%" />
           </NFormItem>
         </div>
 
@@ -469,9 +538,9 @@ function goEnrollFrpsNode() {
         >
           <div class="allow-ports-box">
             <div v-for="(range, idx) in form.allow_ports" :key="idx" class="port-range-row">
-              <NInputNumber v-model:value="range.start" :min="1" :max="65535" placeholder="起始端口" />
+              <NInputNumber v-model:value="range.start" :min="1" :max="65535" :precision="0" placeholder="起始端口" />
               <span class="port-sep">—</span>
-              <NInputNumber v-model:value="range.end" :min="1" :max="65535" placeholder="结束端口" />
+              <NInputNumber v-model:value="range.end" :min="1" :max="65535" :precision="0" placeholder="结束端口" />
               <NButton quaternary type="error" aria-label="删除端口范围" @click="removePortRange(idx)">
                 <template #icon>
                   <NIcon :component="Trash2" />
@@ -494,19 +563,19 @@ function goEnrollFrpsNode() {
                 <NInput v-model:value="form.proxy_bind_addr" placeholder="留空默认 0.0.0.0" />
               </NFormItem>
               <NFormItem label="单客户端最大端口数（max_ports_per_client）">
-                <NInputNumber v-model:value="form.max_ports_per_client" :min="0" clearable placeholder="0 表示不限" style="width: 100%" />
+                <NInputNumber v-model:value="form.max_ports_per_client" :min="0" :precision="0" clearable placeholder="0 表示不限" style="width: 100%" />
               </NFormItem>
             </div>
 
             <div class="form-row-3">
               <NFormItem label="HTTP 超时（秒）">
-                <NInputNumber v-model:value="form.vhost_http_timeout" :min="1" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.vhost_http_timeout" :min="1" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="用户连接超时（秒）">
-                <NInputNumber v-model:value="form.user_conn_timeout" :min="1" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.user_conn_timeout" :min="1" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="UDP 包大小（同步给 frpc）">
-                <NInputNumber v-model:value="form.udp_packet_size" :min="1" clearable placeholder="默认 1500" style="width: 100%" />
+                <NInputNumber v-model:value="form.udp_packet_size" :min="1" :precision="0" clearable placeholder="默认 1500" style="width: 100%" />
               </NFormItem>
             </div>
 
@@ -536,10 +605,10 @@ function goEnrollFrpsNode() {
 
             <div class="form-row-3">
               <NFormItem label="最大连接池（max_pool_count）">
-                <NInputNumber v-model:value="form.max_pool_count" :min="0" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.max_pool_count" :min="0" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="心跳超时（秒）">
-                <NInputNumber v-model:value="form.heartbeat_timeout" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.heartbeat_timeout" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
               <NFormItem label="向客户端返回详细错误">
                 <NSelect
@@ -559,7 +628,7 @@ function goEnrollFrpsNode() {
                 />
               </NFormItem>
               <NFormItem label="日志保留天数（1–90）">
-                <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" clearable placeholder="默认" style="width: 100%" />
+                <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
             </div>
           </NCollapseItem>
