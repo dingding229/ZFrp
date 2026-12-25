@@ -60,15 +60,23 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-exec 9>>"$root/.build.lock"
-deadline=$((SECONDS + 1800))
-until flock -n 9; do
-  if ((SECONDS >= deadline)); then echo 'FAIL: build lock wait exceeded 30 minutes' >&2; exit 124; fi
-  echo 'Waiting for shared build lock (up to 30 minutes)...'
-  sleep 60 & child=$!
-  wait "$child" || true
-  child=''
-done
+# Match deploy/test: old root lock first, then shared host-wide lock.
+locks=/run/lock/zfrp-test
+mkdir -p -m 700 "$locks"
+[[ -d $locks && ! -L $locks && -O $locks && ! -L $locks/build.lock ]] || { echo 'unsafe host lock' >&2; exit 1; }
+exec 9>>"$root/.build.lock" 8>>"$locks/build.lock"
+wait_lock() {
+  local fd=$1 label=$2 deadline=$((SECONDS + 1800))
+  until flock -n "$fd"; do
+    if ((SECONDS >= deadline)); then echo "FAIL: $label lock wait exceeded 30 minutes" >&2; return 124; fi
+    echo "Waiting for $label build lock (up to 30 minutes)..."
+    sleep 60 & child=$!
+    wait "$child" || true
+    child=''
+  done
+}
+wait_lock 9 root
+wait_lock 8 host
 run_bounded 60s docker buildx create --name "$builder" --driver docker-container \
   --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
 run_bounded 900s docker buildx build --builder "$builder" --load -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
