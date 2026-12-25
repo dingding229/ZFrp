@@ -25,8 +25,10 @@ D=(docker compose -f compose.yml)
 # Cleanup children ignore TERM/INT, but each has its own hard KILL deadline.
 # Waiting in the parent is interruptible, so another signal only records it.
 shield() {
-  (trap '' TERM INT; exec timeout --foreground --signal=KILL "$@") &
+  trap '' TERM INT
+  timeout --foreground --signal=KILL "$@" &
   local pid=$! rc
+  trap 'interrupted=1' TERM INT
   while :; do
     if wait "$pid"; then return 0; else rc=$?; fi
     if ((rc > 128)) && kill -0 "$pid" 2>/dev/null; then continue; fi
