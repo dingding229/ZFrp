@@ -311,7 +311,7 @@ export interface paths {
         put?: never;
         /**
          * 吊销节点凭证
-         * @description 立即断开 agent 并拒绝其重连。设备上已运行的 frp 不会停止；要彻底阻止该设备，请同时轮换对应 frps 的 token。
+         * @description 立即断开 agent 并拒绝其重连，未完成的凭证更换一并作废。设备上已运行的 frp 不会停止；要彻底阻止该设备，请同时轮换对应 frps 的 token。
          */
         post: operations["revokeNodeCredential"];
         delete?: never;
@@ -331,10 +331,51 @@ export interface paths {
         put?: never;
         /**
          * 更换节点凭证
-         * @description 由 agent 生成新密钥；用新密钥重连成功后旧凭证才失效。
+         * @description 由 agent 生成新密钥；用新密钥重连成功后旧凭证才失效。上一次更换未完成时不会创建第二次。
          */
         post: operations["rotateNodeCredential"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nodes/{id}/orphans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 面板没有记录的实例
+         * @description 节点上存在、但面板没有记录的 frp 实例，通常出现在恢复旧备份之后。
+         *     它们会继续运行，不会被自动删除。
+         */
+        get: operations["listOrphanInstances"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nodes/{id}/orphans/{instance_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * 确认移除未记录的实例
+         * @description 停止该 frp 进程并删除其本地文件，不可恢复。节点离线时在重连后执行。
+         */
+        delete: operations["removeOrphanInstance"];
         options?: never;
         head?: never;
         patch?: never;
@@ -780,7 +821,7 @@ export interface paths {
         post?: never;
         /**
          * 删除隧道
-         * @description 同时删除指向它的访问端。
+         * @description 同时删除指向它的访问端，并重新下发所有受影响设备的配置。
          */
         delete: operations["deleteTunnel"];
         options?: never;
@@ -1281,7 +1322,7 @@ export interface components {
             created_at: string;
         };
         Settings: {
-            /** @description agent 连接面板用的地址，生成安装命令时使用 */
+            /** @description agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL */
             public_url: string;
             /**
              * @description IANA 时区，影响按天统计和定时备份
@@ -1296,7 +1337,7 @@ export interface components {
             daily_stats_days: number;
         };
         SettingsPatch: {
-            /** @description agent 连接面板用的地址，生成安装命令时使用 */
+            /** @description agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL */
             public_url?: string;
             /**
              * @description IANA 时区，影响按天统计和定时备份
@@ -1455,6 +1496,19 @@ export interface components {
             /** Format: date-time */
             status_at: string | null;
         };
+        OrphanInstance: {
+            instance_id: string;
+            /** @enum {string} */
+            kind: "frps" | "frpc";
+            state: components["schemas"]["InstanceState"];
+            version: string;
+            /** @description 已确认移除，等待节点执行 */
+            removing: boolean;
+            /** Format: date-time */
+            first_seen_at: string;
+            /** Format: date-time */
+            last_seen_at: string;
+        };
         InstanceControl: {
             /** @enum {string} */
             action: "start" | "stop" | "restart";
@@ -1595,8 +1649,15 @@ export interface components {
          * @enum {string}
          */
         TunnelStatus: "unknown" | "waiting" | "running" | "error" | "offline";
-        HeaderMap: {
-            [key: string]: string;
+        /** @description 头名称到值，名称不区分大小写。只写不读；出现的名称被设置，值为 null 表示删除，未出现的保持不变 */
+        HeaderValues: {
+            [key: string]: string | null;
+        };
+        /** @description 已设置的头名称；值可能含密钥，因此从不返回 */
+        HeaderNames: {
+            request_headers: string[];
+            response_headers: string[];
+            plugin_request_headers: string[];
         };
         /** @description frpc 客户端插件；使用后不填 local_ip 与 local_port */
         TunnelPlugin: {
@@ -1609,7 +1670,6 @@ export interface components {
             /** @description http_proxy、static_file 的 httpUser 或 socks5 的 username；口令见 secrets.plugin_password */
             username?: string;
             host_header_rewrite?: string;
-            request_headers?: components["schemas"]["HeaderMap"];
             enable_http2?: boolean;
             /** @description 设备上的证书路径 */
             crt_path?: string;
@@ -1640,8 +1700,6 @@ export interface components {
             http_user?: string;
             /** @description 仅 http */
             host_header_rewrite?: string;
-            request_headers?: components["schemas"]["HeaderMap"];
-            response_headers?: components["schemas"]["HeaderMap"];
             /** @description http、tcpmux */
             route_by_http_user?: string;
             plugin?: components["schemas"]["TunnelPlugin"];
@@ -1652,6 +1710,12 @@ export interface components {
             http_password?: string;
             lb_group_key?: string;
             plugin_password?: string;
+            /** @description 仅 http，转发给内网服务时设置 */
+            request_headers?: components["schemas"]["HeaderValues"];
+            /** @description 仅 http，返回给访问者时设置 */
+            response_headers?: components["schemas"]["HeaderValues"];
+            /** @description http2https、https2http、https2https、http2http 插件 */
+            plugin_request_headers?: components["schemas"]["HeaderValues"];
         };
         TunnelFields: {
             name?: string;
@@ -1682,6 +1746,7 @@ export interface components {
             type: components["schemas"]["TunnelType"];
             /** @description 已设置的敏感字段名 */
             secrets_set: ("secret_key" | "http_password" | "lb_group_key" | "plugin_password")[];
+            header_names: components["schemas"]["HeaderNames"];
             /** @description 访问地址；stcp、sudp、xtcp 为空 */
             access_addresses: string[];
             status: components["schemas"]["TunnelStatus"];
@@ -2667,6 +2732,53 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    listOrphanInstances: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["OrphanInstance"][];
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    removeOrphanInstance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+                instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已受理，后台执行 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             default: components["responses"]["Error"];
         };

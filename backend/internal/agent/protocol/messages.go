@@ -87,6 +87,7 @@ type InstanceReport struct {
 	AppliedRevision int64         `json:"applied_revision"`
 	AppliedDigest   string        `json:"applied_digest"`
 	HighestRevision int64         `json:"highest_revision"` // 见过的最大修订号，含失败的
+	HighestSeq      int64         `json:"highest_seq"`      // 见过的最大命令序号，含失败的
 	Epoch           string        `json:"epoch"`            // frp 进程每次启动的标识
 	StartedAt       *time.Time    `json:"started_at,omitempty"`
 	LastError       string        `json:"last_error,omitempty"`
@@ -108,8 +109,11 @@ type InstanceStatus struct {
 }
 
 // StatsBatch 携带 frps 当日累计值，由面板计算差值。
+// 去重与排序只看 StreamID 与 Sequence；SampledAt 只用于归入时间段。
 type StatsBatch struct {
 	InstanceID string        `json:"instance_id"`
+	StreamID   string        `json:"stream_id"` // 随 agent 本地状态创建，重启不变
+	Sequence   int64         `json:"sequence"`  // 从 1 递增，发送前先写盘；重发时不变
 	Epoch      string        `json:"epoch"`
 	ServerDay  string        `json:"server_day"` // frps 所在机器的本地日期 YYYY-MM-DD
 	SampledAt  time.Time     `json:"sampled_at"`
@@ -152,6 +156,7 @@ type Asset struct {
 // InstanceApply 让实例收敛到给定修订。
 type InstanceApply struct {
 	InstanceID   string       `json:"instance_id"`
+	Seq          int64        `json:"seq"` // 同一实例所有命令共用，递增
 	Kind         Kind         `json:"kind"`
 	Revision     int64        `json:"revision"`
 	Digest       string       `json:"digest"` // ConfigDigest 的结果
@@ -179,11 +184,13 @@ const (
 
 type InstanceControl struct {
 	InstanceID string        `json:"instance_id"`
+	Seq        int64         `json:"seq"`
 	Action     ControlAction `json:"action"`
 }
 
 type InstanceRemove struct {
 	InstanceID string `json:"instance_id"`
+	Seq        int64  `json:"seq"`
 }
 
 // InstanceUpgrade 切换 frp 版本并附带用新版本生成的修订；失败时恢复旧版本与旧配置。
