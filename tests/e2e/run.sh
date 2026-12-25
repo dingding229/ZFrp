@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+set +m
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+  echo "FAIL: Bash 5.1 or newer is required" >&2
+  exit 1
+fi
 set -Eeuo pipefail
 cd "$(dirname "$0")"
 umask 077
@@ -8,8 +13,15 @@ interrupted=0
 cancel() {
   interrupted=1
   if [[ -n $worker ]]; then
+    trap '' TERM INT
+    kill -TERM -- "-$worker" 2>/dev/null || kill -TERM "$worker" 2>/dev/null || true
+    for _ in {1..15}; do
+      kill -0 -- "-$worker" 2>/dev/null || break
+      sleep 0.2
+    done
     kill -KILL -- "-$worker" 2>/dev/null || true
     kill -KILL "$worker" 2>/dev/null || true
+    trap cancel TERM INT
   fi
 }
 trap cancel TERM INT
@@ -41,12 +53,26 @@ cleanup() {
   # Logs are optional and strictly bounded; they cannot prevent down.
   shield 10s "${D[@]}" logs --no-color > "$ARTIFACTS/compose.log" 2>&1 || echo 'WARN: log collection failed' >&2
   shield 45s "${D[@]}" down --remove-orphans > "$ARTIFACTS/cleanup.log" 2>&1 || down_rc=$?
-  # Repeat to catch an in-flight Docker create from a cancelled client.
-  if ((down_rc)); then echo "WARN: first cleanup failed ($down_rc); retrying" >&2; fi
-
-  if shield 45s "${D[@]}" down --remove-orphans >> "$ARTIFACTS/cleanup.log" 2>&1; then down_rc=0; else down_rc=$?; fi
-  if ((down_rc)); then
-    echo "FAIL: project cleanup failed ($down_rc); configuration retained in $E2E_RUNTIME; see $ARTIFACTS/cleanup.log" >&2
+  # An in-flight Docker request can create resources after the first down.
+  local deadline=$((SECONDS + 90)) stable=0
+  if ((down_rc)); then echo "WARN: initial cleanup failed ($down_rc); checking resources" >&2; fi
+  while (( SECONDS < deadline && stable < 5 )); do
+    if shield 5s docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.ID}}' > "$ARTIFACTS/containers.list" 2>> "$ARTIFACTS/cleanup.log" &&
+       shield 5s docker network ls --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.ID}}' > "$ARTIFACTS/networks.list" 2>> "$ARTIFACTS/cleanup.log"; then
+      if [[ ! -s $ARTIFACTS/containers.list && ! -s $ARTIFACTS/networks.list ]]; then
+        ((stable+=1))
+      else
+        stable=0
+        shield 10s "${D[@]}" down --remove-orphans >> "$ARTIFACTS/cleanup.log" 2>&1 || true
+      fi
+    else
+      stable=0
+    fi
+    if (( stable < 5 )); then shield 3s sleep 2 || true; fi
+  done
+  if (( stable < 5 )); then
+    echo "FAIL: cleanup not confirmed for project $COMPOSE_PROJECT_NAME; configuration retained in $E2E_RUNTIME" >&2
+    printf 'Manual cleanup: E2E_RUNTIME=%q COMPOSE_PROJECT_NAME=%q docker compose -f %q down --remove-orphans\n' "$E2E_RUNTIME" "$COMPOSE_PROJECT_NAME" "$(pwd)/compose.yml" >&2
     rc=1
   else
     rm -rf -- "$E2E_RUNTIME" || { echo "FAIL: runtime cleanup failed: $E2E_RUNTIME" >&2; rc=1; }
