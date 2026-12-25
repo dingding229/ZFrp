@@ -14,8 +14,8 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, h, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import {
@@ -45,6 +45,7 @@ type TunnelStatus = Schemas['TunnelStatus']
 type Visitor = Schemas['Visitor']
 
 const route = useRoute()
+const router = useRouter()
 const message = useMessage()
 const confirm = useConfirm()
 
@@ -90,6 +91,7 @@ const selectedTunnelId = ref<string | null>(null)
 const visitorFormOpen = ref(false)
 const editingVisitor = ref<Visitor | null>(null)
 const defaultVisitorTunnelId = ref('')
+const defaultVisitorTunnel = ref<Tunnel | null>(null)
 
 const deleteTarget = ref<Tunnel | null>(null)
 const deleting = ref(false)
@@ -102,8 +104,18 @@ const deleteVisitorError = ref<unknown>(null)
 // 新建成功后的下一步与访问地址引导
 const createdBannerTunnel = ref<Tunnel | null>(null)
 
+// 请求序号与合并刷新状态，防止旧响应覆盖新响应和事件风暴
+let tunnelsSeq = 0
+let refsSeq = 0
+let visitorsSeq = 0
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+const pendingTopics = new Set<string>()
+
+// 缓存已打开详情抽屉的隧道对象，避免筛选/翻页引起空白
+const cachedSelectedTunnel = ref<Tunnel | null>(null)
+
 const selectedTunnel = computed(
-  () => tunnels.value.find((t) => t.id === selectedTunnelId.value) ?? null,
+  () => tunnels.value.find((t) => t.id === selectedTunnelId.value) ?? cachedSelectedTunnel.value,
 )
 
 const frpsFilterOptions = computed<SelectOption[]>(() => [
@@ -137,6 +149,7 @@ const enabledFilterOptions: SelectOption[] = [
 ]
 
 async function loadTunnels() {
+  const seq = ++tunnelsSeq
   loading.value = true
   loadError.value = null
   try {
@@ -162,41 +175,89 @@ async function loadTunnels() {
     if (filters.q.trim()) query.q = filters.q.trim()
 
     const res = await unwrap(api.GET('/tunnels', { params: { query } }))
+    if (seq !== tunnelsSeq) return
+    if (res.items.length === 0 && pagination.page > 1 && res.total > 0) {
+      pagination.page -= 1
+      await loadTunnels()
+      return
+    }
     tunnels.value = res.items
     pagination.total = res.total
     const idSet = new Set(res.items.map((t) => t.id))
     checkedIds.value = checkedIds.value.filter((id) => idSet.has(String(id)))
+    if (selectedTunnelId.value) {
+      const fresh = res.items.find((t) => t.id === selectedTunnelId.value)
+      if (fresh) cachedSelectedTunnel.value = fresh
+    }
   } catch (err) {
+    if (seq !== tunnelsSeq) return
     loadError.value = err
   } finally {
-    loading.value = false
+    if (seq === tunnelsSeq) loading.value = false
   }
 }
 
 async function loadRefs() {
+  const seq = ++refsSeq
   const [frpsRes, frpcRes] = await Promise.allSettled([
     unwrap(api.GET('/frps')),
     unwrap(api.GET('/frpc')),
   ])
+  if (seq !== refsSeq) return
   if (frpsRes.status === 'fulfilled') frpsList.value = frpsRes.value.items
   if (frpcRes.status === 'fulfilled') frpcList.value = frpcRes.value.items
 }
 
 async function loadVisitors() {
+  const seq = ++visitorsSeq
   visitorsLoading.value = true
   visitorsError.value = null
   try {
     const res = await unwrap(api.GET('/visitors'))
+    if (seq !== visitorsSeq) return
     visitors.value = res.items
   } catch (err) {
+    if (seq !== visitorsSeq) return
     visitorsError.value = err
   } finally {
-    visitorsLoading.value = false
+    if (seq === visitorsSeq) visitorsLoading.value = false
   }
 }
 
 async function loadAll() {
   await Promise.all([loadTunnels(), loadRefs(), loadVisitors()])
+}
+
+function scheduleTopicRefresh(topic: string) {
+  pendingTopics.add(topic)
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    const topics = new Set(pendingTopics)
+    pendingTopics.clear()
+    refreshTimer = null
+
+    if (topics.has('*')) {
+      void loadAll()
+      return
+    }
+    const needTunnels =
+      topics.has('traffic.updated') ||
+      topics.has('tunnel.changed') ||
+      topics.has('instance.changed') ||
+      topics.has('revision.changed') ||
+      topics.has('node.changed')
+    const needVisitors =
+      topics.has('tunnel.changed') ||
+      topics.has('instance.changed') ||
+      topics.has('revision.changed') ||
+      topics.has('node.changed')
+    const needRefs =
+      topics.has('instance.changed') || topics.has('node.changed')
+
+    if (needTunnels) void loadTunnels()
+    if (needVisitors) void loadVisitors()
+    if (needRefs) void loadRefs()
+  }, 250)
 }
 
 function applyFilters() {
@@ -217,17 +278,20 @@ function openEditTunnel(tunnel: Tunnel) {
 
 function openDetail(tunnel: Tunnel) {
   selectedTunnelId.value = tunnel.id
+  cachedSelectedTunnel.value = tunnel
   detailOpen.value = true
 }
 
 function openCreateVisitor(tunnel?: Tunnel) {
   editingVisitor.value = null
   defaultVisitorTunnelId.value = tunnel?.id ?? ''
+  defaultVisitorTunnel.value = tunnel ?? null
   visitorFormOpen.value = true
 }
 
 function openEditVisitor(visitor: Visitor) {
   editingVisitor.value = visitor
+  defaultVisitorTunnel.value = null
   visitorFormOpen.value = true
 }
 
@@ -255,6 +319,13 @@ async function handleBatch(action: 'enable' | 'disable' | 'delete') {
       content: '删除后将同步移除指向这些隧道的访问端，且无法恢复。',
       confirmText: '确认批量删除',
       danger: true,
+    })
+    if (!ok) return
+  } else if (action === 'disable') {
+    const ok = await confirm({
+      title: `确认批量停用选中的 ${ids.length} 条隧道？`,
+      content: '停用后这些隧道会立即停止转发服务（固定远程端口仍会保留占用），直到再次启用。',
+      confirmText: '确认停用',
     })
     if (!ok) return
   }
@@ -577,6 +648,8 @@ watch(
     if (q.action === 'create') {
       const frpcId = typeof q.frpc_id === 'string' ? q.frpc_id : ''
       openCreateTunnel(frpcId)
+      const { action: _a, ...rest } = route.query
+      void router.replace({ query: rest })
     }
   },
   { immediate: true },
@@ -585,17 +658,21 @@ watch(
 useRealtimeSubscription(
   ['tunnel.changed', 'instance.changed', 'revision.changed', 'node.changed', 'traffic.updated'],
   {
-    onEvent: () => {
-      void loadAll()
+    onEvent: (ev) => {
+      scheduleTopicRefresh(ev.topic)
     },
     onResync: () => {
-      void loadAll()
+      scheduleTopicRefresh('*')
     },
   },
 )
 
 onMounted(() => {
   void loadAll()
+})
+
+onUnmounted(() => {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
 })
 </script>
 
@@ -778,6 +855,7 @@ onMounted(() => {
                   <div class="cell-badges">
                     <strong class="mobile-card-title">{{ item.name }}</strong>
                     <NTag size="small" :bordered="false">{{ item.type.toUpperCase() }}</NTag>
+                    <StatusBadge v-if="!item.enabled" kind="enabled" :value="false" />
                   </div>
                   <span class="cell-sub">{{ item.node_name }} → {{ item.frps_name }}</span>
                 </div>
@@ -888,6 +966,7 @@ onMounted(() => {
                   <div class="cell-badges">
                     <strong class="mobile-card-title">{{ item.name }}</strong>
                     <NTag size="small" :bordered="false">{{ item.type.toUpperCase() }}</NTag>
+                    <StatusBadge v-if="!item.enabled" kind="enabled" :value="false" />
                   </div>
                   <span class="cell-sub">{{ item.node_name }} → {{ item.tunnel_name }}</span>
                 </div>
@@ -946,9 +1025,8 @@ onMounted(() => {
     <VisitorFormModal
       v-model:show="visitorFormOpen"
       :editing="editingVisitor"
-      :tunnels="tunnels"
-      :frpc-list="frpcList"
       :default-tunnel-id="defaultVisitorTunnelId"
+      :default-tunnel="defaultVisitorTunnel"
       @saved="handleVisitorSaved"
     />
 

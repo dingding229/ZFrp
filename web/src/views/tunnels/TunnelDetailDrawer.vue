@@ -8,8 +8,7 @@ import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
 import {
   formatTrafficToday,
-  getSyncHelpText,
-  getTunnelErrorAdvice,
+  getTunnelStatusAdvice,
   getTunnelTypeMeta,
   type Tunnel,
 } from './tunnelMeta'
@@ -40,6 +39,15 @@ const typeMeta = computed(() => (props.tunnel ? getTunnelTypeMeta(props.tunnel.t
 const linkedVisitors = computed(() =>
   props.tunnel ? props.visitors.filter((v) => v.tunnel_id === props.tunnel?.id) : [],
 )
+const statusAdvice = computed(() => (props.tunnel ? getTunnelStatusAdvice(props.tunnel) : ''))
+const showErrorBox = computed(() => {
+  const t = props.tunnel
+  if (!t) return false
+  return (
+    t.sync.status === 'failed' ||
+    (t.enabled && t.sync.status === 'synced' && t.status === 'error')
+  )
+})
 
 async function handleRedeploy() {
   if (!props.tunnel) return
@@ -84,20 +92,20 @@ async function handleRedeploy() {
           </div>
 
           <NAlert
-            v-if="tunnel.status === 'error' || tunnel.sync.status === 'failed'"
+            v-if="showErrorBox"
             type="error"
-            :title="tunnel.status === 'error' ? '隧道运行错误' : '配置下发失败'"
+            :title="tunnel.sync.status === 'failed' ? '配置下发失败' : '隧道运行错误'"
             class="mt-block"
           >
             <div class="err-box">
-              <p v-if="tunnel.status_error" class="err-p">
-                <strong>隧道错误原因：</strong>{{ tunnel.status_error }}
-              </p>
               <p v-if="tunnel.sync.error" class="err-p">
                 <strong>下发失败原因：</strong>{{ tunnel.sync.error }}
               </p>
+              <p v-if="tunnel.status_error" class="err-p">
+                <strong>隧道错误原因：</strong>{{ tunnel.status_error }}
+              </p>
               <p class="err-p">
-                <strong>处理办法：</strong>{{ getTunnelErrorAdvice(tunnel) }}
+                <strong>处理办法：</strong>{{ statusAdvice }}
               </p>
               <NSpace>
                 <NButton size="small" type="primary" :loading="redeploying" @click="handleRedeploy">
@@ -111,12 +119,7 @@ async function handleRedeploy() {
               </NSpace>
             </div>
           </NAlert>
-          <p v-else class="sync-note">
-            {{ getSyncHelpText(tunnel.sync) }}
-            <template v-if="tunnel.status !== 'running' && getTunnelErrorAdvice(tunnel)">
-              {{ getTunnelErrorAdvice(tunnel) }}
-            </template>
-          </p>
+          <p v-else class="sync-note">{{ statusAdvice }}</p>
         </NCard>
 
         <NCard size="small" title="访问地址">
@@ -220,7 +223,7 @@ async function handleRedeploy() {
               </div>
               <div class="visitor-bottom">
                 <span class="mono muted">{{ v.node_name }} · {{ v.bind_addr }}:{{ v.bind_port }}</span>
-                <CopyButton :text="`${v.bind_addr}:${v.bind_port}`" size="tiny" label="复制地址" />
+                <CopyButton :text="`${v.bind_addr}:${v.bind_port}`" size="small" label="复制地址" />
               </div>
             </div>
           </div>

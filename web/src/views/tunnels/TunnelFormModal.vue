@@ -20,20 +20,27 @@ import {
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { api, getFieldErrors, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import HeaderSecretsEditor from './HeaderSecretsEditor.vue'
 import {
+  buildHeaderValues,
+  createHeaderEditorState,
   getTunnelTypeMeta,
+  PLUGIN_ALLOWED_FIELDS,
+  PLUGIN_REQUIRED_FIELDS,
   PLUGIN_TYPES,
   TUNNEL_TYPES,
+  validateHeaderEditorState,
+  type HeaderEditorState,
+  type HeaderValues,
+  type PluginFieldKey,
   type Tunnel,
   type TunnelPluginType,
   type TunnelType,
 } from './tunnelMeta'
 
 type Frpc = Schemas['Frpc']
-type HeaderValues = Schemas['HeaderValues']
 type TunnelCheckResult = Schemas['TunnelCheckResult']
 type TunnelOptions = Schemas['TunnelOptions']
 type TunnelSecrets = Schemas['TunnelSecrets']
@@ -41,7 +48,7 @@ type TunnelSecrets = Schemas['TunnelSecrets']
 const props = defineProps<{
   show: boolean
   editing: Tunnel | null
-  frpcList: Frpc[]
+  frpcList?: Frpc[]
   defaultFrpcId?: string
 }>()
 
@@ -58,8 +65,13 @@ const submitError = ref<unknown>(null)
 const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
 
+const allFrpcList = ref<Frpc[]>([])
+const frpcLoading = ref(false)
+let frpcSeq = 0
+let checkEpoch = 0
+
+const busy = computed(() => saving.value || checking.value)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
-const headerResetKey = ref(0)
 
 const form = reactive({
   frpc_id: '',
@@ -75,7 +87,6 @@ const form = reactive({
   remark: '',
   // 敏感字段 + 清除标记
   secret_key: '',
-  clear_secret_key: false,
   http_password: '',
   clear_http_password: false,
   lb_group_key: '',
@@ -98,8 +109,6 @@ const form = reactive({
   health_check_max_failed: null as number | null,
   health_check_interval: null as number | null,
   health_check_path: '',
-  request_headers: undefined as HeaderValues | undefined,
-  response_headers: undefined as HeaderValues | undefined,
   // 客户端插件
   use_plugin: false,
   plugin_type: 'http_proxy' as TunnelPluginType,
@@ -109,18 +118,25 @@ const form = reactive({
   plugin_unix_path: '',
   plugin_username: '',
   plugin_host_header_rewrite: '',
-  plugin_enable_http2: false,
+  plugin_enable_http2: 'default' as 'default' | 'true' | 'false',
   plugin_crt_path: '',
   plugin_key_path: '',
-  plugin_request_headers: undefined as HeaderValues | undefined,
 })
+
+const requestHeadersState = ref<HeaderEditorState>(createHeaderEditorState([]))
+const responseHeadersState = ref<HeaderEditorState>(createHeaderEditorState([]))
+const pluginHeadersState = ref<HeaderEditorState>(createHeaderEditorState([]))
 
 const isEdit = computed(() => props.editing !== null)
 const typeMeta = computed(() => getTunnelTypeMeta(form.type))
 
+const effectiveFrpcList = computed(() =>
+  allFrpcList.value.length > 0 ? allFrpcList.value : (props.frpcList ?? []),
+)
+
 const frpcOptions = computed<SelectOption[]>(() =>
-  props.frpcList.map((c) => ({
-    label: `${c.name}（目标 frps：${c.frps_name}）`,
+  effectiveFrpcList.value.map((c) => ({
+    label: `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
     value: c.id,
   })),
 )
@@ -153,12 +169,67 @@ const healthCheckOptions: SelectOption[] = [
   { label: 'HTTP 状态探测', value: 'http' },
 ]
 
-function hasSecretSet(name: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password'): boolean {
+const http2TriStateOptions: SelectOption[] = [
+  { label: '默认（由 frp 决定）', value: 'default' },
+  { label: '开启（true）', value: 'true' },
+  { label: '关闭（false）', value: 'false' },
+]
+
+function isPluginFieldAllowed(field: PluginFieldKey): boolean {
+  return PLUGIN_ALLOWED_FIELDS[form.plugin_type].includes(field)
+}
+
+function isPluginFieldRequired(field: PluginFieldKey): boolean {
+  return PLUGIN_REQUIRED_FIELDS[form.plugin_type]?.includes(field) ?? false
+}
+
+function hasSecretSet(
+  name: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password',
+): boolean {
   return props.editing?.secrets_set?.includes(name) ?? false
 }
 
+const willAutoClearItems = computed<string[]>(() => {
+  if (!props.editing) return []
+  const items: string[] = []
+  const pluginPwWasSet = hasSecretSet('plugin_password')
+  const pluginHeadersWereSet = props.editing.header_names?.plugin_request_headers ?? []
+  const lbKeyWasSet = hasSecretSet('lb_group_key')
+
+  if (pluginPwWasSet && (!form.use_plugin || !isPluginFieldAllowed('plugin_password'))) {
+    items.push('插件口令（plugin_password）')
+  }
+  if (
+    pluginHeadersWereSet.length > 0 &&
+    (!form.use_plugin || !isPluginFieldAllowed('plugin_request_headers'))
+  ) {
+    items.push(`插件请求头（${pluginHeadersWereSet.join(', ')}）`)
+  }
+  if (lbKeyWasSet && (!typeMeta.value.supportsLbGroup || !form.lb_group.trim())) {
+    items.push('负载均衡组密钥（lb_group_key）')
+  }
+  return items
+})
+
+async function loadFrpcList() {
+  const seq = ++frpcSeq
+  frpcLoading.value = true
+  try {
+    const res = await unwrap(api.GET('/frpc'))
+    if (seq !== frpcSeq) return
+    allFrpcList.value = res.items
+    if (!isEdit.value && !form.frpc_id) {
+      form.frpc_id = props.defaultFrpcId || res.items[0]?.id || ''
+    }
+  } catch {
+    // 列表加载失败时不覆盖已有表单内容
+  } finally {
+    if (seq === frpcSeq) frpcLoading.value = false
+  }
+}
+
 function resetForm() {
-  headerResetKey.value += 1
+  checkEpoch += 1
   submitError.value = null
   checkError.value = null
   checkResult.value = null
@@ -178,7 +249,6 @@ function resetForm() {
     form.remark = e.remark ?? ''
 
     form.secret_key = ''
-    form.clear_secret_key = false
     form.http_password = ''
     form.clear_http_password = false
     form.lb_group_key = ''
@@ -204,8 +274,11 @@ function resetForm() {
     form.health_check_interval = opts.health_check?.interval_seconds ?? null
     form.health_check_path = opts.health_check?.path ?? ''
 
-    form.request_headers = undefined
-    form.response_headers = undefined
+    requestHeadersState.value = createHeaderEditorState(e.header_names?.request_headers ?? [])
+    responseHeadersState.value = createHeaderEditorState(e.header_names?.response_headers ?? [])
+    pluginHeadersState.value = createHeaderEditorState(
+      e.header_names?.plugin_request_headers ?? [],
+    )
 
     if (opts.plugin) {
       form.use_plugin = true
@@ -216,10 +289,14 @@ function resetForm() {
       form.plugin_unix_path = opts.plugin.unix_path ?? ''
       form.plugin_username = opts.plugin.username ?? ''
       form.plugin_host_header_rewrite = opts.plugin.host_header_rewrite ?? ''
-      form.plugin_enable_http2 = opts.plugin.enable_http2 ?? false
+      form.plugin_enable_http2 =
+        opts.plugin.enable_http2 === true
+          ? 'true'
+          : opts.plugin.enable_http2 === false
+            ? 'false'
+            : 'default'
       form.plugin_crt_path = opts.plugin.crt_path ?? ''
       form.plugin_key_path = opts.plugin.key_path ?? ''
-      form.plugin_request_headers = undefined
     } else {
       form.use_plugin = false
       form.plugin_type = 'http_proxy'
@@ -229,13 +306,12 @@ function resetForm() {
       form.plugin_unix_path = ''
       form.plugin_username = ''
       form.plugin_host_header_rewrite = ''
-      form.plugin_enable_http2 = false
+      form.plugin_enable_http2 = 'default'
       form.plugin_crt_path = ''
       form.plugin_key_path = ''
-      form.plugin_request_headers = undefined
     }
   } else {
-    form.frpc_id = props.defaultFrpcId || props.frpcList[0]?.id || ''
+    form.frpc_id = props.defaultFrpcId || effectiveFrpcList.value[0]?.id || ''
     form.type = 'tcp'
     form.name = ''
     form.enabled = true
@@ -248,7 +324,6 @@ function resetForm() {
     form.remark = ''
 
     form.secret_key = ''
-    form.clear_secret_key = false
     form.http_password = ''
     form.clear_http_password = false
     form.lb_group_key = ''
@@ -271,8 +346,10 @@ function resetForm() {
     form.health_check_max_failed = null
     form.health_check_interval = null
     form.health_check_path = ''
-    form.request_headers = undefined
-    form.response_headers = undefined
+
+    requestHeadersState.value = createHeaderEditorState([])
+    responseHeadersState.value = createHeaderEditorState([])
+    pluginHeadersState.value = createHeaderEditorState([])
 
     form.use_plugin = false
     form.plugin_type = 'http_proxy'
@@ -282,21 +359,32 @@ function resetForm() {
     form.plugin_unix_path = ''
     form.plugin_username = ''
     form.plugin_host_header_rewrite = ''
-    form.plugin_enable_http2 = false
+    form.plugin_enable_http2 = 'default'
     form.plugin_crt_path = ''
     form.plugin_key_path = ''
-    form.plugin_request_headers = undefined
   }
 }
 
 watch(
   () => props.show,
   (open) => {
-    if (open) resetForm()
+    if (open) {
+      resetForm()
+      if (!isEdit.value) {
+        void loadFrpcList()
+      }
+    } else {
+      checkEpoch += 1
+      form.secret_key = ''
+      form.http_password = ''
+      form.lb_group_key = ''
+      form.plugin_password = ''
+    }
   },
+  { immediate: true },
 )
 
-// 字段变化时清理上次冲突检查结果，避免陈旧状态误导
+// 字段变化时作废进行中或已完成的冲突检查结果
 watch(
   () => [
     form.frpc_id,
@@ -310,6 +398,7 @@ watch(
     form.route_by_http_user,
   ],
   () => {
+    checkEpoch += 1
     checkResult.value = null
   },
 )
@@ -353,17 +442,34 @@ function buildOptions(): TunnelOptions {
     const plugin: NonNullable<TunnelOptions['plugin']> = {
       type: form.plugin_type,
     }
-    if (form.plugin_local_addr.trim()) plugin.local_addr = form.plugin_local_addr.trim()
-    if (form.plugin_local_path.trim()) plugin.local_path = form.plugin_local_path.trim()
-    if (form.plugin_strip_prefix.trim()) plugin.strip_prefix = form.plugin_strip_prefix.trim()
-    if (form.plugin_unix_path.trim()) plugin.unix_path = form.plugin_unix_path.trim()
-    if (form.plugin_username.trim()) plugin.username = form.plugin_username.trim()
-    if (form.plugin_host_header_rewrite.trim()) {
+    if (isPluginFieldAllowed('local_addr') && form.plugin_local_addr.trim()) {
+      plugin.local_addr = form.plugin_local_addr.trim()
+    }
+    if (isPluginFieldAllowed('local_path') && form.plugin_local_path.trim()) {
+      plugin.local_path = form.plugin_local_path.trim()
+    }
+    if (isPluginFieldAllowed('strip_prefix') && form.plugin_strip_prefix.trim()) {
+      plugin.strip_prefix = form.plugin_strip_prefix.trim()
+    }
+    if (isPluginFieldAllowed('unix_path') && form.plugin_unix_path.trim()) {
+      plugin.unix_path = form.plugin_unix_path.trim()
+    }
+    if (isPluginFieldAllowed('username') && form.plugin_username.trim()) {
+      plugin.username = form.plugin_username.trim()
+    }
+    if (isPluginFieldAllowed('host_header_rewrite') && form.plugin_host_header_rewrite.trim()) {
       plugin.host_header_rewrite = form.plugin_host_header_rewrite.trim()
     }
-    if (form.plugin_enable_http2) plugin.enable_http2 = true
-    if (form.plugin_crt_path.trim()) plugin.crt_path = form.plugin_crt_path.trim()
-    if (form.plugin_key_path.trim()) plugin.key_path = form.plugin_key_path.trim()
+    if (isPluginFieldAllowed('enable_http2')) {
+      if (form.plugin_enable_http2 === 'true') plugin.enable_http2 = true
+      else if (form.plugin_enable_http2 === 'false') plugin.enable_http2 = false
+    }
+    if (isPluginFieldAllowed('crt_path') && form.plugin_crt_path.trim()) {
+      plugin.crt_path = form.plugin_crt_path.trim()
+    }
+    if (isPluginFieldAllowed('key_path') && form.plugin_key_path.trim()) {
+      plugin.key_path = form.plugin_key_path.trim()
+    }
     opts.plugin = plugin
   }
   return opts
@@ -372,8 +478,7 @@ function buildOptions(): TunnelOptions {
 function buildSecrets(): TunnelSecrets | undefined {
   const secrets: TunnelSecrets = {}
   if (typeMeta.value.isPrivate) {
-    if (form.clear_secret_key) secrets.secret_key = ''
-    else if (form.secret_key.trim()) secrets.secret_key = form.secret_key.trim()
+    if (form.secret_key.trim()) secrets.secret_key = form.secret_key.trim()
   }
   if (typeMeta.value.supportsHttpAuth) {
     if (form.clear_http_password) secrets.http_password = ''
@@ -382,59 +487,93 @@ function buildSecrets(): TunnelSecrets | undefined {
   if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
     if (form.clear_lb_group_key) secrets.lb_group_key = ''
     else if (form.lb_group_key.trim()) secrets.lb_group_key = form.lb_group_key.trim()
+  } else if (isEdit.value && hasSecretSet('lb_group_key')) {
+    // 切换成不支持负载均衡组或清空组名时，主动清除已设组密钥
+    secrets.lb_group_key = ''
   }
+
   if (typeMeta.value.supportsHostRewrite) {
-    if (form.request_headers) secrets.request_headers = form.request_headers
-    if (form.response_headers) secrets.response_headers = form.response_headers
+    const reqHeaders = buildHeaderValues(requestHeadersState.value)
+    const respHeaders = buildHeaderValues(responseHeadersState.value)
+    if (reqHeaders) secrets.request_headers = reqHeaders
+    if (respHeaders) secrets.response_headers = respHeaders
   }
+
   if (form.use_plugin) {
-    if (form.clear_plugin_password) secrets.plugin_password = ''
-    else if (form.plugin_password.trim()) secrets.plugin_password = form.plugin_password.trim()
-    if (
-      ['http2https', 'https2http', 'https2https', 'http2http'].includes(form.plugin_type) &&
-      form.plugin_request_headers
-    ) {
-      secrets.plugin_request_headers = form.plugin_request_headers
+    if (isPluginFieldAllowed('plugin_password')) {
+      if (form.clear_plugin_password) secrets.plugin_password = ''
+      else if (form.plugin_password.trim()) secrets.plugin_password = form.plugin_password.trim()
+    } else if (isEdit.value && hasSecretSet('plugin_password')) {
+      secrets.plugin_password = ''
+    }
+
+    if (isPluginFieldAllowed('plugin_request_headers')) {
+      const pHeaders = buildHeaderValues(pluginHeadersState.value)
+      if (pHeaders) secrets.plugin_request_headers = pHeaders
+    } else if (isEdit.value && (props.editing?.header_names?.plugin_request_headers?.length ?? 0) > 0) {
+      const deletes: HeaderValues = {}
+      for (const name of props.editing?.header_names?.plugin_request_headers ?? []) {
+        deletes[name] = null
+      }
+      secrets.plugin_request_headers = deletes
+    }
+  } else if (isEdit.value) {
+    if (hasSecretSet('plugin_password')) secrets.plugin_password = ''
+    if ((props.editing?.header_names?.plugin_request_headers?.length ?? 0) > 0) {
+      const deletes: HeaderValues = {}
+      for (const name of props.editing?.header_names?.plugin_request_headers ?? []) {
+        deletes[name] = null
+      }
+      secrets.plugin_request_headers = deletes
     }
   }
+
   return Object.keys(secrets).length > 0 ? secrets : undefined
 }
 
+function buildCheckBody(): Schemas['TunnelCheckRequest'] {
+  const body: Schemas['TunnelCheckRequest'] = {
+    frpc_id: form.frpc_id,
+    type: form.type,
+  }
+  if (props.editing) body.exclude_tunnel_id = props.editing.id
+  if (form.name.trim()) body.name = form.name.trim()
+  if (typeMeta.value.supportsRemotePort) {
+    body.remote_port = form.remote_port
+  }
+  if (typeMeta.value.supportsDomain) {
+    if (form.custom_domains.length > 0) body.custom_domains = [...form.custom_domains]
+    body.subdomain = form.subdomain.trim() || null
+  }
+  if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
+    body.lb_group = form.lb_group.trim()
+  }
+  if (typeMeta.value.supportsLocations && form.locations.length > 0) {
+    body.locations = [...form.locations]
+  }
+  if (typeMeta.value.supportsHttpAuth && form.route_by_http_user.trim()) {
+    body.route_by_http_user = form.route_by_http_user.trim()
+  }
+  return body
+}
+
 async function runConflictCheck(): Promise<TunnelCheckResult | null> {
+  if (busy.value) return null
   if (!form.frpc_id) {
     checkError.value = new Error('请先选择所属 frpc 连接')
     return null
   }
+  const epoch = checkEpoch
+  const body = buildCheckBody()
   checking.value = true
   checkError.value = null
   try {
-    const body: Schemas['TunnelCheckRequest'] = {
-      frpc_id: form.frpc_id,
-      type: form.type,
-    }
-    if (props.editing) body.exclude_tunnel_id = props.editing.id
-    if (form.name.trim()) body.name = form.name.trim()
-    if (typeMeta.value.supportsRemotePort) {
-      body.remote_port = form.remote_port
-    }
-    if (typeMeta.value.supportsDomain) {
-      if (form.custom_domains.length > 0) body.custom_domains = form.custom_domains
-      body.subdomain = form.subdomain.trim() || null
-    }
-    if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
-      body.lb_group = form.lb_group.trim()
-    }
-    if (typeMeta.value.supportsLocations && form.locations.length > 0) {
-      body.locations = form.locations
-    }
-    if (typeMeta.value.supportsHttpAuth && form.route_by_http_user.trim()) {
-      body.route_by_http_user = form.route_by_http_user.trim()
-    }
-
     const res = await unwrap(api.POST('/tunnels/check', { body }))
+    if (!props.show || epoch !== checkEpoch) return null
     checkResult.value = res
     return res
   } catch (err) {
+    if (!props.show || epoch !== checkEpoch) return null
     checkError.value = err
     return null
   } finally {
@@ -443,6 +582,7 @@ async function runConflictCheck(): Promise<TunnelCheckResult | null> {
 }
 
 function applySuggestedPort() {
+  if (busy.value) return
   if (checkResult.value?.suggested_port) {
     form.remote_port = checkResult.value.suggested_port
   }
@@ -451,11 +591,41 @@ function applySuggestedPort() {
 function validateBasicFields(): string | null {
   if (!isEdit.value && !form.frpc_id) return '请选择所属 frpc 连接'
   if (!form.name.trim()) return '请填写隧道名称'
-  if (!form.use_plugin && !form.local_port) {
-    return '未启用客户端插件时，请填写本地端口（local_port）'
+  if (!form.use_plugin) {
+    if (!form.local_port) {
+      return '未启用客户端插件时，请填写本地端口（local_port）'
+    }
+  } else {
+    const req = PLUGIN_REQUIRED_FIELDS[form.plugin_type] ?? []
+    if (req.includes('local_path') && !form.plugin_local_path.trim()) {
+      return 'static_file 插件必须填写本地目录（local_path）'
+    }
+    if (req.includes('unix_path') && !form.plugin_unix_path.trim()) {
+      return 'unix_domain_socket 插件必须填写 Unix 套接字路径（unix_path）'
+    }
+    if (req.includes('local_addr') && !form.plugin_local_addr.trim()) {
+      return `${form.plugin_type} 插件必须填写目标本地地址（local_addr）`
+    }
+    if (req.includes('crt_path') && !form.plugin_crt_path.trim()) {
+      return `${form.plugin_type} 插件必须填写设备端证书路径（crt_path）`
+    }
+    if (req.includes('key_path') && !form.plugin_key_path.trim()) {
+      return `${form.plugin_type} 插件必须填写设备端私钥路径（key_path）`
+    }
+    if (isPluginFieldAllowed('plugin_request_headers')) {
+      const pErr = validateHeaderEditorState(pluginHeadersState.value, '插件请求头')
+      if (pErr) return pErr
+    }
   }
+
   if (typeMeta.value.supportsDomain && form.custom_domains.length === 0 && !form.subdomain.trim()) {
     return `${form.type.toUpperCase()} 隧道需要至少填写自定义域名或子域名之一`
+  }
+  if (typeMeta.value.supportsHostRewrite) {
+    const reqErr = validateHeaderEditorState(requestHeadersState.value, '自定义请求头')
+    if (reqErr) return reqErr
+    const respErr = validateHeaderEditorState(responseHeadersState.value, '自定义响应头')
+    if (respErr) return respErr
   }
   if (form.health_check_type === 'http' && !form.health_check_path.trim()) {
     return '启用 HTTP 健康检查时请填写探测路径（path）'
@@ -467,50 +637,74 @@ function validateBasicFields(): string | null {
 }
 
 async function handleSubmit() {
+  if (busy.value) return
   submitError.value = null
+  checkError.value = null
+
   const invalidMsg = validateBasicFields()
   if (invalidMsg) {
     submitError.value = new Error(invalidMsg)
     return
   }
 
-  // 保存前执行冲突检查（若冲突接口返回 501 则不阻断直接尝试提交由后端判断）
-  const checked = await runConflictCheck()
-  if (checked && !checked.ok) {
-    submitError.value = new Error('保存前冲突检查未通过，请根据下方提示修正后再保存')
-    return
+  // 在锁定前捕获表单快照与校验周期，避免检查期间数据漂移
+  const epoch = checkEpoch
+  const checkBody = buildCheckBody()
+  const common: Schemas['TunnelFields'] = {
+    name: form.name.trim(),
+    enabled: form.enabled,
+    local_ip: form.use_plugin ? '' : form.local_ip.trim() || '127.0.0.1',
+    local_port: form.use_plugin ? null : form.local_port,
+    remark: form.remark.trim(),
+    options: buildOptions(),
   }
+  if (typeMeta.value.supportsRemotePort) {
+    common.remote_port = form.remote_port
+  }
+  if (typeMeta.value.supportsDomain) {
+    common.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
+    common.subdomain = form.subdomain.trim() || null
+  }
+  if (typeMeta.value.supportsLbGroup) {
+    common.lb_group = form.lb_group.trim()
+  }
+  const secrets = buildSecrets()
+  const createFrpcId = form.frpc_id
+  const createType = form.type
+  const editTarget = props.editing
 
   saving.value = true
   try {
-    const common: Schemas['TunnelFields'] = {
-      name: form.name.trim(),
-      enabled: form.enabled,
-      local_ip: form.use_plugin ? '' : form.local_ip.trim() || '127.0.0.1',
-      local_port: form.use_plugin ? null : form.local_port,
-      remark: form.remark.trim(),
-      options: buildOptions(),
-    }
-    if (typeMeta.value.supportsRemotePort) {
-      common.remote_port = form.remote_port
-    }
-    if (typeMeta.value.supportsDomain) {
-      common.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
-      common.subdomain = form.subdomain.trim() || null
-    }
-    if (typeMeta.value.supportsLbGroup) {
-      common.lb_group = form.lb_group.trim()
+    // 先执行冲突检查；仅当接口明确返回 501 时才继续直连保存，其他失败（断网、500 等）一律阻断
+    let checked: TunnelCheckResult | null = null
+    try {
+      checked = await unwrap(api.POST('/tunnels/check', { body: checkBody }))
+    } catch (err) {
+      if (!isNotImplemented(err)) {
+        if (props.show && epoch === checkEpoch) {
+          checkError.value = err
+        }
+        return
+      }
     }
 
-    const secrets = buildSecrets()
+    if (!props.show || epoch !== checkEpoch) return
+
+    if (checked) {
+      checkResult.value = checked
+      if (!checked.ok) {
+        submitError.value = new Error('保存前冲突检查未通过，请根据下方提示修正后再保存')
+        return
+      }
+    }
 
     let saved: Tunnel
-    if (isEdit.value && props.editing) {
+    if (isEdit.value && editTarget) {
       const body: Schemas['TunnelPatch'] = { ...common }
       if (secrets) body.secrets = secrets
       saved = await unwrap(
         api.PATCH('/tunnels/{id}', {
-          params: { path: { id: props.editing.id } },
+          params: { path: { id: editTarget.id } },
           body,
         }),
       )
@@ -518,9 +712,9 @@ async function handleSubmit() {
     } else {
       const body: Schemas['TunnelCreate'] = {
         ...common,
-        frpc_id: form.frpc_id,
-        name: form.name.trim(),
-        type: form.type,
+        frpc_id: createFrpcId,
+        name: common.name ?? '',
+        type: createType,
       }
       if (secrets) body.secrets = secrets
       saved = await unwrap(api.POST('/tunnels', { body }))
@@ -528,6 +722,7 @@ async function handleSubmit() {
     }
     emit('update:show', false)
   } catch (err) {
+    checkResult.value = null
     submitError.value = err
   } finally {
     saving.value = false
@@ -535,11 +730,13 @@ async function handleSubmit() {
 }
 
 function close() {
-  if (saving.value) return
+  if (busy.value) return
+  checkEpoch += 1
   emit('update:show', false)
 }
 
 function goConnectFrps() {
+  if (busy.value) return
   emit('update:show', false)
   void router.push({ name: 'devices', query: { action: 'connect' } })
 }
@@ -550,15 +747,15 @@ function goConnectFrps() {
     :show="show"
     preset="card"
     :title="isEdit ? `编辑隧道：${editing?.name}` : '新建隧道'"
-    :mask-closable="!saving"
-    :close-on-esc="!saving"
-    :closable="!saving"
+    :mask-closable="!busy"
+    :close-on-esc="!busy"
+    :closable="!busy"
     style="width: min(720px, calc(100vw - 24px))"
     @update:show="(v) => !v && close()"
   >
     <div class="tunnel-form-wrap">
       <NAlert
-        v-if="!isEdit && frpcList.length === 0"
+        v-if="!isEdit && !frpcLoading && effectiveFrpcList.length === 0"
         type="info"
         title="尚无可用的 frpc 连接"
       >
@@ -566,6 +763,14 @@ function goConnectFrps() {
           <span>请先在「设备」页面让一台内网设备连接到 frps 服务端，再为其新建隧道。</span>
           <NButton size="small" type="primary" secondary @click="goConnectFrps">去连接 frps</NButton>
         </div>
+      </NAlert>
+
+      <NAlert
+        v-if="willAutoClearItems.length > 0"
+        type="warning"
+        title="以下不再适用的已设敏感配置将在保存时自动清除"
+      >
+        {{ willAutoClearItems.join('、') }}。如不希望清除，请恢复对应的插件或负载均衡组设置。
       </NAlert>
 
       <ErrorAlert :error="submitError" />
@@ -583,7 +788,7 @@ function goConnectFrps() {
           <span>未发现名称、端口或域名冲突。</span>
           <div v-if="checkResult.suggested_port && !form.remote_port" class="suggest-port">
             <span>可用建议端口：<strong class="mono">{{ checkResult.suggested_port }}</strong></span>
-            <NButton size="tiny" type="primary" secondary @click="applySuggestedPort">
+            <NButton size="small" type="primary" secondary :disabled="busy" @click="applySuggestedPort">
               填入此端口
             </NButton>
           </div>
@@ -595,14 +800,22 @@ function goConnectFrps() {
         type="error"
         title="检测到配置冲突"
       >
-        <ul class="conflict-list">
-          <li v-for="(c, idx) in checkResult.conflicts" :key="idx">
-            <span class="mono">{{ c.field }}</span>（{{ c.code }}）：{{ c.message }}
-          </li>
-        </ul>
+        <div class="conflict-wrap">
+          <ul class="conflict-list">
+            <li v-for="(c, idx) in checkResult.conflicts" :key="idx">
+              <span class="mono">{{ c.field }}</span>（{{ c.code }}）：{{ c.message }}
+            </li>
+          </ul>
+          <div v-if="checkResult.suggested_port" class="suggest-port">
+            <span>可用建议端口：<strong class="mono">{{ checkResult.suggested_port }}</strong></span>
+            <NButton size="small" type="primary" secondary :disabled="busy" @click="applySuggestedPort">
+              改用此端口
+            </NButton>
+          </div>
+        </div>
       </NAlert>
 
-      <NForm label-placement="top" :disabled="saving" @submit.prevent="handleSubmit">
+      <NForm label-placement="top" :disabled="busy" @submit.prevent="handleSubmit">
         <div class="form-row-2">
           <NFormItem
             label="所属设备连接（frpc）"
@@ -613,7 +826,8 @@ function goConnectFrps() {
             <NSelect
               v-model:value="form.frpc_id"
               :options="frpcOptions"
-              :disabled="isEdit"
+              :loading="frpcLoading"
+              :disabled="isEdit || busy"
               placeholder="选择设备连接"
               filterable
             />
@@ -625,7 +839,7 @@ function goConnectFrps() {
             :validation-status="fieldErrors.type ? 'error' : undefined"
             :feedback="fieldErrors.type || (isEdit ? '创建后不可修改类型' : typeMeta.description)"
           >
-            <NSelect v-model:value="form.type" :options="typeOptions" :disabled="isEdit" />
+            <NSelect v-model:value="form.type" :options="typeOptions" :disabled="isEdit || busy" />
           </NFormItem>
         </div>
 
@@ -641,7 +855,7 @@ function goConnectFrps() {
 
           <NFormItem label="启用状态">
             <div class="switch-row">
-              <NSwitch v-model:value="form.enabled" />
+              <NSwitch v-model:value="form.enabled" :disabled="busy" />
               <span class="switch-label">{{ form.enabled ? '启用（下发到设备）' : '停用（仅保留记录，仍占用固定端口）' }}</span>
             </div>
           </NFormItem>
@@ -650,7 +864,7 @@ function goConnectFrps() {
         <!-- 本地目标或插件开关 -->
         <NFormItem label="本地服务映射方式">
           <div class="switch-row">
-            <NSwitch v-model:value="form.use_plugin" />
+            <NSwitch v-model:value="form.use_plugin" :disabled="busy" />
             <span class="switch-label">
               {{ form.use_plugin ? '使用 frpc 客户端插件（无需填写本地 IP 和端口）' : '映射本地 IP 与端口' }}
             </span>
@@ -676,6 +890,7 @@ function goConnectFrps() {
               v-model:value="form.local_port"
               :min="1"
               :max="65535"
+              :precision="0"
               placeholder="例如 22 / 8080"
               style="width: 100%"
             />
@@ -685,81 +900,112 @@ function goConnectFrps() {
         <div v-else class="plugin-box">
           <div class="form-row-2">
             <NFormItem label="插件类型（plugin.type）" required>
-              <NSelect v-model:value="form.plugin_type" :options="pluginTypeOptions" />
+              <NSelect v-model:value="form.plugin_type" :options="pluginTypeOptions" :disabled="busy" />
             </NFormItem>
             <NFormItem
-              v-if="['http2https', 'https2http', 'https2https', 'http2http', 'tls2raw'].includes(form.plugin_type)"
+              v-if="isPluginFieldAllowed('local_addr')"
               label="目标本地地址（local_addr）"
+              :required="isPluginFieldRequired('local_addr')"
             >
               <NInput v-model:value="form.plugin_local_addr" placeholder="如 127.0.0.1:8443" />
             </NFormItem>
-            <NFormItem v-else-if="form.plugin_type === 'static_file'" label="本地目录（local_path）">
+            <NFormItem
+              v-else-if="isPluginFieldAllowed('local_path')"
+              label="本地目录（local_path）"
+              :required="isPluginFieldRequired('local_path')"
+            >
               <NInput v-model:value="form.plugin_local_path" placeholder="如 /srv/files" />
             </NFormItem>
-            <NFormItem v-else-if="form.plugin_type === 'unix_domain_socket'" label="Unix 套接字路径（unix_path）">
+            <NFormItem
+              v-else-if="isPluginFieldAllowed('unix_path')"
+              label="Unix 套接字路径（unix_path）"
+              :required="isPluginFieldRequired('unix_path')"
+            >
               <NInput v-model:value="form.plugin_unix_path" placeholder="如 /var/run/docker.sock" />
             </NFormItem>
           </div>
 
           <div
-            v-if="['http_proxy', 'socks5', 'static_file'].includes(form.plugin_type)"
+            v-if="isPluginFieldAllowed('username') || isPluginFieldAllowed('plugin_password')"
             class="form-row-2"
           >
-            <NFormItem label="插件用户名（username）">
+            <NFormItem v-if="isPluginFieldAllowed('username')" label="插件用户名（username）">
               <NInput v-model:value="form.plugin_username" placeholder="可选" />
             </NFormItem>
-            <NFormItem label="插件口令（secrets.plugin_password）">
+            <NFormItem v-if="isPluginFieldAllowed('plugin_password')" label="插件口令（secrets.plugin_password）">
               <div class="secret-col">
                 <NInput
                   v-model:value="form.plugin_password"
                   type="password"
                   show-password-on="click"
-                  :disabled="form.clear_plugin_password"
+                  :disabled="busy || form.clear_plugin_password"
                   :placeholder="hasSecretSet('plugin_password') ? '已设置（留空保持不变）' : '可选'"
                 />
-                <NCheckbox v-if="isEdit && hasSecretSet('plugin_password')" v-model:checked="form.clear_plugin_password">
+                <NCheckbox
+                  v-if="isEdit && hasSecretSet('plugin_password')"
+                  v-model:checked="form.clear_plugin_password"
+                  :disabled="busy"
+                >
                   清除已设置的口令
                 </NCheckbox>
               </div>
             </NFormItem>
           </div>
 
-          <div v-if="form.plugin_type === 'static_file'" class="form-row-2">
+          <div v-if="isPluginFieldAllowed('strip_prefix')" class="form-row-2">
             <NFormItem label="URL 前缀裁剪（strip_prefix）">
               <NInput v-model:value="form.plugin_strip_prefix" placeholder="可选，如 static" />
             </NFormItem>
           </div>
 
           <div
-            v-if="['https2http', 'https2https', 'tls2raw'].includes(form.plugin_type)"
+            v-if="isPluginFieldAllowed('crt_path') || isPluginFieldAllowed('key_path')"
             class="form-row-2"
           >
-            <NFormItem label="设备端证书路径（crt_path）">
+            <NFormItem
+              v-if="isPluginFieldAllowed('crt_path')"
+              label="设备端证书路径（crt_path）"
+              :required="isPluginFieldRequired('crt_path')"
+            >
               <NInput v-model:value="form.plugin_crt_path" placeholder="/etc/certs/server.crt" />
             </NFormItem>
-            <NFormItem label="设备端私钥路径（key_path）">
+            <NFormItem
+              v-if="isPluginFieldAllowed('key_path')"
+              label="设备端私钥路径（key_path）"
+              :required="isPluginFieldRequired('key_path')"
+            >
               <NInput v-model:value="form.plugin_key_path" placeholder="/etc/certs/server.key" />
             </NFormItem>
           </div>
 
           <div
-            v-if="['http2https', 'https2http', 'https2https', 'http2http'].includes(form.plugin_type)"
+            v-if="isPluginFieldAllowed('host_header_rewrite') || isPluginFieldAllowed('enable_http2')"
             class="plugin-sub-block"
           >
             <div class="form-row-2">
-              <NFormItem label="Host 重写（host_header_rewrite）">
+              <NFormItem
+                v-if="isPluginFieldAllowed('host_header_rewrite')"
+                label="Host 重写（host_header_rewrite）"
+              >
                 <NInput v-model:value="form.plugin_host_header_rewrite" placeholder="可选" />
               </NFormItem>
-              <NFormItem label="启用 HTTP/2（enable_http2）">
-                <NSwitch v-model:value="form.plugin_enable_http2" />
+              <NFormItem
+                v-if="isPluginFieldAllowed('enable_http2')"
+                label="HTTP/2（enable_http2）"
+              >
+                <NSelect
+                  v-model:value="form.plugin_enable_http2"
+                  :options="http2TriStateOptions"
+                  :disabled="busy"
+                />
               </NFormItem>
             </div>
             <HeaderSecretsEditor
+              v-if="isPluginFieldAllowed('plugin_request_headers')"
               label="插件请求头（secrets.plugin_request_headers）"
               hint="仅写不读：已设置的头值不可回显，可覆盖新值或标记删除"
-              :existing-names="editing?.header_names?.plugin_request_headers ?? []"
-              :reset-key="headerResetKey"
-              @update:value="(v) => (form.plugin_request_headers = v)"
+              :state="pluginHeadersState"
+              :disabled="busy"
             />
           </div>
         </div>
@@ -775,6 +1021,7 @@ function goConnectFrps() {
               v-model:value="form.remote_port"
               :min="1"
               :max="65535"
+              :precision="0"
               clearable
               placeholder="留空自动分配"
               style="width: 100%"
@@ -794,7 +1041,7 @@ function goConnectFrps() {
               :validation-status="fieldErrors.custom_domains ? 'error' : undefined"
               :feedback="fieldErrors.custom_domains || '输入域名后按回车添加；与子域名至少填一项'"
             >
-              <NDynamicTags v-model:value="form.custom_domains" />
+              <NDynamicTags v-model:value="form.custom_domains" :disabled="busy" />
             </NFormItem>
 
             <NFormItem
@@ -811,7 +1058,7 @@ function goConnectFrps() {
               label="URL 路径前缀（locations）"
               :feedback="'仅 http 支持；输入路径如 /api 后按回车'"
             >
-              <NDynamicTags v-model:value="form.locations" />
+              <NDynamicTags v-model:value="form.locations" :disabled="busy" />
             </NFormItem>
 
             <NFormItem label="Host 重写（host_header_rewrite）">
@@ -829,10 +1076,14 @@ function goConnectFrps() {
                   v-model:value="form.http_password"
                   type="password"
                   show-password-on="click"
-                  :disabled="form.clear_http_password"
+                  :disabled="busy || form.clear_http_password"
                   :placeholder="hasSecretSet('http_password') ? '已设置（留空保持不变）' : '可选'"
                 />
-                <NCheckbox v-if="isEdit && hasSecretSet('http_password')" v-model:checked="form.clear_http_password">
+                <NCheckbox
+                  v-if="isEdit && hasSecretSet('http_password')"
+                  v-model:checked="form.clear_http_password"
+                  :disabled="busy"
+                >
                   清除密码
                 </NCheckbox>
               </div>
@@ -851,20 +1102,14 @@ function goConnectFrps() {
           <div class="form-row-2">
             <NFormItem
               label="访问密钥（secrets.secret_key）"
-              :feedback="hasSecretSet('secret_key') ? '已设置，留空保持不变' : '新建时留空则自动生成'"
+              :feedback="hasSecretSet('secret_key') ? '已设置，留空保持不变（不支持清空）' : '新建时留空则自动生成'"
             >
-              <div class="secret-col">
-                <NInput
-                  v-model:value="form.secret_key"
-                  type="password"
-                  show-password-on="click"
-                  :disabled="form.clear_secret_key"
-                  :placeholder="hasSecretSet('secret_key') ? '已设置（留空保持不变）' : '留空自动生成'"
-                />
-                <NCheckbox v-if="isEdit && hasSecretSet('secret_key')" v-model:checked="form.clear_secret_key">
-                  清除密钥
-                </NCheckbox>
-              </div>
+              <NInput
+                v-model:value="form.secret_key"
+                type="password"
+                show-password-on="click"
+                :placeholder="hasSecretSet('secret_key') ? '已设置（留空保持不变）' : '留空自动生成'"
+              />
             </NFormItem>
             <NFormItem label="备注">
               <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
@@ -874,7 +1119,7 @@ function goConnectFrps() {
 
         <!-- 负载均衡与非私有协议备注 -->
         <div v-if="typeMeta.supportsLbGroup" class="form-row-2">
-          <NFormItem label="负载均衡组（lb_group）" :feedback="'同组隧道可共用端口或域名'">
+          <NFormItem label="负载均衡组（lb_group）" :feedback="'同组隧道可共用端口或域名（仅 TCP/HTTP/HTTPS/TCPMux）'">
             <NInput v-model:value="form.lb_group" placeholder="可选，如 web-cluster" />
           </NFormItem>
           <NFormItem
@@ -886,10 +1131,14 @@ function goConnectFrps() {
                 v-model:value="form.lb_group_key"
                 type="password"
                 show-password-on="click"
-                :disabled="form.clear_lb_group_key"
+                :disabled="busy || form.clear_lb_group_key"
                 :placeholder="hasSecretSet('lb_group_key') ? '已设置（留空保持不变）' : '同组需一致'"
               />
-              <NCheckbox v-if="isEdit && hasSecretSet('lb_group_key')" v-model:checked="form.clear_lb_group_key">
+              <NCheckbox
+                v-if="isEdit && hasSecretSet('lb_group_key')"
+                v-model:checked="form.clear_lb_group_key"
+                :disabled="busy"
+              >
                 清除组密钥
               </NCheckbox>
             </div>
@@ -900,21 +1149,21 @@ function goConnectFrps() {
         </div>
 
         <NFormItem
-          v-if="!typeMeta.supportsRemotePort && !typeMeta.isPrivate && form.lb_group.trim()"
+          v-if="!typeMeta.supportsRemotePort && !typeMeta.isPrivate && (form.lb_group.trim() || !typeMeta.supportsLbGroup)"
           label="备注"
         >
           <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
         </NFormItem>
 
-        <!-- 高级选项默认收起 -->
+        <!-- 高级选项默认收起，状态保存在父组件以防折叠丢失编辑 -->
         <NCollapse class="advanced-collapse">
           <NCollapseItem title="高级选项（加密、压缩、限速、健康检查、请求头）" name="advanced">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
-                <NSwitch v-model:value="form.use_encryption" />
+                <NSwitch v-model:value="form.use_encryption" :disabled="busy" />
               </NFormItem>
               <NFormItem label="传输压缩（use_compression）">
-                <NSwitch v-model:value="form.use_compression" />
+                <NSwitch v-model:value="form.use_compression" :disabled="busy" />
               </NFormItem>
             </div>
 
@@ -923,16 +1172,16 @@ function goConnectFrps() {
                 <NInput v-model:value="form.bandwidth_limit" placeholder="留空不限速" />
               </NFormItem>
               <NFormItem label="限速端（bandwidth_limit_mode）">
-                <NSelect v-model:value="form.bandwidth_limit_mode" :options="bandwidthModeOptions" />
+                <NSelect v-model:value="form.bandwidth_limit_mode" :options="bandwidthModeOptions" :disabled="busy" />
               </NFormItem>
               <NFormItem label="Proxy Protocol 版本">
-                <NSelect v-model:value="form.proxy_protocol_version" :options="proxyProtocolOptions" />
+                <NSelect v-model:value="form.proxy_protocol_version" :options="proxyProtocolOptions" :disabled="busy" />
               </NFormItem>
             </div>
 
             <div class="form-row-2">
               <NFormItem label="健康检查类型（health_check.type）">
-                <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" />
+                <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" :disabled="busy" />
               </NFormItem>
               <NFormItem v-if="form.health_check_type === 'http'" label="HTTP 探测路径（path）" required>
                 <NInput v-model:value="form.health_check_path" placeholder="例如 /healthz" />
@@ -941,13 +1190,13 @@ function goConnectFrps() {
 
             <div v-if="form.health_check_type" class="form-row-3">
               <NFormItem label="超时时间（秒）">
-                <NInputNumber v-model:value="form.health_check_timeout" :min="1" clearable style="width: 100%" />
+                <NInputNumber v-model:value="form.health_check_timeout" :min="1" :precision="0" clearable style="width: 100%" />
               </NFormItem>
               <NFormItem label="最大失败次数">
-                <NInputNumber v-model:value="form.health_check_max_failed" :min="1" clearable style="width: 100%" />
+                <NInputNumber v-model:value="form.health_check_max_failed" :min="1" :precision="0" clearable style="width: 100%" />
               </NFormItem>
               <NFormItem label="检查间隔（秒）">
-                <NInputNumber v-model:value="form.health_check_interval" :min="1" clearable style="width: 100%" />
+                <NInputNumber v-model:value="form.health_check_interval" :min="1" :precision="0" clearable style="width: 100%" />
               </NFormItem>
             </div>
 
@@ -955,17 +1204,15 @@ function goConnectFrps() {
               <HeaderSecretsEditor
                 label="自定义请求头（secrets.request_headers）"
                 hint="转发给内网服务时设置；值加密存储、只写不读，可覆盖或删除"
-                :existing-names="editing?.header_names?.request_headers ?? []"
-                :reset-key="headerResetKey"
-                @update:value="(v) => (form.request_headers = v)"
+                :state="requestHeadersState"
+                :disabled="busy"
               />
 
               <HeaderSecretsEditor
                 label="自定义响应头（secrets.response_headers）"
                 hint="返回给访问者时设置；值加密存储、只写不读，可覆盖或删除"
-                :existing-names="editing?.header_names?.response_headers ?? []"
-                :reset-key="headerResetKey"
-                @update:value="(v) => (form.response_headers = v)"
+                :state="responseHeadersState"
+                :disabled="busy"
               />
             </template>
           </NCollapseItem>
@@ -978,7 +1225,7 @@ function goConnectFrps() {
         <NButton
           secondary
           :loading="checking"
-          :disabled="saving || !form.frpc_id"
+          :disabled="busy || !form.frpc_id"
           @click="runConflictCheck"
         >
           <template #icon>
@@ -987,11 +1234,11 @@ function goConnectFrps() {
           检查冲突
         </NButton>
         <NSpace>
-          <NButton :disabled="saving" @click="close">取消</NButton>
+          <NButton :disabled="busy" @click="close">取消</NButton>
           <NButton
             type="primary"
             :loading="saving"
-            :disabled="!isEdit && frpcList.length === 0"
+            :disabled="busy || (!isEdit && effectiveFrpcList.length === 0)"
             @click="handleSubmit"
           >
             {{ isEdit ? '保存修改' : '创建隧道' }}
@@ -1018,8 +1265,15 @@ function goConnectFrps() {
   gap: 8px;
 }
 
+.conflict-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .suggest-port {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

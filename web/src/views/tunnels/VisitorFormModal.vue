@@ -26,9 +26,8 @@ type VisitorOptions = Schemas['VisitorOptions']
 const props = defineProps<{
   show: boolean
   editing: Visitor | null
-  tunnels: Tunnel[]
-  frpcList: Frpc[]
   defaultTunnelId?: string
+  defaultTunnel?: Tunnel | null
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +38,11 @@ const emit = defineEmits<{
 const saving = ref(false)
 const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
+
+const allPrivateTunnels = ref<Tunnel[]>([])
+const allFrpcList = ref<Frpc[]>([])
+const refsLoading = ref(false)
+let refsSeq = 0
 
 const form = reactive({
   tunnel_id: '',
@@ -57,9 +61,16 @@ const form = reactive({
 
 const isEdit = computed(() => props.editing !== null)
 
-const privateTunnels = computed(() =>
-  props.tunnels.filter((t) => t.type === 'stcp' || t.type === 'sudp' || t.type === 'xtcp'),
-)
+const privateTunnels = computed(() => {
+  const map = new Map<string, Tunnel>()
+  if (props.defaultTunnel && ['stcp', 'sudp', 'xtcp'].includes(props.defaultTunnel.type)) {
+    map.set(props.defaultTunnel.id, props.defaultTunnel)
+  }
+  for (const t of allPrivateTunnels.value) {
+    map.set(t.id, t)
+  }
+  return [...map.values()]
+})
 
 const selectedTunnel = computed(
   () => privateTunnels.value.find((t) => t.id === form.tunnel_id) ?? null,
@@ -81,13 +92,75 @@ const tunnelOptions = computed<SelectOption[]>(() =>
 const eligibleFrpcOptions = computed<SelectOption[]>(() => {
   const frpsId = selectedTunnel.value?.frps_id
   const filtered = frpsId
-    ? props.frpcList.filter((c) => c.frps_id === frpsId)
-    : props.frpcList
+    ? allFrpcList.value.filter((c) => c.frps_id === frpsId)
+    : allFrpcList.value
   return filtered.map((c) => ({
-    label: `${c.name}（frps：${c.frps_name}）`,
+    label: `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
     value: c.id,
   }))
 })
+
+async function fetchPrivateTunnelsByType(type: 'stcp' | 'sudp' | 'xtcp'): Promise<Tunnel[]> {
+  const list: Tunnel[] = []
+  let page = 1
+  while (true) {
+    const res = await unwrap(
+      api.GET('/tunnels', { params: { query: { type, page, page_size: 100 } } }),
+    )
+    list.push(...res.items)
+    if (list.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return list
+}
+
+function pickDefaultFrpcForTunnel(t: Tunnel | null): string {
+  if (!t) return allFrpcList.value[0]?.id ?? ''
+  const matched =
+    allFrpcList.value.find((c) => c.frps_id === t.frps_id && c.id !== t.frpc_id) ??
+    allFrpcList.value.find((c) => c.frps_id === t.frps_id)
+  return matched?.id ?? ''
+}
+
+async function loadOptions() {
+  const seq = ++refsSeq
+  refsLoading.value = true
+  try {
+    const [stcpList, sudpList, xtcpList, frpcRes] = await Promise.all([
+      fetchPrivateTunnelsByType('stcp'),
+      fetchPrivateTunnelsByType('sudp'),
+      fetchPrivateTunnelsByType('xtcp'),
+      unwrap(api.GET('/frpc')),
+    ])
+    if (seq !== refsSeq) return
+    const merged = new Map<string, Tunnel>()
+    if (props.defaultTunnel && ['stcp', 'sudp', 'xtcp'].includes(props.defaultTunnel.type)) {
+      merged.set(props.defaultTunnel.id, props.defaultTunnel)
+    }
+    for (const t of [...stcpList, ...sudpList, ...xtcpList]) {
+      merged.set(t.id, t)
+    }
+    allPrivateTunnels.value = [...merged.values()]
+    allFrpcList.value = frpcRes.items
+
+    if (!isEdit.value) {
+      if (!form.tunnel_id) {
+        form.tunnel_id = props.defaultTunnelId || privateTunnels.value[0]?.id || ''
+      }
+      const target = privateTunnels.value.find((t) => t.id === form.tunnel_id) ?? null
+      if (target && !form.name.trim()) {
+        form.name = `${target.name}-visitor`
+      }
+      if (!form.frpc_id) {
+        form.frpc_id = pickDefaultFrpcForTunnel(target)
+      }
+    }
+  } catch {
+    // 选项加载失败时不覆盖用户输入
+  } finally {
+    if (seq === refsSeq) refsLoading.value = false
+  }
+}
 
 const xtcpProtocolOptions: SelectOption[] = [
   { label: '默认（quic）', value: '' },
@@ -118,12 +191,8 @@ watch(
     } else {
       const tid = props.defaultTunnelId || privateTunnels.value[0]?.id || ''
       form.tunnel_id = tid
-      const t = privateTunnels.value.find((item) => item.id === tid)
-      const matchedFrpc = t
-        ? props.frpcList.find((c) => c.frps_id === t.frps_id && c.id !== t.frpc_id) ??
-          props.frpcList.find((c) => c.frps_id === t.frps_id)
-        : props.frpcList[0]
-      form.frpc_id = matchedFrpc?.id ?? ''
+      const t = privateTunnels.value.find((item) => item.id === tid) ?? null
+      form.frpc_id = pickDefaultFrpcForTunnel(t)
       form.name = t ? `${t.name}-visitor` : ''
       form.enabled = true
       form.bind_addr = '127.0.0.1'
@@ -134,20 +203,21 @@ watch(
       form.keep_tunnel_open = false
       form.max_retries_an_hour = null
       form.min_retry_interval = null
+      void loadOptions()
     }
   },
+  { immediate: true },
 )
 
 watch(
   () => form.tunnel_id,
   (tid) => {
     if (isEdit.value || !tid) return
-    const t = privateTunnels.value.find((item) => item.id === tid)
+    const t = privateTunnels.value.find((item) => item.id === tid) ?? null
     if (!t) return
-    const valid = props.frpcList.some((c) => c.id === form.frpc_id && c.frps_id === t.frps_id)
+    const valid = allFrpcList.value.some((c) => c.id === form.frpc_id && c.frps_id === t.frps_id)
     if (!valid) {
-      const matched = props.frpcList.find((c) => c.frps_id === t.frps_id)
-      form.frpc_id = matched?.id ?? ''
+      form.frpc_id = pickDefaultFrpcForTunnel(t)
     }
   },
 )
@@ -240,7 +310,7 @@ function close() {
     @update:show="(v) => !v && close()"
   >
     <div class="visitor-form-wrap">
-      <NAlert v-if="!isEdit && privateTunnels.length === 0" type="info">
+      <NAlert v-if="!isEdit && !refsLoading && privateTunnels.length === 0" type="info">
         当前没有 stcp、sudp 或 xtcp 隧道。请先创建此类安全隧道后再添加访问端。
       </NAlert>
 
@@ -257,6 +327,7 @@ function close() {
             <NSelect
               v-model:value="form.tunnel_id"
               :options="tunnelOptions"
+              :loading="refsLoading"
               placeholder="选择目标隧道"
               filterable
             />
@@ -271,6 +342,7 @@ function close() {
             <NSelect
               v-model:value="form.frpc_id"
               :options="eligibleFrpcOptions"
+              :loading="refsLoading"
               placeholder="选择访问端设备连接"
               filterable
             />
@@ -307,6 +379,7 @@ function close() {
               v-model:value="form.bind_port"
               :min="1"
               :max="65535"
+              :precision="0"
               placeholder="如 16000"
               style="width: 100%"
             />
@@ -335,10 +408,10 @@ function close() {
               </div>
               <div class="form-row-2">
                 <NFormItem label="每小时最大重试次数">
-                  <NInputNumber v-model:value="form.max_retries_an_hour" :min="1" clearable style="width: 100%" />
+                  <NInputNumber v-model:value="form.max_retries_an_hour" :min="1" :precision="0" clearable style="width: 100%" />
                 </NFormItem>
                 <NFormItem label="最小重试间隔（秒）">
-                  <NInputNumber v-model:value="form.min_retry_interval" :min="1" clearable style="width: 100%" />
+                  <NInputNumber v-model:value="form.min_retry_interval" :min="1" :precision="0" clearable style="width: 100%" />
                 </NFormItem>
               </div>
             </template>

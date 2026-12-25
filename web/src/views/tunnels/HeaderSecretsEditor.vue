@@ -1,128 +1,51 @@
 <script setup lang="ts">
 import { Edit3, Plus, RotateCcw, Trash2 } from 'lucide-vue-next'
-import { NButton, NFormItem, NIcon, NInput, NTag } from 'naive-ui'
-import { reactive, ref, watch } from 'vue'
-import type { Schemas } from '@/api/client'
-
-type HeaderValues = Schemas['HeaderValues']
-type ExistingAction = 'keep' | 'override' | 'delete'
-
-interface ExistingEntry {
-  action: ExistingAction
-  value: string
-}
-
-interface NewPair {
-  key: string
-  value: string
-}
+import { NButton, NCheckbox, NFormItem, NIcon, NInput, NTag } from 'naive-ui'
+import type { HeaderEditorState, HeaderExistingEntry } from './tunnelMeta'
 
 const props = defineProps<{
   label: string
   hint?: string
-  existingNames: string[]
-  resetKey: number
+  state: HeaderEditorState
+  disabled?: boolean
 }>()
 
-const emit = defineEmits<{
-  'update:value': [value: HeaderValues | undefined]
-}>()
-
-const existingMap = reactive<Record<string, ExistingEntry>>({})
-const newPairs = ref<NewPair[]>([])
-
-function initFromProps() {
-  for (const key of Object.keys(existingMap)) {
-    delete existingMap[key]
-  }
-  for (const name of props.existingNames) {
-    existingMap[name] = { action: 'keep', value: '' }
-  }
-  newPairs.value = []
-  emitValue()
-}
-
-function buildValue(): HeaderValues | undefined {
-  const out: HeaderValues = {}
-  const lowerToKey = new Map<string, string>()
-
-  for (const [name, entry] of Object.entries(existingMap)) {
-    if (entry.action === 'delete') {
-      out[name] = null
-      lowerToKey.set(name.toLowerCase(), name)
-    } else if (entry.action === 'override') {
-      out[name] = entry.value
-      lowerToKey.set(name.toLowerCase(), name)
-    }
-  }
-
-  for (const pair of newPairs.value) {
-    const k = pair.key.trim()
-    if (!k) continue
-    const prevKey = lowerToKey.get(k.toLowerCase())
-    if (prevKey && prevKey !== k) {
-      delete out[prevKey]
-    }
-    out[k] = pair.value
-    lowerToKey.set(k.toLowerCase(), k)
-  }
-
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
-function emitValue() {
-  emit('update:value', buildValue())
-}
-
-watch(
-  () => [props.resetKey, props.existingNames.join('\0')] as const,
-  () => {
-    initFromProps()
-  },
-  { immediate: true },
-)
-
-watch(
-  [existingMap, newPairs],
-  () => {
-    emitValue()
-  },
-  { deep: true },
-)
-
-function setAction(name: string, action: ExistingAction) {
-  const entry = existingMap[name]
+function setAction(name: string, action: HeaderExistingEntry['action']) {
+  const entry = props.state.existing[name]
   if (!entry) return
   entry.action = action
-  if (action !== 'override') entry.value = ''
+  if (action !== 'override') {
+    entry.value = ''
+    entry.allowEmpty = false
+  }
 }
 
 function addPair() {
-  newPairs.value.push({ key: '', value: '' })
+  props.state.added.push({ key: '', value: '', allowEmpty: false })
 }
 
 function removePair(idx: number) {
-  newPairs.value.splice(idx, 1)
+  props.state.added.splice(idx, 1)
 }
 </script>
 
 <template>
   <NFormItem :label="label" :feedback="hint">
     <div class="headers-editor">
-      <div v-if="existingNames.length > 0" class="existing-list">
-        <div v-for="name in existingNames" :key="name" class="existing-row">
+      <div v-if="Object.keys(state.existing).length > 0" class="existing-list">
+        <div
+          v-for="(entry, name) in state.existing"
+          :key="name"
+          class="existing-row"
+        >
           <div class="existing-head">
             <div class="existing-name-wrap">
               <span class="mono existing-name">{{ name }}</span>
-              <NTag
-                v-if="existingMap[name]?.action === 'keep'"
-                size="small"
-                :bordered="false"
-              >
+              <NTag v-if="entry.action === 'keep'" size="small" :bordered="false">
                 已设置（值已隐藏）
               </NTag>
               <NTag
-                v-else-if="existingMap[name]?.action === 'override'"
+                v-else-if="entry.action === 'override'"
                 size="small"
                 type="info"
                 :bordered="false"
@@ -130,7 +53,7 @@ function removePair(idx: number) {
                 将覆盖为新值
               </NTag>
               <NTag
-                v-else-if="existingMap[name]?.action === 'delete'"
+                v-else-if="entry.action === 'delete'"
                 size="small"
                 type="error"
                 :bordered="false"
@@ -141,29 +64,32 @@ function removePair(idx: number) {
 
             <div class="existing-actions">
               <NButton
-                v-if="existingMap[name]?.action !== 'override'"
-                size="tiny"
+                v-if="entry.action !== 'override'"
+                size="small"
                 secondary
-                @click="setAction(name, 'override')"
+                :disabled="disabled"
+                @click="setAction(String(name), 'override')"
               >
                 <template #icon><NIcon :component="Edit3" /></template>
                 覆盖
               </NButton>
               <NButton
-                v-if="existingMap[name]?.action !== 'delete'"
-                size="tiny"
+                v-if="entry.action !== 'delete'"
+                size="small"
                 type="error"
                 quaternary
-                @click="setAction(name, 'delete')"
+                :disabled="disabled"
+                @click="setAction(String(name), 'delete')"
               >
                 <template #icon><NIcon :component="Trash2" /></template>
                 删除
               </NButton>
               <NButton
-                v-if="existingMap[name]?.action !== 'keep'"
-                size="tiny"
+                v-if="entry.action !== 'keep'"
+                size="small"
                 quaternary
-                @click="setAction(name, 'keep')"
+                :disabled="disabled"
+                @click="setAction(String(name), 'keep')"
               >
                 <template #icon><NIcon :component="RotateCcw" /></template>
                 保留原值
@@ -171,31 +97,69 @@ function removePair(idx: number) {
             </div>
           </div>
 
-          <NInput
-            v-if="existingMap[name]?.action === 'override'"
-            v-model:value="existingMap[name]!.value"
-            type="password"
-            show-password-on="click"
-            :placeholder="`输入 ${name} 的新值`"
-          />
+          <template v-if="entry.action === 'override'">
+            <NInput
+              v-model:value="entry.value"
+              type="password"
+              show-password-on="click"
+              :disabled="disabled"
+              :status="entry.value === '' && !entry.allowEmpty ? 'error' : undefined"
+              :placeholder="`输入 ${name} 的新值`"
+            />
+            <div class="empty-opt-row">
+              <NCheckbox v-model:checked="entry.allowEmpty" :disabled="disabled">
+                允许覆盖为空字符串
+              </NCheckbox>
+              <span v-if="entry.value === '' && !entry.allowEmpty" class="row-err">
+                请输入新值，或勾选“允许覆盖为空字符串”
+              </span>
+            </div>
+          </template>
         </div>
       </div>
 
-      <div v-for="(pair, idx) in newPairs" :key="idx" class="kv-row">
-        <NInput v-model:value="pair.key" placeholder="Header 名称（不区分大小写）" />
-        <NInput
-          v-model:value="pair.value"
-          type="password"
-          show-password-on="click"
-          placeholder="Header 值（只写不读）"
-        />
-        <NButton quaternary type="error" aria-label="移除新增行" @click="removePair(idx)">
-          <template #icon><NIcon :component="Trash2" /></template>
-        </NButton>
+      <div v-for="(pair, idx) in state.added" :key="idx" class="added-block">
+        <div class="kv-row">
+          <NInput
+            v-model:value="pair.key"
+            :disabled="disabled"
+            :status="!pair.key.trim() && (pair.value !== '' || pair.allowEmpty) ? 'error' : undefined"
+            placeholder="Header 名称（不区分大小写）"
+          />
+          <NInput
+            v-model:value="pair.value"
+            type="password"
+            show-password-on="click"
+            :disabled="disabled"
+            :status="pair.key.trim() && pair.value === '' && !pair.allowEmpty ? 'error' : undefined"
+            placeholder="Header 值（只写不读）"
+          />
+          <NButton
+            size="small"
+            quaternary
+            type="error"
+            :disabled="disabled"
+            aria-label="移除新增行"
+            @click="removePair(idx)"
+          >
+            <template #icon><NIcon :component="Trash2" /></template>
+          </NButton>
+        </div>
+        <div class="empty-opt-row">
+          <NCheckbox v-model:checked="pair.allowEmpty" :disabled="disabled">
+            允许提交空值
+          </NCheckbox>
+          <span
+            v-if="pair.key.trim() && pair.value === '' && !pair.allowEmpty"
+            class="row-err"
+          >
+            请填写值或勾选“允许提交空值”
+          </span>
+        </div>
       </div>
 
       <div>
-        <NButton size="small" secondary @click="addPair">
+        <NButton size="small" secondary :disabled="disabled" @click="addPair">
           <template #icon><NIcon :component="Plus" /></template>
           添加头字段
         </NButton>
@@ -218,7 +182,8 @@ function removePair(idx: number) {
   gap: 8px;
 }
 
-.existing-row {
+.existing-row,
+.added-block {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -254,7 +219,7 @@ function removePair(idx: number) {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 
 .kv-row {
@@ -262,6 +227,19 @@ function removePair(idx: number) {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
   gap: 8px;
   align-items: center;
+}
+
+.empty-opt-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.row-err {
+  color: var(--zfrp-danger);
 }
 
 @media (max-width: 540px) {
