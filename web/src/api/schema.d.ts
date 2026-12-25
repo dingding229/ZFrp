@@ -2377,6 +2377,17 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description 登录服务繁忙（`auth_busy`），在 `Retry-After` 指定的秒数后重试。 */
+            503: {
+                headers: {
+                    /** @description 建议等待的秒数 */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };

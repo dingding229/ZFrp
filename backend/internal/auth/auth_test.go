@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
 	"github.com/dingding229/ZFrp/backend/internal/store"
@@ -50,7 +51,7 @@ func fixture(t *testing.T) *authFixture {
 		t.Fatal(err)
 	}
 	log := slog.New(slog.DiscardHandler)
-	f := &authFixture{Module: New(Deps{DB: db, Log: log, Secrets: box, SetupToken: "fixture-initialization"})}
+	f := &authFixture{Module: New(Deps{DB: db, Log: log, Secrets: box, Bus: events.NewBus(), SetupToken: "fixture-initialization"})}
 	f.handler, err = httpapi.New(httpapi.Options{Log: log, AdminAuth: f, AgentAuth: f, Ready: db.PingContext, Modules: []httpapi.Module{f}})
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +122,7 @@ func TestSetupRequiresCodeAndHasSingleWinner(t *testing.T) {
 	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != 1 {
 		t.Fatal(counts)
 	}
-	for _, table := range []string{"admin", "sessions", "audit_logs"} {
+	for _, table := range []string{"admin", "sessions", "audit_logs WHERE action='auth.setup' AND result='success'"} {
 		var n int
 		if err := f.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("%s: count %d, err %v", table, n, err)

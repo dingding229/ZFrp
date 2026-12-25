@@ -114,7 +114,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 	l := func(name string) *slog.Logger { return log.With("module", name) }
 
 	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken, PublicURL: cfg.PublicURL})
-	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au})
+	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au, PublicURL: cfg.PublicURL})
 	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se})
 	in := instance.New(instance.Deps{Log: l("instance"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Gateway: no})
 	fs := frps.New(frps.Deps{Log: l("frps"), DB: db, Secrets: box, Audit: au, Nodes: no, Instances: in})
