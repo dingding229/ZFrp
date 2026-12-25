@@ -61,10 +61,13 @@ func LoadServer(env Getenv) (Server, error) {
 		}
 		p, err := netip.ParsePrefix(part)
 		if err != nil {
-			return c, fmt.Errorf("ZFRP_TRUSTED_PROXIES 含无效 CIDR %q", part)
+			return c, fmt.Errorf("ZFRP_TRUSTED_PROXIES 含无效 CIDR %q；单个 IPv4 地址请加 /32，单个 IPv6 地址请加 /128", part)
 		}
-		if p.Bits() == 0 || (p.Addr().Is4In6() && p.Bits() <= 96) {
+		if p.Bits() == 0 {
 			return c, errors.New("ZFRP_TRUSTED_PROXIES 不能信任所有地址（0.0.0.0/0 或 ::/0）；只填写实际代理的地址或专用网段")
+		}
+		if p.Addr().Is4In6() {
+			return c, errors.New("ZFRP_TRUSTED_PROXIES 不接受 IPv4 映射形式；请直接填写 IPv4 CIDR，例如 10.0.0.1/32")
 		}
 		c.TrustedProxies = append(c.TrustedProxies, p.Masked())
 	}
@@ -84,7 +87,7 @@ func LoadServer(env Getenv) (Server, error) {
 		c.PublicURL = &url.URL{Scheme: u.Scheme, Host: host}
 	}
 	if c.PublicURL != nil && c.PublicURL.Scheme == "https" && len(c.TrustedProxies) == 0 {
-		return c, errors.New("ZFRP_PUBLIC_URL 使用 HTTPS 时必须设置 ZFRP_TRUSTED_PROXIES；填写面板实际看到的代理来源，例如直接同机代理 127.0.0.1/32 或 ::1/128，Docker 代理可填写其专用网段（例如 172.20.0.0/24）或固定代理地址；不要填 0.0.0.0/0 或 ::/0")
+		return c, errors.New("ZFRP_PUBLIC_URL 使用 HTTPS 时必须设置 ZFRP_TRUSTED_PROXIES；按面板看到的来源填写：面板与代理均在宿主机时填回环地址；面板在 Compose、代理在宿主机时填 Docker 网桥网关（用 docker network inspect 查询 Gateway）；代理也在容器中时填其固定地址或专用网段；禁止填 0.0.0.0/0 或 ::/0")
 	}
 	if c.SetupToken != "" && len(c.SetupToken) < 16 {
 		return c, errors.New("ZFRP_SETUP_TOKEN 至少需要 16 个字符，请使用随机值；也可留空，由程序生成")

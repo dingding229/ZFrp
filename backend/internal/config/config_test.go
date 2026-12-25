@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func env(kv map[string]string) Getenv { return func(k string) string { return kv[k] } }
 
@@ -69,5 +72,13 @@ func TestPublicHTTPSRequiresNarrowTrustedProxy(t *testing.T) {
 	}
 	if _, err := LoadServer(env(nil)); err != nil {
 		t.Fatal("本机直连不应受影响", err)
+	}
+}
+
+func TestTrustedProxyCIDRDiagnostics(t *testing.T) {
+	for input, hint := range map[string]string{"192.0.2.1": "/32", "2001:db8::1": "/128", "::ffff:192.0.2.1/128": "IPv4 映射"} {
+		if _, err := LoadServer(env(map[string]string{"ZFRP_TRUSTED_PROXIES": input})); err == nil || !strings.Contains(err.Error(), hint) {
+			t.Fatalf("%s: %v", input, err)
+		}
 	}
 }
