@@ -4,6 +4,7 @@ package frps
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
@@ -33,6 +34,35 @@ type Server struct {
 	TCPMuxConnectPort int
 	SubdomainHost     string
 	AllowPorts        []PortRange // 为空表示不限制
+	UDPPacketSize     int         // 0 表示 frp 默认值；frpc 必须一致
+	TCPMux            *bool       // nil 表示 frp 默认值；frpc 必须一致
+}
+
+// ReservedPort 是 frps 自身监听的端口。
+type ReservedPort struct {
+	Protocol string // tcp 或 udp
+	Port     int
+	Name     string // 对应的字段名，如 bind_port
+}
+
+// ReservedPorts 返回已启用的自身端口。frp 允许 vhost 端口与 bind_port 相同，此时各列一项。
+// 不含 agent 本地管理端口：它由 agent 每次启动时在 127.0.0.1 上随机选取，面板不知道其值。
+func (s Server) ReservedPorts() []ReservedPort {
+	all := []ReservedPort{
+		{"tcp", s.BindPort, "bind_port"},
+		{"udp", s.KCPBindPort, "kcp_bind_port"},
+		{"udp", s.QUICBindPort, "quic_bind_port"},
+		{"tcp", s.VhostHTTPPort, "vhost_http_port"},
+		{"tcp", s.VhostHTTPSPort, "vhost_https_port"},
+		{"tcp", s.TCPMuxConnectPort, "tcpmux_connect_port"},
+	}
+	return slices.DeleteFunc(all, func(p ReservedPort) bool { return p.Port == 0 })
+}
+
+// TunnelChecker 由 tunnel 模块实现，检查 frps 改动是否会使现有隧道失效。
+// 在 frps 的写事务内、写入新值之前调用；返回的错误（409 tunnels_affected）原样交给前端。
+type TunnelChecker interface {
+	CheckServerChange(ctx context.Context, q store.Querier, proposed Server) error
 }
 
 type Service interface {
@@ -40,6 +70,9 @@ type Service interface {
 	List(ctx context.Context) ([]Server, error)
 	// AuthToken 返回明文，只供 frpc 渲染配置使用，不得写入日志或响应。
 	AuthToken(ctx context.Context, q store.Querier, id string) (string, error)
+
+	// 以下仅在启动阶段调用。
+	RegisterTunnelChecker(c TunnelChecker)
 }
 
 type Deps struct {
@@ -51,14 +84,19 @@ type Deps struct {
 	Instances instance.Service
 }
 
-type Module struct{ Deps }
+type Module struct {
+	Deps
+	tunnels TunnelChecker
+}
 
 var (
 	_ Service           = (*Module)(nil)
 	_ instance.Renderer = (*Module)(nil)
 )
 
-func New(d Deps) *Module { return &Module{d} }
+func New(d Deps) *Module { return &Module{Deps: d} }
+
+func (m *Module) RegisterTunnelChecker(c TunnelChecker) { m.tunnels = c }
 
 func (m *Module) Get(context.Context, store.Querier, string) (Server, error) {
 	return Server{}, apierr.NotImplemented("frps.get")

@@ -4,6 +4,7 @@ package instance
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -18,6 +19,7 @@ import (
 type Instance struct {
 	ID              string
 	NodeID          string
+	NodeName        string
 	Kind            protocol.Kind
 	Name            string
 	DesiredState    protocol.DesiredState
@@ -27,6 +29,18 @@ type Instance struct {
 	LatestRevision  int64
 	AppliedRevision int64
 	LastError       string
+	Sync            Sync
+	Deleting        bool // 等待 agent 确认移除
+	StatusAt        *time.Time
+}
+
+// Sync 与 openapi 中的 Sync 对应。已登记但尚未分配修订的改动也算 pending，
+// 因此判断是否生效应看 Status，不要自行比较修订号。
+type Sync struct {
+	Status          string `json:"status"` // synced、pending、applying、failed
+	LatestRevision  int64  `json:"latest_revision"`
+	AppliedRevision int64  `json:"applied_revision"`
+	Error           string `json:"error,omitempty"`
 }
 
 type NewInstance struct {
@@ -40,6 +54,10 @@ type NewInstance struct {
 type Rendered struct {
 	Config    string
 	AuthToken string
+	// DependsOn 非空时，若 LinkKey 与已生效修订不同，则等该实例的配置生效并运行后才下发。
+	// frpc 用它等待 frps，避免更换 token 时先于 frps 切换而登录失败、被回滚。
+	DependsOn string
+	LinkKey   string
 }
 
 // Renderer 由 frps、frpc 模块实现，根据数据库当前内容生成配置。

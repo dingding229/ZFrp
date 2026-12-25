@@ -40,6 +40,14 @@ type ProxySource interface {
 	ProxiesFor(ctx context.Context, q store.Querier, frpcID string) (Proxies, error)
 }
 
+// TunnelCount 是一个 frpc 上的隧道与访问端数量，含已停用的。
+type TunnelCount struct{ Tunnels, Visitors int }
+
+// TunnelCounter 可由 ProxySource 的实现者一并实现，RegisterProxies 时自动识别。键为 frpc ID，没有的可省略。
+type TunnelCounter interface {
+	CountByFrpc(ctx context.Context, q store.Querier) (map[string]TunnelCount, error)
+}
+
 type Deps struct {
 	Log       *slog.Logger
 	DB        *store.DB
