@@ -1,0 +1,30 @@
+services:
+  panel:
+    image: ${E2E_IMAGE}
+    build:
+      context: ../../..
+      dockerfile: deploy/Dockerfile
+    command: [server]
+    environment:
+      ZFRP_SETUP_TOKEN: ${E2E_SETUP_TOKEN}
+    volumes: [data:/data]
+    networks: [isolated]
+    cpus: 0.75
+    mem_limit: 768m
+  probe:
+    image: python:3.13-alpine
+    working_dir: /tests
+    command: [python, -u, auth.py]
+    environment:
+      E2E_SETUP_TOKEN: ${E2E_SETUP_TOKEN}
+    volumes:
+      - .:/tests:ro
+      - data:/data:ro
+    networks: [isolated]
+    cpus: 0.5
+    mem_limit: 256m
+volumes:
+  data:
+networks:
+  isolated:
+    internal: true
