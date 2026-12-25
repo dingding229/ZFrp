@@ -163,7 +163,7 @@ func TestRevokedConnectionCannotWrite(t *testing.T) {
 func TestActivationStopsOldConnection(t *testing.T) {
 	t.Parallel()
 	b := newBusiness(t, protocol.TypeStatsBatch, nil)
-	b.block = func(ctx context.Context) { <-ctx.Done() }
+	b.block = func(ctx context.Context) { <-ctx.Done(); time.Sleep(50 * time.Millisecond) }
 	p := b.p
 	c := newNode(t, p, "a")
 	conn := connect(t, p, c)
@@ -174,8 +174,11 @@ func TestActivationStopsOldConnection(t *testing.T) {
 	conn.recv() // 确认
 	conn.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
 	<-b.entered
-	connect(t, p, credential{c.nodeID, secret})
-	<-b.done
+	fresh := open(t, p, credential{c.nodeID, secret})
+	fresh.send(protocol.TypeHello, "", hello())
+	if e := fresh.recv(); e.Type != protocol.TypeWelcome || !b.exited.Load() {
+		t.Fatalf("应等旧连接的处理函数退出后才启用: %+v", e)
+	}
 	if n := b.written(); n != 0 {
 		t.Fatalf("旧连接写入了 %d 条", n)
 	}

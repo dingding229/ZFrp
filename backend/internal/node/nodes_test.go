@@ -228,6 +228,12 @@ func TestInstallCommandRefusesDowngrade(t *testing.T) {
 	}
 }
 
+// noRedirectWget 判断 wget 能否禁止跳转；BusyBox 的不能，安装脚本不会使用它。
+func noRedirectWget(path string) bool {
+	help, _ := exec.Command(path, "--help").CombinedOutput()
+	return strings.Contains(string(help), "--max-redirect")
+}
+
 // 下载被跳转、缺少或不符校验值时，各自报告原因，不执行下载的内容，也不改动已安装的程序。
 func TestInstallScriptRejectsDownload(t *testing.T) {
 	t.Parallel()
@@ -285,7 +291,7 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 			t.Fatal(err)
 		}
 		if client == "wget" {
-			if help, _ := exec.Command(path, "--help").CombinedOutput(); !strings.Contains(string(help), "--max-redirect") {
+			if !noRedirectWget(path) {
 				// BusyBox 的 wget 总会跟随跳转，因此不能用它下载。
 				before := requests.Load()
 				cmd := exec.Command(filepath.Join(tools, "sh"), "install.sh", "--panel", srv.URL, "--allow-insecure")
@@ -374,6 +380,9 @@ func TestInstallScript(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, "usr/local/bin/zfrp")); err == nil {
 			t.Fatalf("%s: 不应安装程序", why)
 		}
+	}
+	if _, err := exec.LookPath("curl"); err != nil && !noRedirectWget("wget") {
+		t.Skip("没有 curl 或 GNU wget，只检查了会被拒绝的参数")
 	}
 	code = "ZFRP_ENROLL_CODE="
 	file := filepath.Join(t.TempDir(), "code")
