@@ -1,17 +1,90 @@
-import { nextTick, type HTMLAttributes, type MaybeRefOrGetter, toValue, type Ref } from 'vue'
+import { nextTick, onMounted, toValue, watch, type HTMLAttributes, type MaybeRefOrGetter, type Ref } from 'vue'
+
+export interface UseTabKeyboardOptions {
+  /** 用于避免同一页面多组标签页的 ID 冲突，默认为 tab。 */
+  idPrefix?: string
+  /** 为 tablist 设置无障碍名称。 */
+  label?: string
+}
 
 /**
- * 为 Naive UI NTabPane 的 tab-props 提供无障碍角色、roving tabindex 及键盘导航（左右箭头/Home/End/Enter/Space）。
+ * 为 Naive UI NTabs / NTabPane 提供完整的 WAI-ARIA 角色关联（tablist / tab / tabpanel）
+ * 与 roving tabindex 键盘导航（左右箭头 / Home / End / Enter / Space）。
  */
 export function useTabKeyboard(
   tabNames: MaybeRefOrGetter<readonly string[]>,
   activeTab: Ref<string>,
+  options?: UseTabKeyboardOptions,
 ) {
+  const prefix = options?.idPrefix ?? 'tab'
+
+  function getTabId(name: string): string {
+    return `${prefix}-${name}`
+  }
+
+  function getPanelId(name: string): string {
+    return `${prefix}-panel-${name}`
+  }
+
+  function syncAriaAttributes() {
+    if (typeof document === 'undefined') return
+    const names = toValue(tabNames)
+    if (names.length === 0) return
+
+    const firstTab = document.getElementById(getTabId(names[0]!))
+    const tablist = firstTab?.closest('.n-tabs-wrapper') ?? firstTab?.parentElement
+    if (tablist) {
+      tablist.setAttribute('role', 'tablist')
+      tablist.setAttribute('aria-orientation', 'horizontal')
+      if (options?.label) {
+        tablist.setAttribute('aria-label', options.label)
+      }
+    }
+
+    const tabsRoot = firstTab?.closest('.n-tabs')
+    if (!tabsRoot) return
+
+    for (const name of names) {
+      const panelEl =
+        tabsRoot.querySelector<HTMLElement>(`.n-tab-pane[data-name="${CSS.escape(name)}"]`) ??
+        tabsRoot.querySelector<HTMLElement>(`#${CSS.escape(getPanelId(name))}`)
+      if (panelEl) {
+        panelEl.setAttribute('id', getPanelId(name))
+        panelEl.setAttribute('role', 'tabpanel')
+        panelEl.setAttribute('aria-labelledby', getTabId(name))
+      }
+    }
+
+    // Naive UI 默认不带 data-name 时，按当前已激活页签定位唯一显示的 .n-tab-pane
+    const activePanel = tabsRoot.querySelector<HTMLElement>(
+      '.n-tab-pane:not([style*="display: none"])',
+    )
+    if (activePanel && !activePanel.getAttribute('role')) {
+      activePanel.setAttribute('id', getPanelId(activeTab.value))
+      activePanel.setAttribute('role', 'tabpanel')
+      activePanel.setAttribute('aria-labelledby', getTabId(activeTab.value))
+    }
+  }
+
+  onMounted(() => {
+    void nextTick(syncAriaAttributes)
+  })
+
+  watch(
+    activeTab,
+    () => {
+      void nextTick(syncAriaAttributes)
+    },
+    { flush: 'post' },
+  )
+
   function focusTab(name: string) {
     void nextTick(() => {
-      const target = document.querySelector<HTMLElement>(
-        `.n-tabs-tab[role="tab"][data-tab-name="${CSS.escape(name)}"]`,
-      )
+      const target =
+        document.getElementById(getTabId(name)) ??
+        document.querySelector<HTMLElement>(
+          `.n-tabs-tab[role="tab"][data-tab-name="${CSS.escape(name)}"]`,
+        )
       target?.focus()
     })
   }
@@ -24,9 +97,11 @@ export function useTabKeyboard(
   function getTabProps(name: string): HTMLAttributes & Record<string, unknown> {
     const selected = activeTab.value === name
     return {
+      id: getTabId(name),
       role: 'tab',
       tabindex: selected ? 0 : -1,
       'aria-selected': selected,
+      'aria-controls': getPanelId(name),
       'data-tab-name': name,
       onKeydown: (event: KeyboardEvent) => {
         const names = toValue(tabNames)
@@ -56,5 +131,5 @@ export function useTabKeyboard(
     }
   }
 
-  return { getTabProps, activateTab }
+  return { getTabProps, getTabId, getPanelId, activateTab, syncAriaAttributes }
 }
