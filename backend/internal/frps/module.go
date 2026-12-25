@@ -68,6 +68,7 @@ func (s Server) ReservedPorts() []ReservedPort {
 
 // TunnelChecker 由 tunnel 模块实现，检查 frps 改动是否会使现有隧道失效。
 // 在 frps 的写事务内、写入新值之前调用；返回的错误（409 tunnels_affected）原样交给前端。
+// 新建时同样调用，此时 proposed.ID 为空。
 type TunnelChecker interface {
 	CheckServerChange(ctx context.Context, q store.Querier, proposed Server) error
 }

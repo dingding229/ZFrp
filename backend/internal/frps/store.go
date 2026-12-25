@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -291,12 +292,58 @@ func (m *Module) Render(ctx context.Context, q store.Querier, id string) (instan
 	if err != nil {
 		return instance.Rendered{}, err
 	}
+	if err := m.portsReleased(ctx, q, s); err != nil {
+		return instance.Rendered{}, err
+	}
 	token, err := m.AuthToken(ctx, q, id)
 	if err != nil {
 		return instance.Rendered{}, err
 	}
 	raw, err := json.Marshal(s.config())
 	return instance.Rendered{Config: string(raw), AuthToken: token}, err
+}
+
+// portsReleased 确认同一节点的其他 frps 已让出本实例要用的端口。
+// 保存时的检查只看期望的端口：对方改用新端口的配置可能还没生效，也可能已经回滚，此时启动必然失败。
+func (m *Module) portsReleased(ctx context.Context, q store.Querier, s server) error {
+	list, err := m.ListByNode(ctx, q, s.NodeID)
+	if err != nil {
+		return err
+	}
+	for _, other := range list {
+		if other.ID == s.ID {
+			continue
+		}
+		raw, err := m.Instances.RunningConfig(ctx, q, other.ID)
+		if err != nil {
+			return err
+		}
+		if raw == "" {
+			continue
+		}
+		var running config
+		if err := json.Unmarshal([]byte(raw), &running); err != nil {
+			return err
+		}
+		o := running.server()
+		for _, a := range s.ReservedPorts() {
+			for _, b := range o.ReservedPorts() {
+				if a.Protocol == b.Protocol && a.Port == b.Port && overlap(s.addr(a.Name), o.addr(b.Name)) {
+					return apierr.Conflict("port_occupied", fmt.Sprintf("端口 %d 仍被同一节点上运行中的“%s”占用，等它的新配置生效后再下发", a.Port, other.Name))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// server 还原监听地址与端口，其余字段为空。
+func (c config) server() server {
+	s := server{Server: Server{BindAddr: c.BindAddr, BindPort: c.BindPort, KCPBindPort: c.KCPBindPort, QUICBindPort: c.QUICBindPort,
+		VhostHTTPPort: c.VhostHTTPPort, VhostHTTPSPort: c.VhostHTTPSPort, TCPMuxConnectPort: c.TCPMuxHTTPConnectPort},
+		Options: Options{ProxyBindAddr: c.ProxyBindAddr}}
+	s.sync()
+	return s
 }
 
 const kind = protocol.KindFRPS

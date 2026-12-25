@@ -280,6 +280,11 @@ func (m *Module) handleCreate(w http.ResponseWriter, r *http.Request) error {
 		if err := m.checkPorts(ctx, tx, s); err != nil {
 			return err
 		}
+		if m.tunnels != nil { // 同一节点上可能已有访问端占用了这些端口
+			if err := m.tunnels.CheckServerChange(ctx, tx, s.Server); err != nil {
+				return err
+			}
+		}
 		i, err := m.Instances.Create(ctx, tx, instance.NewInstance{NodeID: n.ID, Kind: kind, Name: s.Name, Version: in.FRPVersion})
 		if err != nil {
 			return err
