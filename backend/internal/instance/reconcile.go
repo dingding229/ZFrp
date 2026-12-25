@@ -144,6 +144,9 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 	if err := raiseSeq(ctx, tx, r.ID, rep.HighestSeq); err != nil {
 		return err
 	}
+	if m.outdated(rep, full) {
+		return nil
+	}
 	applied := r.AppliedRevision
 	if rep.AppliedRevision != applied {
 		var digest string
@@ -189,6 +192,18 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 		}
 	}
 	return m.alignDesired(ctx, tx, r, rep)
+}
+
+// outdated 判断上报是否早于已知状态。面板恢复旧备份后会重发旧命令，agent 直接返回当时保存的结果，
+// 其中的状态已经过时。全量上报总是反映当前状态，且 agent 数据丢失后序号会变小，因此以它为准。
+func (m *Module) outdated(rep protocol.InstanceReport, full bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !full && rep.HighestSeq < m.seen[rep.InstanceID] {
+		return true
+	}
+	m.seen[rep.InstanceID] = rep.HighestSeq
+	return false
 }
 
 // alignDesired 在期望状态不一致时补发启停命令。上报可能早于在途命令，因此限制频率；重复启停没有副作用。
@@ -292,8 +307,9 @@ func (m *Module) applyResult(ctx context.Context, tx store.Querier, c *change, r
 	var err error
 	switch {
 	case e.Error == nil:
+		open := r.last.open() // 已结束的修订收到重放的旧结果时，不能据此改写正在使用的修订
 		err = m.setRevision(ctx, tx, c, r, revApplied, "", "")
-		if err == nil {
+		if err == nil && open {
 			_, err = tx.ExecContext(ctx, `UPDATE instances SET applied_revision = ? WHERE id = ?`, r.last.Revision, r.ID)
 			r.AppliedRevision = r.last.Revision
 		}

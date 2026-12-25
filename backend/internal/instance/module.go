@@ -115,12 +115,13 @@ type Module struct {
 
 	mu     sync.Mutex
 	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
+	seen   map[string]int64     // 各实例最近上报的最大命令序号，每次全量上报时重置
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}}
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}, seen: map[string]int64{}}
 	d.Gateway.Handle(protocol.TypeResult, m.onResult)
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)

@@ -209,6 +209,7 @@ type gateway struct {
 	events   []protocol.Event
 	// intercept 非空时先于 agent 决定命令结果，用于模拟难以按时触发的故障。
 	intercept func(t protocol.Type) *protocol.Error
+	replay    map[string]any // 按命令 ID 直接返回保存的成功结果，相当于 agent 的命令记录
 }
 
 func (g *gateway) RecordEvent(_ context.Context, _ string, e protocol.Event) error {
@@ -359,13 +360,16 @@ func (g *gateway) start(nodeID string) {
 			}
 			g.mu.Lock()
 			intercept := g.intercept
+			saved, replayed := g.replay[cmd]
 			g.mu.Unlock()
 			var res any
 			var e *protocol.Error
 			if intercept != nil {
 				e = intercept(protocol.Type(typ))
 			}
-			if e == nil {
+			if replayed {
+				res = saved
+			} else if e == nil {
 				res, e = a.Execute(ctx, cmd, protocol.Type(typ), raw, func(s string) {
 					g.deliver(protocol.TypeProgress, nodeID, cmd, protocol.Progress{Stage: s}, nil)
 				})
@@ -656,6 +660,61 @@ func TestOrphanIsKeptUntilConfirmed(t *testing.T) {
 	if frptest.Read(s.remote) != "" {
 		t.Fatal("frpc 仍在运行")
 	}
+}
+
+// 恢复旧备份后，备份中未结束的命令会重发，agent 返回当年保存的结果。
+func TestReplayedResultAfterRestore(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	old, oldReport := s.get(s.frpc), s.gw.report(s.device, s.frpc)
+	var cmd string
+	if err := s.db.QueryRow(`SELECT command_id FROM config_revisions WHERE instance_id = ? AND revision = ?`, s.frpc, old.LatestRevision).Scan(&cmd); err != nil {
+		t.Fatal(err)
+	}
+	b, remoteB := frptest.Echo(t, "B"), frptest.Port(t)
+	s.setTunnels(s.frpc, s.tunnel, proxy("tun_b", b, remoteB))
+	s.works(remoteB, "B")
+	s.waitSync(s.frpc, "synced")
+	newer := s.gw.report(s.device, s.frpc)
+
+	s.gw.nodes[s.device].stop()
+	for _, q := range []string{
+		fmt.Sprintf(`DELETE FROM config_revisions WHERE instance_id = '%s' AND revision > %d`, s.frpc, old.LatestRevision),
+		fmt.Sprintf(`UPDATE config_revisions SET status = 'pending' WHERE instance_id = '%s' AND revision = %d`, s.frpc, old.LatestRevision),
+		fmt.Sprintf(`UPDATE instances SET latest_revision = %d, applied_revision = 0, latest_seq = %d WHERE id = '%s'`, old.LatestRevision, oldReport.HighestSeq, s.frpc),
+		fmt.Sprintf(`UPDATE node_commands SET status = 'pending' WHERE id = '%s'`, cmd),
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.gw.mu.Lock()
+	s.gw.replay = map[string]any{cmd: protocol.ApplyResult{Report: oldReport, Method: "reload"}}
+	s.gw.mu.Unlock()
+	s.gw.start(s.device)
+	frptest.Eventually(t, "以更大的序号与修订号重新下发", func() bool {
+		i, rep := s.get(s.frpc), s.gw.report(s.device, s.frpc)
+		return i.Sync.Status == "synced" && i.AppliedRevision > newer.HighestRevision && rep.AppliedRevision == i.AppliedRevision && rep.HighestSeq > newer.HighestSeq
+	})
+	s.works(remoteB, "B")
+
+	// 重放的旧结果不改写当前状态。
+	before := s.get(s.frpc)
+	oldReport.State = protocol.StateFailed
+	s.gw.deliver(protocol.TypeResult, s.device, cmd, protocol.ApplyResult{Report: oldReport}, nil)
+	s.gw.deliver(protocol.TypeResult, s.device, "cmd_old_restart", oldReport, nil)
+	if now := s.get(s.frpc); now.AppliedRevision != before.AppliedRevision || now.ActualState != "running" || now.Sync.Status != "synced" {
+		t.Fatalf("旧结果覆盖了当前状态: %+v", now)
+	}
+
+	// 启停命令返回 stale_revision 时，同时提高序号与修订号，再重新下发。
+	rep := s.gw.report(s.device, s.frpc)
+	rep.HighestSeq, rep.HighestRevision = rep.HighestSeq+50, rep.HighestRevision+5
+	s.gw.deliver(protocol.TypeResult, s.device, "cmd_stale", rep, &protocol.Error{Code: protocol.ErrStaleRevision, Message: "过旧"})
+	frptest.Eventually(t, "从 agent 的最大值之后继续", func() bool {
+		now := s.gw.report(s.device, s.frpc)
+		return s.get(s.frpc).Sync.Status == "synced" && now.HighestSeq > rep.HighestSeq && now.AppliedRevision == rep.HighestRevision+1
+	})
 }
 
 func TestInterruptedIsRetriedOnce(t *testing.T) {
