@@ -116,6 +116,8 @@ func TestOfficialFRPCVerify(t *testing.T) {
 				in.Secrets.HTTPPassword = fieldPatch[string]{true, "example-password"}
 			}
 			if typ == "https" {
+				in.LBGroup = "tls-group"
+				in.Secrets.LBGroupKey = fieldPatch[string]{true, "tls-key"}
 				in.LocalPort = nil
 				in.Options.Plugin = &pluginOptions{Type: "http2http", LocalAddr: "127.0.0.1:9010"}
 				in.Secrets.PluginRequestHeaders = fieldPatch[map[string]*string]{true, map[string]*string{"X-Plugin": ptr("example")}}

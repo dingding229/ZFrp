@@ -17,7 +17,7 @@ import (
 func isPort(t string) bool         { return t == "tcp" || t == "udp" }
 func isDomain(t string) bool       { return t == "http" || t == "https" || t == "tcpmux" }
 func isPrivate(t string) bool      { return t == "stcp" || t == "sudp" || t == "xtcp" }
-func groupSupported(t string) bool { return t == "tcp" || t == "http" || t == "tcpmux" }
+func groupSupported(t string) bool { return t == "tcp" || t == "http" || t == "https" || t == "tcpmux" }
 func validPort(n int) bool         { return n >= 1 && n <= 65535 }
 func validName(s string) bool      { return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= 64 }
 func invalid(field, msg string) error {
@@ -58,7 +58,7 @@ func checkShape(t *tunnelRow, preflight bool) error {
 		return invalid("remote_port", "仅 TCP/UDP 支持 1 至 65535 的远程端口")
 	}
 	if t.LBGroup != "" && !groupSupported(t.Type) {
-		return invalid("lb_group", "frp 仅支持 TCP、HTTP、TCPMux 负载均衡组")
+		return invalid("lb_group", "frp 仅支持 TCP、HTTP、HTTPS、TCPMux 负载均衡组")
 	}
 	if t.CustomDomains == nil {
 		t.CustomDomains = []string{}
