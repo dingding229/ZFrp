@@ -31,7 +31,8 @@ type Instance struct {
 	AppliedRevision int64
 	LastError       string
 	Sync            Sync
-	Deleting        bool // 等待 agent 确认移除
+	Deleting        bool       // 等待 agent 确认移除
+	DeletingAt      *time.Time // 开始删除的时间
 	StatusAt        *time.Time
 }
 
@@ -76,6 +77,13 @@ type EventRecorder interface {
 	RecordEvent(ctx context.Context, nodeID string, e protocol.Event) error
 }
 
+// NodeRevoker 由 node 模块实现，供解除管理使用。Gateway 未实现它时该接口返回 501。
+type NodeRevoker interface {
+	// RevokeNode 在调用方的事务中吊销节点的全部凭证，并结束它全部未结束的命令：不再重发，也不交付结果。
+	// after 在提交后调用，断开现有连接。
+	RevokeNode(ctx context.Context, q store.Querier, nodeID string) (after func(), err error)
+}
+
 type Service interface {
 	Get(ctx context.Context, id string) (Instance, error)
 	List(ctx context.Context) ([]Instance, error)
@@ -87,6 +95,8 @@ type Service interface {
 	Rename(ctx context.Context, q store.Querier, id, name string) error
 	// View 生成 openapi 中的 Instance，供 frps、frpc 的响应使用。
 	View(i Instance) View
+	// RunningConfig 返回设备正在使用的 frp 配置，没有生效的配置或已停止时为空。它可能与最新的期望不同。
+	RunningConfig(ctx context.Context, q store.Querier, id string) (string, error)
 	// RequestDeploy 在事务中登记“需要下发”。短时间内的多次请求合并为一个修订。
 	RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error
 	// Upgrade 切换 frp 版本，进度通过 events.UpgradeChanged 与 node.Gateway 上报。
@@ -115,13 +125,12 @@ type Module struct {
 
 	mu     sync.Mutex
 	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
-	seen   map[string]int64     // 各实例最近上报的最大命令序号，每次全量上报时重置
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}, seen: map[string]int64{}}
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}}
 	d.Gateway.Handle(protocol.TypeResult, m.onResult)
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)
@@ -145,4 +154,5 @@ func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("GET /instances/{id}/revisions/{revision}", httpapi.Admin, m.handleRevision)
 	r.Handle("GET /nodes/{id}/orphans", httpapi.Admin, m.handleOrphans)
 	r.Handle("DELETE /nodes/{id}/orphans/{instance_id}", httpapi.Admin, m.handleRemoveOrphan)
+	r.Handle("POST /nodes/{id}/detach", httpapi.Admin, m.handleDetach)
 }

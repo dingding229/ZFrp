@@ -23,6 +23,12 @@ const (
 	sweepEvery  = 5 * time.Second
 )
 
+// 渲染返回这两种错误码时表示在等待其他实例，条件满足后会继续下发，不算失败。
+const (
+	codeWaiting  = "waiting_dependency"
+	codeOccupied = "port_occupied"
+)
+
 // content 是 config_revisions.content_enc 解密后的内容。
 type content struct {
 	Config    string `json:"config"`
@@ -79,19 +85,22 @@ func (m *Module) deployAll(ctx context.Context) error {
 		if r.last.open() || !m.Gateway.Online(r.NodeID) {
 			continue
 		}
-		note := ""
+		note, failed := "", false
 		if err := m.deploy(ctx, r); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			e := apierr.From(err)
-			note = e.Message
+			note, failed = e.Message, e.Code != codeWaiting && e.Code != codeOccupied
 			if note != r.note {
 				m.Log.Warn("暂时不能下发", "instance", r.ID, "error", err)
 			}
 		}
-		if note != r.note {
-			if _, err := m.DB.ExecContext(ctx, `UPDATE instances SET deploy_note = ? WHERE id = ? AND deploy_requested_at IS NOT NULL`, note, r.ID); err != nil {
+		if note != r.note || failed != r.failed {
+			_, err := m.DB.ExecContext(ctx, `UPDATE instances SET deploy_note = ?1, deploy_failed = ?2,
+				deploy_result_at = CASE WHEN ?2 AND NOT deploy_failed THEN ?3 ELSE deploy_result_at END
+				WHERE id = ?4 AND deploy_requested_at IS NOT NULL`, note, failed, store.Millis(time.Now()), r.ID)
+			if err != nil {
 				return err
 			}
 			m.Bus.Publish(events.InstanceChanged, r.ID, nil)
@@ -128,7 +137,10 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 			return err
 		}
 		digest := protocol.ConfigDigest(cur.Kind, asset.Version, out.Config, out.AuthToken)
-		if cur.reason != reasonRedeploy && cur.Sync.applied(cur.last) && cur.last.Digest == digest {
+		if cur.reason != reasonRedeploy && cur.reason != reasonResync && cur.Sync.applied(cur.last) && cur.last.Digest == digest {
+			if _, err := tx.ExecContext(ctx, `UPDATE instances SET deploy_result_at = ? WHERE id = ?`, store.Millis(time.Now()), cur.ID); err != nil {
+				return err
+			}
 			return clearRequest(ctx, tx, cur.ID)
 		}
 		if err := m.awaitDependency(ctx, tx, cur, out); err != nil {
@@ -179,23 +191,25 @@ func (m *Module) createRevision(ctx context.Context, tx store.Querier, cur row, 
 }
 
 func clearRequest(ctx context.Context, q store.Querier, id string) error {
-	_, err := q.ExecContext(ctx, `UPDATE instances SET deploy_requested_at = NULL, deploy_reason = '', deploy_note = '' WHERE id = ?`, id)
+	_, err := q.ExecContext(ctx, `UPDATE instances SET deploy_requested_at = NULL, deploy_reason = '', deploy_note = '', deploy_failed = 0 WHERE id = ?`, id)
 	return err
 }
 
-// awaitDependency 在连接方式有变化时，要求依赖的实例已生效并在运行。
-// 否则 frpc 会先于 frps 切换，登录失败后回滚到旧 token，等 frps 切换完就再也连不上。
+// awaitDependency 在连接方式与正在使用的不同时，要求依赖的实例已用最新配置运行。首次下发也一样。
+// 否则 frpc 会先于 frps 切换，登录失败后回滚到旧 token；或者在 frps 停用时显示为已生效，实际并未连上。
 func (m *Module) awaitDependency(ctx context.Context, q store.Querier, cur row, out Rendered) error {
-	if out.DependsOn == "" || cur.AppliedRevision == 0 {
+	if out.DependsOn == "" {
 		return nil
 	}
-	var key string
-	err := q.QueryRowContext(ctx, `SELECT link_key FROM config_revisions WHERE instance_id = ? AND revision = ?`, cur.ID, cur.AppliedRevision).Scan(&key)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && key == out.LinkKey) {
-		return nil
-	}
-	if err != nil {
-		return err
+	if cur.AppliedRevision != 0 {
+		var key string
+		err := q.QueryRowContext(ctx, `SELECT link_key FROM config_revisions WHERE instance_id = ? AND revision = ?`, cur.ID, cur.AppliedRevision).Scan(&key)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && key == out.LinkKey {
+			return nil
+		}
 	}
 	dep, err := getRow(ctx, q, out.DependsOn)
 	if err != nil {
@@ -204,7 +218,31 @@ func (m *Module) awaitDependency(ctx context.Context, q store.Querier, cur row, 
 	if dep.Sync.Status == "synced" && dep.ActualState == string(protocol.StateRunning) {
 		return nil
 	}
-	return apierr.Conflict("waiting_dependency", fmt.Sprintf("连接参数有变化，等待“%s”的新配置生效并运行后再下发", dep.Name))
+	return apierr.Conflict(codeWaiting, fmt.Sprintf("等待“%s”的最新配置生效并运行后再下发", dep.Name))
+}
+
+func (m *Module) RunningConfig(ctx context.Context, q store.Querier, id string) (string, error) {
+	r, err := getRow(ctx, q, id)
+	if err != nil || r.AppliedRevision == 0 || r.ActualState == string(protocol.StateStopped) {
+		return "", err
+	}
+	c, err := m.revisionContent(ctx, q, id, r.AppliedRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return c.Config, err
+}
+
+func (m *Module) revisionContent(ctx context.Context, q store.Querier, id string, rev int64) (c content, err error) {
+	var sealed []byte
+	if err := q.QueryRowContext(ctx, `SELECT content_enc FROM config_revisions WHERE instance_id = ? AND revision = ?`, id, rev).Scan(&sealed); err != nil {
+		return c, err
+	}
+	raw, err := m.Secrets.Open(contentContext(id, rev), sealed)
+	if err != nil {
+		return c, err
+	}
+	return c, json.Unmarshal(raw, &c)
 }
 
 // resolve 取得下载地址与官方校验值。版本管理尚未实现时，使用内置的基准版本。
@@ -222,12 +260,12 @@ func (m *Module) resolve(ctx context.Context, version string, n node.Node) (prot
 	return a, apierr.Conflict("asset_unavailable", fmt.Sprintf("没有 frp %s 在 %s/%s 上的官方校验值", version, n.OS, n.Arch))
 }
 
-// supersede 放弃进行中的修订并重新登记。
+// supersede 放弃进行中的修订，按当前的目标重新协调：正在删除则由移除命令处理，否则重新登记下发。
 func (m *Module) supersede(ctx context.Context, tx store.Querier, r row) error {
-	if _, err := setRevision(ctx, tx, r.ID, r.last.Revision, revSuperseded, "", ""); err != nil {
+	if _, err := setRevision(ctx, tx, r.ID, r.last.Revision, revSuperseded, "", ""); err != nil || r.Deleting {
 		return err
 	}
-	return m.RequestDeploy(ctx, tx, r.ID, reasonReconcile)
+	return m.RequestDeploy(ctx, tx, r.ID, reasonResync)
 }
 
 func (m *Module) publishRevision(instanceID string, rev int64, status string) {

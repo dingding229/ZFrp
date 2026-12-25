@@ -31,6 +31,7 @@ type View struct {
 	Sync           Sync                  `json:"sync"`
 	LastError      string                `json:"last_error"`
 	Deleting       bool                  `json:"deleting"`
+	DeletingAt     *time.Time            `json:"deleting_at"`
 	StatusAt       *time.Time            `json:"status_at"`
 }
 
@@ -38,7 +39,7 @@ type View struct {
 func (m *Module) View(i Instance) View {
 	v := View{ID: i.ID, NodeID: i.NodeID, NodeName: i.NodeName, Kind: i.Kind, Name: i.Name, DesiredState: i.DesiredState,
 		State: i.ActualState, DesiredVersion: i.DesiredVersion, Version: i.ActualVersion, Sync: i.Sync,
-		LastError: i.LastError, Deleting: i.Deleting, StatusAt: i.StatusAt}
+		LastError: i.LastError, Deleting: i.Deleting, DeletingAt: i.DeletingAt, StatusAt: i.StatusAt}
 	if !m.Gateway.Online(i.NodeID) {
 		v.State = "unknown"
 	}
@@ -155,11 +156,11 @@ type revisionView struct {
 
 const revisionColumns = `revision, status, reason, frp_version, error_code, error_message, created_at, finished_at`
 
-func scanRevision(scan func(...any) error, extra ...any) (revisionView, error) {
+func scanRevision(scan func(...any) error) (revisionView, error) {
 	var v revisionView
 	var created int64
 	var finished sql.NullInt64
-	err := scan(append([]any{&v.Revision, &v.Status, &v.Reason, &v.FRPVersion, &v.ErrorCode, &v.ErrorMessage, &created, &finished}, extra...)...)
+	err := scan(&v.Revision, &v.Status, &v.Reason, &v.FRPVersion, &v.ErrorCode, &v.ErrorMessage, &created, &finished)
 	v.CreatedAt = store.FromMillis(created)
 	if finished.Valid {
 		t := store.FromMillis(finished.Int64)
@@ -206,20 +207,15 @@ func (m *Module) handleRevision(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return apierr.NotFound("修订")
 	}
-	var sealed []byte
-	v, err := scanRevision(m.DB.QueryRowContext(r.Context(), `SELECT `+revisionColumns+`, content_enc FROM config_revisions WHERE instance_id = ? AND revision = ?`, id, rev).Scan, &sealed)
+	v, err := scanRevision(m.DB.QueryRowContext(r.Context(), `SELECT `+revisionColumns+` FROM config_revisions WHERE instance_id = ? AND revision = ?`, id, rev).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return apierr.NotFound("修订")
 	}
 	if err != nil {
 		return err
 	}
-	raw, err := m.Secrets.Open(contentContext(id, rev), sealed)
+	c, err := m.revisionContent(r.Context(), m.DB, id, rev)
 	if err != nil {
-		return err
-	}
-	var c content
-	if err := json.Unmarshal(raw, &c); err != nil {
 		return err
 	}
 	config, err := maskConfig(c.Config)

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,26 @@ type panel struct {
 	gw      *gateway
 	tunnels *tunnels
 	log     *bytes.Buffer
+	audit   *auditLog
+}
+
+// auditLog 记录写入的审计动作。
+type auditLog struct {
+	mu      sync.Mutex
+	actions []string
+}
+
+func (a *auditLog) Record(_ context.Context, _ store.Querier, e auth.AuditEntry) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.actions = append(a.actions, e.Action)
+	return nil
+}
+
+func (a *auditLog) list() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.actions)
 }
 
 func newPanel(t *testing.T, assets instance.AssetResolver) *panel {
@@ -66,12 +87,12 @@ func newPanel(t *testing.T, assets instance.AssetResolver) *panel {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &panel{t: t, db: db, gw: newGateway(t, db), tunnels: &tunnels{byClient: map[string][]obj{}}, log: &bytes.Buffer{}}
+	p := &panel{t: t, db: db, gw: newGateway(t, db), tunnels: &tunnels{byClient: map[string][]obj{}}, log: &bytes.Buffer{}, audit: &auditLog{}}
 	log := slog.New(slog.NewJSONHandler(&lockedWriter{w: p.log}, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	p.inst = instance.New(instance.Deps{Log: log, DB: db, Secrets: box, Bus: events.NewBus(), Audit: allow{}, Nodes: p.gw, Gateway: p.gw})
-	fs := frps.New(frps.Deps{Log: log, DB: db, Secrets: box, Audit: allow{}, Nodes: p.gw, Instances: p.inst})
+	p.inst = instance.New(instance.Deps{Log: log, DB: db, Secrets: box, Bus: events.NewBus(), Audit: p.audit, Nodes: p.gw, Gateway: p.gw})
+	fs := frps.New(frps.Deps{Log: log, DB: db, Secrets: box, Audit: p.audit, Nodes: p.gw, Instances: p.inst})
 	p.servers = fs
-	fc := frpc.New(frpc.Deps{Log: log, DB: db, Audit: allow{}, Nodes: p.gw, Instances: p.inst, Servers: fs})
+	fc := frpc.New(frpc.Deps{Log: log, DB: db, Audit: p.audit, Nodes: p.gw, Instances: p.inst, Servers: fs})
 	p.inst.RegisterRenderer(protocol.KindFRPS, fs)
 	p.inst.RegisterRenderer(protocol.KindFRPC, fc)
 	p.inst.RegisterAssets(assets)
@@ -106,7 +127,6 @@ func (allow) AuthenticateAdmin(*http.Request) (httpapi.Principal, error) {
 func (allow) AuthenticateAgent(*http.Request) (httpapi.Principal, error) {
 	return httpapi.Principal{}, nil
 }
-func (allow) Record(context.Context, store.Querier, auth.AuditEntry) error { return nil }
 
 type fixedAsset protocol.Asset
 
@@ -210,6 +230,38 @@ type gateway struct {
 	// intercept 非空时先于 agent 决定命令结果，用于模拟难以按时触发的故障。
 	intercept func(t protocol.Type) *protocol.Error
 	replay    map[string]any // 按命令 ID 直接返回保存的成功结果，相当于 agent 的命令记录
+	hold      func(t protocol.Type, instanceID string) bool
+	held      []func() // 已执行但还没有交付的结果
+}
+
+// holdResults 扣住符合条件的命令结果，命令保持未结束；状态上报不受影响。
+func (g *gateway) holdResults(f func(protocol.Type, string) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.hold = f
+}
+
+// release 交付扣住的结果，返回数量。
+func (g *gateway) release() int {
+	g.mu.Lock()
+	list := g.held
+	g.hold, g.held = nil, nil
+	g.mu.Unlock()
+	for _, f := range list {
+		f()
+	}
+	return len(list)
+}
+
+func (g *gateway) heldCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.held)
+}
+
+func (g *gateway) RevokeNode(ctx context.Context, q store.Querier, nodeID string) (func(), error) {
+	_, err := q.ExecContext(ctx, `UPDATE node_commands SET status = 'expired' WHERE node_id = ? AND status IN ('pending', 'sent')`, nodeID)
+	return func() {}, err
 }
 
 func (g *gateway) RecordEvent(_ context.Context, _ string, e protocol.Event) error {
@@ -377,8 +429,25 @@ func (g *gateway) start(nodeID string) {
 			if ctx.Err() != nil {
 				return
 			}
-			g.deliver(protocol.TypeResult, nodeID, cmd, res, e)
-			if _, err := g.db.Exec(`UPDATE node_commands SET status = 'succeeded' WHERE id = ?`, cmd); err != nil {
+			finish := func() {
+				g.deliver(protocol.TypeResult, nodeID, cmd, res, e)
+				if _, err := g.db.Exec(`UPDATE node_commands SET status = 'succeeded' WHERE id = ?`, cmd); err != nil {
+					g.t.Error(err)
+				}
+			}
+			var target struct {
+				InstanceID string `json:"instance_id"`
+			}
+			json.Unmarshal(raw, &target)
+			g.mu.Lock()
+			held := g.hold != nil && g.hold(protocol.Type(typ), target.InstanceID)
+			if held {
+				g.held = append(g.held, finish)
+			}
+			g.mu.Unlock()
+			if !held {
+				finish()
+			} else if _, err := g.db.Exec(`UPDATE node_commands SET status = 'sent' WHERE id = ?`, cmd); err != nil {
 				g.t.Error(err)
 			}
 		}
