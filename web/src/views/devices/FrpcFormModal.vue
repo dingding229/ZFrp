@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { AlertTriangle } from 'lucide-vue-next'
+import { AlertTriangle, ChevronDown, ChevronRight } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
-  NCollapse,
-  NCollapseItem,
   NForm,
   NFormItem,
   NIcon,
@@ -13,6 +11,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  useMessage,
   type SelectOption,
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
@@ -40,9 +39,12 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const message = useMessage()
 const confirm = useConfirm()
 
 const saving = ref(false)
+const advancedExpanded = ref(false)
+const initialOptionsSnapshot = ref('')
 const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
 const allEligibleNodes = ref<NodeItem[]>([])
@@ -164,6 +166,7 @@ watch(
   (open) => {
     if (!open) return
     submitError.value = null
+    advancedExpanded.value = false
     if (props.editing) {
       const e = props.editing
       form.node_id = e.node_id
@@ -181,6 +184,7 @@ watch(
       form.heartbeat_timeout = opts.transport?.heartbeat_timeout ?? null
       form.log_level = opts.log_level ?? null
       form.log_max_days = opts.log_max_days ?? null
+      initialOptionsSnapshot.value = JSON.stringify(buildOptions())
     } else {
       form.node_id = props.defaultNodeId || ''
       form.frps_id = props.defaultFrpsId || ''
@@ -196,6 +200,7 @@ watch(
       form.heartbeat_timeout = null
       form.log_level = null
       form.log_max_days = null
+      initialOptionsSnapshot.value = ''
       void loadOptions()
     }
   },
@@ -256,14 +261,25 @@ async function handleSubmit() {
   try {
     let saved: Frpc
     if (isEdit.value && props.editing) {
-      const body: Schemas['FrpcPatch'] = {
-        name: form.name.trim(),
-        transport_protocol: form.transport_protocol,
-        options: buildOptions(),
+      const e = props.editing
+      const nextName = form.name.trim()
+      const nextOpts = buildOptions()
+      const body: Schemas['FrpcPatch'] = {}
+      if (nextName !== (e.name ?? '')) body.name = nextName
+      if (form.transport_protocol !== e.transport_protocol) {
+        body.transport_protocol = form.transport_protocol
+      }
+      if (JSON.stringify(nextOpts) !== initialOptionsSnapshot.value) {
+        body.options = nextOpts
+      }
+      if (Object.keys(body).length === 0) {
+        message.info('未修改任何配置')
+        emit('update:show', false)
+        return
       }
       saved = await unwrap(
         api.PATCH('/frpc/{id}', {
-          params: { path: { id: props.editing.id } },
+          params: { path: { id: e.id } },
           body,
         }),
       )
@@ -389,8 +405,21 @@ function goCreateFrps() {
           <NInput v-model:value="form.frp_version" placeholder="留空与 frps 一致" />
         </NFormItem>
 
-        <NCollapse>
-          <NCollapseItem title="高级选项（连接地址覆盖、心跳、日志）" name="advanced">
+        <div class="advanced-section">
+          <NButton
+            secondary
+            block
+            class="collapse-toggle-btn"
+            :aria-expanded="advancedExpanded"
+            aria-controls="frpc-advanced-panel"
+            @click="advancedExpanded = !advancedExpanded"
+          >
+            <template #icon>
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+            </template>
+            高级选项（连接地址覆盖、心跳、日志）
+          </NButton>
+          <div v-show="advancedExpanded" id="frpc-advanced-panel" class="advanced-panel">
             <NFormItem
               label="服务端地址覆盖（server_addr_override）"
               :feedback="'仅当设备需用内网 IP 或特定域名连接 frps 时填写'"
@@ -437,8 +466,8 @@ function goCreateFrps() {
                 <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
             </div>
-          </NCollapseItem>
-        </NCollapse>
+          </div>
+        </div>
       </NForm>
     </div>
 
@@ -477,6 +506,20 @@ function goCreateFrps() {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 12px;
+}
+
+.advanced-section {
+  margin-top: 4px;
+}
+
+.collapse-toggle-btn {
+  justify-content: flex-start;
+}
+
+.advanced-panel {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zfrp-border);
 }
 
 @media (max-width: 640px) {

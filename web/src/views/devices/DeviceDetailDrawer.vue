@@ -181,8 +181,17 @@ watch(
 
 async function saveProfile() {
   if (!props.node) return
-  if (!editForm.name.trim()) {
+  const nextName = editForm.name.trim()
+  const nextRemark = editForm.remark.trim()
+  if (!nextName) {
     profileError.value = new Error('节点名称不能为空')
+    return
+  }
+  const body: Schemas['NodePatch'] = {}
+  if (nextName !== props.node.name) body.name = nextName
+  if (nextRemark !== props.node.remark) body.remark = nextRemark
+  if (Object.keys(body).length === 0) {
+    message.info('未修改任何节点信息')
     return
   }
   savingProfile.value = true
@@ -191,10 +200,7 @@ async function saveProfile() {
     await unwrap(
       api.PATCH('/nodes/{id}', {
         params: { path: { id: props.node.id } },
-        body: {
-          name: editForm.name.trim(),
-          remark: editForm.remark.trim(),
-        },
+        body,
       }),
     )
     message.success('节点信息已更新')

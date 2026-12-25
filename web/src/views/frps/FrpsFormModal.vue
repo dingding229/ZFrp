@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { AlertTriangle, Plus, Trash2 } from 'lucide-vue-next'
+import { AlertTriangle, ChevronDown, ChevronRight, Plus, Trash2 } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
-  NCollapse,
-  NCollapseItem,
   NForm,
   NFormItem,
   NIcon,
@@ -13,6 +11,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  useMessage,
   type SelectOption,
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
@@ -37,9 +36,12 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const message = useMessage()
 const confirm = useConfirm()
 
 const saving = ref(false)
+const advancedExpanded = ref(false)
+const initialOptionsSnapshot = ref('')
 const submitError = ref<unknown>(null)
 const affectedTargets = ref<
   Array<{ id: string; kind: 'tunnel' | 'visitor' | 'frpc' | 'unknown'; name: string; message: string }>
@@ -167,6 +169,7 @@ function selectToBool(val: string): boolean | null {
 function resetForm() {
   submitError.value = null
   affectedTargets.value = []
+  advancedExpanded.value = false
   if (props.editing) {
     const e = props.editing
     form.node_id = e.node_id
@@ -197,6 +200,7 @@ function resetForm() {
     form.tls_force = opts.transport?.tls_force ?? null
     form.log_level = opts.log_level ?? null
     form.log_max_days = opts.log_max_days ?? null
+    initialOptionsSnapshot.value = JSON.stringify(buildOptions())
   } else {
     form.node_id = ''
     form.name = ''
@@ -225,6 +229,7 @@ function resetForm() {
     form.tls_force = null
     form.log_level = null
     form.log_max_days = null
+    initialOptionsSnapshot.value = ''
   }
 }
 
@@ -353,10 +358,52 @@ async function handleSubmit() {
 
     let saved: Frps
     if (isEdit.value && props.editing) {
+      const e = props.editing
+      const patchBody: Schemas['FrpsPatch'] = {}
+      if (commonFields.name !== (e.name ?? '')) patchBody.name = commonFields.name
+      if (commonFields.public_host !== (e.public_host ?? '')) {
+        patchBody.public_host = commonFields.public_host
+      }
+      if (commonFields.bind_addr !== (e.bind_addr || '0.0.0.0')) {
+        patchBody.bind_addr = commonFields.bind_addr
+      }
+      if (commonFields.bind_port !== (e.bind_port ?? 7000)) {
+        patchBody.bind_port = commonFields.bind_port
+      }
+      if (commonFields.kcp_bind_port !== (e.kcp_bind_port ?? null)) {
+        patchBody.kcp_bind_port = commonFields.kcp_bind_port
+      }
+      if (commonFields.quic_bind_port !== (e.quic_bind_port ?? null)) {
+        patchBody.quic_bind_port = commonFields.quic_bind_port
+      }
+      if (commonFields.vhost_http_port !== (e.vhost_http_port ?? null)) {
+        patchBody.vhost_http_port = commonFields.vhost_http_port
+      }
+      if (commonFields.vhost_https_port !== (e.vhost_https_port ?? null)) {
+        patchBody.vhost_https_port = commonFields.vhost_https_port
+      }
+      if (commonFields.tcpmux_connect_port !== (e.tcpmux_connect_port ?? null)) {
+        patchBody.tcpmux_connect_port = commonFields.tcpmux_connect_port
+      }
+      if (commonFields.subdomain_host !== (e.subdomain_host || '')) {
+        patchBody.subdomain_host = commonFields.subdomain_host
+      }
+      const prevAllowPorts = (e.allow_ports ?? []).map((p) => ({ start: p.start, end: p.end }))
+      if (JSON.stringify(commonFields.allow_ports) !== JSON.stringify(prevAllowPorts)) {
+        patchBody.allow_ports = commonFields.allow_ports
+      }
+      if (JSON.stringify(commonFields.options) !== initialOptionsSnapshot.value) {
+        patchBody.options = commonFields.options
+      }
+      if (Object.keys(patchBody).length === 0) {
+        message.info('未修改任何配置')
+        emit('update:show', false)
+        return
+      }
       saved = await unwrap(
         api.PATCH('/frps/{id}', {
-          params: { path: { id: props.editing.id } },
-          body: commonFields as Schemas['FrpsPatch'],
+          params: { path: { id: e.id } },
+          body: patchBody,
         }),
       )
       emit('saved', saved, false)
@@ -425,13 +472,13 @@ async function resolveAffectedTargets(
     // 忽略辅助名称查询失败
   }
   const missingForVisitors = fields.filter((f) => !visitorMap.has(f.field))
-  if (missingForVisitors.length > 0 && props.editing) {
+  if (missingForVisitors.length > 0) {
     try {
       let page = 1
       while (true) {
         const res = await unwrap(
           api.GET('/tunnels', {
-            params: { query: { frps_id: props.editing.id, page, page_size: 100 } },
+            params: { query: { page, page_size: 100 } },
           }),
         )
         for (const t of res.items) tunnelMap.set(t.id, t.name ?? t.id)
@@ -503,7 +550,7 @@ async function resolveAffectedTargets(
         class="form-alert"
       >
         <ul style="margin: 0; padding-left: 18px; font-size: 13px">
-          <li v-for="item in affectedTargets" :key="item.id">
+          <li v-for="(item, idx) in affectedTargets" :key="`${item.id}-${idx}`">
             <span>{{
               item.kind === 'visitor'
                 ? '访问端'
@@ -663,8 +710,21 @@ async function resolveAffectedTargets(
           </div>
         </NFormItem>
 
-        <NCollapse class="advanced-collapse">
-          <NCollapseItem title="高级选项（传输、连接限制与日志）" name="advanced">
+        <div class="advanced-section">
+          <NButton
+            secondary
+            block
+            class="collapse-toggle-btn"
+            :aria-expanded="advancedExpanded"
+            aria-controls="frps-advanced-panel"
+            @click="advancedExpanded = !advancedExpanded"
+          >
+            <template #icon>
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+            </template>
+            高级选项（传输、连接限制与日志）
+          </NButton>
+          <div v-show="advancedExpanded" id="frps-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="代理监听地址（proxy_bind_addr）">
                 <NInput v-model:value="form.proxy_bind_addr" placeholder="留空默认 0.0.0.0" />
@@ -738,8 +798,8 @@ async function resolveAffectedTargets(
                 <NInputNumber v-model:value="form.log_max_days" :min="1" :max="90" :precision="0" clearable placeholder="默认" style="width: 100%" />
               </NFormItem>
             </div>
-          </NCollapseItem>
-        </NCollapse>
+          </div>
+        </div>
       </NForm>
     </div>
 
@@ -822,7 +882,17 @@ async function resolveAffectedTargets(
   flex-shrink: 0;
 }
 
-.advanced-collapse {
+.advanced-section {
   margin-top: 4px;
+}
+
+.collapse-toggle-btn {
+  justify-content: flex-start;
+}
+
+.advanced-panel {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zfrp-border);
 }
 </style>

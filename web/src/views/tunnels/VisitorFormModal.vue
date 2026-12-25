@@ -1,17 +1,18 @@
 <script setup lang="ts">
+import { ChevronDown, ChevronRight } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
-  NCollapse,
-  NCollapseItem,
   NForm,
   NFormItem,
+  NIcon,
   NInput,
   NInputNumber,
   NModal,
   NSelect,
   NSpace,
   NSwitch,
+  useMessage,
   type SelectOption,
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
@@ -35,7 +36,11 @@ const emit = defineEmits<{
   saved: [visitor: Visitor, created: boolean]
 }>()
 
+const message = useMessage()
+
 const saving = ref(false)
+const advancedExpanded = ref(false)
+const initialOptionsSnapshot = ref('')
 const submitError = ref<unknown>(null)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
 
@@ -187,6 +192,7 @@ watch(
   (open) => {
     if (!open) return
     submitError.value = null
+    advancedExpanded.value = false
     if (props.editing) {
       const e = props.editing
       form.tunnel_id = e.tunnel_id
@@ -202,6 +208,7 @@ watch(
       form.keep_tunnel_open = opts.keep_tunnel_open ?? false
       form.max_retries_an_hour = opts.max_retries_an_hour ?? null
       form.min_retry_interval = opts.min_retry_interval ?? null
+      initialOptionsSnapshot.value = JSON.stringify(buildOptions())
     } else {
       const tid = props.defaultTunnelId || ''
       form.tunnel_id = tid
@@ -217,6 +224,7 @@ watch(
       form.keep_tunnel_open = false
       form.max_retries_an_hour = null
       form.min_retry_interval = null
+      initialOptionsSnapshot.value = ''
       void loadOptions()
     }
   },
@@ -268,16 +276,26 @@ async function handleSubmit() {
   try {
     let saved: Visitor
     if (isEdit.value && props.editing) {
-      const patchFields: Schemas['VisitorFields'] = {
-        name: form.name.trim(),
-        enabled: form.enabled,
-        bind_addr: form.bind_addr.trim() || '127.0.0.1',
-        bind_port: form.bind_port,
-        options: buildOptions(),
+      const e = props.editing
+      const nextName = form.name.trim()
+      const nextBindAddr = form.bind_addr.trim() || '127.0.0.1'
+      const nextOpts = buildOptions()
+      const patchFields: Partial<Schemas['VisitorFields']> = {}
+      if (nextName !== (e.name ?? '')) patchFields.name = nextName
+      if (form.enabled !== e.enabled) patchFields.enabled = form.enabled
+      if (nextBindAddr !== (e.bind_addr || '127.0.0.1')) patchFields.bind_addr = nextBindAddr
+      if (form.bind_port !== (e.bind_port ?? null)) patchFields.bind_port = form.bind_port
+      if (JSON.stringify(nextOpts) !== initialOptionsSnapshot.value) {
+        patchFields.options = nextOpts
+      }
+      if (Object.keys(patchFields).length === 0) {
+        message.info('未修改任何配置')
+        emit('update:show', false)
+        return
       }
       saved = await unwrap(
         api.PATCH('/visitors/{id}', {
-          params: { path: { id: props.editing.id } },
+          params: { path: { id: e.id } },
           body: patchFields as Schemas['VisitorPatch'],
         }),
       )
@@ -402,8 +420,21 @@ function close() {
           </NFormItem>
         </div>
 
-        <NCollapse>
-          <NCollapseItem title="高级选项（加密、压缩、XTCP 参数）" name="advanced">
+        <div class="advanced-section">
+          <NButton
+            secondary
+            block
+            class="collapse-toggle-btn"
+            :aria-expanded="advancedExpanded"
+            aria-controls="visitor-advanced-panel"
+            @click="advancedExpanded = !advancedExpanded"
+          >
+            <template #icon>
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+            </template>
+            高级选项（加密、压缩、XTCP 参数）
+          </NButton>
+          <div v-show="advancedExpanded" id="visitor-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
                 <NSwitch v-model:value="form.use_encryption" />
@@ -431,8 +462,8 @@ function close() {
                 </NFormItem>
               </div>
             </template>
-          </NCollapseItem>
-        </NCollapse>
+          </div>
+        </div>
       </NForm>
     </div>
 
@@ -463,6 +494,20 @@ function close() {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 12px;
+}
+
+.advanced-section {
+  margin-top: 4px;
+}
+
+.collapse-toggle-btn {
+  justify-content: flex-start;
+}
+
+.advanced-panel {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zfrp-border);
 }
 
 @media (max-width: 640px) {
