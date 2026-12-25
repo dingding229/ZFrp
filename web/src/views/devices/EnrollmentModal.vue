@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRight, CheckCircle2, KeyRound, Terminal } from 'lucide-vue-next'
+import { ArrowRight, CheckCircle2, KeyRound, RotateCcw, Terminal, Trash2 } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
@@ -13,6 +13,7 @@ import {
   NRadioButton,
   NRadioGroup,
   NSpace,
+  useMessage,
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -35,13 +36,24 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:show': [value: boolean]
   created: [result: EnrollmentCreated]
+  revoked: [id: string]
 }>()
 
+interface PreviousEnrollmentItem {
+  id: string
+  nodeName: string
+  createdAt: string
+}
+
 const router = useRouter()
+const message = useMessage()
 const submitting = ref(false)
 const submitError = ref<unknown>(null)
 const result = ref<EnrollmentCreated | null>(null)
 const settingsPublicUrl = ref<string | null>(null)
+const previousEnrollments = ref<PreviousEnrollmentItem[]>([])
+const revokingOldId = ref<string | null>(null)
+const revokeOldError = ref<unknown>(null)
 let settingsSeq = 0
 
 const form = reactive({
@@ -87,6 +99,9 @@ watch(
       submitError.value = null
       result.value = null
       settingsPublicUrl.value = null
+      previousEnrollments.value = []
+      revokingOldId.value = null
+      revokeOldError.value = null
       if (props.targetNode) {
         form.node_name = props.targetNode.name
         form.role = props.targetNode.role
@@ -101,6 +116,9 @@ watch(
       settingsSeq += 1
       result.value = null
       submitError.value = null
+      previousEnrollments.value = []
+      revokingOldId.value = null
+      revokeOldError.value = null
       form.allow_insecure = false
     }
   },
@@ -154,12 +172,48 @@ async function handleCreate() {
     const created = await unwrap(
       api.POST('/enrollments', { body: body as Schemas['EnrollmentCreate'] }),
     )
+    revokeOldError.value = null
     result.value = created
     emit('created', created)
   } catch (err) {
     submitError.value = err
   } finally {
     submitting.value = false
+  }
+}
+
+function goBackToRecreate() {
+  if (submitting.value || revokingOldId.value !== null) return
+  const cur = result.value
+  if (cur && !previousEnrollments.value.some((p) => p.id === cur.enrollment.id)) {
+    previousEnrollments.value.push({
+      id: cur.enrollment.id,
+      nodeName: cur.enrollment.node_name,
+      createdAt: cur.enrollment.created_at,
+    })
+  }
+  submitError.value = null
+  revokeOldError.value = null
+  result.value = null
+}
+
+async function handleRevokeOldEnrollment(item: PreviousEnrollmentItem) {
+  if (revokingOldId.value !== null) return
+  revokingOldId.value = item.id
+  revokeOldError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/enrollments/{id}', {
+        params: { path: { id: item.id } },
+      }),
+    )
+    previousEnrollments.value = previousEnrollments.value.filter((p) => p.id !== item.id)
+    message.success(`已吊销旧注册码（${item.nodeName}）`)
+    emit('revoked', item.id)
+  } catch (err) {
+    revokeOldError.value = err
+  } finally {
+    revokingOldId.value = null
   }
 }
 
@@ -196,6 +250,35 @@ function goNextRoute() {
     @update:show="(v) => !v && close()"
   >
     <div v-if="!result" class="enroll-form">
+      <NAlert
+        v-if="previousEnrollments.length > 0"
+        type="warning"
+        title="之前生成的注册码在到期前仍有效"
+      >
+        <div class="insecure-confirm-box">
+          <span>
+            重新创建不会自动使旧注册码失效；旧注册码在到期或被使用前仍可接入设备。如需立即作废，请点击下方吊销，或稍后在「注册码」页签管理：
+          </span>
+          <ErrorAlert :error="revokeOldError" />
+          <div class="old-enroll-list">
+            <div v-for="old in previousEnrollments" :key="old.id" class="old-enroll-row">
+              <span class="mono">{{ old.nodeName }} · {{ old.id }}</span>
+              <NButton
+                size="small"
+                type="error"
+                secondary
+                :loading="revokingOldId === old.id"
+                :disabled="revokingOldId !== null && revokingOldId !== old.id"
+                @click="handleRevokeOldEnrollment(old)"
+              >
+                <template #icon><NIcon :component="Trash2" /></template>
+                一键吊销旧注册码
+              </NButton>
+            </div>
+          </div>
+        </div>
+      </NAlert>
+
       <NAlert v-if="isReEnroll && targetNode" type="info" class="mb-alert">
         将为已有节点「{{ targetNode.name }}」生成重新接入的一次性注册码；设备完成接入后，旧凭证自动失效。
       </NAlert>
@@ -248,7 +331,7 @@ function goNextRoute() {
         <NAlert v-if="isHttpPanelUrl" type="warning" title="面板使用 HTTP 地址，存在明文传输风险">
           <div class="insecure-confirm-box">
             <span>
-              当前面板地址（<span class="mono">{{ effectivePanelUrl }}</span>）未使用 HTTPS，注册码及节点凭证将在网络中明文传输。未勾选时仍可生成注册码，但不会生成可执行的单文件安装命令；勾选确认风险后再创建即可生成安装命令（allow_insecure=true）。
+              当前面板地址（<span class="mono">{{ effectivePanelUrl }}</span>）未使用 HTTPS，注册码及节点凭证将在网络中明文传输。未勾选时仍可生成注册码，但单文件安装命令与 Docker Compose 均无法通过 HTTP 连接面板；勾选确认风险后创建即可获取完整安装命令与 Compose 配置（allow_insecure=true）。
             </span>
             <NCheckbox v-model:checked="form.allow_insecure" :disabled="submitting">
               我已了解明文传输风险，允许通过 HTTP 传输注册码和凭证以生成安装命令（allow_insecure）
@@ -274,28 +357,63 @@ function goNextRoute() {
         <pre class="cmd-pre mono">{{ result.code }}</pre>
       </div>
 
-      <NAlert v-if="isCommandBlockedByHttp" type="warning" title="未生成可执行单文件安装命令">
-        {{ result.install_command.replace(/^#\s*/, '') }}（可配合下方 Docker Compose 使用注册码，或关闭后勾选「允许明文传输」重新创建以获取单文件安装命令。）
+      <NAlert
+        v-if="previousEnrollments.length > 0"
+        type="warning"
+        title="重新创建提示：旧注册码在到期前仍有效"
+      >
+        <div class="insecure-confirm-box">
+          <span>
+            重新创建不会自动作废此前生成的注册码，旧注册码在到期前仍可用于接入设备。若不需要旧注册码，请一键吊销：
+          </span>
+          <ErrorAlert :error="revokeOldError" />
+          <div class="old-enroll-list">
+            <div v-for="old in previousEnrollments" :key="old.id" class="old-enroll-row">
+              <span class="mono">{{ old.nodeName }} · {{ old.id }}</span>
+              <NButton
+                size="small"
+                type="error"
+                secondary
+                :loading="revokingOldId === old.id"
+                :disabled="revokingOldId !== null && revokingOldId !== old.id"
+                @click="handleRevokeOldEnrollment(old)"
+              >
+                <template #icon><NIcon :component="Trash2" /></template>
+                一键吊销旧注册码
+              </NButton>
+            </div>
+          </div>
+        </div>
       </NAlert>
 
-      <div v-else class="cmd-block">
-        <div class="cmd-header">
-          <span class="cmd-label">
-            <NIcon :component="Terminal" :size="15" aria-hidden="true" />
-            单文件一键安装命令（不含注册码，运行时粘贴）
+      <NAlert v-if="isCommandBlockedByHttp" type="warning" title="未生成可执行安装命令与 Docker Compose">
+        <div class="insecure-confirm-box">
+          <span>
+            {{ result.install_command.replace(/^#\s*/, '') }} 未开启「允许明文传输」时，Agent 会拒绝使用 HTTP 地址连接，单文件安装命令与 Docker Compose 均无法直接使用。请配置 HTTPS，或点击「返回重新创建」勾选「允许明文传输」后再生成安装命令与 Compose（若不需要当前注册码，也可一并吊销）。
           </span>
-          <CopyButton :text="result.install_command" label="复制安装命令" />
         </div>
-        <pre class="cmd-pre mono">{{ result.install_command }}</pre>
-      </div>
+      </NAlert>
 
-      <div class="cmd-block">
-        <div class="cmd-header">
-          <span class="cmd-label">Docker Compose 示例（需在 .env 填入 ZFRP_ENROLL_CODE）</span>
-          <CopyButton :text="result.compose" label="复制 Compose" />
+      <template v-else>
+        <div class="cmd-block">
+          <div class="cmd-header">
+            <span class="cmd-label">
+              <NIcon :component="Terminal" :size="15" aria-hidden="true" />
+              单文件一键安装命令（不含注册码，运行时粘贴）
+            </span>
+            <CopyButton :text="result.install_command" label="复制安装命令" />
+          </div>
+          <pre class="cmd-pre mono">{{ result.install_command }}</pre>
         </div>
-        <pre class="cmd-pre mono">{{ result.compose }}</pre>
-      </div>
+
+        <div class="cmd-block">
+          <div class="cmd-header">
+            <span class="cmd-label">Docker Compose 示例（需在 .env 填入 ZFRP_ENROLL_CODE）</span>
+            <CopyButton :text="result.compose" label="复制 Compose" />
+          </div>
+          <pre class="cmd-pre mono">{{ result.compose }}</pre>
+        </div>
+      </template>
 
       <NAlert type="success" title="下一步操作提示">
         <template #icon>
@@ -328,6 +446,10 @@ function goNextRoute() {
           </NButton>
         </template>
         <template v-else>
+          <NButton secondary @click="goBackToRecreate">
+            <template #icon><NIcon :component="RotateCcw" /></template>
+            返回重新创建
+          </NButton>
           <NButton type="primary" @click="close">我已复制，关闭</NButton>
         </template>
       </NSpace>
@@ -350,6 +472,20 @@ function goNextRoute() {
 .insecure-confirm-box {
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+
+.old-enroll-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.old-enroll-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
