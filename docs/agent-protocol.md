@@ -69,7 +69,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 | P→A | `instance.remove` | `InstanceRemove` | 停止进程、删除其文件并留下墓碑；不存在也算成功 |
 | P→A | `instance.upgrade` | `InstanceUpgrade` | 期间发送 `progress`，结果 `ApplyResult` |
 | P→A | `logs.query` | `LogsQuery` | 结果 `LogsResult` |
-| P→A | `logs.subscribe` `logs.unsubscribe` | 同名类型 | 随后发送 `logs.chunk`；断线即失效 |
+| P→A | `logs.subscribe` `logs.unsubscribe` | 同名类型 | 结果无 payload；订阅成功后发送 `logs.chunk`，断线即失效，见“日志”一节 |
 | P→A | `credential.rotate` | `CredentialRotate` | 结果 `CredentialRotateResult` |
 | A→P | `progress` | `Progress` | 命令进度 |
 | A→P | `result` | 见各命令 | 命令最终结果 |
@@ -300,4 +300,7 @@ agent 可同时持有当前密钥与待启用密钥（`identity.json` 的 `next`
 - `level` 表示该级别及以上，如 `warn` 包含 `error`；不传则返回全部。没有级别的行（堆栈等续行）由 agent 填入
   上一条有级别的行的级别，随它一起显示或过滤；找不到上一条时留空，只在不按级别过滤时返回。
 - `contains` 按纯文本包含匹配，不区分大小写，不支持正则。实时推送不带筛选条件，由前端按同样规则过滤。
+- **订阅确认**：agent 收到 `logs.subscribe` 后，先固定读取位置并开始缓存此后的新行，再回复成功的 `result`；失败则回复错误。
+  `result` 必须先于该订阅的第一条 `logs.chunk` 发出。因此收到确认后再查历史，两者按 `id` 合并不会漏行。
+- 断线后订阅失效，agent 丢弃它的缓存。重新连接后由面板以新的 `subscription_id` 重新订阅，成功后再次通知浏览器补齐历史。
 - 实时日志每个订阅每秒最多 200 行，超出计入 `dropped`；浏览器断开后面板立即取消订阅。
