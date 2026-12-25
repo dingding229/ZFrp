@@ -1,0 +1,10 @@
+*
+!api
+!backend
+!web
+**/node_modules
+**/dist
+**/.env*
+**/*.db*
+**/*.key
+**/*.pem

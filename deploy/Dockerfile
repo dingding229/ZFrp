@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# 构建上下文为仓库根目录：docker build -f deploy/Dockerfile .
+
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web
+WORKDIR /src/web
+ENV npm_config_cache=/cache/npm
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN --mount=type=cache,target=/cache npx -y pnpm@12.30.1 install --frozen-lockfile --store-dir /cache/pnpm
+COPY web/ ./
+RUN npm run build
+
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS backend
+WORKDIR /src/backend
+ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly
+COPY backend/go.mod backend/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY backend/ ./
+ARG TARGETOS TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=unknown
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags "-s -w -X github.com/dingding229/ZFrp/backend/internal/version.Version=$VERSION -X github.com/dingding229/ZFrp/backend/internal/version.Commit=$COMMIT" \
+    -o /out/zfrp ./cmd/zfrp
+
+FROM alpine:3.24
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S -g 10001 zfrp && adduser -S -u 10001 -G zfrp -h /data zfrp \
+    && install -d -o zfrp -g zfrp -m 0700 /data /var/lib/zfrp-agent
+COPY --from=backend /out/zfrp /usr/local/bin/zfrp
+COPY --from=web /src/web/dist /app/web
+ENV ZFRP_DATA_DIR=/data ZFRP_WEB_DIR=/app/web
+USER zfrp
+EXPOSE 8080
+ENTRYPOINT ["zfrp"]
+CMD ["server"]

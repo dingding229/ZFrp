@@ -1,0 +1,5 @@
+extends: [recommended]
+rules:
+  operation-4xx-response: off # 所有错误统一由 default 响应描述
+  no-server-example.com: off
+  no-unused-components: off # WebSocket 消息结构只在说明中引用

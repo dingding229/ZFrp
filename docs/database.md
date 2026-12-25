@@ -1,0 +1,86 @@
+# 数据库
+
+SQLite，纯 Go 驱动（`modernc.org/sqlite`），无需 CGO。文件为 `$ZFRP_DATA_DIR/zfrp.db`，
+启用 WAL、外键、5 秒忙等待；写事务一开始就取写锁。
+
+字段定义以 [`backend/internal/store/migrations/`](../backend/internal/store/migrations/) 中的 SQL 为准，这里说明用途和关系。
+
+## 约定
+
+- 主键为带前缀的文本 ID（如 `tun_…`），按时间大致有序，由 `internal/id` 生成。
+- 时间为 UTC 毫秒整数；布尔为 0/1；`options`、`params`、`detail` 为 JSON 文本，结构见 `api/openapi.yaml`。
+- `*_enc` 为密文，用途标识格式为 `表名.列名:行ID`（去掉 `_enc`），如 `frps_servers.auth_token:ins_…`。
+- `*_hash` 为 SHA-256，只用于高熵随机值；密码用 argon2id。
+- 所有表使用 `STRICT`。
+
+## 关系
+
+```
+nodes ─┬─ node_credentials / enrollments / node_commands / node_events
+       └─ instances ─┬─ config_revisions
+                     ├─ frps_servers ─┬─ frps_allow_ports
+                     │                └─ traffic_cursors
+                     └─ frpc_clients（节点 × frps 唯一）
+                           ├─ tunnels ── tunnel_domains
+                           └─ visitors ─▶ tunnels（必须在同一台 frps）
+alert_rules ─ alert_rule_channels ─ alert_channels
+      └─ alert_events ─ alert_deliveries
+frp_releases ─ frp_release_assets
+upgrade_jobs ─ upgrade_job_items ─▶ instances
+```
+
+`frps_servers.id` 和 `frpc_clients.id` 就是 `instances.id`。
+
+## 数据表
+
+| 表 | 用途 |
+|---|---|
+| `settings` | 全局设置，键值形式 |
+| `admin` | 唯一的管理员，`id` 固定为 1 |
+| `admin_recovery_codes` | 两步验证恢复码 |
+| `sessions` | 登录会话 |
+| `login_attempts` | 登录尝试，用于限速，定期清理 |
+| `audit_logs` | 审计，按设置的天数保留 |
+| `nodes` | 节点。是否在线由内存中的连接判断，不落库 |
+| `node_credentials` | 节点凭证。每个节点最多一个生效、一个待启用 |
+| `enrollments` | 一次性注册码 |
+| `node_commands` | 发给 agent 的持久命令，主键就是协议命令 ID |
+| `node_events` | 节点与实例事件，主键沿用 agent 的消息 ID 以去重 |
+| `instances` | frp 进程的期望状态与实际状态 |
+| `config_revisions` | 配置修订，内容加密 |
+| `frps_servers` `frps_allow_ports` | frps 参数、允许的端口范围 |
+| `frpc_clients` | 设备与 frps 的连接 |
+| `tunnels` `tunnel_domains` `visitors` | 隧道、自定义域名、访问端 |
+| `traffic_cursors` | 每个代理上次采样的位置 |
+| `traffic_hourly` `traffic_daily` | 按小时（UTC）、按天（面板时区）汇总 |
+| `alert_channels` `alert_rules` `alert_rule_channels` | 通知渠道、规则及其关联 |
+| `alert_events` `alert_deliveries` | 告警记录、逐渠道发送状态与重试 |
+| `backups` `backup_schedule` | 备份记录、定时设置 |
+| `frp_releases` `frp_release_assets` | frp 版本与官方校验值 |
+| `upgrade_jobs` `upgrade_job_items` | 版本切换任务及每个实例的进度 |
+| `schema_migrations` | 已执行的迁移 |
+
+## 由数据库保证的约束
+
+- 同一台 frps 上，同类型（tcp 或 udp）的远程端口不重复。停用的隧道仍占用端口；负载均衡组除外。
+- 隧道、访问端所属的 frps 与其 frpc 一致；访问端与目标隧道在同一台 frps。
+- frps 仍有 frpc、frpc 仍有隧道、节点仍有实例时不能删除。
+- 同一规则、同一对象最多一条未恢复告警；同一实例最多一个进行中的版本切换。
+
+以下由业务代码在写事务内检查：端口是否在允许范围、是否与 frps 自身端口冲突、域名与路径冲突
+（`locations`、`route_by_http_user` 不同时允许同域名）、负载均衡组成员类型和密钥一致。
+
+## 迁移
+
+- 文件名为 `NNNN_说明.sql`，内嵌在程序中，启动时自动执行，每个文件一个事务。
+- **已合并的迁移不能修改**，校验和不符会拒绝启动。需要调整时新增文件。
+- 是否执行取决于“有没有执行过”，不看编号大小，因此并行分支可使用各自的编号段（见 [plan.md](plan.md)）。
+  跨编号段的迁移不得互相依赖；有依赖时放在同一任务中。
+- 数据库中有程序不认识的迁移时拒绝启动，防止旧版本打开新数据库。
+- 优先用 `ALTER TABLE ADD COLUMN` 或新建表。迁移在事务中执行，无法关闭外键，而 `DROP TABLE` 会触发
+  `ON DELETE CASCADE` 删除子表数据，因此**不要重建被其他表引用的表**；确有必要时先扩展迁移执行器。
+
+## 清理
+
+`login_attempts` 保留 24 小时；`node_commands` 完成后保留 7 天；每个实例保留最近 50 个修订，
+始终保留正在使用的；其余按 `settings` 中的天数。各模块清理自己的表。
