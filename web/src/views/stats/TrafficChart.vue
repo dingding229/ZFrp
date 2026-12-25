@@ -1,0 +1,465 @@
+<script setup lang="ts">
+import {
+  CategoryScale,
+  Chart,
+  Legend,
+  LinearScale,
+  LineController,
+  LineElement,
+  PointElement,
+  Tooltip,
+  type ChartConfiguration,
+} from 'chart.js'
+import { NButton, NCard, NTag, type DataTableColumns } from 'naive-ui'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
+import { EmptyState, ResponsiveTable } from '@/components'
+import { useViewport } from '@/composables/useViewport'
+import { useThemeStore } from '@/stores/theme'
+import { formatBytes } from '@/utils/format'
+import type { TrafficBucket } from './trafficTime'
+
+Chart.register(
+  LineController,
+  LineElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+)
+
+const props = defineProps<{
+  buckets: TrafficBucket[]
+  loading?: boolean
+}>()
+
+const theme = useThemeStore()
+const { isMobile } = useViewport()
+
+const trafficCanvasRef = ref<HTMLCanvasElement | null>(null)
+const connsCanvasRef = ref<HTMLCanvasElement | null>(null)
+const showTable = ref(false)
+
+let trafficChart: Chart<'line', Array<number | null>, string> | null = null
+let connsChart: Chart<'line', Array<number | null>, string> | null = null
+
+const hasAnyPoint = computed(() => props.buckets.some((b) => !b.missing))
+const missingCount = computed(() => props.buckets.filter((b) => b.missing).length)
+
+const chartPalette = computed(() => {
+  const dark = theme.isDark
+  return {
+    text: dark ? '#cbd5e1' : '#334155',
+    muted: dark ? '#94a3b8' : '#64748b',
+    grid: dark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(15, 23, 42, 0.08)',
+    tooltipBg: dark ? '#1e293b' : '#0f172a',
+    tooltipText: '#f8fafc',
+    inbound: dark ? '#38bdf8' : '#2563eb',
+    outbound: dark ? '#fbbf24' : '#d97706',
+    conns: dark ? '#34d399' : '#059669',
+  }
+})
+
+function buildTrafficConfig(): ChartConfiguration<'line', Array<number | null>, string> {
+  const palette = chartPalette.value
+  const labels = props.buckets.map((b) => b.label)
+  const inSeries = props.buckets.map((b) => b.bytesIn)
+  const outSeries = props.buckets.map((b) => b.bytesOut)
+  const pointRadius = props.buckets.length > 48 ? 2 : 3.5
+
+  return {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: '入站流量（实线·圆点）',
+          data: inSeries,
+          borderColor: palette.inbound,
+          backgroundColor: palette.inbound,
+          borderWidth: 2,
+          borderDash: [],
+          pointStyle: 'circle',
+          pointRadius,
+          pointHoverRadius: 5,
+          spanGaps: false,
+          tension: 0.15,
+        },
+        {
+          label: '出站流量（虚线·三角）',
+          data: outSeries,
+          borderColor: palette.outbound,
+          backgroundColor: palette.outbound,
+          borderWidth: 2,
+          borderDash: [6, 4],
+          pointStyle: 'triangle',
+          pointRadius,
+          pointHoverRadius: 5,
+          spanGaps: false,
+          tension: 0.15,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: {
+        mode: 'index',
+        intersect: false,
+      },
+      plugins: {
+        legend: {
+          position: 'top',
+          align: 'start',
+          labels: {
+            color: palette.text,
+            usePointStyle: true,
+            boxWidth: 18,
+            padding: 14,
+            font: { size: isMobile.value ? 11 : 12 },
+          },
+        },
+        tooltip: {
+          backgroundColor: palette.tooltipBg,
+          titleColor: palette.tooltipText,
+          bodyColor: palette.tooltipText,
+          padding: 10,
+          callbacks: {
+            title(items) {
+              const idx = items[0]?.dataIndex
+              if (idx === undefined) return ''
+              return props.buckets[idx]?.fullLabel ?? ''
+            },
+            label(ctx) {
+              const val = ctx.parsed.y
+              if (val === null || val === undefined) {
+                return `${ctx.dataset.label}: 无采样数据（断开）`
+              }
+              return `${ctx.dataset.label}: ${formatBytes(val)} (${val.toLocaleString()} B)`
+            },
+            afterBody(items) {
+              const idx = items[0]?.dataIndex
+              if (idx === undefined) return []
+              const bucket = props.buckets[idx]
+              if (!bucket || bucket.missing) return ['该时段无采样数据，图表保持断开']
+              return [`峰值并发连接：${bucket.maxConns ?? 0}`]
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          grid: { color: palette.grid },
+          ticks: {
+            color: palette.muted,
+            maxRotation: 0,
+            autoSkip: true,
+            maxTicksLimit: isMobile.value ? 5 : 10,
+            font: { size: 11 },
+          },
+        },
+        y: {
+          beginAtZero: true,
+          grid: { color: palette.grid },
+          ticks: {
+            color: palette.muted,
+            font: { size: 11 },
+            callback(value) {
+              return formatBytes(Number(value))
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, string> {
+  const palette = chartPalette.value
+  const labels = props.buckets.map((b) => b.label)
+  const connsSeries = props.buckets.map((b) => b.maxConns)
+  const pointRadius = props.buckets.length > 48 ? 2 : 3
+
+  return {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: '最大并发连接数（点线·方块）',
+          data: connsSeries,
+          borderColor: palette.conns,
+          backgroundColor: palette.conns,
+          borderWidth: 2,
+          borderDash: [2, 3],
+          pointStyle: 'rect',
+          pointRadius,
+          pointHoverRadius: 5,
+          spanGaps: false,
+          tension: 0.15,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: {
+        mode: 'index',
+        intersect: false,
+      },
+      plugins: {
+        legend: {
+          position: 'top',
+          align: 'start',
+          labels: {
+            color: palette.text,
+            usePointStyle: true,
+            boxWidth: 18,
+            font: { size: isMobile.value ? 11 : 12 },
+          },
+        },
+        tooltip: {
+          backgroundColor: palette.tooltipBg,
+          titleColor: palette.tooltipText,
+          bodyColor: palette.tooltipText,
+          callbacks: {
+            title(items) {
+              const idx = items[0]?.dataIndex
+              if (idx === undefined) return ''
+              return props.buckets[idx]?.fullLabel ?? ''
+            },
+            label(ctx) {
+              const val = ctx.parsed.y
+              if (val === null || val === undefined) {
+                return '最大并发连接数：无采样数据'
+              }
+              return `最大并发连接数：${val}`
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          grid: { color: palette.grid },
+          ticks: {
+            color: palette.muted,
+            maxRotation: 0,
+            autoSkip: true,
+            maxTicksLimit: isMobile.value ? 5 : 10,
+            font: { size: 11 },
+          },
+        },
+        y: {
+          beginAtZero: true,
+          grid: { color: palette.grid },
+          ticks: {
+            color: palette.muted,
+            precision: 0,
+            font: { size: 11 },
+          },
+        },
+      },
+    },
+  }
+}
+
+function renderCharts() {
+  if (!hasAnyPoint.value) {
+    trafficChart?.destroy()
+    trafficChart = null
+    connsChart?.destroy()
+    connsChart = null
+    return
+  }
+
+  if (trafficCanvasRef.value) {
+    trafficChart?.destroy()
+    trafficChart = new Chart(trafficCanvasRef.value, buildTrafficConfig())
+  }
+  if (connsCanvasRef.value) {
+    connsChart?.destroy()
+    connsChart = new Chart(connsCanvasRef.value, buildConnsConfig())
+  }
+}
+
+const tableColumns: DataTableColumns<TrafficBucket> = [
+  {
+    title: '时段',
+    key: 'fullLabel',
+    minWidth: 200,
+    render: (row) => h('span', { class: 'mono' }, row.fullLabel),
+  },
+  {
+    title: '入站流量',
+    key: 'bytesIn',
+    width: 140,
+    render: (row) => (row.missing ? '无数据（断开）' : formatBytes(row.bytesIn)),
+  },
+  {
+    title: '出站流量',
+    key: 'bytesOut',
+    width: 140,
+    render: (row) => (row.missing ? '无数据（断开）' : formatBytes(row.bytesOut)),
+  },
+  {
+    title: '最大并发连接',
+    key: 'maxConns',
+    width: 130,
+    render: (row) => (row.missing ? '—' : String(row.maxConns ?? 0)),
+  },
+]
+
+watch(
+  [() => props.buckets, () => theme.isDark, isMobile],
+  () => {
+    renderCharts()
+  },
+  { flush: 'post' },
+)
+
+onMounted(() => {
+  renderCharts()
+})
+
+onUnmounted(() => {
+  trafficChart?.destroy()
+  trafficChart = null
+  connsChart?.destroy()
+  connsChart = null
+})
+</script>
+
+<template>
+  <div class="traffic-charts-stack">
+    <NCard title="流量趋势" size="small">
+      <template #header-extra>
+        <div class="chart-header-extra">
+          <NTag v-if="missingCount > 0 && hasAnyPoint" size="small" type="info">
+            缺失 {{ missingCount }} 个时段（已断开）
+          </NTag>
+          <NButton size="small" secondary @click="showTable = !showTable">
+            {{ showTable ? '隐藏数据明细' : '查看数据明细' }}
+          </NButton>
+        </div>
+      </template>
+
+      <EmptyState
+        v-if="!loading && !hasAnyPoint"
+        title="所选时段暂无流量采样"
+        description="缺失数据的时段不会按 0 填充；当设备上报采样数据后将自动绘制曲线。"
+        compact
+      />
+
+      <template v-else>
+        <p class="chart-a11y-hint">
+          入站为实线圆点，出站为虚线三角，无数据时段保持断开（不计为 0）。支持点击或悬停查看数值。
+        </p>
+        <div class="chart-box" :class="{ 'chart-box-mobile': isMobile }">
+          <canvas
+            ref="trafficCanvasRef"
+            role="img"
+            aria-label="入站与出站流量趋势折线图，缺失时段已断开"
+          />
+        </div>
+      </template>
+    </NCard>
+
+    <NCard v-if="hasAnyPoint" title="最大并发连接数" size="small">
+      <div class="chart-box-sm" :class="{ 'chart-box-sm-mobile': isMobile }">
+        <canvas
+          ref="connsCanvasRef"
+          role="img"
+          aria-label="最大并发连接数折线图，缺失时段已断开"
+        />
+      </div>
+    </NCard>
+
+    <NCard v-if="showTable && buckets.length > 0" title="时段数据明细" size="small">
+      <ResponsiveTable
+        :columns="tableColumns"
+        :data="buckets"
+        :row-key="(row) => row.key"
+        :scroll-x="620"
+      >
+        <template #card="{ item }">
+          <div class="bucket-card">
+            <div class="mono bucket-card-time">{{ item.fullLabel }}</div>
+            <div v-if="item.missing" class="bucket-card-missing">无采样数据（图表断开）</div>
+            <div v-else class="bucket-card-metrics">
+              <span>入站：{{ formatBytes(item.bytesIn) }}</span>
+              <span>出站：{{ formatBytes(item.bytesOut) }}</span>
+              <span>并发：{{ item.maxConns ?? 0 }}</span>
+            </div>
+          </div>
+        </template>
+      </ResponsiveTable>
+    </NCard>
+  </div>
+</template>
+
+<style scoped>
+.traffic-charts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.chart-header-extra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chart-a11y-hint {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--zfrp-text-muted);
+}
+
+.chart-box {
+  position: relative;
+  width: 100%;
+  height: 320px;
+}
+
+.chart-box-mobile {
+  height: 240px;
+}
+
+.chart-box-sm {
+  position: relative;
+  width: 100%;
+  height: 220px;
+}
+
+.chart-box-sm-mobile {
+  height: 180px;
+}
+
+.bucket-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bucket-card-time {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.bucket-card-missing {
+  font-size: 12.5px;
+  color: var(--zfrp-text-muted);
+}
+
+.bucket-card-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  color: var(--zfrp-text);
+}
+</style>
