@@ -52,7 +52,7 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 | `frps_servers` `frps_allow_ports` | frps 参数、允许的端口范围 |
 | `frpc_clients` | 设备与 frps 的连接 |
 | `tunnels` `tunnel_domains` `visitors` | 隧道、自定义域名、访问端 |
-| `traffic_streams` | 每台 frps 已处理的样本序号，用于去重 |
+| `traffic_streams` | 每台 frps 的流量流：一个当前流及已处理的序号，其余已退役 |
 | `traffic_cursors` | 每个代理上次采样的累计值 |
 | `traffic_hourly` `traffic_daily` | 按小时（UTC）、按天（面板时区）汇总 |
 | `alert_channels` `alert_rules` `alert_rule_channels` | 通知渠道、规则及其关联 |
@@ -68,6 +68,7 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 - frpc 所属节点与其实例一致，同一节点对同一 frps 只有一个 frpc。
 - 隧道、访问端所属的 frps 与其 frpc 一致；访问端与目标隧道在同一台 frps。
 - frps 仍有 frpc、frpc 仍有隧道、节点仍有实例时不能删除。
+- 待启用的凭证必须有对应的更换命令 ID；每台 frps 最多一个当前流量流。
 - 同一规则、同一对象最多一条未恢复告警；同一实例最多一个进行中的版本切换。
 
 以下由业务代码在写事务内检查：端口是否在允许范围、是否与 frps 自身端口冲突、域名与路径冲突
@@ -77,6 +78,7 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 
 - 文件名为 `NNNN_说明.sql`，内嵌在程序中，启动时自动执行，每个文件一个事务。
 - **已合并的迁移不能修改**，校验和不符会拒绝启动。需要调整时新增文件。
+  `0001`–`0007` 在 PR #2 合并前有过修改，此前建立的测试库会被拒绝启动，不做兼容，换新的数据卷即可。
 - 是否执行取决于“有没有执行过”，不看编号大小，因此并行分支可使用各自的编号段（见 [plan.md](plan.md)）。
 - **并行编号段内只允许与顺序无关的改动**：新建自己的表和索引，或给自己的表增加带默认值的列。
   以下改动必须使用 **1000 以上的顺序编号**，由数据库文档负责人（S1）逐个分配，按编号先后合并，
