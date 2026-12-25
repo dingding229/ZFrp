@@ -473,11 +473,14 @@ func (g *gateway) start(nodeID string) {
 	g.t.Cleanup(n.stop)
 }
 
-func (g *gateway) report(nodeID, instanceID string) protocol.InstanceReport {
+func (g *gateway) reports(nodeID string) []protocol.InstanceReport {
 	g.mu.Lock()
-	a := g.nodes[nodeID].agent
-	g.mu.Unlock()
-	for _, r := range a.Reports() {
+	defer g.mu.Unlock()
+	return g.nodes[nodeID].agent.Reports()
+}
+
+func (g *gateway) report(nodeID, instanceID string) protocol.InstanceReport {
+	for _, r := range g.reports(nodeID) {
 		if r.InstanceID == instanceID {
 			return r
 		}

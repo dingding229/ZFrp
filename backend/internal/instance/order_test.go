@@ -104,7 +104,15 @@ func TestStaleCommandFollowsCurrentTarget(t *testing.T) {
 	s := newSite(t)
 	s.exec(`UPDATE instances SET latest_seq = 0 WHERE id = ?`, s.frpc)
 	before, _ := s.commands(s.frpc)
+	s.gw.holdResults(func(typ protocol.Type, _ string) bool { return typ == protocol.TypeInstanceControl })
 	s.call("POST", "/instances/"+s.frpc+"/control", obj{"action": "stop"}, 202)
+	frptest.Eventually(t, "启停的结果被扣住", func() bool { return s.gw.heldCount() == 1 })
+	// 结果未到时，上报中的旧期望状态不能触发多余的启停。
+	s.gw.deliver(protocol.TypeInstanceStatus, s.device, "", protocol.InstanceStatus{Instances: s.gw.reports(s.device), Full: true}, nil)
+	if now, _ := s.commands(s.frpc); len(now) != len(before)+1 {
+		t.Fatalf("启停命令还没有结果就再次下发: %v", now[len(before):])
+	}
+	s.gw.release()
 	frptest.Eventually(t, "停止", func() bool {
 		i := s.get(s.frpc)
 		return i.ActualState == "stopped" && i.Sync.Status == "synced"
