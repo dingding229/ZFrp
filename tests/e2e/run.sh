@@ -104,7 +104,7 @@ for i in {1..30}; do if "${D[@]}" logs frpc3 | grep -q 'port already used'; then
 "${D[@]}" logs frpc3 | grep -q 'port already used'; wait_probe tcp frps1 10001
 echo 'PASS port conflict rejected'
 # Wrong token: use a one-shot client and inspect the explicit auth error.
-sed "s/$TOKEN/wrong-token/" runtime/frpc2.toml > runtime/bad-token.toml
+sed "s/$TOKEN/$(openssl rand -hex 24)/" runtime/frpc2.toml > runtime/bad-token.toml
 set +e
 "${D[@]}" run --rm --no-deps frpc2 frpc -c /config/bad-token.toml > artifacts/bad-token.log 2>&1
 status=$?
