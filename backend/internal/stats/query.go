@@ -135,13 +135,16 @@ func effectiveRange(bt bucketTable, from, to time.Time, loc *time.Location) Rang
 	return Range{Granularity: "hour", From: hour(from), To: end}
 }
 
-func (r Range) headers(w http.ResponseWriter) {
-	w.Header().Set("X-Stats-Granularity", r.Granularity)
-	w.Header().Set("X-Stats-From", r.From.UTC().Format(time.RFC3339))
-	w.Header().Set("X-Stats-To", r.To.UTC().Format(time.RFC3339))
-	if r.Saturated {
-		w.Header().Set("X-Stats-Saturated", "true")
-	}
+// effectiveWindow is shared by both JSON results. Curves already have a
+// granularity field, so only rankings need an effective_bucket field.
+type effectiveWindow struct {
+	EffectiveFrom time.Time `json:"effective_from"`
+	EffectiveTo   time.Time `json:"effective_to"`
+	Saturated     bool      `json:"saturated,omitempty"`
+}
+
+func (r Range) responseWindow() effectiveWindow {
+	return effectiveWindow{EffectiveFrom: r.From.UTC(), EffectiveTo: r.To.UTC()}
 }
 
 func addBytes(a, b int64) int64 {
@@ -209,10 +212,10 @@ type point struct {
 }
 
 type series struct {
+	effectiveWindow
 	Granularity string  `json:"granularity"`
 	Total       Traffic `json:"total"`
 	Points      []point `json:"points"`
-	saturated   bool
 }
 
 func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Scope, loc *time.Location) (series, error) {
@@ -225,6 +228,7 @@ func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Sc
 	if err != nil {
 		return out, err
 	}
+	out.effectiveWindow = effectiveRange(bt, from, to, loc).responseWindow()
 	cond, args := where(bt, a, b, s)
 	rows, err := m.DB.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s,bytes_in,bytes_out,max_conns FROM %[2]s%[3]s ORDER BY %[1]s`, bt.key, bt.table, cond), args...)
 	if err != nil {
@@ -257,7 +261,7 @@ func (m *Module) traffic(ctx context.Context, g string, from, to time.Time, s Sc
 		}
 		out.Points[n-1].Traffic.add(p.Traffic)
 		out.Points[n-1].MaxConns = max(out.Points[n-1].MaxConns, p.MaxConns)
-		out.saturated = out.Total.add(p.Traffic) || out.saturated
+		out.Saturated = out.Total.add(p.Traffic) || out.Saturated
 	}
 
 	return out, rows.Err()
@@ -319,13 +323,13 @@ func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	bt := selectedTable(from, to, now, loc, cfg.HourlyStatsDays, g == "day", false)
-	span := effectiveRange(bt, from, to, loc)
-	out, err := m.traffic(r.Context(), span.Granularity, from, to, s, loc)
+	if bt == dayBuckets {
+		g = "day"
+	}
+	out, err := m.traffic(r.Context(), g, from, to, s, loc)
 	if err != nil {
 		return err
 	}
-	span.Saturated = out.saturated
-	span.headers(w)
 	return httpapi.WriteJSON(w, http.StatusOK, out)
 }
 
@@ -335,6 +339,12 @@ type topItem struct {
 	Deleted   bool   `json:"deleted"`
 	saturated bool
 	Traffic
+}
+
+type topResponse struct {
+	effectiveWindow
+	EffectiveBucket string    `json:"effective_bucket"`
+	Items           []topItem `json:"items"`
 }
 
 func (m *Module) top(ctx context.Context, by string, limit int, from, to time.Time, loc *time.Location) ([]topItem, error) {
@@ -515,11 +525,9 @@ func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	span := effectiveRange(bt, from, to, loc)
+	out := topResponse{effectiveWindow: span.responseWindow(), EffectiveBucket: span.Granularity, Items: items}
 	for _, item := range items {
-		span.Saturated = span.Saturated || item.saturated
+		out.Saturated = out.Saturated || item.saturated
 	}
-	span.headers(w)
-	return httpapi.WriteJSON(w, http.StatusOK, struct {
-		Items []topItem `json:"items"`
-	}{items})
+	return httpapi.WriteJSON(w, http.StatusOK, out)
 }

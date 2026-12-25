@@ -196,6 +196,17 @@ func TestOverflowDoesNotPoisonBucketsOrQueries(t *testing.T) {
 	if err != nil || len(top) != 1 || top[0].Traffic != want {
 		t.Fatalf("overflow top %+v %v", top, err)
 	}
+	h := statsHTTP(t, m)
+	q := url.Values{"from": {from.Format(time.RFC3339Nano)}, "to": {to.Format(time.RFC3339Nano)}}
+	for _, path := range []string{"/stats/traffic?", "/stats/top?by=frps&"} {
+		w := callStats(t, h, path+q.Encode(), 200)
+		var v struct {
+			Saturated bool `json:"saturated"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || !v.Saturated || w.Header().Get("X-Stats-Saturated") != "" {
+			t.Fatalf("missing JSON saturation: %s (%v)", w.Body.String(), err)
+		}
+	}
 }
 
 func TestQueryHTTPFallbackDefaultsAndDimensions(t *testing.T) {
@@ -219,22 +230,36 @@ func TestQueryHTTPFallbackDefaultsAndDimensions(t *testing.T) {
 	}
 	h := statsHTTP(t, m)
 	q := url.Values{"from": {from.Format(time.RFC3339)}, "to": {to.Format(time.RFC3339)}}
-	checkHeaders := func(w *httptest.ResponseRecorder) {
+	checkRange := func(w *httptest.ResponseRecorder, field string, expected Range) {
 		t.Helper()
-		if w.Header().Get("X-Stats-Granularity") != "day" || w.Header().Get("X-Stats-From") != r.From.Format(time.RFC3339) || w.Header().Get("X-Stats-To") != r.To.Format(time.RFC3339) {
-			t.Fatalf("incorrect range: %v", w.Header())
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		var bucket string
+		var from, to time.Time
+		if json.Unmarshal(payload[field], &bucket) != nil || json.Unmarshal(payload["effective_from"], &from) != nil || json.Unmarshal(payload["effective_to"], &to) != nil || bucket != expected.Granularity || !from.Equal(expected.From) || !to.Equal(expected.To) {
+			t.Fatalf("wrong effective range: %s", w.Body.String())
+		}
+		if field == "granularity" && payload["effective_bucket"] != nil {
+			t.Fatal("duplicate granularity on curve")
+		}
+		for name := range w.Header() {
+			if strings.HasPrefix(name, "X-Stats-") {
+				t.Fatalf("unexpected stats header %s", name)
+			}
 		}
 	}
 	w := callStats(t, h, "/stats/traffic?"+q.Encode(), 200)
-	checkHeaders(w)
+	checkRange(w, "granularity", r)
 	var s series
 	if err := json.Unmarshal(w.Body.Bytes(), &s); err != nil || s.Granularity != "day" || s.Total != expected || len(s.Points) != 2 {
 		t.Fatalf("fallback series %+v %v", s, err)
 	}
 	for _, by := range []string{"tunnel", "node", "frps"} {
 		w := callStats(t, h, "/stats/top?by="+by+"&"+q.Encode(), 200)
-		checkHeaders(w)
-		var v struct{ Items []topItem }
+		checkRange(w, "effective_bucket", r)
+		var v topResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
 			t.Fatal(err)
 		}
@@ -253,8 +278,13 @@ func TestQueryHTTPFallbackDefaultsAndDimensions(t *testing.T) {
 		callStats(t, h, path, 400)
 	}
 	w = callStats(t, h, "/stats/traffic", 200)
-	if w.Header().Get("X-Stats-Granularity") != "hour" {
-		t.Fatal("wrong default granularity")
+	if err := json.Unmarshal(w.Body.Bytes(), &s); err != nil || s.Granularity != "hour" || s.EffectiveFrom.IsZero() || s.EffectiveTo.IsZero() {
+		t.Fatalf("wrong default range: %s (%v)", w.Body.String(), err)
+	}
+	empty := callStats(t, h, "/stats/traffic?tunnel_id=not-sampled&"+q.Encode(), 200)
+	checkRange(empty, "granularity", r)
+	if err := json.Unmarshal(empty.Body.Bytes(), &s); err != nil || s.Points == nil || len(s.Points) != 0 {
+		t.Fatalf("empty series: %s (%v)", empty.Body.String(), err)
 	}
 	w = callStats(t, h, "/stats/top", 200)
 	if !strings.Contains(w.Body.String(), `"id":"t1"`) {
