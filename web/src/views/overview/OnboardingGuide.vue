@@ -4,13 +4,20 @@ import { NButton, NCard, NIcon, NTag } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
 import { useRouter, type RouteLocationRaw } from 'vue-router'
 
+export interface OnboardingKnown {
+  nodes: boolean
+  frps: boolean
+  frpc: boolean
+  tunnels: boolean
+}
+
 const props = defineProps<{
   nodesTotal: number
   nodesOnline: number
   frpsTotal: number
   frpcTotal: number
   tunnelsTotal: number
-  dataReady: boolean
+  known: OnboardingKnown
 }>()
 
 const router = useRouter()
@@ -21,6 +28,7 @@ interface GuideStep {
   title: string
   description: string
   nextHint: string
+  known: boolean
   done: boolean
   statusText: string
   actionLabel: string
@@ -37,15 +45,20 @@ const steps = computed<GuideStep[]>(() => [
       props.nodesTotal > 0 && props.nodesOnline === 0
         ? '已创建节点记录，请在设备上执行安装命令并等待上线。'
         : '完成后即可在该节点部署 frps 或将其连接到服务端。',
-    done: props.nodesTotal > 0 && props.nodesOnline > 0,
-    statusText:
-      props.nodesTotal === 0
+    known: props.known.nodes,
+    done: props.known.nodes && props.nodesTotal > 0 && props.nodesOnline > 0,
+    statusText: !props.known.nodes
+      ? '状态未知'
+      : props.nodesTotal === 0
         ? '未接入'
         : props.nodesOnline > 0
           ? `已上线 ${props.nodesOnline}/${props.nodesTotal}`
           : `已注册 ${props.nodesTotal} 台（等待上线）`,
-    actionLabel: props.nodesTotal === 0 ? '创建注册码' : '管理设备',
-    to: { name: 'devices', query: props.nodesTotal === 0 ? { action: 'enroll' } : undefined },
+    actionLabel: props.known.nodes && props.nodesTotal === 0 ? '创建注册码' : '管理设备',
+    to: {
+      name: 'devices',
+      query: props.known.nodes && props.nodesTotal === 0 ? { action: 'enroll' } : undefined,
+    },
   },
   {
     key: 'frps',
@@ -53,10 +66,18 @@ const steps = computed<GuideStep[]>(() => [
     title: '新建服务端（frps）',
     description: '在公网节点（frps 或 hybrid）上配置监听端口、公网地址与允许端口范围。',
     nextHint: '创建后即可让内网设备通过该服务端建立连接。',
-    done: props.frpsTotal > 0,
-    statusText: props.frpsTotal > 0 ? `已创建 ${props.frpsTotal} 台` : '未创建',
-    actionLabel: props.frpsTotal === 0 ? '新建 frps' : '查看 frps',
-    to: { name: 'frps', query: props.frpsTotal === 0 ? { action: 'create' } : undefined },
+    known: props.known.frps,
+    done: props.known.frps && props.frpsTotal > 0,
+    statusText: !props.known.frps
+      ? '状态未知'
+      : props.frpsTotal > 0
+        ? `已创建 ${props.frpsTotal} 台`
+        : '未创建',
+    actionLabel: props.known.frps && props.frpsTotal === 0 ? '新建 frps' : '查看 frps',
+    to: {
+      name: 'frps',
+      query: props.known.frps && props.frpsTotal === 0 ? { action: 'create' } : undefined,
+    },
   },
   {
     key: 'frpc',
@@ -64,10 +85,19 @@ const steps = computed<GuideStep[]>(() => [
     title: '连接设备（frpc）',
     description: '为内网设备（frpc 或 hybrid）绑定一台已创建的 frps 服务端。',
     nextHint: '连接下发并生效后，即可在这条连接上创建隧道。',
-    done: props.frpcTotal > 0,
-    statusText: props.frpcTotal > 0 ? `已连接 ${props.frpcTotal} 个` : '未连接',
-    actionLabel: props.frpcTotal === 0 ? '连接 frps' : '查看连接',
-    to: { name: 'devices', query: props.frpcTotal === 0 ? { action: 'connect' } : { tab: 'frpc' } },
+    known: props.known.frpc,
+    done: props.known.frpc && props.frpcTotal > 0,
+    statusText: !props.known.frpc
+      ? '状态未知'
+      : props.frpcTotal > 0
+        ? `已连接 ${props.frpcTotal} 个`
+        : '未连接',
+    actionLabel: props.known.frpc && props.frpcTotal === 0 ? '连接 frps' : '查看连接',
+    to: {
+      name: 'devices',
+      query:
+        props.known.frpc && props.frpcTotal === 0 ? { action: 'connect' } : { tab: 'frpc' },
+    },
   },
   {
     key: 'tunnel',
@@ -75,15 +105,25 @@ const steps = computed<GuideStep[]>(() => [
     title: '新建隧道并访问',
     description: '选择协议类型、配置本地服务端口并检查冲突，保存后即可复制访问地址。',
     nextHint: 'stcp / sudp / xtcp 类型还需在同一 frps 的访问端设备创建访问端。',
-    done: props.tunnelsTotal > 0,
-    statusText: props.tunnelsTotal > 0 ? `已创建 ${props.tunnelsTotal} 条` : '未创建',
-    actionLabel: props.tunnelsTotal === 0 ? '新建隧道' : '管理隧道',
-    to: { name: 'tunnels', query: props.tunnelsTotal === 0 ? { action: 'create' } : undefined },
+    known: props.known.tunnels,
+    done: props.known.tunnels && props.tunnelsTotal > 0,
+    statusText: !props.known.tunnels
+      ? '状态未知'
+      : props.tunnelsTotal > 0
+        ? `已创建 ${props.tunnelsTotal} 条`
+        : '未创建',
+    actionLabel: props.known.tunnels && props.tunnelsTotal === 0 ? '新建隧道' : '管理隧道',
+    to: {
+      name: 'tunnels',
+      query: props.known.tunnels && props.tunnelsTotal === 0 ? { action: 'create' } : undefined,
+    },
   },
 ])
 
-const allDone = computed(() => props.dataReady && steps.value.every((s) => s.done))
-const currentStep = computed(() => steps.value.find((s) => !s.done) ?? null)
+const anyKnown = computed(() => Object.values(props.known).some(Boolean))
+const allKnown = computed(() => Object.values(props.known).every(Boolean))
+const allDone = computed(() => allKnown.value && steps.value.every((s) => s.done))
+const currentStep = computed(() => steps.value.find((s) => s.known && !s.done) ?? null)
 const collapsed = ref(false)
 const userToggled = ref(false)
 
@@ -110,11 +150,19 @@ function toggleCollapsed() {
         <div class="onboarding-title-wrap">
           <NIcon :component="Compass" :size="18" aria-hidden="true" />
           <span class="onboarding-title">快速上手流程</span>
-          <NTag v-if="dataReady" size="small" :type="allDone ? 'success' : 'info'" :bordered="false">
+          <NTag
+            v-if="anyKnown && (allDone || currentStep)"
+            size="small"
+            :type="allDone ? 'success' : 'info'"
+            :bordered="false"
+          >
             <template #icon>
               <NIcon :component="allDone ? CheckCircle2 : Wifi" aria-hidden="true" />
             </template>
             {{ allDone ? '已完成基础配置' : `当前第 ${currentStep?.index ?? 1} 步` }}
+          </NTag>
+          <NTag v-else-if="anyKnown && !allKnown" size="small" :bordered="false">
+            部分状态未知
           </NTag>
         </div>
         <NButton size="small" quaternary @click="toggleCollapsed">
@@ -124,7 +172,7 @@ function toggleCollapsed() {
     </template>
 
     <div v-if="!collapsed" class="onboarding-body">
-      <div v-if="dataReady && currentStep" class="next-step-banner" role="status">
+      <div v-if="currentStep" class="next-step-banner" role="status">
         <span class="next-step-label">下一步建议：</span>
         <span>
           第 {{ currentStep.index }} 步「{{ currentStep.title }}」— {{ currentStep.nextHint }}
@@ -137,25 +185,32 @@ function toggleCollapsed() {
           :key="step.key"
           class="step-item"
           :class="{
-            'step-item-active': dataReady && currentStep?.key === step.key,
-            'step-item-done': dataReady && step.done,
+            'step-item-active': currentStep?.key === step.key,
+            'step-item-done': step.done,
           }"
         >
           <div class="step-top">
             <div class="step-heading">
               <NIcon
-                :component="dataReady && step.done ? CheckCircle2 : Circle"
+                :component="step.done ? CheckCircle2 : Circle"
                 :size="18"
                 class="step-icon"
-                :class="{ 'step-icon-done': dataReady && step.done }"
+                :class="{ 'step-icon-done': step.done }"
                 aria-hidden="true"
               />
               <span class="step-name">{{ step.index }}. {{ step.title }}</span>
             </div>
             <NTag
-              v-if="dataReady"
               size="small"
-              :type="step.done ? 'success' : currentStep?.key === step.key ? 'info' : 'default'"
+              :type="
+                !step.known
+                  ? 'default'
+                  : step.done
+                    ? 'success'
+                    : currentStep?.key === step.key
+                      ? 'info'
+                      : 'default'
+              "
               :bordered="false"
             >
               {{ step.statusText }}
@@ -165,7 +220,7 @@ function toggleCollapsed() {
           <div class="step-action">
             <NButton
               size="small"
-              :type="dataReady && currentStep?.key === step.key ? 'primary' : 'default'"
+              :type="currentStep?.key === step.key ? 'primary' : 'default'"
               secondary
               @click="router.push(step.to)"
             >

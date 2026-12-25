@@ -10,13 +10,13 @@ import {
   Server,
 } from 'lucide-vue-next'
 import { NButton, NCard, NIcon, NSpin, NTag } from 'naive-ui'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { EmptyState, ErrorAlert, PageHeader, StatusBadge } from '@/components'
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/utils/format'
-import OnboardingGuide from './overview/OnboardingGuide.vue'
+import OnboardingGuide, { type OnboardingKnown } from './overview/OnboardingGuide.vue'
 
 type OverviewData = Schemas['Overview']
 type SystemInfoData = Schemas['SystemInfo']
@@ -29,24 +29,27 @@ const overviewError = ref<unknown>(null)
 const systemInfo = ref<SystemInfoData | null>(null)
 const systemInfoError = ref<unknown>(null)
 
-// 当 /overview 尚未实现（如返回 501）时，补充读取核心列表数量，保证引导进度准确且不依赖假数据
+let loadSeq = 0
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+
+// 当 /overview 尚未实现（如返回 501）时，分别记录各个接口是否成功，失败项不视为 0
 const fallbackCounts = ref<{
   nodesTotal: number
   nodesOnline: number
   frpsTotal: number
   frpcTotal: number
   tunnelsTotal: number
-  ready: boolean
+  known: OnboardingKnown
 }>({
   nodesTotal: 0,
   nodesOnline: 0,
   frpsTotal: 0,
   frpcTotal: 0,
   tunnelsTotal: 0,
-  ready: false,
+  known: { nodes: false, frps: false, frpc: false, tunnels: false },
 })
 
-async function loadFallbackCounts() {
+async function loadFallbackCounts(seq: number) {
   const [nodesRes, frpsRes, frpcRes, tunnelsRes] = await Promise.allSettled([
     unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })),
     unwrap(api.GET('/frps')),
@@ -54,26 +57,37 @@ async function loadFallbackCounts() {
     unwrap(api.GET('/tunnels', { params: { query: { page: 1, page_size: 1 } } })),
   ])
 
-  const anySucceeded =
-    nodesRes.status === 'fulfilled' ||
-    frpsRes.status === 'fulfilled' ||
-    frpcRes.status === 'fulfilled' ||
-    tunnelsRes.status === 'fulfilled'
+  if (seq !== loadSeq) return
+
+  let onlineCount = 0
+  if (nodesRes.status === 'fulfilled') {
+    onlineCount = nodesRes.value.items.filter((n) => n.online).length
+    if (nodesRes.value.total > nodesRes.value.items.length) {
+      const onlineRes = await unwrap(
+        api.GET('/nodes', { params: { query: { page: 1, page_size: 1, online: true } } }),
+      ).catch(() => null)
+      if (seq !== loadSeq) return
+      if (onlineRes) onlineCount = onlineRes.total
+    }
+  }
 
   fallbackCounts.value = {
     nodesTotal: nodesRes.status === 'fulfilled' ? nodesRes.value.total : 0,
-    nodesOnline:
-      nodesRes.status === 'fulfilled'
-        ? nodesRes.value.items.filter((n) => n.online).length
-        : 0,
+    nodesOnline: onlineCount,
     frpsTotal: frpsRes.status === 'fulfilled' ? frpsRes.value.items.length : 0,
     frpcTotal: frpcRes.status === 'fulfilled' ? frpcRes.value.items.length : 0,
     tunnelsTotal: tunnelsRes.status === 'fulfilled' ? tunnelsRes.value.total : 0,
-    ready: anySucceeded,
+    known: {
+      nodes: nodesRes.status === 'fulfilled',
+      frps: frpsRes.status === 'fulfilled',
+      frpc: frpcRes.status === 'fulfilled',
+      tunnels: tunnelsRes.status === 'fulfilled',
+    },
   }
 }
 
 async function loadAll() {
+  const seq = ++loadSeq
   loading.value = true
   overviewError.value = null
   systemInfoError.value = null
@@ -83,12 +97,15 @@ async function loadAll() {
     unwrap(api.GET('/system/info')),
   ])
 
+  if (seq !== loadSeq) return
+
   if (ovResult.status === 'fulfilled') {
     overview.value = ovResult.value
   } else {
     overview.value = null
     overviewError.value = ovResult.reason
-    await loadFallbackCounts()
+    await loadFallbackCounts(seq)
+    if (seq !== loadSeq) return
   }
 
   if (sysResult.status === 'fulfilled') {
@@ -98,7 +115,17 @@ async function loadAll() {
     systemInfoError.value = sysResult.reason
   }
 
-  loading.value = false
+  if (seq === loadSeq) {
+    loading.value = false
+  }
+}
+
+function scheduleRefresh() {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void loadAll()
+  }, 250)
 }
 
 const guideCounts = computed(() => {
@@ -109,7 +136,7 @@ const guideCounts = computed(() => {
       frpsTotal: overview.value.frps.total,
       frpcTotal: overview.value.frpc.total,
       tunnelsTotal: overview.value.tunnels.total,
-      ready: true,
+      known: { nodes: true, frps: true, frpc: true, tunnels: true },
     }
   }
   return fallbackCounts.value
@@ -134,16 +161,20 @@ useRealtimeSubscription(
   ['node.changed', 'instance.changed', 'tunnel.changed', 'alert.changed', 'node.event', 'traffic.updated'],
   {
     onEvent: () => {
-      void loadAll()
+      scheduleRefresh()
     },
     onResync: () => {
-      void loadAll()
+      scheduleRefresh()
     },
   },
 )
 
 onMounted(() => {
   void loadAll()
+})
+
+onUnmounted(() => {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
 })
 </script>
 
@@ -166,7 +197,7 @@ onMounted(() => {
       :frps-total="guideCounts.frpsTotal"
       :frpc-total="guideCounts.frpcTotal"
       :tunnels-total="guideCounts.tunnelsTotal"
-      :data-ready="guideCounts.ready"
+      :known="guideCounts.known"
     />
 
     <ErrorAlert v-if="overviewError" :error="overviewError" retryable @retry="loadAll" />
