@@ -90,7 +90,24 @@ finish() {
 trap finish EXIT
 
 # Lock FD is inherited by the worker and stays open in this supervisor through cleanup.
-exec 9>"${E2E_LOCK_FILE:-/root/docker/ZFrp/.build.lock}"
+: "${ZFRP_TEST_ROOT:?Set ZFRP_TEST_ROOT to the dedicated test root}"
+: "${E2E_LOCK_FILE:=$ZFRP_TEST_ROOT/.build.lock}"
+[[ ! -L $E2E_LOCK_FILE ]] || { echo 'FAIL: unsafe root lock' >&2; exit 1; }
+lock_dir=/run/lock/zfrp-test
+mkdir -p -m 700 "$lock_dir"
+[[ -d $lock_dir && ! -L $lock_dir && -O $lock_dir && ! -L $lock_dir/build.lock ]] || { echo 'FAIL: unsafe host lock' >&2; exit 1; }
+exec 9>>"$E2E_LOCK_FILE" 8>>"$lock_dir/build.lock"
+wait_build_lock() {
+  local fd=$1 label=$2 deadline=$((SECONDS + 1800)) next=0
+  until flock -n "$fd"; do
+    ((interrupted == 0)) || return 130
+    if ((SECONDS >= deadline)); then echo "FAIL: $label lock timed out" >&2; return 124; fi
+    if ((SECONDS >= next)); then echo "Waiting for $label build lock (up to 30 minutes)..."; next=$((SECONDS + 60)); fi
+    sleep 2
+  done
+}
+wait_build_lock 9 root
+wait_build_lock 8 host
 if ((interrupted == 0)); then
   setsid bash ./main.sh &
   worker=$!

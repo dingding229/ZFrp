@@ -18,14 +18,23 @@ def main():
 
     def create(name):
         return expect(admin, 'POST', '/enrollments', 201,
-                      {'node_name': name, 'role': 'frpc', 'expires_in_minutes': 5})
+                      {'node_name': name, 'role': 'frpc', 'expires_in_minutes': 5, 'allow_insecure': True})
 
     def enroll(code, secret):
         return {'code': code, 'secret_sha256': hashlib.sha256(secret).hexdigest(),
                 'hostname': 'e2e-device', 'os': 'linux', 'arch': 'amd64',
                 'agent_version': 'e2e'}
 
+    default = expect(admin, 'POST', '/enrollments', 201,
+                     {'node_name': 'e2e-secure-default', 'role': 'frpc', 'expires_in_minutes': 5})
+    assert default['install_command'].startswith('#') and '\n' not in default['install_command']
+    assert 'curl ' not in default['install_command'] and 'wget ' not in default['install_command']
+    assert default['code'] not in default['install_command'] and default['code'] not in default['compose']
+    expect(admin, 'DELETE', '/enrollments/' + default['enrollment']['id'], 204)
     made = create('e2e-registered')
+    assert made['code'] not in made['install_command'] and made['code'] not in made['compose']
+    assert '--allow-insecure' in made['install_command'] and 'curl ' in made['install_command']
+    assert '${ZFRP_ENROLL_CODE' in made['compose']
     material = enroll(made['code'], secrets.token_bytes(32))
     first = expect(agent, 'POST', '/agent/enroll', 200, material)
     assert expect(agent, 'POST', '/agent/enroll', 200, material) == first
@@ -49,6 +58,7 @@ def main():
         raise AssertionError('enrollment did not expire within budget')
     expect(agent, 'POST', '/agent/enroll', 401, enroll(pending['code'], secrets.token_bytes(32)))
     with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
+        assert db.execute("SELECT count(*) FROM audit_logs WHERE action='enrollment.create' AND detail LIKE '%allow_insecure%true%'").fetchone()[0] >= 1
         assert db.execute('SELECT count(*) FROM nodes WHERE id=?', (first['node_id'],)).fetchone()[0] == 1
         assert db.execute('SELECT used_node_id FROM enrollments WHERE id=?', (made['enrollment']['id'],)).fetchone()[0] == first['node_id']
         assert db.execute('SELECT count(*) FROM nodes WHERE name IN (?,?)', ('e2e-revoked', 'e2e-expired')).fetchone()[0] == 0
