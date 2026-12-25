@@ -5,12 +5,11 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/frpc"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
-	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/instance"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
@@ -53,29 +52,14 @@ var (
 	_ frpc.ProxySource = (*Module)(nil)
 )
 
-func New(d Deps) *Module { return &Module{d} }
-
-func (m *Module) Lookup(context.Context, []string) (map[string]Ref, error) {
-	return nil, apierr.NotImplemented("tunnel.lookup")
-}
-func (m *Module) List(context.Context) ([]Ref, error) {
-	return nil, apierr.NotImplemented("tunnel.list")
-}
-func (m *Module) ProxiesFor(context.Context, store.Querier, string) (frpc.Proxies, error) {
-	return frpc.Proxies{}, apierr.NotImplemented("tunnel.proxies")
-}
-
-func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /tunnels", httpapi.Admin, httpapi.Todo("tunnel.list"))
-	r.Handle("POST /tunnels", httpapi.Admin, httpapi.Todo("tunnel.create"))
-	r.Handle("POST /tunnels/check", httpapi.Admin, httpapi.Todo("tunnel.check"))
-	r.Handle("POST /tunnels/batch", httpapi.Admin, httpapi.Todo("tunnel.batch"))
-	r.Handle("GET /tunnels/{id}", httpapi.Admin, httpapi.Todo("tunnel.get"))
-	r.Handle("PATCH /tunnels/{id}", httpapi.Admin, httpapi.Todo("tunnel.update"))
-	r.Handle("DELETE /tunnels/{id}", httpapi.Admin, httpapi.Todo("tunnel.delete"))
-	r.Handle("GET /visitors", httpapi.Admin, httpapi.Todo("visitor.list"))
-	r.Handle("POST /visitors", httpapi.Admin, httpapi.Todo("visitor.create"))
-	r.Handle("GET /visitors/{id}", httpapi.Admin, httpapi.Todo("visitor.get"))
-	r.Handle("PATCH /visitors/{id}", httpapi.Admin, httpapi.Todo("visitor.update"))
-	r.Handle("DELETE /visitors/{id}", httpapi.Admin, httpapi.Todo("visitor.delete"))
+func New(d Deps) *Module {
+	m := &Module{d}
+	if d.Servers != nil {
+		d.Servers.RegisterTunnelChecker(m)
+	}
+	if d.Gateway != nil {
+		d.Gateway.Handle(protocol.TypeInstanceStatus, m.handleStatus)
+		d.Gateway.OnConnect(m.onConnect)
+	}
+	return m
 }
