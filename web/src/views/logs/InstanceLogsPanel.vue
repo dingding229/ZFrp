@@ -11,10 +11,10 @@ import {
   NTag,
   type SelectOption,
 } from 'naive-ui'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
-import { useRealtimeStore, useRealtimeSubscription } from '@/api/realtime'
+import { useRealtimeStore, useRealtimeSubscription, type UseRealtimeOptions } from '@/api/realtime'
 import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { formatDateTime } from '@/utils/format'
 import {
@@ -31,6 +31,8 @@ type NodeItem = Schemas['Node']
 type LogChunk = Schemas['LogChunk']
 type LogLine = Schemas['LogLine']
 
+type SubState = 'idle' | 'waiting_confirm' | 'subscribed' | 'timed_out' | 'sub_error'
+
 const LEVEL_OPTIONS: SelectOption[] = [
   { label: '全部级别', value: 'all' },
   { label: 'TRACE 及以上', value: 'trace' },
@@ -46,7 +48,7 @@ const MAX_LINES_OPTIONS: SelectOption[] = [
   { label: '最多 5,000 行', value: 5000 },
 ]
 
-const WS_READY_WAIT_MS = 5000
+const SUB_CONFIRM_TIMEOUT_MS = 10_000
 
 const route = useRoute()
 const router = useRouter()
@@ -54,8 +56,9 @@ const realtime = useRealtimeStore()
 const viewerRef = ref<InstanceType<typeof VirtualLogViewer> | null>(null)
 
 const loadingMeta = ref(false)
-const waitingWsReady = ref(false)
-const wsFallbackLoaded = ref(false)
+const subState = ref<SubState>('idle')
+const subErrorDetail = ref('')
+const subSuspended = ref(false)
 const loadingLogs = ref(false)
 const loadingMore = ref(false)
 const metaError = ref<unknown>(null)
@@ -82,7 +85,6 @@ const pausedBufferedCount = ref(0)
 const pausedNeedsResync = ref(false)
 const historyHeldCount = ref(0)
 const inspectedLine = ref<LogDisplayLine | null>(null)
-const localSubError = ref('')
 
 let nextSeqId = 1
 const allocSeq = () => {
@@ -96,10 +98,11 @@ let activeQuerySeq = 0
 let activeAbortController: AbortController | null = null
 let metaFetchSeq = 0
 let metaRefreshTimer: ReturnType<typeof setTimeout> | null = null
-let wsWaitTimer: ReturnType<typeof setTimeout> | null = null
+let subConfirmTimer: ReturnType<typeof setTimeout> | null = null
 let gapFillRunning = false
 let queuedGapReason: string | null = null
-let needsPostSubscribeReconcile = false
+let hasLoadedInitialForSub = false
+let loadedForInstanceId: string | null = null
 let initialQueryHandled = false
 
 // 非响应式缓冲队列
@@ -129,6 +132,11 @@ const isLogsOfflineError = computed(
   () => logsError.value instanceof ApiError && logsError.value.code === 'node_offline',
 )
 
+const expectedLogTopic = computed(() => {
+  if (!selectedInstanceId.value || isNodeOffline.value || subSuspended.value) return ''
+  return `logs:${selectedInstanceId.value}`
+})
+
 const instanceOptions = computed<SelectOption[]>(() =>
   instances.value.map((ins) => {
     const node = nodesMap.value[ins.node_id]
@@ -142,8 +150,8 @@ const instanceOptions = computed<SelectOption[]>(() =>
 
 const activeTopics = computed(() => {
   const topics = ['node.changed', 'instance.changed']
-  if (selectedInstanceId.value && !isNodeOffline.value) {
-    topics.push(`logs:${selectedInstanceId.value}`)
+  if (expectedLogTopic.value) {
+    topics.push(expectedLogTopic.value)
   }
   return topics
 })
@@ -152,14 +160,20 @@ const subscriptionBadge = computed(() => {
   if (!selectedInstanceId.value || isNodeOffline.value) {
     return { type: 'default' as const, text: '未订阅实时流' }
   }
-  if (localSubError.value) {
-    return { type: 'error' as const, text: `实时订阅异常：${localSubError.value}` }
+  if (subState.value === 'sub_error') {
+    return { type: 'error' as const, text: `订阅失败：${subErrorDetail.value}` }
+  }
+  if (subState.value === 'timed_out') {
+    return { type: 'warning' as const, text: '等待设备订阅确认超时' }
   }
   if (!realtime.isConnected) {
     return {
       type: 'warning' as const,
       text: realtime.status === 'reconnecting' ? '实时连接重连中' : '实时连接初始化中',
     }
+  }
+  if (subState.value === 'waiting_confirm') {
+    return { type: 'info' as const, text: '等待设备确认订阅…' }
   }
   if (paused.value) {
     return { type: 'warning' as const, text: '实时追加已暂停' }
@@ -174,11 +188,25 @@ const lineCount = computed(
   () => displayItems.value.filter((item) => item.kind === 'line').length,
 )
 
-function clearWsWaitTimer() {
-  if (wsWaitTimer !== null) {
-    clearTimeout(wsWaitTimer)
-    wsWaitTimer = null
+function clearSubConfirmTimer() {
+  if (subConfirmTimer !== null) {
+    clearTimeout(subConfirmTimer)
+    subConfirmTimer = null
   }
+}
+
+function armSubConfirmTimer() {
+  clearSubConfirmTimer()
+  const seq = activeQuerySeq
+  const topic = expectedLogTopic.value
+  if (!topic) return
+  subConfirmTimer = setTimeout(() => {
+    subConfirmTimer = null
+    if (seq !== activeQuerySeq || topic !== expectedLogTopic.value) return
+    if (subState.value === 'waiting_confirm') {
+      subState.value = 'timed_out'
+    }
+  }, SUB_CONFIRM_TIMEOUT_MS)
 }
 
 function clearPendingBuffers() {
@@ -242,7 +270,8 @@ function flushRealtimeBuffer() {
   )
   if (matched.length === 0) return
 
-  if (loadingLogs.value) {
+  // 首次尚未加载历史或正在加载初始历史时，先放入 duringFetchBuffer 待 fetchLatestLogs 按 id 合并
+  if (!hasLoadedInitialForSub || loadingLogs.value) {
     duringFetchBuffer.push(...matched)
     if (duringFetchBuffer.length > maxLines.value) {
       duringFetchBuffer = duringFetchBuffer.slice(-maxLines.value)
@@ -251,7 +280,8 @@ function flushRealtimeBuffer() {
     return
   }
 
-  if (gapFillRunning) {
+  // 已加载过历史、正在等待重连/再订阅确认或正在执行补齐时，放入 duringGapFillBuffer 待 fetchGapFillLogs 合并
+  if (subState.value !== 'subscribed' || gapFillRunning) {
     duringGapFillBuffer.push(...matched)
     if (duringGapFillBuffer.length > maxLines.value) {
       duringGapFillBuffer = duringGapFillBuffer.slice(-maxLines.value)
@@ -291,7 +321,7 @@ function enqueueRealtimeChunk(chunk: LogChunk) {
       pendingRealtimeBuffer = pendingRealtimeBuffer.slice(-maxLines.value)
       if (paused.value) {
         pausedNeedsResync.value = true
-      } else if (!historyMode.value) {
+      } else if (!historyMode.value && hasLoadedInitialForSub) {
         requestGapFill('高吞吐缓冲截断')
       }
     }
@@ -303,35 +333,14 @@ function enqueueRealtimeChunk(chunk: LogChunk) {
   if (dropped) {
     if (paused.value) {
       pausedNeedsResync.value = true
-    } else if (!historyMode.value) {
+    } else if (!historyMode.value && hasLoadedInitialForSub) {
       requestGapFill('实时日志触发限速丢行')
-    }
-    return
-  }
-
-  // R4：首次连接/切换订阅后收到首批实时行时按 id 补齐一次，消除订阅生效前一瞬的空窗
-  if (
-    needsPostSubscribeReconcile &&
-    !loadingLogs.value &&
-    !paused.value &&
-    !historyMode.value &&
-    Array.isArray(chunk.lines) &&
-    chunk.lines.length > 0
-  ) {
-    needsPostSubscribeReconcile = false
-    const existingIds = new Set<string>()
-    for (const item of displayItems.value) {
-      if (item.kind === 'line') existingIds.add(item.lineId)
-    }
-    const hasOverlap = chunk.lines.some((l) => existingIds.has(l.id))
-    if (!hasOverlap && existingIds.size > 0) {
-      requestGapFill('订阅与历史衔接补齐')
     }
   }
 }
 
 function requestGapFill(reason: string) {
-  if (loadingLogs.value || gapFillRunning) {
+  if (subState.value !== 'subscribed' || loadingLogs.value || gapFillRunning) {
     queuedGapReason = queuedGapReason ?? reason
     return
   }
@@ -373,7 +382,11 @@ function clearDisplay() {
 function returnToLatest() {
   historyMode.value = false
   historyHeldCount.value = 0
-  void startLogFlow()
+  if (subState.value === 'subscribed') {
+    void fetchLatestLogs()
+  } else {
+    void retrySubscription()
+  }
 }
 
 async function fetchAllNodes(): Promise<NodeItem[]> {
@@ -438,51 +451,45 @@ function scheduleMetadataRefresh() {
   }, 800)
 }
 
-/**
- * R4：先登记订阅并等待 WebSocket 连接就绪后再拉取最新历史；
- * 若超时未连上则先兜底加载历史并在连上后自动补齐。
- */
-function startLogFlow() {
-  clearWsWaitTimer()
+function startSubscriptionWait(preserveExistingForReconnect = false) {
+  clearSubConfirmTimer()
   activeQuerySeq += 1
   activeAbortController?.abort()
   activeAbortController = null
 
   const id = selectedInstanceId.value
   loadingMore.value = false
+  loadingLogs.value = false
   historyMode.value = false
   historyHeldCount.value = 0
-  truncatedAtTop.value = false
-  wsFallbackLoaded.value = false
-  clearPendingBuffers()
-  droppedTotal.value = 0
+  subErrorDetail.value = ''
+  logsError.value = null
 
-  if (!id || isNodeOffline.value) {
-    waitingWsReady.value = false
-    loadingLogs.value = false
-    logsError.value = null
+  if (!preserveExistingForReconnect) {
+    hasLoadedInitialForSub = false
+    loadedForInstanceId = id
     displayItems.value = []
     nextCursor.value = null
+    truncatedAtTop.value = false
+    clearPendingBuffers()
+    droppedTotal.value = 0
+  }
+
+  if (!id || isNodeOffline.value) {
+    subState.value = 'idle'
     return
   }
 
-  needsPostSubscribeReconcile = true
+  subState.value = 'waiting_confirm'
+  armSubConfirmTimer()
+}
 
-  if (realtime.isConnected) {
-    waitingWsReady.value = false
-    void fetchLatestLogs()
-    return
-  }
-
-  waitingWsReady.value = true
-  const waitSeq = activeQuerySeq
-  wsWaitTimer = setTimeout(() => {
-    wsWaitTimer = null
-    if (waitSeq !== activeQuerySeq || realtime.isConnected) return
-    waitingWsReady.value = false
-    wsFallbackLoaded.value = true
-    void fetchLatestLogs()
-  }, WS_READY_WAIT_MS)
+async function retrySubscription() {
+  if (!selectedInstanceId.value || isNodeOffline.value) return
+  subSuspended.value = true
+  await nextTick()
+  subSuspended.value = false
+  startSubscriptionWait(loadedForInstanceId === selectedInstanceId.value && displayItems.value.length > 0)
 }
 
 async function fetchLatestLogs() {
@@ -497,7 +504,6 @@ async function fetchLatestLogs() {
   activeAbortController = controller
   loadingLogs.value = true
   logsError.value = null
-  duringFetchBuffer = []
 
   try {
     const res = await unwrap(
@@ -529,6 +535,7 @@ async function fetchLatestLogs() {
 
     const merged = mergeHistoryAndRealtime(filteredHistory, duringFetchBuffer)
     duringFetchBuffer = []
+    loadedForInstanceId = id
 
     const capped = merged.length > maxLines.value ? merged.slice(-maxLines.value) : merged
     displayItems.value = capped
@@ -633,7 +640,6 @@ async function loadEarlierLogs() {
   const cursor = nextCursor.value
   if (!id || !cursor || loadingMore.value || loadingLogs.value) return
 
-  // 发出请求前即进入历史浏览态，避免请求在途期间新实时行挤掉头部导致空洞
   historyMode.value = true
   autoScroll.value = false
   loadingMore.value = true
@@ -695,15 +701,25 @@ async function loadEarlierLogs() {
   }
 }
 
+function handleFilterOrRefresh() {
+  if (subState.value === 'subscribed') {
+    historyMode.value = false
+    historyHeldCount.value = 0
+    void fetchLatestLogs()
+  } else {
+    void retrySubscription()
+  }
+}
+
 function applySearch() {
   activeKeyword.value = keywordInput.value
-  startLogFlow()
+  handleFilterOrRefresh()
 }
 
 function handleClearKeyword() {
   keywordInput.value = ''
   activeKeyword.value = ''
-  startLogFlow()
+  handleFilterOrRefresh()
 }
 
 function handleSelectInstance(nextId: string | null) {
@@ -726,47 +742,18 @@ watch(maxLines, (limit) => {
   }
 })
 
-watch(
-  selectedInstanceId,
-  () => {
-    localSubError.value = ''
-    startLogFlow()
-  },
-  { flush: 'post' },
-)
-
-watch(
-  () => realtime.isConnected,
-  (connected) => {
-    if (!connected) return
-    localSubError.value = ''
-    if (waitingWsReady.value && selectedInstanceId.value && !isNodeOffline.value) {
-      clearWsWaitTimer()
-      waitingWsReady.value = false
-      void fetchLatestLogs()
-    } else if (wsFallbackLoaded.value && selectedInstanceId.value && !isNodeOffline.value) {
-      wsFallbackLoaded.value = false
-      requestGapFill('实时连接就绪补齐')
-    }
-  },
-  { flush: 'post' },
-)
-
-watch(
-  () => realtime.lastError,
-  (errText) => {
-    if (errText && selectedInstanceId.value && !isNodeOffline.value) {
-      localSubError.value = errText
-    }
-  },
-)
+watch(selectedInstanceId, () => {
+  startSubscriptionWait(false)
+})
 
 watch(isNodeOffline, (offline, prevOffline) => {
   if (prevOffline && !offline && selectedInstanceId.value) {
-    startLogFlow()
+    const keepHistory =
+      loadedForInstanceId === selectedInstanceId.value && displayItems.value.length > 0
+    startSubscriptionWait(keepHistory)
   } else if (!prevOffline && offline) {
-    clearWsWaitTimer()
-    waitingWsReady.value = false
+    clearSubConfirmTimer()
+    subState.value = 'idle'
     activeQuerySeq += 1
     activeAbortController?.abort()
     activeAbortController = null
@@ -775,37 +762,57 @@ watch(isNodeOffline, (offline, prevOffline) => {
   }
 })
 
-useRealtimeSubscription(activeTopics, {
+const realtimeOptions: UseRealtimeOptions = {
   onEvent(event) {
     if (event.topic === 'node.changed' || event.topic === 'instance.changed') {
       scheduleMetadataRefresh()
       return
     }
-    if (selectedInstanceId.value && event.topic === `logs:${selectedInstanceId.value}`) {
-      localSubError.value = ''
+    if (expectedLogTopic.value && event.topic === expectedLogTopic.value) {
       const payload = event.data as LogChunk | undefined
       if (payload) enqueueRealtimeChunk(payload)
     }
   },
+  onSubscribed(topic) {
+    if (!expectedLogTopic.value || topic !== expectedLogTopic.value) return
+    clearSubConfirmTimer()
+    subState.value = 'subscribed'
+    subErrorDetail.value = ''
+    if (!hasLoadedInitialForSub) {
+      hasLoadedInitialForSub = true
+      void fetchLatestLogs()
+      return
+    }
+    // 设备断线重连后再次确认订阅，或 WS 重连重新确认：按 LogLine.id 补齐期间漏行
+    if (paused.value) {
+      pausedNeedsResync.value = true
+    } else if (!historyMode.value) {
+      requestGapFill('设备或实时连接重新确认订阅')
+    }
+  },
+  onSubscribeError(topic, err) {
+    if (!expectedLogTopic.value || topic !== expectedLogTopic.value) return
+    clearSubConfirmTimer()
+    subState.value = 'sub_error'
+    subErrorDetail.value = err.message || err.code || '日志订阅失败'
+  },
   onResync() {
     scheduleMetadataRefresh()
     if (!selectedInstanceId.value || isNodeOffline.value) return
-    if (paused.value) {
-      pausedNeedsResync.value = true
-      return
-    }
-    if (!historyMode.value) {
-      requestGapFill('实时连接重连')
-    }
+    // 断线重连后等待新的 subscribed 确认，再执行补齐（未确认前先缓存实时行）
+    subState.value = 'waiting_confirm'
+    armSubConfirmTimer()
   },
-})
+}
+
+useRealtimeSubscription(activeTopics, realtimeOptions)
 
 onMounted(() => {
   void fetchMetadata()
 })
 
 onUnmounted(() => {
-  clearWsWaitTimer()
+  clearSubConfirmTimer()
   activeAbortController?.abort()
   activeAbortController = null
   if (metaRefreshTimer !== null) {
@@ -838,7 +845,7 @@ onUnmounted(() => {
           :options="LEVEL_OPTIONS"
           aria-label="日志级别"
           class="filter-level"
-          @update:value="startLogFlow"
+          @update:value="handleFilterOrRefresh"
         />
 
         <NInput
@@ -868,7 +875,7 @@ onUnmounted(() => {
 
         <NButton
           size="small"
-          :disabled="!nextCursor || isNodeOffline || loadingLogs || waitingWsReady"
+          :disabled="!nextCursor || isNodeOffline || loadingLogs || subState !== 'subscribed'"
           :loading="loadingMore"
           @click="loadEarlierLogs"
         >
@@ -909,9 +916,9 @@ onUnmounted(() => {
 
         <NButton
           size="small"
-          :loading="loadingLogs || waitingWsReady"
+          :loading="loadingLogs || subState === 'waiting_confirm'"
           :disabled="!selectedInstanceId || isNodeOffline"
-          @click="startLogFlow"
+          @click="handleFilterOrRefresh"
         >
           <template #icon>
             <NIcon :component="RefreshCw" />
@@ -946,12 +953,22 @@ onUnmounted(() => {
       </NTag>
     </div>
 
-    <NAlert v-if="waitingWsReady" type="info" class="truncated-alert">
-      正在等待实时日志连接就绪后再加载历史，确保历史与实时衔接不丢行…
+    <NAlert v-if="subState === 'waiting_confirm'" type="info" class="truncated-alert">
+      已发送日志订阅请求，正在等待设备确认生效后再加载历史日志…
     </NAlert>
 
-    <NAlert v-else-if="wsFallbackLoaded && !realtime.isConnected" type="warning" class="truncated-alert">
-      实时连接尚未就绪，已先加载当前历史日志；连接建立后将自动按行号补齐期间新增日志。
+    <NAlert v-else-if="subState === 'timed_out'" type="warning" class="truncated-alert">
+      <div class="sub-alert-row">
+        <span>等待设备确认日志订阅超时，当前无法确定是否已有日志（若确认稍后到达将自动继续加载）。</span>
+        <NButton size="small" type="warning" secondary @click="retrySubscription">重试订阅</NButton>
+      </div>
+    </NAlert>
+
+    <NAlert v-else-if="subState === 'sub_error'" type="error" class="truncated-alert">
+      <div class="sub-alert-row">
+        <span>日志订阅失败：{{ subErrorDetail }}</span>
+        <NButton size="small" type="error" secondary @click="retrySubscription">重试订阅</NButton>
+      </div>
     </NAlert>
 
     <NAlert v-if="truncatedAtTop" type="info" class="truncated-alert">
@@ -974,7 +991,7 @@ onUnmounted(() => {
       v-else-if="logsError"
       :error="logsError"
       retryable
-      @retry="startLogFlow"
+      @retry="handleFilterOrRefresh"
     />
 
     <EmptyState
@@ -989,15 +1006,19 @@ onUnmounted(() => {
       v-model:auto-scroll="autoScroll"
       :items="displayItems"
       :reset-tick="resetTick"
-      :loading="loadingLogs || waitingWsReady"
+      :loading="loadingLogs || subState === 'waiting_confirm'"
       :empty-text="
         isNodeOffline || isLogsOfflineError
           ? '设备离线，暂无可显示的日志'
-          : waitingWsReady
-            ? '等待实时连接就绪…'
-            : loadingLogs
-              ? '正在加载日志…'
-              : '暂无匹配的日志记录'
+          : subState === 'waiting_confirm'
+            ? '等待设备确认订阅后加载历史日志…'
+            : subState === 'timed_out'
+              ? '等待订阅确认超时，请重试'
+              : subState === 'sub_error'
+                ? '日志订阅失败，请重试'
+                : loadingLogs
+                  ? '正在加载日志…'
+                  : '暂无匹配的日志记录'
       "
       @select-line="(line) => (inspectedLine = line)"
     />
@@ -1098,6 +1119,14 @@ onUnmounted(() => {
 .offline-alert,
 .truncated-alert {
   margin-bottom: 0;
+}
+
+.sub-alert-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .line-detail {
