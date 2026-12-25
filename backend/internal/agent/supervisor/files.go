@@ -1,0 +1,104 @@
+package supervisor
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+)
+
+// source 是一次下发的原始内容，config.json 与 token 都由它生成。
+type source struct {
+	Kind      protocol.Kind `json:"kind"`
+	Revision  int64         `json:"revision"`
+	Digest    string        `json:"digest"`
+	Version   string        `json:"version"`
+	Config    string        `json:"config"`
+	AuthToken string        `json:"auth_token"`
+}
+
+// state 是 state.json 的内容。
+type state struct {
+	Kind            protocol.Kind         `json:"kind"`
+	DesiredState    protocol.DesiredState `json:"desired_state"`
+	Revision        int64                 `json:"revision"` // 当前生效的修订，0 表示没有
+	Digest          string                `json:"digest"`
+	Version         string                `json:"version"`
+	HighestRevision int64                 `json:"highest_revision"`
+	Pending         *pending              `json:"pending,omitempty"`
+	Switching       *switching            `json:"switching,omitempty"`
+	Last            *lastResult           `json:"last,omitempty"`
+}
+
+// pending 是已接受、尚无结果的下发。agent 在切换前重启时，面板会重发同一命令，据此允许重新执行。
+type pending struct {
+	Revision int64  `json:"revision"`
+	Digest   string `json:"digest"`
+}
+
+// switching 存在即表示目录与进程正在切换，启动时需要恢复。
+type switching struct {
+	CommandID   string `json:"command_id"`
+	Revision    int64  `json:"revision"`
+	HadPrevious bool   `json:"had_previous"`
+}
+
+// lastResult 保存最近一次下发的结果，命令重复到达时直接返回。
+type lastResult struct {
+	CommandID string          `json:"command_id"`
+	Method    string          `json:"method"`
+	Error     *protocol.Error `json:"error,omitempty"`
+}
+
+func readJSON(p string, v any) error {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
+}
+
+func writeJSON(p string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeFile(p, raw)
+}
+
+// writeFile 以“临时文件 + fsync + 改名”写入，权限 0600。
+func writeFile(p string, data []byte) error {
+	dir := filepath.Dir(p)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), p); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func syncDir(p string) error {
+	d, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+func exists(p string) (bool, error) {
+	_, err := os.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}

@@ -1,0 +1,255 @@
+package instance
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/id"
+	"github.com/dingding229/ZFrp/backend/internal/store"
+	"github.com/dingding229/ZFrp/backend/internal/version"
+)
+
+// 修订状态，与 config_revisions.status 一致。
+const (
+	revPending    = "pending"
+	revApplying   = "applying"
+	revApplied    = "applied"
+	revRolledBack = "rolled_back"
+	revFailed     = "failed"
+	revSuperseded = "superseded"
+)
+
+const reasonRedeploy = "instance.redeploy" // 内容未变也生成新修订
+
+const keepRevisions = 50
+
+var errNotFound = apierr.NotFound("实例")
+
+// row 是实例及其最新修订。
+type row struct {
+	Instance
+	requested bool
+	reason    string
+	note      string
+	removeCmd string
+	last      revision // Revision 为 0 表示还没有修订
+}
+
+type revision struct {
+	Revision  int64
+	Digest    string
+	Status    string
+	CommandID string
+	LinkKey   string
+	Error     string
+	CreatedAt time.Time
+}
+
+func (r revision) open() bool { return r.Status == revPending || r.Status == revApplying }
+
+const selectRow = `
+SELECT i.id, i.node_id, i.kind, i.name, i.desired_state, i.desired_version, i.actual_state, i.actual_version,
+       i.latest_revision, i.applied_revision, i.last_error, i.status_at, i.deleting_at IS NOT NULL,
+       i.deploy_requested_at IS NOT NULL, i.deploy_reason, i.deploy_note, i.remove_command_id,
+       COALESCE(r.revision, 0), COALESCE(r.content_sha256, ''), COALESCE(r.status, ''), COALESCE(r.command_id, ''),
+       COALESCE(r.link_key, ''), COALESCE(r.error_message, ''), COALESCE(r.created_at, 0)
+FROM instances i
+LEFT JOIN config_revisions r ON r.instance_id = i.id
+     AND r.revision = (SELECT MAX(revision) FROM config_revisions WHERE instance_id = i.id)`
+
+func queryRows(ctx context.Context, q store.Querier, where string, args ...any) ([]row, error) {
+	rows, err := q.QueryContext(ctx, selectRow+" "+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []row
+	for rows.Next() {
+		var r row
+		var statusAt sql.NullInt64
+		var created int64
+		if err := rows.Scan(&r.ID, &r.NodeID, &r.Kind, &r.Name, &r.DesiredState, &r.DesiredVersion, &r.ActualState, &r.ActualVersion,
+			&r.LatestRevision, &r.AppliedRevision, &r.LastError, &statusAt, &r.Deleting,
+			&r.requested, &r.reason, &r.note, &r.removeCmd,
+			&r.last.Revision, &r.last.Digest, &r.last.Status, &r.last.CommandID, &r.last.LinkKey, &r.last.Error, &created); err != nil {
+			return nil, err
+		}
+		if statusAt.Valid {
+			t := store.FromMillis(statusAt.Int64)
+			r.StatusAt = &t
+		}
+		r.last.CreatedAt = store.FromMillis(created)
+		r.Sync = r.sync()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func getRow(ctx context.Context, q store.Querier, id string) (row, error) {
+	rows, err := queryRows(ctx, q, "WHERE i.id = ?", id)
+	if err != nil {
+		return row{}, err
+	}
+	if len(rows) == 0 {
+		return row{}, errNotFound
+	}
+	return rows[0], nil
+}
+
+func (r row) sync() Sync {
+	s := Sync{Status: "pending", LatestRevision: r.LatestRevision, AppliedRevision: r.AppliedRevision}
+	switch {
+	case r.last.Status == revApplying:
+		s.Status = "applying"
+	case r.requested:
+		s.Error = r.note
+	case r.last.Status == revApplied && r.AppliedRevision == r.LatestRevision:
+		s.Status = "synced"
+	case r.last.Status == revFailed, r.last.Status == revRolledBack:
+		s.Status, s.Error = "failed", r.last.Error
+	}
+	return s
+}
+
+func (m *Module) Get(ctx context.Context, id string) (Instance, error) {
+	r, err := getRow(ctx, m.DB, id)
+	if err != nil {
+		return Instance{}, err
+	}
+	n, err := m.Nodes.Get(ctx, r.NodeID)
+	if err != nil {
+		return Instance{}, err
+	}
+	r.NodeName = n.Name
+	return r.Instance, nil
+}
+
+func (m *Module) Lookup(ctx context.Context, q store.Querier, id string) (Instance, error) {
+	r, err := getRow(ctx, q, id)
+	return r.Instance, err
+}
+
+func (m *Module) List(ctx context.Context) ([]Instance, error) {
+	rows, err := queryRows(ctx, m.DB, "ORDER BY i.created_at, i.id")
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := m.Nodes.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		names[n.ID] = n.Name
+	}
+	out := make([]Instance, len(rows))
+	for i, r := range rows {
+		out[i] = r.Instance
+		out[i].NodeName = names[r.NodeID]
+	}
+	return out, nil
+}
+
+func (m *Module) Create(ctx context.Context, q store.Querier, in NewInstance) (Instance, error) {
+	if in.Version == "" {
+		in.Version = version.BaselineFRP
+	}
+	if !frpbin.ValidVersion(in.Version) {
+		return Instance{}, apierr.Validation(apierr.FieldError{Field: "frp_version", Code: "invalid", Message: "版本号格式应为 0.72.1"})
+	}
+	insID, now := id.New(id.Instance), store.Millis(time.Now())
+	_, err := q.ExecContext(ctx, `INSERT INTO instances (id, node_id, kind, name, desired_version, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, insID, in.NodeID, in.Kind, in.Name, in.Version, now, now)
+	if err != nil {
+		return Instance{}, nameConflict(err)
+	}
+	r, err := getRow(ctx, q, insID)
+	return r.Instance, err
+}
+
+func (m *Module) Rename(ctx context.Context, q store.Querier, id, name string) error {
+	_, err := q.ExecContext(ctx, `UPDATE instances SET name = ?, updated_at = ? WHERE id = ?`, name, store.Millis(time.Now()), id)
+	return nameConflict(err)
+}
+
+func nameConflict(err error) error {
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: instances.node_id, instances.kind, instances.name") {
+		return &apierr.Error{Status: http.StatusConflict, Code: "name_conflict", Message: "该节点上已有同名实例",
+			Fields: []apierr.FieldError{{Field: "name", Code: "name_conflict", Message: "名称已被使用"}}}
+	}
+	return err
+}
+
+// RequestDeploy 只登记改动，由 Run 合并后生成修订。登记与业务改动在同一事务，不会丢失。
+func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error {
+	res, err := q.ExecContext(ctx, `UPDATE instances SET
+		deploy_reason = CASE WHEN deploy_requested_at IS NOT NULL AND deploy_reason = ?1 THEN ?1 ELSE ?2 END,
+		deploy_requested_at = COALESCE(deploy_requested_at, ?3), deploy_note = ''
+		WHERE id = ?4 AND deleting_at IS NULL`, reasonRedeploy, reason, store.Millis(time.Now()), instanceID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.Join(err, errNotFound)
+	}
+	m.poke()
+	return nil
+}
+
+// Delete 标记删除并通知 agent 停止进程、清理文件；agent 确认后才删除行。
+func (m *Module) Delete(ctx context.Context, q store.Querier, id string) error {
+	r, err := getRow(ctx, q, id)
+	if err != nil {
+		return err
+	}
+	if r.Deleting {
+		return nil
+	}
+	if r.LatestRevision == 0 { // 从未下发，agent 上没有它
+		return deleteRow(ctx, q, id)
+	}
+	cmd, err := m.Gateway.Enqueue(ctx, q, r.NodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: id})
+	if err != nil {
+		return err
+	}
+	now := store.Millis(time.Now())
+	_, err = q.ExecContext(ctx, `UPDATE instances SET deleting_at = ?, remove_command_id = ?, deploy_requested_at = NULL, updated_at = ? WHERE id = ?`,
+		now, cmd, now, id)
+	return err
+}
+
+func deleteRow(ctx context.Context, q store.Querier, id string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM instances WHERE id = ?`, id)
+	return err
+}
+
+// setRevision 结束或推进一个修订。只改动仍在进行中的，重复的结果没有影响。
+func setRevision(ctx context.Context, q store.Querier, instanceID string, rev int64, status string, code protocol.ErrorCode, msg string) (bool, error) {
+	var finished any
+	if status != revApplying {
+		finished = store.Millis(time.Now())
+	}
+	res, err := q.ExecContext(ctx, `UPDATE config_revisions SET status = ?, error_code = ?, error_message = ?, finished_at = ?
+		WHERE instance_id = ? AND revision = ? AND status IN ('pending', 'applying') AND status <> ?`,
+		status, code, msg, finished, instanceID, rev, status)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// prune 只保留最近的修订与正在使用的修订。
+func prune(ctx context.Context, q store.Querier, instanceID string, applied int64) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM config_revisions WHERE instance_id = ? AND revision <> ? AND status NOT IN ('pending', 'applying')
+		AND revision NOT IN (SELECT revision FROM config_revisions WHERE instance_id = ? ORDER BY revision DESC LIMIT ?)`,
+		instanceID, applied, instanceID, keepRevisions)
+	return err
+}

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/instance"
@@ -65,6 +64,19 @@ type TunnelChecker interface {
 	CheckServerChange(ctx context.Context, q store.Querier, proposed Server) error
 }
 
+// ClientCount 是连接到一台 frps 的 frpc 与其隧道数量。
+type ClientCount struct{ Clients, Tunnels int }
+
+// Clients 由 frpc 模块实现，让 frps 能影响和查询连接到它的 frpc 而不反向依赖。
+type Clients interface {
+	// ClientIDs 返回连接到该 frps 的全部 frpc。
+	ClientIDs(ctx context.Context, q store.Querier, frpsID string) ([]string, error)
+	// CheckServerChange 在写事务内、写入新值之前调用；有 frpc 因此无法连接时返回 409 clients_affected。
+	CheckServerChange(ctx context.Context, q store.Querier, proposed Server) error
+	// CountByFrps 的键为 frps ID，没有的可省略。
+	CountByFrps(ctx context.Context, q store.Querier) (map[string]ClientCount, error)
+}
+
 type Service interface {
 	Get(ctx context.Context, q store.Querier, id string) (Server, error)
 	List(ctx context.Context) ([]Server, error)
@@ -73,6 +85,7 @@ type Service interface {
 
 	// 以下仅在启动阶段调用。
 	RegisterTunnelChecker(c TunnelChecker)
+	RegisterClients(c Clients)
 }
 
 type Deps struct {
@@ -87,6 +100,7 @@ type Deps struct {
 type Module struct {
 	Deps
 	tunnels TunnelChecker
+	clients Clients
 }
 
 var (
@@ -97,25 +111,13 @@ var (
 func New(d Deps) *Module { return &Module{Deps: d} }
 
 func (m *Module) RegisterTunnelChecker(c TunnelChecker) { m.tunnels = c }
-
-func (m *Module) Get(context.Context, store.Querier, string) (Server, error) {
-	return Server{}, apierr.NotImplemented("frps.get")
-}
-func (m *Module) List(context.Context) ([]Server, error) {
-	return nil, apierr.NotImplemented("frps.list")
-}
-func (m *Module) AuthToken(context.Context, store.Querier, string) (string, error) {
-	return "", apierr.NotImplemented("frps.auth_token")
-}
-func (m *Module) Render(context.Context, store.Querier, string) (instance.Rendered, error) {
-	return instance.Rendered{}, apierr.NotImplemented("frps.render")
-}
+func (m *Module) RegisterClients(c Clients)             { m.clients = c }
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /frps", httpapi.Admin, httpapi.Todo("frps.list"))
-	r.Handle("POST /frps", httpapi.Admin, httpapi.Todo("frps.create"))
-	r.Handle("GET /frps/{id}", httpapi.Admin, httpapi.Todo("frps.get"))
-	r.Handle("PATCH /frps/{id}", httpapi.Admin, httpapi.Todo("frps.update"))
-	r.Handle("DELETE /frps/{id}", httpapi.Admin, httpapi.Todo("frps.delete"))
-	r.Handle("POST /frps/{id}/rotate-token", httpapi.Admin, httpapi.Todo("frps.rotate_token"))
+	r.Handle("GET /frps", httpapi.Admin, m.handleList)
+	r.Handle("POST /frps", httpapi.Admin, m.handleCreate)
+	r.Handle("GET /frps/{id}", httpapi.Admin, m.handleGet)
+	r.Handle("PATCH /frps/{id}", httpapi.Admin, m.handleUpdate)
+	r.Handle("DELETE /frps/{id}", httpapi.Admin, m.handleDelete)
+	r.Handle("POST /frps/{id}/rotate-token", httpapi.Admin, m.handleRotateToken)
 }

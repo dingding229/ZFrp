@@ -4,6 +4,7 @@ package instance
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -73,9 +74,14 @@ type AssetResolver interface {
 type Service interface {
 	Get(ctx context.Context, id string) (Instance, error)
 	List(ctx context.Context) ([]Instance, error)
+	// Lookup 与 Get 相同，但可在事务中调用，且不含 NodeName。
+	Lookup(ctx context.Context, q store.Querier, id string) (Instance, error)
 	// Create、Delete 在调用方的事务中执行。Delete 等 agent 确认移除后才真正删除行。
 	Create(ctx context.Context, q store.Querier, in NewInstance) (Instance, error)
 	Delete(ctx context.Context, q store.Querier, id string) error
+	Rename(ctx context.Context, q store.Querier, id, name string) error
+	// View 生成 openapi 中的 Instance，供 frps、frpc 的响应使用。
+	View(i Instance) View
 	// RequestDeploy 在事务中登记“需要下发”。短时间内的多次请求合并为一个修订。
 	RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error
 	// Upgrade 切换 frp 版本，进度通过 events.UpgradeChanged 与 node.Gateway 上报。
@@ -96,38 +102,41 @@ type Deps struct {
 	Gateway node.Gateway
 }
 
-type Module struct{ Deps }
+type Module struct {
+	Deps
+	renderers map[protocol.Kind]Renderer
+	assets    AssetResolver
+	wake      chan struct{}
+
+	mu        sync.Mutex
+	connected map[string]time.Time // 各节点最近一次握手的时间
+	nudged    map[string]time.Time // 各实例最近一次纠正期望状态的时间
+}
 
 var _ Service = (*Module)(nil)
 
-func New(d Deps) *Module { return &Module{d} }
+func New(d Deps) *Module {
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1),
+		connected: map[string]time.Time{}, nudged: map[string]time.Time{}}
+	d.Gateway.Handle(protocol.TypeResult, m.onResult)
+	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
+	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)
+	d.Gateway.OnConnect(m.onConnect)
+	return m
+}
 
-func (m *Module) Get(context.Context, string) (Instance, error) {
-	return Instance{}, apierr.NotImplemented("instance.get")
-}
-func (m *Module) List(context.Context) ([]Instance, error) {
-	return nil, apierr.NotImplemented("instance.list")
-}
-func (m *Module) Create(context.Context, store.Querier, NewInstance) (Instance, error) {
-	return Instance{}, apierr.NotImplemented("instance.create")
-}
-func (m *Module) Delete(context.Context, store.Querier, string) error {
-	return apierr.NotImplemented("instance.delete")
-}
-func (m *Module) RequestDeploy(context.Context, store.Querier, string, string) error {
-	return apierr.NotImplemented("instance.deploy")
-}
+func (m *Module) RegisterRenderer(kind protocol.Kind, r Renderer) { m.renderers[kind] = r }
+func (m *Module) RegisterAssets(a AssetResolver)                  { m.assets = a }
+
 func (m *Module) Upgrade(context.Context, store.Querier, string, string, string) error {
 	return apierr.NotImplemented("instance.upgrade")
 }
-func (m *Module) RegisterRenderer(protocol.Kind, Renderer) {}
-func (m *Module) RegisterAssets(AssetResolver)             {}
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /instances", httpapi.Admin, httpapi.Todo("instance.list"))
-	r.Handle("GET /instances/{id}", httpapi.Admin, httpapi.Todo("instance.get"))
-	r.Handle("POST /instances/{id}/control", httpapi.Admin, httpapi.Todo("instance.control"))
-	r.Handle("POST /instances/{id}/redeploy", httpapi.Admin, httpapi.Todo("instance.redeploy"))
-	r.Handle("GET /instances/{id}/revisions", httpapi.Admin, httpapi.Todo("instance.list_revisions"))
-	r.Handle("GET /instances/{id}/revisions/{revision}", httpapi.Admin, httpapi.Todo("instance.get_revision"))
+	r.Handle("GET /instances", httpapi.Admin, m.handleList)
+	r.Handle("GET /instances/{id}", httpapi.Admin, m.handleGet)
+	r.Handle("POST /instances/{id}/control", httpapi.Admin, m.handleControl)
+	r.Handle("POST /instances/{id}/redeploy", httpapi.Admin, m.handleRedeploy)
+	r.Handle("GET /instances/{id}/revisions", httpapi.Admin, m.handleRevisions)
+	r.Handle("GET /instances/{id}/revisions/{revision}", httpapi.Admin, m.handleRevision)
 }

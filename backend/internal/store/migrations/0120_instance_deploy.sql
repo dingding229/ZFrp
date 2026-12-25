@@ -1,0 +1,11 @@
+-- 下发排队与命令关联。
+
+ALTER TABLE instances ADD COLUMN deploy_requested_at INTEGER;                 -- 非空：有改动尚未生成修订
+ALTER TABLE instances ADD COLUMN deploy_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE instances ADD COLUMN deploy_note TEXT NOT NULL DEFAULT '';        -- 暂时不能下发的原因
+ALTER TABLE instances ADD COLUMN remove_command_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_instances_deploy ON instances (deploy_requested_at) WHERE deploy_requested_at IS NOT NULL;
+
+ALTER TABLE config_revisions ADD COLUMN command_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE config_revisions ADD COLUMN link_key TEXT NOT NULL DEFAULT '';    -- 见 instance.Rendered.LinkKey
+CREATE INDEX idx_config_revisions_command ON config_revisions (command_id) WHERE command_id <> '';
