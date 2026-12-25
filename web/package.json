@@ -10,7 +10,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "chart.js": "^4.5.0",
+    "chart.js": "4.6.4",
     "lucide-vue-next": "1.0.0",
     "naive-ui": "2.45.3",
     "openapi-fetch": "0.17.0",
