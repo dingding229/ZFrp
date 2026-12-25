@@ -3,6 +3,9 @@ package link
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/agent/state"
@@ -49,9 +52,22 @@ func hashCode(code string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// loadIdentity 读取节点身份。内容损坏时把文件移走留作排查，等同于尚未接入，由管理员用新的注册码恢复。
 func (l *Link) loadIdentity() error {
-	_, err := state.ReadJSON(l.dir.Path("identity.json"), &l.ident)
-	return err
+	path := l.dir.Path("identity.json")
+	_, err := state.ReadJSON(path, &l.ident)
+	if err == nil {
+		return nil
+	}
+	l.ident = identity{}
+	if !errors.Is(err, state.ErrCorrupt) {
+		return fmt.Errorf("读取节点身份: %w", err)
+	}
+	if renameErr := os.Rename(path, path+".corrupt"); renameErr != nil {
+		return fmt.Errorf("%w；且无法移走: %w", err, renameErr)
+	}
+	l.log.Error("节点身份损坏，已改名保留；请在面板为该节点创建新的注册码后重新接入", "error", err)
+	return nil
 }
 
 // updateIdentity 先写盘，成功后才更新内存。

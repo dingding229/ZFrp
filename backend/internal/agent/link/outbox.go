@@ -19,7 +19,12 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/id"
 )
 
-const maxEvents = 1000
+const (
+	maxEvents = 1000
+	// 已发送、等待确认的上限，须低于面板为每个连接保留的队列，否则积压较多时一重连就会被断开。
+	windowCount = 64
+	windowBytes = 4 << 20
+)
 
 // outbox 保存等待面板确认的事件与流量样本，每条一个文件，收到 ack 后删除。
 type outbox struct {
@@ -177,6 +182,7 @@ func (o *outbox) notify() {
 	}
 }
 
+// remove 删除文件但不同步目录：断电后文件可能重新出现，重发即可，面板按消息 ID 与样本序号去重。
 func (o *outbox) remove(it *outboxItem) {
 	if err := os.Remove(o.path(it)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		o.log.Warn("删除已处理的待发消息失败", "error", err)
@@ -191,9 +197,7 @@ func (o *outbox) ack(msgID string) {
 			return false
 		}
 		o.remove(it)
-		if it.Instance != "" {
-			o.notify() // 同一实例的下一份样本可以发送了
-		}
+		o.notify() // 腾出了名额，同一实例的下一份样本也可以发送了
 		return true
 	})
 }
@@ -219,12 +223,19 @@ func (o *outbox) reconnected() {
 	o.dropped = 0
 }
 
-// due 返回未发送或超过 resend 仍未确认的消息，并标记为已发送。
+// due 返回未发送或超过 resend 仍未确认的消息，并标记为已发送。未确认的总量不超过窗口。
 // 同一实例的样本逐个确认：前一个处理失败而后一个成功，会让面板丢弃前一个。
 func (o *outbox) due(resend time.Duration) []protocol.Envelope {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := time.Now()
+	pending := func(it *outboxItem) bool { return !it.sentAt.IsZero() && now.Sub(it.sentAt) < resend }
+	count, size := 0, 0
+	for _, it := range o.items {
+		if pending(it) {
+			count, size = count+1, size+len(it.Envelope.Payload)
+		}
+	}
 	var out []protocol.Envelope
 	waiting := map[string]bool{}
 	for _, it := range o.items {
@@ -234,10 +245,16 @@ func (o *outbox) due(resend time.Duration) []protocol.Envelope {
 			}
 			waiting[it.Instance] = true
 		}
-		if it.sentAt.IsZero() || now.Sub(it.sentAt) >= resend {
-			it.sentAt = now
-			out = append(out, it.Envelope)
+		if pending(it) {
+			continue
 		}
+		if n := len(it.Envelope.Payload); count > 0 && (count >= windowCount || size+n > windowBytes) {
+			break
+		} else {
+			count, size = count+1, size+n
+		}
+		it.sentAt = now
+		out = append(out, it.Envelope)
 	}
 	return out
 }

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"runtime"
@@ -47,11 +48,18 @@ func Run(ctx context.Context, cfg config.Agent, log *slog.Logger) error {
 		c.Register(l)
 	}
 	log.Info("agent 已启动", "panel", cfg.PanelURL.Host, "version", version.Version)
-	return run(ctx, l, components)
+	return run(ctx, log, l, components, hasInstances(dir))
 }
 
-// run 并行运行连接与各项功能；任意一项出错则全部停止。
-func run(ctx context.Context, l *link.Link, components []Component) error {
+// hasInstances 判断本机是否有面板下发过的实例。读取失败时按有处理：宁可多运行，也不误停隧道。
+func hasInstances(dir state.Dir) bool {
+	entries, err := os.ReadDir(dir.Path("instances"))
+	return len(entries) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist)
+}
+
+// run 并行运行连接与各项功能；任意一项功能出错则全部停止。
+// 无法接入面板时，已有实例的设备继续运行 frp；没有实例则退出，让安装者立即看到原因。
+func run(ctx context.Context, log *slog.Logger, l *link.Link, components []Component, keepRunning bool) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var wg sync.WaitGroup
@@ -64,6 +72,10 @@ func run(ctx context.Context, l *link.Link, components []Component) error {
 	}
 	wg.Go(func() {
 		if err := l.Run(ctx); err != nil {
+			if keepRunning && ctx.Err() == nil {
+				log.Error("无法接入面板，本机的 frp 继续运行；处理后请重启 agent", "error", err)
+				return
+			}
 			cancel(err)
 		}
 	})

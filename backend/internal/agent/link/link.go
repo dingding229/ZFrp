@@ -73,25 +73,30 @@ type Link struct {
 	journal *journal
 	outbox  *outbox
 
-	identMu sync.Mutex
-	ident   identity
+	identMu  sync.Mutex
+	ident    identity
+	identErr error // identity.json 无法读取，只停用与面板的连接
 
 	mu       sync.Mutex
 	sess     *session
-	active   map[string]bool                // 排队或执行中的持久命令
-	queues   map[string][]protocol.Envelope // 每个实例一个队列，存在即有协程在处理
+	active   map[string]bool     // 排队或执行中的持久命令
+	queues   map[string][]queued // 每个实例一个队列，存在即有协程在处理
 	commands sync.WaitGroup
+}
+
+// queued 是等待执行的命令。
+type queued struct {
+	protocol.Envelope
+	deadline time.Time // 按收到时的单调时钟计算；零值表示不过期
 }
 
 func New(o Options) (*Link, error) {
 	l := &Link{opts: o, log: o.Log, dir: o.Dir, timing: defaultTiming,
-		handlers: map[protocol.Type]CommandFunc{}, active: map[string]bool{}, queues: map[string][]protocol.Envelope{},
+		handlers: map[protocol.Type]CommandFunc{}, active: map[string]bool{}, queues: map[string][]queued{},
 		reports: func() []protocol.InstanceReport { return nil },
 		// 不跟随跳转，避免把注册码或凭证交给其他地址。
 		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	if err := l.loadIdentity(); err != nil {
-		return nil, err
-	}
+	l.identErr = l.loadIdentity()
 	var err error
 	if l.journal, err = openJournal(o.Dir.Path("commands.json")); l.journal == nil {
 		return nil, err
@@ -141,6 +146,9 @@ func (l *Link) ReportStats(b protocol.StatsBatch) {
 // Run 保持连接直到 ctx 取消。只有无法接入时才返回错误。
 func (l *Link) Run(ctx context.Context) error {
 	defer l.commands.Wait()
+	if l.identErr != nil {
+		return l.identErr
+	}
 	if err := l.ensureEnrolled(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -198,7 +206,11 @@ func (l *Link) dispatch(s *session, cmd protocol.Envelope) {
 	}
 	l.active[cmd.ID] = true
 	pending, running := l.queues[key]
-	l.queues[key] = append(pending, cmd)
+	q := queued{Envelope: cmd}
+	if cmd.TTLMillis > 0 {
+		q.deadline = time.Now().Add(time.Duration(cmd.TTLMillis) * time.Millisecond)
+	}
+	l.queues[key] = append(pending, q)
 	if !running {
 		// 命令属于 agent 而不是某次连接：断线不会中止它。
 		ctx := s.agentCtx
@@ -228,7 +240,7 @@ func (l *Link) work(ctx context.Context, key string) {
 	}
 }
 
-func (l *Link) execute(ctx context.Context, cmd protocol.Envelope) {
+func (l *Link) execute(ctx context.Context, cmd queued) {
 	if ctx.Err() != nil {
 		return // 尚未开始，重启后面板会重发
 	}
@@ -237,9 +249,15 @@ func (l *Link) execute(ctx context.Context, cmd protocol.Envelope) {
 		l.reply(*r)
 		return
 	}
-	r, err := l.call(ctx, cmd)
-	if err != nil && ctx.Err() != nil {
-		return // 被停止打断，不是最终结果；重启后面板会重发，由处理函数继续
+	var r protocol.Envelope
+	if !cmd.deadline.IsZero() && !time.Now().Before(cmd.deadline) {
+		// 与其他结果一样先保存：此后重发的命令带有重新计算的有效期，也不会再执行。
+		r = newResult(cmd.ID, nil, &protocol.Error{Code: protocol.ErrExpired, Message: "命令在开始执行前已过期"})
+	} else {
+		var err error
+		if r, err = l.call(ctx, cmd.Envelope); err != nil && ctx.Err() != nil {
+			return // 被停止打断，不是最终结果；重启后面板会重发，由处理函数继续
+		}
 	}
 	// 写盘后才发送：先发送的话，若随后崩溃，重发的命令会被再次执行。
 	for {

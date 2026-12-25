@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,15 +104,49 @@ func TestOutboxEventLimit(t *testing.T) {
 		}
 	}
 	o.reconnected()
-	due := o.due(time.Minute)
-	first, _ := protocol.Decode[protocol.Event](due[0])
-	last, _ := protocol.Decode[protocol.Event](due[len(due)-1])
-	if len(due) != maxEvents || first.Type != "6" || last.Type != "agent.events_dropped" {
-		t.Fatalf("%d 条，首条 %s，末条 %s", len(due), first.Type, last.Type)
+	first, _ := protocol.Decode[protocol.Event](o.items[0].Envelope)
+	last, _ := protocol.Decode[protocol.Event](o.items[len(o.items)-1].Envelope)
+	if len(o.items) != maxEvents || first.Type != "6" || last.Type != "agent.events_dropped" {
+		t.Fatalf("%d 条，首条 %s，末条 %s", len(o.items), first.Type, last.Type)
 	}
 	o.reconnected()
-	if n := len(o.due(0)); n != maxEvents {
+	if n := len(o.items); n != maxEvents {
 		t.Fatalf("说明被重复添加: %d", n)
+	}
+}
+
+// 未确认的消息不超过窗口，确认后立即补上。
+func TestOutboxWindow(t *testing.T) {
+	t.Parallel()
+	o := openTestOutbox(t, t.TempDir())
+	put := func(n, size int) {
+		t.Helper()
+		for range n {
+			if err := o.putEvent(protocol.Event{Type: "x", Message: strings.Repeat("x", size)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	put(windowCount+10, 1)
+	sent := o.due(time.Minute)
+	if len(sent) != windowCount || len(o.due(time.Minute)) != 0 {
+		t.Fatalf("发送了 %d 条", len(sent))
+	}
+	<-o.wake
+	o.ack(sent[0].ID)
+	select {
+	case <-o.wake:
+	default:
+		t.Fatal("确认后应唤醒发送")
+	}
+	if n := len(o.due(time.Minute)); n != 1 {
+		t.Fatalf("补发 %d 条", n)
+	}
+
+	o = openTestOutbox(t, t.TempDir())
+	put(6, windowBytes/4)
+	if n := len(o.due(time.Minute)); n != 3 { // 加上外层字段，第四条会超出
+		t.Fatalf("按字节应限制为 3 条，实际 %d", n)
 	}
 }
 
@@ -121,7 +156,8 @@ func TestOfflineEventsDelivered(t *testing.T) {
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	p.Stop()
-	for i := range 5 {
+	const n = 2*windowCount + 5 // 超过一个窗口，须靠确认推动后续发送
+	for i := range n {
 		d.link.Emit(protocol.Event{Level: protocol.LevelInfo, Type: "offline", Message: fmt.Sprint(i)})
 	}
 	d.stop()
@@ -132,8 +168,8 @@ func TestOfflineEventsDelivered(t *testing.T) {
 		defer d.link.outbox.mu.Unlock()
 		return len(d.link.outbox.items) == 0
 	})
-	if n := countEvents(p, "offline"); n != 5 {
-		t.Fatalf("事件数 %d", n)
+	if got := countEvents(p, "offline"); got != n {
+		t.Fatalf("事件数 %d", got)
 	}
 }
 

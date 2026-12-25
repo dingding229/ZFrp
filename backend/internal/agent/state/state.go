@@ -29,7 +29,10 @@ func (d Dir) Path(elem ...string) string {
 	return filepath.Join(append([]string{string(d)}, elem...)...)
 }
 
-// WriteFile 以“临时文件 + fsync + 改名”写入，权限 0600。中途断电时保留旧内容。
+// WriteFile 以“临时文件 + fsync + 改名”写入，权限 0600。中途断电时保留旧内容或新内容，不会只写一半。
+//
+// 返回错误不代表没有写入：改名成功而同步目录失败时，新内容已经可见，只是断电后可能退回旧内容。
+// 调用方应当用同样的内容重试，而不是假定磁盘上仍是旧内容。
 func WriteFile(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*") // CreateTemp 权限为 0600
@@ -71,6 +74,9 @@ func WriteJSON(path string, v any) error {
 	return WriteFile(path, raw)
 }
 
+// ErrCorrupt 表示文件可以读取，但内容不是预期的 JSON。
+var ErrCorrupt = errors.New("内容损坏")
+
 // ReadJSON 读取文件；不存在时返回 false 而不是错误。
 func ReadJSON(path string, v any) (bool, error) {
 	raw, err := os.ReadFile(path)
@@ -81,7 +87,7 @@ func ReadJSON(path string, v any) (bool, error) {
 		return false, err
 	}
 	if err := json.Unmarshal(raw, v); err != nil {
-		return false, fmt.Errorf("%s 内容损坏: %w", path, err)
+		return false, fmt.Errorf("%s %w: %w", path, ErrCorrupt, err)
 	}
 	return true, nil
 }

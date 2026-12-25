@@ -23,8 +23,10 @@ var (
 )
 
 const (
-	maxQueries     = 4  // 同时执行的日志查询
-	transientQueue = 64 // 排队的订阅与退订
+	maxQueries     = 4    // 同时执行的日志查询
+	waitingQueries = 32   // 执行中与等待中的日志查询，超出时立即回复繁忙
+	transientQueue = 64   // 排队的订阅与退订
+	maxReplies     = 1024 // 等待写出的回复
 )
 
 // session 是一次已完成握手的连接。
@@ -37,12 +39,14 @@ type session struct {
 	started  time.Time
 	subs     chan protocol.Envelope
 	queries  chan struct{}
+	waiting  chan struct{}
+	replies  chan struct{}
 	wg       sync.WaitGroup
 }
 
 // connect 建立一次连接并服务到断开，返回在线时长与断开原因。
 func (l *Link) connect(ctx context.Context) (time.Duration, error) {
-	err := errRevoked
+	online, err := time.Duration(0), errRevoked
 	ident := l.identity()
 	for _, secret := range ident.candidates() {
 		var conn *websocket.Conn
@@ -52,9 +56,12 @@ func (l *Link) connect(ctx context.Context) (time.Duration, error) {
 			}
 			return 0, err
 		}
-		return l.serve(ctx, conn, secret)
+		// 鉴权通过后凭证仍可能在握手中或登记时被判为失效，例如新凭证刚好启用，同样要试下一个。
+		if online, err = l.serve(ctx, conn, secret); !errors.Is(err, errRevoked) {
+			return online, err
+		}
 	}
-	return 0, err
+	return online, err
 }
 
 func (l *Link) dial(ctx context.Context, credential string) (*websocket.Conn, error) {
@@ -75,7 +82,8 @@ func (l *Link) dial(ctx context.Context, credential string) (*websocket.Conn, er
 func (l *Link) serve(agentCtx context.Context, conn *websocket.Conn, secret string) (time.Duration, error) {
 	ctx, cancel := context.WithCancelCause(agentCtx)
 	s := &session{l: l, conn: conn, ctx: ctx, agentCtx: agentCtx, cancel: cancel,
-		subs: make(chan protocol.Envelope, transientQueue), queries: make(chan struct{}, maxQueries)}
+		subs: make(chan protocol.Envelope, transientQueue), queries: make(chan struct{}, maxQueries),
+		waiting: make(chan struct{}, waitingQueries), replies: make(chan struct{}, maxReplies)}
 	defer conn.CloseNow()
 	defer cancel(nil)
 
@@ -211,7 +219,8 @@ func (s *session) acked(msgID string) {
 				i.Next = &n
 			})
 			if err != nil {
-				s.l.log.Error("保存新凭证状态失败", "error", err)
+				// 面板只确认一次：断开重连后它会重发更换命令，从而再次确认。
+				s.cancel(fmt.Errorf("保存新凭证状态: %w", err))
 				return
 			}
 			s.cancel(errRotated)
@@ -232,11 +241,18 @@ func (s *session) dispatchTransient(cmd protocol.Envelope) {
 		select {
 		case s.subs <- cmd: // 订阅与退订必须按顺序处理
 		default:
-			s.goSend(newResult(cmd.ID, nil, &protocol.Error{Code: protocol.ErrInternal, Message: "agent 繁忙，请稍后重试"}))
+			s.goSend(busy(cmd))
 		}
 		return
 	}
+	select {
+	case s.waiting <- struct{}{}:
+	default:
+		s.goSend(busy(cmd))
+		return
+	}
 	s.wg.Go(func() {
+		defer func() { <-s.waiting }()
 		select {
 		case s.queries <- struct{}{}:
 			defer func() { <-s.queries }()
@@ -246,6 +262,10 @@ func (s *session) dispatchTransient(cmd protocol.Envelope) {
 		r, _ := s.l.call(s.ctx, cmd)
 		s.trySend(r)
 	})
+}
+
+func busy(cmd protocol.Envelope) protocol.Envelope {
+	return newResult(cmd.ID, nil, &protocol.Error{Code: protocol.ErrInternal, Message: "agent 繁忙，请稍后重试"})
 }
 
 func (s *session) runSubscriptions() {
@@ -312,7 +332,19 @@ func (s *session) reportStatus() {
 	}
 }
 
-func (s *session) goSend(e protocol.Envelope) { s.wg.Go(func() { s.trySend(e) }) }
+// goSend 供读循环使用，不阻塞。面板只发不收时回复会堆积，超过上限即断开，重连后由面板重发命令。
+func (s *session) goSend(e protocol.Envelope) {
+	select {
+	case s.replies <- struct{}{}:
+	default:
+		s.cancel(errors.New("等待发送的回复过多"))
+		return
+	}
+	s.wg.Go(func() {
+		defer func() { <-s.replies }()
+		s.trySend(e)
+	})
+}
 
 func (s *session) trySend(e protocol.Envelope) {
 	if err := s.write(e); err != nil && s.ctx.Err() == nil {

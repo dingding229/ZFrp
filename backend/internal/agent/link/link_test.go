@@ -232,9 +232,7 @@ func TestRotateSameCommandSameHash(t *testing.T) {
 		return v
 	}
 	first := rotate("a")
-	if err := l.loadIdentity(); err != nil {
-		t.Fatal(err)
-	}
+	l = newLink(t, l.dir, "http://127.0.0.1:1", "") // 只剩磁盘上的内容
 	if rotate("a") != first {
 		t.Fatal("同一命令得到不同哈希")
 	}
@@ -359,6 +357,12 @@ func TestRotateCredential(t *testing.T) {
 // 更换凭证时，确认丢失、agent 重启都能从断点继续。
 func TestRotateResumes(t *testing.T) {
 	t.Parallel()
+	t.Run("确认丢失", func(t *testing.T) { t.Parallel(); testRotateResumes(t, false) })
+	// 新凭证握手时面板已启用它，但 agent 没有收到 welcome，仍以为尚未确认。
+	t.Run("首个 welcome 丢失", func(t *testing.T) { t.Parallel(); testRotateResumes(t, true) })
+}
+
+func testRotateResumes(t *testing.T, welcomeLost bool) {
 	p := nodetest.New(t, nil)
 	d := newDevice(t, p.URL, p.Code("a", ""), nil).start().online(p)
 	old := d.link.identity().Secret
@@ -387,6 +391,19 @@ func TestRotateResumes(t *testing.T) {
 		i.Secret, i.Next = old, &nextSecret{Secret: current.Secret, CommandID: cmdID}
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if welcomeLost {
+		ws, err := d.link.dial(t.Context(), d.nodeID()+"."+current.Secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello, _ := protocol.NewEnvelope("h", protocol.TypeHello, "", protocol.Hello{ProtocolMin: 1, ProtocolMax: 1})
+		raw, _ := json.Marshal(hello)
+		if err := ws.Write(t.Context(), websocket.MessageText, raw); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "面板已启用新凭证", func() bool { return commandStatus(t, p, cmdID) == "succeeded" })
+		ws.CloseNow()
 	}
 	d.start()
 	eventually(t, "继续完成更换", func() bool {
@@ -546,5 +563,170 @@ func TestIncompatiblePanel(t *testing.T) {
 		if _, err := l.connect(t.Context()); !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.text) {
 			t.Errorf("%s: %v", why, err)
 		}
+	}
+}
+
+// 命令在实例队列中等到过期：不执行，结果先保存；即使面板再以新的有效期重发，也不执行。
+func TestExpiredWhileQueued(t *testing.T) {
+	t.Parallel()
+	p := nodetest.New(t, nil)
+	var release atomic.Value // time.Time，第一条命令在此之前不返回
+	runs := make(chan string, 10)
+	d := newDevice(t, p.URL, p.Code("a", ""), func(l *Link) {
+		l.Handle(protocol.TypeInstanceControl, func(_ context.Context, cmd protocol.Envelope, _ func(string)) (any, error) {
+			runs <- cmd.ID
+			time.Sleep(time.Until(release.Load().(time.Time)))
+			return nil, nil
+		})
+	}).start().online(p)
+	d.stop()
+	eventually(t, "离线", func() bool { return !p.Node.Online(d.nodeID()) })
+	first, late := enqueue(t, p, d.nodeID(), "i"), enqueue(t, p, d.nodeID(), "i")
+	expires := time.Now().Add(3 * time.Second)
+	release.Store(expires.Add(200 * time.Millisecond))
+	setExpiry := func(at time.Time) {
+		t.Helper()
+		if _, err := p.DB.Exec(`UPDATE node_commands SET status = 'sent', error_code = '', finished_at = NULL, expires_at = ? WHERE id = ?`, at.UnixMilli(), late); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setExpiry(expires)
+	d.start().online(p)
+	eventually(t, "两条都有结果", func() bool {
+		return commandStatus(t, p, first) == "succeeded" && commandStatus(t, p, late) == "expired/expired"
+	})
+	if d.link.journal.result(late) == nil {
+		t.Fatal("到期结果应由 agent 保存")
+	}
+	d.stop()
+	eventually(t, "离线", func() bool { return !p.Node.Online(d.nodeID()) })
+	setExpiry(time.Now().Add(time.Hour))
+	d.start().online(p)
+	eventually(t, "再次得到同一结果", func() bool { return commandStatus(t, p, late) == "expired/expired" })
+	if only := <-runs; only != first || len(runs) != 0 {
+		t.Fatal("过期的命令被执行")
+	}
+}
+
+// 鉴权通过后才得知凭证已失效（关闭码 4401）时，同样改用下一个密钥。
+func TestNextSecretAfterClose(t *testing.T) {
+	t.Parallel()
+	old, next := protocol.NewSecret(), protocol.NewSecret()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		ws.Read(r.Context()) // hello
+		if strings.HasSuffix(r.Header.Get("Authorization"), old) {
+			ws.Close(protocol.CloseCredentialRevoked, "")
+			return
+		}
+		e, _ := protocol.NewEnvelope("m", protocol.TypeWelcome, "", protocol.Welcome{Protocol: 1, HeartbeatSeconds: 1})
+		raw, _ := json.Marshal(e)
+		ws.Write(r.Context(), websocket.MessageText, raw)
+		ws.Close(websocket.StatusGoingAway, "")
+	}))
+	defer srv.Close()
+	l := newLink(t, newDevice(t, "", "", nil).dir, srv.URL, "")
+	l.ident = identity{NodeID: "n", Secret: old, Next: &nextSecret{Secret: next, CommandID: "c"}}
+	if _, err := l.connect(t.Context()); errors.Is(err, errRevoked) {
+		t.Fatal(err)
+	}
+	if i := l.identity(); i.Secret != next || i.Next != nil {
+		t.Fatal("没有改用新密钥")
+	}
+}
+
+// 收到确认却写不进磁盘时断开重连：面板只确认一次，留在原连接上会一直等不到结果。
+func TestConfirmedWriteFails(t *testing.T) {
+	t.Parallel()
+	l := newLink(t, newDevice(t, "", "", nil).dir, "http://127.0.0.1:1", "")
+	l.ident = identity{NodeID: "n", Secret: protocol.NewSecret(), Next: &nextSecret{Secret: protocol.NewSecret(), CommandID: "c"}}
+	r := newResult("c", nil, nil)
+	if err := l.journal.save("c", r); err != nil {
+		t.Fatal(err)
+	}
+	block := l.dir.Path("identity.json")
+	if err := os.MkdirAll(block+"/x", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ack := func() error {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		(&session{l: l, ctx: ctx, cancel: cancel}).acked(r.ID)
+		return context.Cause(ctx)
+	}
+	if err := ack(); err == nil || errors.Is(err, errRotated) || l.identity().Next.Confirmed {
+		t.Fatalf("应断开重试: %v", err)
+	}
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	if err := ack(); !errors.Is(err, errRotated) || !l.identity().Next.Confirmed {
+		t.Fatalf("恢复后应完成: %v", err)
+	}
+}
+
+func TestCorruptIdentity(t *testing.T) {
+	t.Parallel()
+	d := newDevice(t, "", "", nil)
+	path := d.dir.Path("identity.json")
+	if err := os.WriteFile(path, []byte(`{"secret":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := newLink(t, d.dir, "http://127.0.0.1:1", "").Run(t.Context()); !errors.Is(err, ErrNeedsEnrollment) {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path + ".corrupt"); err != nil || string(raw) != `{"secret":` {
+		t.Fatalf("应保留损坏的文件: %q %v", raw, err)
+	}
+	// 不是内容损坏而是读不出来时，不移动文件，也不当作尚未接入。
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := newLink(t, d.dir, "http://127.0.0.1:1", "code").Run(t.Context()); err == nil || errors.Is(err, ErrNeedsEnrollment) {
+		t.Fatal(err)
+	}
+}
+
+// 日志查询过多时立即回复繁忙，不无限排队。
+func TestQueryLimit(t *testing.T) {
+	t.Parallel()
+	p := nodetest.New(t, nil)
+	d := newDevice(t, p.URL, p.Code("a", ""), func(l *Link) {
+		l.Capability(protocol.CapLogs)
+		l.Handle(protocol.TypeLogsQuery, func(ctx context.Context, _ protocol.Envelope, _ func(string)) (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+	}).start().online(p)
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	for range waitingQueries {
+		wg.Go(func() { p.Node.Call(ctx, d.nodeID(), protocol.TypeLogsQuery, protocol.LogsQuery{}) })
+	}
+	eventually(t, "占满", func() bool {
+		d.link.mu.Lock()
+		defer d.link.mu.Unlock()
+		return d.link.sess != nil && len(d.link.sess.waiting) == waitingQueries
+	})
+	_, err := p.Node.Call(ctx, d.nodeID(), protocol.TypeLogsQuery, protocol.LogsQuery{})
+	if e, ok := errors.AsType[*protocol.Error](err); !ok || !strings.Contains(e.Message, "繁忙") {
+		t.Fatal(err)
+	}
+}
+
+func TestReplyLimit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	s := &session{ctx: ctx, cancel: cancel, replies: make(chan struct{}, 1)}
+	s.replies <- struct{}{}
+	s.goSend(protocol.Envelope{})
+	if ctx.Err() == nil {
+		t.Fatal("回复堆积时应断开")
 	}
 }
