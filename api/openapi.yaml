@@ -823,7 +823,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
-          description: '名称或监听端口冲突（`name_conflict`、`port_conflict`）'
+          description: |
+            - `name_conflict`、`port_conflict`：名称重复，或监听端口与自身、同一节点其他 frps 冲突
+            - `tunnels_affected`：监听端口已被同一节点上的访问端占用，`error.fields` 的 `field` 为访问端 ID
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -865,7 +867,8 @@ paths:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
           description: |
-            - `tunnels_affected`：与现有隧道冲突，`error.fields` 列出受影响的隧道
+            - `tunnels_affected`：与现有隧道或同一节点上的访问端冲突。`error.fields` 的 `field` 是隧道 ID 或访问端 ID，
+              两类 ID 不会重复，按 ID 在 `/tunnels` 与 `/visitors` 中查找即可区分；不能当作请求中的字段名
             - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
             - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
             - `name_conflict`、`deleting`
@@ -1062,6 +1065,7 @@ paths:
       summary: 保存前检查冲突
       description: |
         只检查，不保留端口；保存时仍会再次检查。
+        只覆盖请求中的字段；认证、Host 改写、头和组密钥在组内是否一致，由保存时检查。
       x-access: admin
       requestBody:
         required: true
@@ -1132,8 +1136,8 @@ paths:
               schema: {$ref: '#/components/schemas/Tunnel'}
         '409':
           description: |
-            - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突
-            - `lb_group_mismatch`：会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+            - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突，包括改入另一个组而与其组员不一致、组名已被其他类型占用
+            - `lb_group_mismatch`：组名未变，但会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
             - `stale_object`：隧道在读取之后已被修改，需重新加载
           content:
             application/json:
@@ -1533,7 +1537,7 @@ paths:
       operationId: restoreBackup
       summary: 从备份恢复
       description: |
-        先完整校验，再自动备份当前数据，最后重启面板使其生效。会话 Cookie 随之失效，需要重新登录。
+        先完整校验，再自动备份当前数据，最后重启面板使其生效。恢复成功后所有会话失效，需要重新登录。
         最大 1 GiB。
       x-access: admin
       requestBody:
@@ -1546,12 +1550,15 @@ paths:
               properties:
                 passphrase: {type: string, description: 备份口令}
                 admin_password: {type: string, description: 当前管理员密码}
+                totp_code: {type: string, description: 6 位验证码或一次性恢复码；当前管理员已启用两步验证时必填}
                 file: {type: string, format: binary}
       responses:
         '202':
           description: 已受理，后台执行
         '422':
-          description: '口令错误、文件损坏或来自更新版本（`invalid_backup`）'
+          description: |
+            - `invalid_backup`：口令错误、文件损坏或来自更新版本
+            - `validation_failed`：字段缺少或错误，`error.fields` 标明字段；两步验证缺少或错误时为 `totp_code`
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -2193,7 +2200,8 @@ components:
         plugin_request_headers: {type: array, items: {type: string}}
     TunnelPlugin:
       type: object
-      description: frpc 客户端插件；使用后不填 local_ip 与 local_port
+      description: |
+        frpc 客户端插件；使用后不填 local_ip 与 local_port。udp、sudp 不能使用插件，也不能与 `health_check` 同时设置
       required: [type]
       additionalProperties: false
       properties:
@@ -2205,8 +2213,8 @@ components:
         username: {type: string, description: http_proxy、static_file 的 httpUser 或 socks5 的 username；口令见 secrets.plugin_password}
         host_header_rewrite: {type: string}
         enable_http2: {type: boolean}
-        crt_path: {type: string, description: 设备上的证书路径}
-        key_path: {type: string, description: 设备上的私钥路径}
+        crt_path: {type: string, description: 设备上的证书路径；与 key_path 同时填写，或同时留空使用 frp 自签名证书}
+        key_path: {type: string, description: 设备上的私钥路径；要求同 crt_path}
     TunnelOptions:
       type: object
       additionalProperties: false
@@ -2218,6 +2226,7 @@ components:
         proxy_protocol_version: {type: string, enum: [v1, v2]}
         health_check:
           type: object
+          description: 使用插件时不能设置
           required: [type]
           additionalProperties: false
           properties:
@@ -2239,7 +2248,7 @@ components:
         secret_key: {type: string, description: stcp、sudp、xtcp；新建时省略则自动生成}
         http_password: {type: string}
         lb_group_key: {type: string}
-        plugin_password: {type: string}
+        plugin_password: {type: string, description: 设置时 options.plugin.username 必填}
         request_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，转发给内网服务时设置}
         response_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，返回给访问者时设置}
         plugin_request_headers: {$ref: '#/components/schemas/HeaderValues', description: http2https、https2http、https2https、http2http 插件}
@@ -2255,7 +2264,11 @@ components:
         subdomain: {type: [string, 'null'], description: http、https、tcpmux；不含点和星号}
         lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝}
         remark: {type: string, maxLength: 500}
-        options: {$ref: '#/components/schemas/TunnelOptions'}
+        options:
+          $ref: '#/components/schemas/TunnelOptions'
+          description: |
+            修改时整体替换，不与原值合并，需提交全部要保留的选项；不提交 `options` 则保持不变。
+            提交的 `options` 中省略 `http_user` 即关闭网站认证，并清除已保存的 `http_password`
     Tunnel:
       allOf:
         - $ref: '#/components/schemas/TunnelFields'
@@ -2307,6 +2320,7 @@ components:
               description: |
                 省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
                 http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+                隧道必须原本就在组内；不能同时加入、退出或更换 `lb_group`，否则返回 422 `validation_failed`。
             expected_updated_at:
               type: string
               format: date-time
@@ -2325,6 +2339,11 @@ components:
         lb_group: {type: string}
         locations: {type: array, items: {type: string}}
         route_by_http_user: {type: string}
+        apply_to_group:
+          type: boolean
+          description: |
+            省略时为 false。为 true 时，按 `exclude_tunnel_id` 所在组整组修改后的最终状态检查，与保存时的 `apply_to_group` 对应。
+            为 false 且只与原组组员不一致时，结果为 `lb_group_mismatch`，并逐条列出受影响的隧道
     TunnelCheckResult:
       type: object
       required: [ok, conflicts]
@@ -2338,9 +2357,9 @@ components:
             required: [field, code, message]
             properties:
               field: {type: string}
-              code: {type: string, enum: [port_conflict, port_not_allowed, port_reserved, domain_conflict, domain_not_allowed, name_conflict, feature_disabled]}
+              code: {type: string, enum: [port_conflict, port_not_allowed, port_reserved, domain_conflict, domain_not_allowed, name_conflict, feature_disabled, lb_group_mismatch]}
               message: {type: string}
-              tunnel_id: {type: [string, 'null']}
+              tunnel_id: {type: [string, 'null'], description: 与之冲突的隧道；lb_group_mismatch 时为受影响的同组隧道，只在组名和类型都未变时出现}
     TunnelBatchRequest:
       type: object
       required: [action, ids]
