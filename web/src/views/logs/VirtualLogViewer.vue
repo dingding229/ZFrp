@@ -2,26 +2,23 @@
 import { ArrowDown } from 'lucide-vue-next'
 import { NButton, NIcon } from 'naive-ui'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { LogDisplayItem } from './logHelpers'
 
-export interface LogDisplayLine {
-  id: number
-  time: string | null
-  timeText: string
-  level: string
-  text: string
-}
+export type LogDisplayLine = Extract<LogDisplayItem, { kind: 'line' }>
 
 const ROW_HEIGHT = 26
 const OVERSCAN = 12
 
 const props = withDefaults(
   defineProps<{
-    lines: LogDisplayLine[]
+    items: LogDisplayItem[]
     autoScroll: boolean
+    resetTick?: number
     loading?: boolean
     emptyText?: string
   }>(),
   {
+    resetTick: 0,
     loading: false,
     emptyText: '暂无日志内容',
   },
@@ -40,7 +37,7 @@ let resizeObserver: ResizeObserver | null = null
 let rafId: number | null = null
 let pendingScrollTop = 0
 
-const totalHeight = computed(() => props.lines.length * ROW_HEIGHT)
+const totalHeight = computed(() => props.items.length * ROW_HEIGHT)
 
 const startIndex = computed(() => {
   const raw = Math.floor(scrollTop.value / ROW_HEIGHT) - OVERSCAN
@@ -50,10 +47,10 @@ const startIndex = computed(() => {
 const endIndex = computed(() => {
   const visibleCount = Math.ceil(viewportHeight.value / ROW_HEIGHT)
   const raw = Math.floor(scrollTop.value / ROW_HEIGHT) + visibleCount + OVERSCAN
-  return Math.min(props.lines.length, raw)
+  return Math.min(props.items.length, raw)
 })
 
-const visibleLines = computed(() => props.lines.slice(startIndex.value, endIndex.value))
+const visibleItems = computed(() => props.items.slice(startIndex.value, endIndex.value))
 const offsetTop = computed(() => startIndex.value * ROW_HEIGHT)
 
 function levelBadgeClass(level: string): string {
@@ -111,7 +108,7 @@ function preservePrependOffset(prependedCount: number) {
 }
 
 watch(
-  () => props.lines.length,
+  [() => props.items.length, () => props.resetTick],
   () => {
     if (!props.autoScroll) return
     void nextTick(() => {
@@ -158,31 +155,35 @@ defineExpose({
       aria-live="off"
       @scroll.passive="handleScroll"
     >
-      <div v-if="lines.length === 0 && !loading" class="log-empty">
+      <div v-if="items.length === 0 && !loading" class="log-empty">
         {{ emptyText }}
       </div>
 
       <div v-else class="log-spacer" :style="{ height: `${totalHeight}px` }">
         <div class="log-window" :style="{ transform: `translateY(${offsetTop}px)` }">
-          <button
-            v-for="line in visibleLines"
-            :key="line.id"
-            type="button"
-            class="log-row"
-            @click="emit('selectLine', line)"
-          >
-            <span v-if="line.timeText" class="log-time mono">{{ line.timeText }}</span>
-            <span v-if="line.level" class="log-lvl mono" :class="levelBadgeClass(line.level)">
-              {{ line.level.toUpperCase() }}
-            </span>
-            <span class="log-text mono">{{ line.text }}</span>
-          </button>
+          <template v-for="item in visibleItems" :key="item.key">
+            <div v-if="item.kind === 'gap'" class="log-gap-row mono">
+              —— {{ item.text }} ——
+            </div>
+            <button
+              v-else
+              type="button"
+              class="log-row"
+              @click="emit('selectLine', item)"
+            >
+              <span v-if="item.timeText" class="log-time mono">{{ item.timeText }}</span>
+              <span v-if="item.level" class="log-lvl mono" :class="levelBadgeClass(item.level)">
+                {{ item.level.toUpperCase() }}
+              </span>
+              <span class="log-text mono">{{ item.text }}</span>
+            </button>
+          </template>
         </div>
       </div>
     </div>
 
     <NButton
-      v-if="!autoScroll && lines.length > 0"
+      v-if="!autoScroll && items.length > 0"
       size="small"
       type="primary"
       class="jump-bottom-btn"
@@ -234,6 +235,17 @@ defineExpose({
   top: 0;
   left: 0;
   min-width: 100%;
+}
+
+.log-gap-row {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
+  color: var(--zfrp-warning);
+  font-size: 12px;
+  white-space: pre;
+  user-select: none;
 }
 
 .log-row {

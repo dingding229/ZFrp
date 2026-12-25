@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RefreshCw } from 'lucide-vue-next'
 import { NButton, NDatePicker, NIcon, NSelect, type DataTableColumns, type SelectOption } from 'naive-ui'
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref } from 'vue'
 import { api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
@@ -30,14 +30,25 @@ const nodeFilter = ref<string | null>(null)
 const levelFilter = ref<string>('all')
 const timeRange = ref<[number, number] | null>(null)
 
+let fetchSeq = 0
+let abortCtrl: AbortController | null = null
+let eventThrottleTimer: ReturnType<typeof setTimeout> | null = null
+
 const nodeOptions = computed<SelectOption[]>(() =>
   nodes.value.map((n) => ({ label: n.name, value: n.id })),
 )
 
 async function fetchNodes() {
   try {
-    const res = await unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } }))
-    nodes.value = res.items
+    const all: NodeItem[] = []
+    let cur = 1
+    while (cur <= 50) {
+      const res = await unwrap(api.GET('/nodes', { params: { query: { page: cur, page_size: 100 } } }))
+      all.push(...res.items)
+      if (all.length >= res.total || res.items.length === 0) break
+      cur += 1
+    }
+    nodes.value = all
   } catch (err) {
     if (!isNotImplemented(err)) {
       // 节点列表仅用于筛选下拉，不阻塞事件主查询
@@ -46,6 +57,11 @@ async function fetchNodes() {
 }
 
 async function fetchEvents() {
+  const seq = ++fetchSeq
+  abortCtrl?.abort()
+  const controller = new AbortController()
+  abortCtrl = controller
+
   loading.value = true
   error.value = null
   try {
@@ -64,20 +80,37 @@ async function fetchEvents() {
             to: timeRange.value ? new Date(timeRange.value[1]).toISOString() : undefined,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== fetchSeq) return
     items.value = res.items
     total.value = res.total
   } catch (err) {
+    if (seq !== fetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
     error.value = err
   } finally {
-    loading.value = false
+    if (seq === fetchSeq) {
+      loading.value = false
+      if (abortCtrl === controller) abortCtrl = null
+    }
   }
 }
 
 function resetAndFetch() {
   page.value = 1
   void fetchEvents()
+}
+
+function scheduleRealtimeRefresh() {
+  if (page.value !== 1 || eventThrottleTimer !== null) return
+  eventThrottleTimer = setTimeout(() => {
+    eventThrottleTimer = null
+    if (page.value === 1) {
+      void fetchEvents()
+    }
+  }, 1000)
 }
 
 const columns: DataTableColumns<NodeEvent> = [
@@ -115,9 +148,7 @@ const columns: DataTableColumns<NodeEvent> = [
 
 useRealtimeSubscription(['node.event'], {
   onEvent() {
-    if (page.value === 1) {
-      void fetchEvents()
-    }
+    scheduleRealtimeRefresh()
   },
   onResync() {
     void fetchEvents()
@@ -127,6 +158,15 @@ useRealtimeSubscription(['node.event'], {
 onMounted(() => {
   void fetchNodes()
   void fetchEvents()
+})
+
+onUnmounted(() => {
+  abortCtrl?.abort()
+  abortCtrl = null
+  if (eventThrottleTimer !== null) {
+    clearTimeout(eventThrottleTimer)
+    eventThrottleTimer = null
+  }
 })
 </script>
 

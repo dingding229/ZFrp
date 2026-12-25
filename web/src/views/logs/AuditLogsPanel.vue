@@ -12,7 +12,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { h, onMounted, ref } from 'vue'
+import { h, onMounted, onUnmounted, ref } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert, ResponsiveTable } from '@/components'
 import { formatDateTime } from '@/utils/format'
@@ -45,7 +45,15 @@ const targetIdFilter = ref('')
 const resultFilter = ref<string>('all')
 const timeRange = ref<[number, number] | null>(null)
 
+let fetchSeq = 0
+let abortCtrl: AbortController | null = null
+
 async function fetchAuditLogs() {
+  const seq = ++fetchSeq
+  abortCtrl?.abort()
+  const controller = new AbortController()
+  abortCtrl = controller
+
   loading.value = true
   error.value = null
   try {
@@ -65,20 +73,37 @@ async function fetchAuditLogs() {
             to: timeRange.value ? new Date(timeRange.value[1]).toISOString() : undefined,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== fetchSeq) return
     items.value = res.items
     total.value = res.total
   } catch (err) {
+    if (seq !== fetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
     error.value = err
   } finally {
-    loading.value = false
+    if (seq === fetchSeq) {
+      loading.value = false
+      if (abortCtrl === controller) abortCtrl = null
+    }
   }
 }
 
 function resetAndFetch() {
   page.value = 1
   void fetchAuditLogs()
+}
+
+function handleClearAction() {
+  actionFilter.value = ''
+  resetAndFetch()
+}
+
+function handleClearTarget() {
+  targetIdFilter.value = ''
+  resetAndFetch()
 }
 
 function formatDetailText(detail: Record<string, unknown>): string {
@@ -155,6 +180,11 @@ const columns: DataTableColumns<AuditLog> = [
 onMounted(() => {
   void fetchAuditLogs()
 })
+
+onUnmounted(() => {
+  abortCtrl?.abort()
+  abortCtrl = null
+})
 </script>
 
 <template>
@@ -181,7 +211,7 @@ onMounted(() => {
             aria-label="按动作筛选"
             class="filter-action"
             @keydown.enter="resetAndFetch"
-            @clear="resetAndFetch"
+            @clear="handleClearAction"
           />
           <NInput
             v-model:value="targetIdFilter"
@@ -190,7 +220,7 @@ onMounted(() => {
             aria-label="按目标 ID 筛选"
             class="filter-target"
             @keydown.enter="resetAndFetch"
-            @clear="resetAndFetch"
+            @clear="handleClearTarget"
           />
           <NSelect
             v-model:value="resultFilter"
