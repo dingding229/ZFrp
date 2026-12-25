@@ -91,3 +91,11 @@ func (m *Module) releasePassword() {
 	<-m.passwordSlots
 	<-m.passwordAdmission
 }
+
+func (m *Module) acquireForRequest(w http.ResponseWriter, r *http.Request) error {
+	err := m.acquirePassword(r.Context())
+	if err != nil && apierr.From(err).Code == "auth_busy" {
+		w.Header().Set("Retry-After", "2")
+	}
+	return err
+}
