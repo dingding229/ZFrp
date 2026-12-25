@@ -17,6 +17,7 @@ export interface TunnelTypeMeta {
   supportsHttpAuth: boolean
   supportsHostRewrite: boolean
   supportsLbGroup: boolean
+  supportsPlugin: boolean
   isPrivate: boolean
 }
 
@@ -31,6 +32,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: true,
+    supportsPlugin: true,
     isPrivate: false,
   },
   {
@@ -43,6 +45,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: false,
+    supportsPlugin: false,
     isPrivate: false,
   },
   {
@@ -55,6 +58,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: true,
     supportsHostRewrite: true,
     supportsLbGroup: true,
+    supportsPlugin: true,
     isPrivate: false,
   },
   {
@@ -67,6 +71,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: true,
+    supportsPlugin: true,
     isPrivate: false,
   },
   {
@@ -79,6 +84,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: true,
     supportsHostRewrite: false,
     supportsLbGroup: true,
+    supportsPlugin: true,
     isPrivate: false,
   },
   {
@@ -91,6 +97,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: false,
+    supportsPlugin: true,
     isPrivate: true,
   },
   {
@@ -103,6 +110,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: false,
+    supportsPlugin: false,
     isPrivate: true,
   },
   {
@@ -115,6 +123,7 @@ export const TUNNEL_TYPES: TunnelTypeMeta[] = [
     supportsHttpAuth: false,
     supportsHostRewrite: false,
     supportsLbGroup: false,
+    supportsPlugin: true,
     isPrivate: true,
   },
 ]
@@ -167,9 +176,9 @@ export const PLUGIN_REQUIRED_FIELDS: Partial<Record<TunnelPluginType, PluginFiel
   unix_domain_socket: ['unix_path'],
   http2https: ['local_addr'],
   http2http: ['local_addr'],
-  https2http: ['local_addr', 'crt_path', 'key_path'],
-  https2https: ['local_addr', 'crt_path', 'key_path'],
-  tls2raw: ['local_addr', 'crt_path', 'key_path'],
+  https2http: ['local_addr'],
+  https2https: ['local_addr'],
+  tls2raw: ['local_addr'],
 }
 
 export const PLUGIN_TYPES: Array<{ value: TunnelPluginType; label: string }> = [

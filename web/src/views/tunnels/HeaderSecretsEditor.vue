@@ -3,12 +3,18 @@ import { Edit3, Plus, RotateCcw, Trash2 } from 'lucide-vue-next'
 import { NButton, NCheckbox, NFormItem, NIcon, NInput, NTag } from 'naive-ui'
 import type { HeaderEditorState, HeaderExistingEntry } from './tunnelMeta'
 
-const props = defineProps<{
-  label: string
-  hint?: string
-  state: HeaderEditorState
-  disabled?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    label: string
+    hint?: string
+    state: HeaderEditorState
+    disabled?: boolean
+    existingCleared?: boolean
+  }>(),
+  {
+    existingCleared: false,
+  },
+)
 
 function setAction(name: string, action: HeaderExistingEntry['action']) {
   const entry = props.state.existing[name]
@@ -41,7 +47,15 @@ function removePair(idx: number) {
           <div class="existing-head">
             <div class="existing-name-wrap">
               <span class="mono existing-name">{{ name }}</span>
-              <NTag v-if="entry.action === 'keep'" size="small" :bordered="false">
+              <NTag
+                v-if="entry.action === 'keep' && existingCleared"
+                size="small"
+                type="warning"
+                :bordered="false"
+              >
+                更换插件后原值将清除
+              </NTag>
+              <NTag v-else-if="entry.action === 'keep'" size="small" :bordered="false">
                 已设置（值已隐藏）
               </NTag>
               <NTag
@@ -50,7 +64,7 @@ function removePair(idx: number) {
                 type="info"
                 :bordered="false"
               >
-                将覆盖为新值
+                {{ existingCleared ? '重设为新值' : '将覆盖为新值' }}
               </NTag>
               <NTag
                 v-else-if="entry.action === 'delete'"
@@ -71,10 +85,10 @@ function removePair(idx: number) {
                 @click="setAction(String(name), 'override')"
               >
                 <template #icon><NIcon :component="Edit3" /></template>
-                覆盖
+                {{ existingCleared ? '重设新值' : '覆盖' }}
               </NButton>
               <NButton
-                v-if="entry.action !== 'delete'"
+                v-if="!existingCleared && entry.action !== 'delete'"
                 size="small"
                 type="error"
                 quaternary
@@ -92,7 +106,7 @@ function removePair(idx: number) {
                 @click="setAction(String(name), 'keep')"
               >
                 <template #icon><NIcon :component="RotateCcw" /></template>
-                保留原值
+                {{ existingCleared ? '取消重设' : '保留原值' }}
               </NButton>
             </div>
           </div>

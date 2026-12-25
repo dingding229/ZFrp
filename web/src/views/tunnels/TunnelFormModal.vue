@@ -20,8 +20,9 @@ import {
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, getFieldErrors, isNotImplemented, unwrap, type Schemas } from '@/api/client'
+import { api, ApiError, getFieldErrors, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert } from '@/components'
+import { useConfirm } from '@/composables/useConfirm'
 import HeaderSecretsEditor from './HeaderSecretsEditor.vue'
 import {
   buildHeaderValues,
@@ -33,7 +34,6 @@ import {
   TUNNEL_TYPES,
   validateHeaderEditorState,
   type HeaderEditorState,
-  type HeaderValues,
   type PluginFieldKey,
   type Tunnel,
   type TunnelPluginType,
@@ -55,21 +55,30 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:show': [value: boolean]
   saved: [tunnel: Tunnel, created: boolean]
+  reloaded: [tunnel: Tunnel]
 }>()
 
 const router = useRouter()
+const confirm = useConfirm()
 
 const saving = ref(false)
 const checking = ref(false)
 const submitError = ref<unknown>(null)
 const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
+const staleObjectError = ref(false)
+const reloadingLatest = ref(false)
+const reloadedNotice = ref<string | null>(null)
+const baselineTunnel = ref<Tunnel | null>(null)
+const groupPeers = ref<Tunnel[]>([])
+const lbGroupMismatchPeers = ref<Array<{ id: string; name?: string; message: string }>>([])
 
 const allFrpcList = ref<Frpc[]>([])
 const frpcLoaded = ref(false)
 const frpcLoading = ref(false)
 const frpcError = ref<unknown>(null)
 let frpcSeq = 0
+let groupPeersSeq = 0
 let checkEpoch = 0
 
 const busy = computed(() => saving.value || checking.value)
@@ -131,6 +140,23 @@ const pluginHeadersState = ref<HeaderEditorState>(createHeaderEditorState([]))
 
 const isEdit = computed(() => props.editing !== null)
 const typeMeta = computed(() => getTunnelTypeMeta(form.type))
+const effectiveUsePlugin = computed(() => typeMeta.value.supportsPlugin && form.use_plugin)
+const activeBaseline = computed(() => baselineTunnel.value ?? props.editing)
+
+const samePluginAsOriginal = computed(
+  () =>
+    isEdit.value &&
+    Boolean(props.editing?.options?.plugin) &&
+    effectiveUsePlugin.value &&
+    form.plugin_type === props.editing?.options?.plugin?.type,
+)
+
+const pluginHeadersWereCleared = computed(
+  () =>
+    isEdit.value &&
+    Boolean(props.editing?.options?.plugin) &&
+    (!effectiveUsePlugin.value || form.plugin_type !== props.editing?.options?.plugin?.type),
+)
 
 const effectiveFrpcList = computed(() =>
   frpcLoaded.value
@@ -192,30 +218,210 @@ function isPluginFieldRequired(field: PluginFieldKey): boolean {
 function hasSecretSet(
   name: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password',
 ): boolean {
-  return props.editing?.secrets_set?.includes(name) ?? false
+  return activeBaseline.value?.secrets_set?.includes(name) ?? false
 }
 
+const canKeepExistingHttpPassword = computed(
+  () =>
+    isEdit.value &&
+    hasSecretSet('http_password') &&
+    typeMeta.value.supportsHttpAuth &&
+    Boolean(form.http_user.trim()),
+)
+
+const canKeepExistingLbGroupKey = computed(() => {
+  if (!isEdit.value || !hasSecretSet('lb_group_key') || !typeMeta.value.supportsLbGroup) {
+    return false
+  }
+  const origGroup = (activeBaseline.value?.lb_group ?? '').trim()
+  const curGroup = form.lb_group.trim()
+  return Boolean(origGroup) && curGroup === origGroup
+})
+
+const canKeepExistingPluginPassword = computed(
+  () =>
+    samePluginAsOriginal.value &&
+    hasSecretSet('plugin_password') &&
+    isPluginFieldAllowed('plugin_password') &&
+    (!isPluginFieldAllowed('username') || Boolean(form.plugin_username.trim())),
+)
+
 const willAutoClearItems = computed<string[]>(() => {
-  if (!props.editing) return []
+  const base = activeBaseline.value
+  if (!base) return []
   const items: string[] = []
   const pluginPwWasSet = hasSecretSet('plugin_password')
-  const pluginHeadersWereSet = props.editing.header_names?.plugin_request_headers ?? []
+  const pluginHeadersWereSet = base.header_names?.plugin_request_headers ?? []
   const lbKeyWasSet = hasSecretSet('lb_group_key')
+  const httpPwWasSet = hasSecretSet('http_password')
 
-  if (pluginPwWasSet && (!form.use_plugin || !isPluginFieldAllowed('plugin_password'))) {
-    items.push('插件口令（plugin_password）')
+  if (pluginPwWasSet) {
+    if (!effectiveUsePlugin.value) {
+      items.push('原插件口令（plugin_password，停用插件后自动清除）')
+    } else if (form.plugin_type !== base.options?.plugin?.type) {
+      if (!isPluginFieldAllowed('plugin_password') || !form.plugin_password.trim()) {
+        items.push('原插件口令（plugin_password，更换插件类型后自动清除）')
+      }
+    } else if (
+      isPluginFieldAllowed('username') &&
+      Boolean(base.options?.plugin?.username) &&
+      !form.plugin_username.trim() &&
+      !form.plugin_password.trim()
+    ) {
+      items.push('原插件口令（plugin_password，清空插件用户名后自动清除）')
+    }
   }
+
+  if (pluginHeadersWereSet.length > 0) {
+    if (!effectiveUsePlugin.value || !isPluginFieldAllowed('plugin_request_headers')) {
+      items.push(`原插件请求头（${pluginHeadersWereSet.join(', ')}）`)
+    } else if (form.plugin_type !== base.options?.plugin?.type) {
+      const remaining = pluginHeadersWereSet.filter(
+        (name) => pluginHeadersState.value.existing[name]?.action !== 'override',
+      )
+      if (remaining.length > 0) {
+        items.push(`更换插件后将清除原插件请求头（${remaining.join(', ')}）`)
+      }
+    }
+  }
+
   if (
-    pluginHeadersWereSet.length > 0 &&
-    (!form.use_plugin || !isPluginFieldAllowed('plugin_request_headers'))
+    httpPwWasSet &&
+    typeMeta.value.supportsHttpAuth &&
+    Boolean(base.options?.http_user) &&
+    !form.http_user.trim() &&
+    !form.http_password.trim()
   ) {
-    items.push(`插件请求头（${pluginHeadersWereSet.join(', ')}）`)
+    items.push('原 HTTP 认证密码（http_password，清空用户名后自动清除）')
   }
-  if (lbKeyWasSet && (!typeMeta.value.supportsLbGroup || !form.lb_group.trim())) {
-    items.push('负载均衡组密钥（lb_group_key）')
+
+  if (lbKeyWasSet) {
+    if (!typeMeta.value.supportsLbGroup || !form.lb_group.trim()) {
+      items.push('负载均衡组密钥（lb_group_key，离开分组后自动清除）')
+    } else if (
+      Boolean(base.lb_group?.trim()) &&
+      form.lb_group.trim() !== (base.lb_group ?? '').trim() &&
+      !form.lb_group_key.trim()
+    ) {
+      items.push('原负载均衡组密钥（lb_group_key，更换分组后自动清除）')
+    }
   }
   return items
 })
+
+const isStayingInExistingGroup = computed(() => {
+  const base = activeBaseline.value
+  if (!isEdit.value || !base) return false
+  const orig = (base.lb_group ?? '').trim()
+  return Boolean(orig) && form.lb_group.trim() === orig
+})
+
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+const changedSharedFields = computed<string[]>(() => {
+  const base = activeBaseline.value
+  if (!isStayingInExistingGroup.value || !base) return []
+  const changed: string[] = []
+  if (base.type === 'tcp' && (form.remote_port ?? null) !== (base.remote_port ?? null)) {
+    changed.push('远程端口（remote_port）')
+  }
+  if (base.type === 'http' || base.type === 'https' || base.type === 'tcpmux') {
+    const nextDomains = form.custom_domains
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean)
+      .sort()
+    const prevDomains = [...(base.custom_domains ?? [])].map((d) => d.trim().toLowerCase()).sort()
+    if (!sameStringArray(nextDomains, prevDomains)) {
+      changed.push('自定义域名（custom_domains）')
+    }
+    const nextSub = form.subdomain.trim().toLowerCase() || null
+    const prevSub = base.subdomain ? base.subdomain.trim().toLowerCase() : null
+    if (nextSub !== prevSub) {
+      changed.push('子域名（subdomain）')
+    }
+  }
+  if (base.type === 'http') {
+    const nextLocs = form.locations.map((s) => s.trim()).filter(Boolean)
+    if (!sameStringArray(nextLocs, base.options?.locations ?? [])) {
+      changed.push('URL 路径前缀（locations）')
+    }
+    if (form.host_header_rewrite.trim() !== (base.options?.host_header_rewrite ?? '')) {
+      changed.push('Host 重写（host_header_rewrite）')
+    }
+    if (buildHeaderValues(requestHeadersState.value)) {
+      changed.push('自定义请求头（request_headers）')
+    }
+    if (buildHeaderValues(responseHeadersState.value)) {
+      changed.push('自定义响应头（response_headers）')
+    }
+  }
+  if (base.type === 'http' || base.type === 'tcpmux') {
+    if (form.http_user.trim() !== (base.options?.http_user ?? '')) {
+      changed.push('HTTP 用户名（http_user）')
+    }
+    const pwClearedByEmptyUser =
+      hasSecretSet('http_password') &&
+      Boolean(base.options?.http_user) &&
+      !form.http_user.trim()
+    if (form.clear_http_password || form.http_password.trim() || pwClearedByEmptyUser) {
+      changed.push('HTTP 认证密码（http_password）')
+    }
+    if (form.route_by_http_user.trim() !== (base.options?.route_by_http_user ?? '')) {
+      changed.push('按 HTTP 用户路由（route_by_http_user）')
+    }
+  }
+  if (form.clear_lb_group_key || form.lb_group_key.trim()) {
+    changed.push('负载均衡组密钥（lb_group_key）')
+  }
+  return changed
+})
+
+function formatPeerDisplay(id: string): string {
+  const peer = groupPeers.value.find((t) => t.id === id)
+  return peer ? `${peer.name}（连接：${peer.frpc_name} · ${peer.id}）` : id
+}
+
+async function loadGroupPeers(target: Tunnel) {
+  const seq = ++groupPeersSeq
+  if (!(target.lb_group ?? '').trim()) {
+    groupPeers.value = []
+    return
+  }
+  try {
+    const items: Tunnel[] = []
+    let page = 1
+    while (true) {
+      const res = await unwrap(
+        api.GET('/tunnels', {
+          params: {
+            query: {
+              frps_id: target.frps_id,
+              type: target.type,
+              page,
+              page_size: 100,
+            },
+          },
+        }),
+      )
+      if (seq !== groupPeersSeq) return
+      items.push(...res.items)
+      if (items.length >= res.total || res.items.length === 0) break
+      page += 1
+    }
+    if (seq !== groupPeersSeq) return
+    groupPeers.value = items.filter(
+      (t) => t.id !== target.id && t.lb_group === target.lb_group,
+    )
+  } catch {
+    if (seq === groupPeersSeq) groupPeers.value = []
+  }
+}
 
 async function loadFrpcList() {
   const seq = ++frpcSeq
@@ -244,89 +450,98 @@ async function loadFrpcList() {
   }
 }
 
+function applyEditingValues(e: Tunnel) {
+  form.frpc_id = e.frpc_id
+  form.type = e.type
+  form.name = e.name ?? ''
+  form.enabled = e.enabled
+  form.local_ip = e.local_ip || '127.0.0.1'
+  form.local_port = e.local_port ?? null
+  form.remote_port = e.remote_port ?? null
+  form.custom_domains = [...(e.custom_domains ?? [])]
+  form.subdomain = e.subdomain ?? ''
+  form.lb_group = e.lb_group ?? ''
+  form.remark = e.remark ?? ''
+
+  form.secret_key = ''
+  form.http_password = ''
+  form.clear_http_password = false
+  form.lb_group_key = ''
+  form.clear_lb_group_key = false
+  form.plugin_password = ''
+  form.clear_plugin_password = false
+
+  const opts = e.options ?? {}
+  form.locations = [...(opts.locations ?? [])]
+  form.http_user = opts.http_user ?? ''
+  form.host_header_rewrite = opts.host_header_rewrite ?? ''
+  form.route_by_http_user = opts.route_by_http_user ?? ''
+
+  form.use_encryption = opts.use_encryption ?? false
+  form.use_compression = opts.use_compression ?? false
+  form.bandwidth_limit = opts.bandwidth_limit ?? ''
+  form.bandwidth_limit_mode = opts.bandwidth_limit_mode ?? 'client'
+  form.proxy_protocol_version = opts.proxy_protocol_version ?? ''
+
+  form.health_check_type = opts.health_check?.type ?? ''
+  form.health_check_timeout = opts.health_check?.timeout_seconds ?? null
+  form.health_check_max_failed = opts.health_check?.max_failed ?? null
+  form.health_check_interval = opts.health_check?.interval_seconds ?? null
+  form.health_check_path = opts.health_check?.path ?? ''
+
+  requestHeadersState.value = createHeaderEditorState(e.header_names?.request_headers ?? [])
+  responseHeadersState.value = createHeaderEditorState(e.header_names?.response_headers ?? [])
+  pluginHeadersState.value = createHeaderEditorState(
+    e.header_names?.plugin_request_headers ?? [],
+  )
+
+  if (opts.plugin && getTunnelTypeMeta(e.type).supportsPlugin) {
+    form.use_plugin = true
+    form.plugin_type = opts.plugin.type
+    form.plugin_local_addr = opts.plugin.local_addr ?? ''
+    form.plugin_local_path = opts.plugin.local_path ?? ''
+    form.plugin_strip_prefix = opts.plugin.strip_prefix ?? ''
+    form.plugin_unix_path = opts.plugin.unix_path ?? ''
+    form.plugin_username = opts.plugin.username ?? ''
+    form.plugin_host_header_rewrite = opts.plugin.host_header_rewrite ?? ''
+    form.plugin_enable_http2 =
+      opts.plugin.enable_http2 === true
+        ? 'true'
+        : opts.plugin.enable_http2 === false
+          ? 'false'
+          : 'default'
+    form.plugin_crt_path = opts.plugin.crt_path ?? ''
+    form.plugin_key_path = opts.plugin.key_path ?? ''
+  } else {
+    form.use_plugin = false
+    form.plugin_type = 'http_proxy'
+    form.plugin_local_addr = ''
+    form.plugin_local_path = ''
+    form.plugin_strip_prefix = ''
+    form.plugin_unix_path = ''
+    form.plugin_username = ''
+    form.plugin_host_header_rewrite = ''
+    form.plugin_enable_http2 = 'default'
+    form.plugin_crt_path = ''
+    form.plugin_key_path = ''
+  }
+}
+
 function resetForm() {
   checkEpoch += 1
   submitError.value = null
   checkError.value = null
   checkResult.value = null
+  staleObjectError.value = false
+  reloadedNotice.value = null
+  lbGroupMismatchPeers.value = []
 
   if (props.editing) {
-    const e = props.editing
-    form.frpc_id = e.frpc_id
-    form.type = e.type
-    form.name = e.name ?? ''
-    form.enabled = e.enabled
-    form.local_ip = e.local_ip || '127.0.0.1'
-    form.local_port = e.local_port ?? null
-    form.remote_port = e.remote_port ?? null
-    form.custom_domains = [...(e.custom_domains ?? [])]
-    form.subdomain = e.subdomain ?? ''
-    form.lb_group = e.lb_group ?? ''
-    form.remark = e.remark ?? ''
-
-    form.secret_key = ''
-    form.http_password = ''
-    form.clear_http_password = false
-    form.lb_group_key = ''
-    form.clear_lb_group_key = false
-    form.plugin_password = ''
-    form.clear_plugin_password = false
-
-    const opts = e.options ?? {}
-    form.locations = [...(opts.locations ?? [])]
-    form.http_user = opts.http_user ?? ''
-    form.host_header_rewrite = opts.host_header_rewrite ?? ''
-    form.route_by_http_user = opts.route_by_http_user ?? ''
-
-    form.use_encryption = opts.use_encryption ?? false
-    form.use_compression = opts.use_compression ?? false
-    form.bandwidth_limit = opts.bandwidth_limit ?? ''
-    form.bandwidth_limit_mode = opts.bandwidth_limit_mode ?? 'client'
-    form.proxy_protocol_version = opts.proxy_protocol_version ?? ''
-
-    form.health_check_type = opts.health_check?.type ?? ''
-    form.health_check_timeout = opts.health_check?.timeout_seconds ?? null
-    form.health_check_max_failed = opts.health_check?.max_failed ?? null
-    form.health_check_interval = opts.health_check?.interval_seconds ?? null
-    form.health_check_path = opts.health_check?.path ?? ''
-
-    requestHeadersState.value = createHeaderEditorState(e.header_names?.request_headers ?? [])
-    responseHeadersState.value = createHeaderEditorState(e.header_names?.response_headers ?? [])
-    pluginHeadersState.value = createHeaderEditorState(
-      e.header_names?.plugin_request_headers ?? [],
-    )
-
-    if (opts.plugin) {
-      form.use_plugin = true
-      form.plugin_type = opts.plugin.type
-      form.plugin_local_addr = opts.plugin.local_addr ?? ''
-      form.plugin_local_path = opts.plugin.local_path ?? ''
-      form.plugin_strip_prefix = opts.plugin.strip_prefix ?? ''
-      form.plugin_unix_path = opts.plugin.unix_path ?? ''
-      form.plugin_username = opts.plugin.username ?? ''
-      form.plugin_host_header_rewrite = opts.plugin.host_header_rewrite ?? ''
-      form.plugin_enable_http2 =
-        opts.plugin.enable_http2 === true
-          ? 'true'
-          : opts.plugin.enable_http2 === false
-            ? 'false'
-            : 'default'
-      form.plugin_crt_path = opts.plugin.crt_path ?? ''
-      form.plugin_key_path = opts.plugin.key_path ?? ''
-    } else {
-      form.use_plugin = false
-      form.plugin_type = 'http_proxy'
-      form.plugin_local_addr = ''
-      form.plugin_local_path = ''
-      form.plugin_strip_prefix = ''
-      form.plugin_unix_path = ''
-      form.plugin_username = ''
-      form.plugin_host_header_rewrite = ''
-      form.plugin_enable_http2 = 'default'
-      form.plugin_crt_path = ''
-      form.plugin_key_path = ''
-    }
+    baselineTunnel.value = props.editing
+    applyEditingValues(props.editing)
   } else {
+    baselineTunnel.value = null
+    groupPeers.value = []
     form.frpc_id = props.defaultFrpcId || ''
     form.type = 'tcp'
     form.name = ''
@@ -386,11 +601,17 @@ watch(
   (open) => {
     if (open) {
       resetForm()
-      if (!isEdit.value) {
+      if (props.editing) {
+        void loadGroupPeers(props.editing)
+      } else {
         void loadFrpcList()
       }
     } else {
       checkEpoch += 1
+      groupPeersSeq += 1
+      groupPeers.value = []
+      staleObjectError.value = false
+      lbGroupMismatchPeers.value = []
       form.secret_key = ''
       form.http_password = ''
       form.lb_group_key = ''
@@ -399,6 +620,25 @@ watch(
   },
   { immediate: true },
 )
+
+watch(
+  () => typeMeta.value.supportsPlugin,
+  (ok) => {
+    if (!ok) form.use_plugin = false
+  },
+)
+
+watch(canKeepExistingHttpPassword, (ok) => {
+  if (!ok) form.clear_http_password = false
+})
+
+watch(canKeepExistingLbGroupKey, (ok) => {
+  if (!ok) form.clear_lb_group_key = false
+})
+
+watch(canKeepExistingPluginPassword, (ok) => {
+  if (!ok) form.clear_plugin_password = false
+})
 
 // 字段变化时作废进行中或已完成的冲突检查结果
 watch(
@@ -416,6 +656,7 @@ watch(
   () => {
     checkEpoch += 1
     checkResult.value = null
+    lbGroupMismatchPeers.value = []
   },
 )
 
@@ -430,7 +671,7 @@ function buildOptions(): TunnelOptions {
   if (form.proxy_protocol_version) {
     opts.proxy_protocol_version = form.proxy_protocol_version
   }
-  if (form.health_check_type) {
+  if (!effectiveUsePlugin.value && form.health_check_type) {
     const hc: NonNullable<TunnelOptions['health_check']> = {
       type: form.health_check_type,
     }
@@ -454,7 +695,7 @@ function buildOptions(): TunnelOptions {
       opts.host_header_rewrite = form.host_header_rewrite.trim()
     }
   }
-  if (form.use_plugin) {
+  if (effectiveUsePlugin.value) {
     const plugin: NonNullable<TunnelOptions['plugin']> = {
       type: form.plugin_type,
     }
@@ -497,15 +738,18 @@ function buildSecrets(): TunnelSecrets | undefined {
     if (form.secret_key.trim()) secrets.secret_key = form.secret_key.trim()
   }
   if (typeMeta.value.supportsHttpAuth) {
-    if (form.clear_http_password) secrets.http_password = ''
-    else if (form.http_password.trim()) secrets.http_password = form.http_password.trim()
+    if (canKeepExistingHttpPassword.value && form.clear_http_password) {
+      secrets.http_password = ''
+    } else if (form.http_password.trim()) {
+      secrets.http_password = form.http_password.trim()
+    }
   }
   if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
-    if (form.clear_lb_group_key) secrets.lb_group_key = ''
-    else if (form.lb_group_key.trim()) secrets.lb_group_key = form.lb_group_key.trim()
-  } else if (isEdit.value && hasSecretSet('lb_group_key')) {
-    // 切换成不支持负载均衡组或清空组名时，主动清除已设组密钥
-    secrets.lb_group_key = ''
+    if (canKeepExistingLbGroupKey.value && form.clear_lb_group_key) {
+      secrets.lb_group_key = ''
+    } else if (form.lb_group_key.trim()) {
+      secrets.lb_group_key = form.lb_group_key.trim()
+    }
   }
 
   if (typeMeta.value.supportsHostRewrite) {
@@ -515,42 +759,38 @@ function buildSecrets(): TunnelSecrets | undefined {
     if (respHeaders) secrets.response_headers = respHeaders
   }
 
-  if (form.use_plugin) {
+  if (effectiveUsePlugin.value) {
     if (isPluginFieldAllowed('plugin_password')) {
-      if (form.clear_plugin_password) secrets.plugin_password = ''
-      else if (form.plugin_password.trim()) secrets.plugin_password = form.plugin_password.trim()
-    } else if (isEdit.value && hasSecretSet('plugin_password')) {
-      secrets.plugin_password = ''
+      if (canKeepExistingPluginPassword.value && form.clear_plugin_password) {
+        secrets.plugin_password = ''
+      } else if (form.plugin_password.trim()) {
+        secrets.plugin_password = form.plugin_password.trim()
+      }
     }
 
     if (isPluginFieldAllowed('plugin_request_headers')) {
-      const pHeaders = buildHeaderValues(pluginHeadersState.value)
+      const pHeaders = samePluginAsOriginal.value
+        ? buildHeaderValues(pluginHeadersState.value)
+        : buildHeaderValues({
+            existing: Object.fromEntries(
+              Object.entries(pluginHeadersState.value.existing).filter(
+                ([, entry]) => entry.action === 'override',
+              ),
+            ),
+            added: pluginHeadersState.value.added,
+          })
       if (pHeaders) secrets.plugin_request_headers = pHeaders
-    } else if (isEdit.value && (props.editing?.header_names?.plugin_request_headers?.length ?? 0) > 0) {
-      const deletes: HeaderValues = {}
-      for (const name of props.editing?.header_names?.plugin_request_headers ?? []) {
-        deletes[name] = null
-      }
-      secrets.plugin_request_headers = deletes
-    }
-  } else if (isEdit.value) {
-    if (hasSecretSet('plugin_password')) secrets.plugin_password = ''
-    if ((props.editing?.header_names?.plugin_request_headers?.length ?? 0) > 0) {
-      const deletes: HeaderValues = {}
-      for (const name of props.editing?.header_names?.plugin_request_headers ?? []) {
-        deletes[name] = null
-      }
-      secrets.plugin_request_headers = deletes
     }
   }
 
   return Object.keys(secrets).length > 0 ? secrets : undefined
 }
 
-function buildCheckBody(): Schemas['TunnelCheckRequest'] {
+function buildCheckBody(applyToGroup = false): Schemas['TunnelCheckRequest'] {
   const body: Schemas['TunnelCheckRequest'] = {
     frpc_id: form.frpc_id,
     type: form.type,
+    options: buildOptions(),
   }
   if (props.editing) body.exclude_tunnel_id = props.editing.id
   if (form.name.trim()) body.name = form.name.trim()
@@ -558,19 +798,42 @@ function buildCheckBody(): Schemas['TunnelCheckRequest'] {
     body.remote_port = form.remote_port
   }
   if (typeMeta.value.supportsDomain) {
-    if (form.custom_domains.length > 0) body.custom_domains = [...form.custom_domains]
+    body.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
     body.subdomain = form.subdomain.trim() || null
   }
-  if (typeMeta.value.supportsLbGroup && form.lb_group.trim()) {
+  if (typeMeta.value.supportsLbGroup) {
     body.lb_group = form.lb_group.trim()
   }
-  if (typeMeta.value.supportsLocations && form.locations.length > 0) {
-    body.locations = [...form.locations]
-  }
-  if (typeMeta.value.supportsHttpAuth && form.route_by_http_user.trim()) {
-    body.route_by_http_user = form.route_by_http_user.trim()
+  if (applyToGroup) {
+    body.apply_to_group = true
   }
   return body
+}
+
+async function reloadLatestTunnel(overwriteInputs = false) {
+  const id = activeBaseline.value?.id
+  if (!id || reloadingLatest.value || busy.value) return
+  reloadingLatest.value = true
+  try {
+    const fresh = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id } } }))
+    baselineTunnel.value = fresh
+    staleObjectError.value = false
+    submitError.value = null
+    checkResult.value = null
+    lbGroupMismatchPeers.value = []
+    emit('reloaded', fresh)
+    void loadGroupPeers(fresh)
+    if (overwriteInputs) {
+      applyEditingValues(fresh)
+      reloadedNotice.value = '已重新加载最新隧道配置并重置表单。'
+    } else {
+      reloadedNotice.value = '已重新加载最新隧道版本（您的当前修改已保留），核对后请点击保存修改。'
+    }
+  } catch (err) {
+    submitError.value = err
+  } finally {
+    reloadingLatest.value = false
+  }
 }
 
 async function runConflictCheck(): Promise<TunnelCheckResult | null> {
@@ -580,10 +843,11 @@ async function runConflictCheck(): Promise<TunnelCheckResult | null> {
     return null
   }
   const epoch = checkEpoch
-  const body = buildCheckBody()
+  const body = buildCheckBody(false)
   checking.value = true
   checkError.value = null
   submitError.value = null
+  lbGroupMismatchPeers.value = []
   try {
     const res = await unwrap(api.POST('/tunnels/check', { body }))
     if (!props.show || epoch !== checkEpoch) return null
@@ -605,10 +869,18 @@ function applySuggestedPort() {
   }
 }
 
+const crtKeyHalfFilled = computed(
+  () =>
+    effectiveUsePlugin.value &&
+    isPluginFieldAllowed('crt_path') &&
+    isPluginFieldAllowed('key_path') &&
+    Boolean(form.plugin_crt_path.trim()) !== Boolean(form.plugin_key_path.trim()),
+)
+
 function validateBasicFields(): string | null {
   if (!isEdit.value && !form.frpc_id) return '请选择所属 frpc 连接'
   if (!form.name.trim()) return '请填写隧道名称'
-  if (!form.use_plugin) {
+  if (!effectiveUsePlugin.value) {
     if (!form.local_port) {
       return '未启用客户端插件时，请填写本地端口（local_port）'
     }
@@ -623,11 +895,15 @@ function validateBasicFields(): string | null {
     if (req.includes('local_addr') && !form.plugin_local_addr.trim()) {
       return `${form.plugin_type} 插件必须填写目标本地地址（local_addr）`
     }
-    if (req.includes('crt_path') && !form.plugin_crt_path.trim()) {
-      return `${form.plugin_type} 插件必须填写设备端证书路径（crt_path）`
+    if (crtKeyHalfFilled.value) {
+      return '证书路径（crt_path）和私钥路径（key_path）必须同时填写，或同时留空使用 frp 自签名证书'
     }
-    if (req.includes('key_path') && !form.plugin_key_path.trim()) {
-      return `${form.plugin_type} 插件必须填写设备端私钥路径（key_path）`
+    if (
+      isPluginFieldAllowed('plugin_password') &&
+      form.plugin_password.trim() &&
+      !form.plugin_username.trim()
+    ) {
+      return '设置插件口令时必须填写插件用户名（username）'
     }
     if (isPluginFieldAllowed('plugin_request_headers')) {
       const pErr = validateHeaderEditorState(pluginHeadersState.value, '插件请求头')
@@ -638,13 +914,16 @@ function validateBasicFields(): string | null {
   if (typeMeta.value.supportsDomain && form.custom_domains.length === 0 && !form.subdomain.trim()) {
     return `${form.type.toUpperCase()} 隧道需要至少填写自定义域名或子域名之一`
   }
+  if (typeMeta.value.supportsHttpAuth && form.http_password.trim() && !form.http_user.trim()) {
+    return '设置 HTTP 认证密码时必须填写 HTTP 用户名'
+  }
   if (typeMeta.value.supportsHostRewrite) {
     const reqErr = validateHeaderEditorState(requestHeadersState.value, '自定义请求头')
     if (reqErr) return reqErr
     const respErr = validateHeaderEditorState(responseHeadersState.value, '自定义响应头')
     if (respErr) return respErr
   }
-  if (form.health_check_type === 'http' && !form.health_check_path.trim()) {
+  if (!effectiveUsePlugin.value && form.health_check_type === 'http' && !form.health_check_path.trim()) {
     return '启用 HTTP 健康检查时请填写探测路径（path）'
   }
   if (form.bandwidth_limit.trim() && !/^\d+(\.\d+)?(KB|MB)$/.test(form.bandwidth_limit.trim())) {
@@ -653,10 +932,22 @@ function validateBasicFields(): string | null {
   return null
 }
 
-async function handleSubmit() {
+async function confirmGroupSync(peerLines: string[], changedLabels: string[], groupName: string): Promise<boolean> {
+  const fieldsText = changedLabels.length > 0 ? changedLabels.join('、') : '组共享字段'
+  return confirm({
+    title: `确认同步修改负载均衡组「${groupName}」？`,
+    content: `本次修改涉及共享字段（${fieldsText}）。为保持组内配置一致，以下 ${peerLines.length} 条同组隧道将一并更新：\n${peerLines.join('\n')}\n\n确认后将带上 apply_to_group 同步修改整组，任一隧道冲突则全部回滚。`,
+    confirmText: '确认整组同步并保存',
+  })
+}
+
+async function handleSubmit(forceApplyToGroup = false) {
   if (busy.value) return
   submitError.value = null
   checkError.value = null
+  staleObjectError.value = false
+  reloadedNotice.value = null
+  lbGroupMismatchPeers.value = []
 
   const invalidMsg = validateBasicFields()
   if (invalidMsg) {
@@ -666,12 +957,17 @@ async function handleSubmit() {
 
   // 在锁定前捕获表单快照与校验周期，避免检查期间数据漂移
   const epoch = checkEpoch
-  const checkBody = buildCheckBody()
+  const editTarget = activeBaseline.value
+  const sameGroupStaying = isStayingInExistingGroup.value
+  const changedShared = [...changedSharedFields.value]
+  const peersSnapshot = [...groupPeers.value]
+  const initialApplyToGroup = forceApplyToGroup && sameGroupStaying
+
   const common: Schemas['TunnelFields'] = {
     name: form.name.trim(),
     enabled: form.enabled,
-    local_ip: form.use_plugin ? '' : form.local_ip.trim() || '127.0.0.1',
-    local_port: form.use_plugin ? null : form.local_port,
+    local_ip: effectiveUsePlugin.value ? '' : form.local_ip.trim() || '127.0.0.1',
+    local_port: effectiveUsePlugin.value ? null : form.local_port,
     remark: form.remark.trim(),
     options: buildOptions(),
   }
@@ -688,16 +984,24 @@ async function handleSubmit() {
   const secrets = buildSecrets()
   const createFrpcId = form.frpc_id
   const createType = form.type
-  const editTarget = props.editing
 
   saving.value = true
   try {
-    // 先执行冲突检查；仅当接口明确返回 501 时才继续直连保存，其他失败（断网、500 等）一律阻断
+    let applyToGroup = initialApplyToGroup
+    let checkApiAvailable = true
+
+    // 先不带 apply_to_group 检查（除非本次已由用户确认整组重试）
     let checked: TunnelCheckResult | null = null
     try {
-      checked = await unwrap(api.POST('/tunnels/check', { body: checkBody }))
+      checked = await unwrap(
+        api.POST('/tunnels/check', {
+          body: buildCheckBody(applyToGroup),
+        }),
+      )
     } catch (err) {
-      if (!isNotImplemented(err)) {
+      if (isNotImplemented(err)) {
+        checkApiAvailable = false
+      } else {
         if (props.show && epoch === checkEpoch) {
           checkError.value = err
         }
@@ -707,17 +1011,116 @@ async function handleSubmit() {
 
     if (!props.show || epoch !== checkEpoch) return
 
-    if (checked) {
-      checkResult.value = checked
-      if (!checked.ok) {
+    if (checked && !checked.ok) {
+      const mismatchItems = checked.conflicts.filter((c) => c.code === 'lb_group_mismatch')
+      const otherItems = checked.conflicts.filter((c) => c.code !== 'lb_group_mismatch')
+
+      if (otherItems.length > 0 || !sameGroupStaying || mismatchItems.length === 0 || applyToGroup) {
+        checkResult.value = checked
         submitError.value = new Error('保存前冲突检查未通过，请根据下方提示修正后再保存')
         return
+      }
+
+      const peerMap = new Map<string, { id: string; name?: string; message: string }>()
+      for (const c of mismatchItems) {
+        const pid = c.tunnel_id || c.field
+        if (pid) {
+          peerMap.set(pid, {
+            id: pid,
+            name: peersSnapshot.find((p) => p.id === pid)?.name,
+            message: c.message,
+          })
+        }
+      }
+      for (const p of peersSnapshot) {
+        if (!peerMap.has(p.id)) {
+          peerMap.set(p.id, { id: p.id, name: p.name, message: '同组共享字段将同步更新' })
+        }
+      }
+      const mismatchList = [...peerMap.values()]
+      const ok = await confirmGroupSync(
+        mismatchList.map((m) => formatPeerDisplay(m.id)),
+        changedShared,
+        editTarget?.lb_group ?? '',
+      )
+      if (!props.show || epoch !== checkEpoch) return
+      if (!ok) {
+        checkResult.value = checked
+        lbGroupMismatchPeers.value = mismatchList
+        submitError.value = new Error('当前修改会造成同组配置不一致（lb_group_mismatch），已取消保存')
+        return
+      }
+
+      applyToGroup = true
+      try {
+        const rechecked = await unwrap(
+          api.POST('/tunnels/check', {
+            body: buildCheckBody(true),
+          }),
+        )
+        if (!props.show || epoch !== checkEpoch) return
+        checkResult.value = rechecked
+        if (!rechecked.ok) {
+          submitError.value = new Error('整组冲突检查未通过，请根据下方提示修正后再保存')
+          return
+        }
+      } catch (err) {
+        if (!isNotImplemented(err)) {
+          if (props.show && epoch === checkEpoch) {
+            checkError.value = err
+          }
+          return
+        }
+      }
+    } else {
+      if (checked) {
+        checkResult.value = checked
+      }
+      // 当检查未发现冲突（如仅改密码/请求头，或 501），但本地确认存在同组隧道且改了共享字段时也先征求确认
+      if (!applyToGroup && sameGroupStaying && changedShared.length > 0 && peersSnapshot.length > 0) {
+        const ok = await confirmGroupSync(
+          peersSnapshot.map((p) => formatPeerDisplay(p.id)),
+          changedShared,
+          editTarget?.lb_group ?? '',
+        )
+        if (!props.show || epoch !== checkEpoch) return
+        if (!ok) {
+          submitError.value = new Error('已取消保存：修改组内共享字段需确认是否同步整组')
+          return
+        }
+        applyToGroup = true
+        if (checkApiAvailable && checked) {
+          try {
+            const rechecked = await unwrap(
+              api.POST('/tunnels/check', {
+                body: buildCheckBody(true),
+              }),
+            )
+            if (!props.show || epoch !== checkEpoch) return
+            checkResult.value = rechecked
+            if (!rechecked.ok) {
+              submitError.value = new Error('整组冲突检查未通过，请根据下方提示修正后再保存')
+              return
+            }
+          } catch (err) {
+            if (!isNotImplemented(err)) {
+              if (props.show && epoch === checkEpoch) {
+                checkError.value = err
+              }
+              return
+            }
+          }
+        }
       }
     }
 
     let saved: Tunnel
     if (isEdit.value && editTarget) {
-      const body: Schemas['TunnelPatch'] = { ...common }
+      const body: Schemas['TunnelPatch'] = {
+        ...common,
+        apply_to_group: applyToGroup,
+        expected_updated_at: editTarget.updated_at,
+      }
       if (secrets) body.secrets = secrets
       saved = await unwrap(
         api.PATCH('/tunnels/{id}', {
@@ -739,6 +1142,20 @@ async function handleSubmit() {
     }
     emit('update:show', false)
   } catch (err) {
+    if (err instanceof ApiError && err.code === 'stale_object') {
+      staleObjectError.value = true
+      submitError.value = err
+      return
+    }
+    if (err instanceof ApiError && err.code === 'lb_group_mismatch') {
+      lbGroupMismatchPeers.value = err.fields.map((f) => ({
+        id: f.field,
+        name: peersSnapshot.find((p) => p.id === f.field)?.name,
+        message: f.message,
+      }))
+      submitError.value = err
+      return
+    }
     checkResult.value = null
     submitError.value = err
   } finally {
@@ -789,7 +1206,80 @@ function goConnectFrps() {
         type="warning"
         title="以下不再适用的已设敏感配置将在保存时自动清除"
       >
-        {{ willAutoClearItems.join('、') }}。如不希望清除，请恢复对应的插件或负载均衡组设置。
+        {{ willAutoClearItems.join('、') }}。如不希望清除，请恢复对应设置或重新输入新值。
+      </NAlert>
+
+      <NAlert
+        v-if="isStayingInExistingGroup && changedSharedFields.length > 0 && groupPeers.length > 0"
+        type="info"
+        :title="`已修改负载均衡组「${activeBaseline?.lb_group}」的共享字段（共影响 ${groupPeers.length} 条同组隧道）`"
+      >
+        <div class="conflict-wrap">
+          <span>涉及共享字段：{{ changedSharedFields.join('、') }}。保存时将确认是否同步更新以下同组隧道：</span>
+          <ul class="conflict-list">
+            <li v-for="peer in groupPeers" :key="peer.id">
+              {{ peer.name }}（连接：{{ peer.frpc_name }} · <span class="mono">{{ peer.id }}</span>）
+            </li>
+          </ul>
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-if="staleObjectError"
+        type="warning"
+        title="隧道在打开编辑后已被其他操作修改（stale_object）"
+      >
+        <div class="conflict-wrap">
+          <span>为防止覆盖他处更新，本次保存已拒绝。您当前的全部表单输入均已保留，请先重新加载最新版本核对后再保存。</span>
+          <NSpace>
+            <NButton
+              size="small"
+              type="primary"
+              :loading="reloadingLatest"
+              :disabled="busy || reloadingLatest"
+              @click="reloadLatestTunnel(false)"
+            >
+              重新加载最新版本（保留当前输入）
+            </NButton>
+            <NButton
+              size="small"
+              secondary
+              :loading="reloadingLatest"
+              :disabled="busy || reloadingLatest"
+              @click="reloadLatestTunnel(true)"
+            >
+              用服务器最新值重置表单
+            </NButton>
+          </NSpace>
+        </div>
+      </NAlert>
+
+      <NAlert v-if="reloadedNotice" type="success" :title="reloadedNotice" />
+
+      <NAlert
+        v-if="lbGroupMismatchPeers.length > 0"
+        type="error"
+        title="与负载均衡组内其他隧道配置不一致（lb_group_mismatch）"
+      >
+        <div class="conflict-wrap">
+          <span>当前修改了同组共享字段，若仅更新本隧道会破坏同组一致性。受影响的同组隧道如下：</span>
+          <ul class="conflict-list">
+            <li v-for="peer in lbGroupMismatchPeers" :key="peer.id">
+              <span class="mono">{{ peer.name || peer.id }}</span>（{{ peer.id }}）：{{ peer.message }}
+            </li>
+          </ul>
+          <div v-if="isStayingInExistingGroup">
+            <NButton
+              size="small"
+              type="primary"
+              :loading="saving"
+              :disabled="busy"
+              @click="handleSubmit(true)"
+            >
+              确认同步修改同组全部隧道并保存
+            </NButton>
+          </div>
+        </div>
       </NAlert>
 
       <ErrorAlert :error="submitError" />
@@ -834,7 +1324,7 @@ function goConnectFrps() {
         </div>
       </NAlert>
 
-      <NForm label-placement="top" :disabled="busy" @submit.prevent="handleSubmit">
+      <NForm label-placement="top" :disabled="busy" @submit.prevent="handleSubmit(false)">
         <div class="form-row-2">
           <NFormItem
             label="所属设备连接（frpc）"
@@ -880,8 +1370,8 @@ function goConnectFrps() {
           </NFormItem>
         </div>
 
-        <!-- 本地目标或插件开关 -->
-        <NFormItem label="本地服务映射方式">
+        <!-- 本地目标或插件开关（UDP / SUDP 不支持客户端插件） -->
+        <NFormItem v-if="typeMeta.supportsPlugin" label="本地服务映射方式">
           <div class="switch-row">
             <NSwitch v-model:value="form.use_plugin" :disabled="busy" />
             <span class="switch-label">
@@ -889,8 +1379,11 @@ function goConnectFrps() {
             </span>
           </div>
         </NFormItem>
+        <NAlert v-else type="info" class="mb-alert">
+          {{ form.type.toUpperCase() }} 隧道不支持客户端插件，需填写本地监听地址与端口。
+        </NAlert>
 
-        <div v-if="!form.use_plugin" class="form-row-2">
+        <div v-if="!effectiveUsePlugin" class="form-row-2">
           <NFormItem
             label="本地地址（local_ip）"
             :validation-status="fieldErrors.local_ip ? 'error' : undefined"
@@ -948,8 +1441,21 @@ function goConnectFrps() {
             v-if="isPluginFieldAllowed('username') || isPluginFieldAllowed('plugin_password')"
             class="form-row-2"
           >
-            <NFormItem v-if="isPluginFieldAllowed('username')" label="插件用户名（username）">
-              <NInput v-model:value="form.plugin_username" placeholder="可选" />
+            <NFormItem
+              v-if="isPluginFieldAllowed('username')"
+              label="插件用户名（username）"
+              :required="isPluginFieldAllowed('plugin_password') && Boolean(form.plugin_password.trim())"
+              :feedback="
+                isEdit &&
+                samePluginAsOriginal &&
+                hasSecretSet('plugin_password') &&
+                Boolean(activeBaseline?.options?.plugin?.username) &&
+                !form.plugin_username.trim()
+                  ? '已清空用户名，保存时将同步清除已设置的插件口令'
+                  : undefined
+              "
+            >
+              <NInput v-model:value="form.plugin_username" placeholder="设置口令时必填" />
             </NFormItem>
             <NFormItem v-if="isPluginFieldAllowed('plugin_password')" label="插件口令（secrets.plugin_password）">
               <div class="secret-col">
@@ -958,10 +1464,18 @@ function goConnectFrps() {
                   type="password"
                   show-password-on="click"
                   :disabled="busy || form.clear_plugin_password"
-                  :placeholder="hasSecretSet('plugin_password') ? '已设置（留空保持不变）' : '可选'"
+                  :placeholder="
+                    canKeepExistingPluginPassword
+                      ? '已设置（留空保持不变）'
+                      : isEdit && hasSecretSet('plugin_password')
+                        ? samePluginAsOriginal
+                          ? '用户名已清空，保存时将自动清除原口令'
+                          : '更换插件后原口令已失效，如需请重新输入'
+                        : '可选（需同时填写用户名）'
+                  "
                 />
                 <NCheckbox
-                  v-if="isEdit && hasSecretSet('plugin_password')"
+                  v-if="canKeepExistingPluginPassword"
                   v-model:checked="form.clear_plugin_password"
                   :disabled="busy"
                 >
@@ -984,16 +1498,26 @@ function goConnectFrps() {
             <NFormItem
               v-if="isPluginFieldAllowed('crt_path')"
               label="设备端证书路径（crt_path）"
-              :required="isPluginFieldRequired('crt_path')"
+              :validation-status="crtKeyHalfFilled ? 'error' : undefined"
+              :feedback="
+                crtKeyHalfFilled
+                  ? '证书与私钥必须同时填写，或同时留空'
+                  : '可选；与私钥同时留空时使用 frp 自签名证书'
+              "
             >
-              <NInput v-model:value="form.plugin_crt_path" placeholder="/etc/certs/server.crt" />
+              <NInput v-model:value="form.plugin_crt_path" placeholder="可选，如 /etc/certs/server.crt" />
             </NFormItem>
             <NFormItem
               v-if="isPluginFieldAllowed('key_path')"
               label="设备端私钥路径（key_path）"
-              :required="isPluginFieldRequired('key_path')"
+              :validation-status="crtKeyHalfFilled ? 'error' : undefined"
+              :feedback="
+                crtKeyHalfFilled
+                  ? '证书与私钥必须同时填写，或同时留空'
+                  : '可选；与证书同时留空时使用 frp 自签名证书'
+              "
             >
-              <NInput v-model:value="form.plugin_key_path" placeholder="/etc/certs/server.key" />
+              <NInput v-model:value="form.plugin_key_path" placeholder="可选，如 /etc/certs/server.key" />
             </NFormItem>
           </div>
 
@@ -1022,8 +1546,13 @@ function goConnectFrps() {
             <HeaderSecretsEditor
               v-if="isPluginFieldAllowed('plugin_request_headers')"
               label="插件请求头（secrets.plugin_request_headers）"
-              hint="仅写不读：已设置的头值不可回显，可覆盖新值或标记删除"
+              :hint="
+                pluginHeadersWereCleared
+                  ? '已更换插件类型：原插件请求头将在保存时自动清除，可点击“重设新值”或添加新头'
+                  : '仅写不读：已设置的头值不可回显，可覆盖新值或标记删除'
+              "
               :state="pluginHeadersState"
+              :existing-cleared="pluginHeadersWereCleared"
               :disabled="busy"
             />
           </div>
@@ -1086,8 +1615,19 @@ function goConnectFrps() {
           </div>
 
           <div v-if="typeMeta.supportsHttpAuth" class="form-row-3">
-            <NFormItem label="HTTP 基本认证用户">
-              <NInput v-model:value="form.http_user" placeholder="可选" />
+            <NFormItem
+              label="HTTP 基本认证用户"
+              :required="Boolean(form.http_password.trim())"
+              :feedback="
+                isEdit &&
+                hasSecretSet('http_password') &&
+                Boolean(activeBaseline?.options?.http_user) &&
+                !form.http_user.trim()
+                  ? '已清空用户名，保存时将同步清除原 HTTP 认证密码'
+                  : undefined
+              "
+            >
+              <NInput v-model:value="form.http_user" placeholder="设置密码时必填" />
             </NFormItem>
             <NFormItem label="HTTP 基本认证密码">
               <div class="secret-col">
@@ -1096,10 +1636,16 @@ function goConnectFrps() {
                   type="password"
                   show-password-on="click"
                   :disabled="busy || form.clear_http_password"
-                  :placeholder="hasSecretSet('http_password') ? '已设置（留空保持不变）' : '可选'"
+                  :placeholder="
+                    canKeepExistingHttpPassword
+                      ? '已设置（留空保持不变）'
+                      : isEdit && hasSecretSet('http_password') && Boolean(activeBaseline?.options?.http_user) && !form.http_user.trim()
+                        ? '用户名已清空，保存时将自动清除原密码'
+                        : '可选（需同时填写用户名）'
+                  "
                 />
                 <NCheckbox
-                  v-if="isEdit && hasSecretSet('http_password')"
+                  v-if="canKeepExistingHttpPassword"
                   v-model:checked="form.clear_http_password"
                   :disabled="busy"
                 >
@@ -1151,10 +1697,16 @@ function goConnectFrps() {
                 type="password"
                 show-password-on="click"
                 :disabled="busy || form.clear_lb_group_key"
-                :placeholder="hasSecretSet('lb_group_key') ? '已设置（留空保持不变）' : '同组需一致'"
+                :placeholder="
+                  canKeepExistingLbGroupKey
+                    ? '已设置（留空保持不变）'
+                    : isEdit && hasSecretSet('lb_group_key')
+                      ? '更换分组后原密钥已失效，如需请重新输入'
+                      : '同组需一致'
+                "
               />
               <NCheckbox
-                v-if="isEdit && hasSecretSet('lb_group_key')"
+                v-if="canKeepExistingLbGroupKey"
                 v-model:checked="form.clear_lb_group_key"
                 :disabled="busy"
               >
@@ -1198,26 +1750,31 @@ function goConnectFrps() {
               </NFormItem>
             </div>
 
-            <div class="form-row-2">
-              <NFormItem label="健康检查类型（health_check.type）">
-                <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" :disabled="busy" />
-              </NFormItem>
-              <NFormItem v-if="form.health_check_type === 'http'" label="HTTP 探测路径（path）" required>
-                <NInput v-model:value="form.health_check_path" placeholder="例如 /healthz" />
-              </NFormItem>
-            </div>
+            <template v-if="!effectiveUsePlugin">
+              <div class="form-row-2">
+                <NFormItem label="健康检查类型（health_check.type）">
+                  <NSelect v-model:value="form.health_check_type" :options="healthCheckOptions" :disabled="busy" />
+                </NFormItem>
+                <NFormItem v-if="form.health_check_type === 'http'" label="HTTP 探测路径（path）" required>
+                  <NInput v-model:value="form.health_check_path" placeholder="例如 /healthz" />
+                </NFormItem>
+              </div>
 
-            <div v-if="form.health_check_type" class="form-row-3">
-              <NFormItem label="超时时间（秒）">
-                <NInputNumber v-model:value="form.health_check_timeout" :min="1" :precision="0" clearable style="width: 100%" />
-              </NFormItem>
-              <NFormItem label="最大失败次数">
-                <NInputNumber v-model:value="form.health_check_max_failed" :min="1" :precision="0" clearable style="width: 100%" />
-              </NFormItem>
-              <NFormItem label="检查间隔（秒）">
-                <NInputNumber v-model:value="form.health_check_interval" :min="1" :precision="0" clearable style="width: 100%" />
-              </NFormItem>
-            </div>
+              <div v-if="form.health_check_type" class="form-row-3">
+                <NFormItem label="超时时间（秒）">
+                  <NInputNumber v-model:value="form.health_check_timeout" :min="1" :precision="0" clearable style="width: 100%" />
+                </NFormItem>
+                <NFormItem label="最大失败次数">
+                  <NInputNumber v-model:value="form.health_check_max_failed" :min="1" :precision="0" clearable style="width: 100%" />
+                </NFormItem>
+                <NFormItem label="检查间隔（秒）">
+                  <NInputNumber v-model:value="form.health_check_interval" :min="1" :precision="0" clearable style="width: 100%" />
+                </NFormItem>
+              </div>
+            </template>
+            <NAlert v-else type="info" class="mb-alert">
+              使用客户端插件时不支持健康检查（frp 不会对插件代理执行探测）。
+            </NAlert>
 
             <template v-if="typeMeta.supportsHostRewrite">
               <HeaderSecretsEditor
@@ -1258,7 +1815,7 @@ function goConnectFrps() {
             type="primary"
             :loading="saving"
             :disabled="busy || (!isEdit && effectiveFrpcList.length === 0)"
-            @click="handleSubmit"
+            @click="handleSubmit(false)"
           >
             {{ isEdit ? '保存修改' : '创建隧道' }}
           </NButton>

@@ -17,7 +17,7 @@ import {
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { api, ApiError, getFieldErrors, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 
@@ -41,7 +41,15 @@ const confirm = useConfirm()
 
 const saving = ref(false)
 const submitError = ref<unknown>(null)
-const fieldErrors = computed(() => getFieldErrors(submitError.value))
+const affectedTargets = ref<
+  Array<{ id: string; kind: 'tunnel' | 'visitor' | 'frpc' | 'unknown'; name: string; message: string }>
+>([])
+const isEntityConflict = computed(
+  () =>
+    submitError.value instanceof ApiError &&
+    (submitError.value.code === 'tunnels_affected' || submitError.value.code === 'clients_affected'),
+)
+const fieldErrors = computed(() => (isEntityConflict.value ? {} : getFieldErrors(submitError.value)))
 const allEligibleNodes = ref<NodeItem[]>([])
 const nodesLoading = ref(false)
 const nodesError = ref<unknown>(null)
@@ -158,6 +166,7 @@ function selectToBool(val: string): boolean | null {
 
 function resetForm() {
   submitError.value = null
+  affectedTargets.value = []
   if (props.editing) {
     const e = props.editing
     form.node_id = e.node_id
@@ -230,6 +239,7 @@ watch(
     } else {
       form.auth_token = ''
       submitError.value = null
+      affectedTargets.value = []
     }
   },
   { immediate: true },
@@ -323,6 +333,8 @@ async function handleSubmit() {
   }
 
   saving.value = true
+  submitError.value = null
+  affectedTargets.value = []
   try {
     const commonFields: Schemas['FrpsFields'] = {
       name: form.name.trim(),
@@ -364,6 +376,13 @@ async function handleSubmit() {
     emit('update:show', false)
   } catch (err) {
     submitError.value = err
+    if (
+      err instanceof ApiError &&
+      (err.code === 'tunnels_affected' || err.code === 'clients_affected') &&
+      err.fields.length > 0
+    ) {
+      void resolveAffectedTargets(err.code, err.fields)
+    }
   } finally {
     saving.value = false
   }
@@ -372,6 +391,65 @@ async function handleSubmit() {
 function goEnrollFrpsNode() {
   emit('update:show', false)
   void router.push({ name: 'devices', query: { action: 'enroll', role: 'frps' } })
+}
+
+async function resolveAffectedTargets(
+  code: 'tunnels_affected' | 'clients_affected',
+  fields: Array<{ field: string; code: string; message: string }>,
+) {
+  const errRef = submitError.value
+  if (code === 'clients_affected') {
+    const frpcMap = new Map<string, string>()
+    try {
+      const frpcRes = await unwrap(api.GET('/frpc'))
+      for (const c of frpcRes.items) frpcMap.set(c.id, c.name)
+    } catch {
+      // 忽略辅助名称查询失败
+    }
+    if (submitError.value !== errRef) return
+    affectedTargets.value = fields.map((f) => {
+      const name = frpcMap.get(f.field)
+      return name
+        ? { id: f.field, kind: 'frpc', name, message: f.message }
+        : { id: f.field, kind: 'unknown', name: f.field, message: f.message }
+    })
+    return
+  }
+
+  const visitorMap = new Map<string, string>()
+  const tunnelMap = new Map<string, string>()
+  try {
+    const visitorsRes = await unwrap(api.GET('/visitors'))
+    for (const v of visitorsRes.items) visitorMap.set(v.id, v.name ?? v.id)
+  } catch {
+    // 忽略辅助名称查询失败
+  }
+  const missingForVisitors = fields.filter((f) => !visitorMap.has(f.field))
+  if (missingForVisitors.length > 0 && props.editing) {
+    try {
+      let page = 1
+      while (true) {
+        const res = await unwrap(
+          api.GET('/tunnels', {
+            params: { query: { frps_id: props.editing.id, page, page_size: 100 } },
+          }),
+        )
+        for (const t of res.items) tunnelMap.set(t.id, t.name ?? t.id)
+        if (tunnelMap.size >= res.total || res.items.length === 0) break
+        page += 1
+      }
+    } catch {
+      // 忽略辅助名称查询失败
+    }
+  }
+  if (submitError.value !== errRef) return
+  affectedTargets.value = fields.map((f) => {
+    const vName = visitorMap.get(f.field)
+    if (vName) return { id: f.field, kind: 'visitor', name: vName, message: f.message }
+    const tName = tunnelMap.get(f.field)
+    if (tName) return { id: f.field, kind: 'tunnel', name: tName, message: f.message }
+    return { id: f.field, kind: 'unknown', name: f.field, message: f.message }
+  })
 }
 </script>
 
@@ -417,6 +495,28 @@ function goEnrollFrpsNode() {
       </NAlert>
 
       <ErrorAlert :error="submitError" />
+
+      <NAlert
+        v-if="affectedTargets.length > 0"
+        type="info"
+        title="受影响的对象（隧道 / 访问端 / frpc 连接）"
+        class="form-alert"
+      >
+        <ul style="margin: 0; padding-left: 18px; font-size: 13px">
+          <li v-for="item in affectedTargets" :key="item.id">
+            <span>{{
+              item.kind === 'visitor'
+                ? '访问端'
+                : item.kind === 'tunnel'
+                  ? '隧道'
+                  : item.kind === 'frpc'
+                    ? 'frpc 连接'
+                    : '对象'
+            }}</span>
+            「{{ item.name }}」（<span class="mono">{{ item.id }}</span>）：{{ item.message }}
+          </li>
+        </ul>
+      </NAlert>
 
       <NForm label-placement="top" :disabled="saving" @submit.prevent="handleSubmit">
         <NFormItem
