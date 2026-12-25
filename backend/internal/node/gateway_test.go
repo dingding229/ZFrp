@@ -418,6 +418,23 @@ func TestEvents(t *testing.T) {
 	conn.silent()
 }
 
+func TestRecordEvent(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "a")
+	e := protocol.Event{InstanceID: "i", Level: protocol.LevelWarning, Type: "instance.orphan", Message: "m"}
+	if err := p.Node.RecordEvent(t.Context(), c.nodeID, e); err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.Node.RecentEvents(t.Context(), 1)
+	if err != nil || got[0].Type != e.Type || got[0].InstanceID == nil || *got[0].InstanceID != "i" || time.Since(got[0].OccurredAt) > time.Minute {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if p.Node.RecordEvent(t.Context(), "nod_x", e) == nil || p.Node.RecordEvent(t.Context(), c.nodeID, protocol.Event{Type: "x"}) == nil {
+		t.Fatal("节点不存在或级别无效应报错")
+	}
+}
+
 func TestEventRetention(t *testing.T) {
 	t.Parallel()
 	p := newPanel(t, nil)

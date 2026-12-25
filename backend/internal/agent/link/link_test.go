@@ -109,25 +109,30 @@ func TestDisconnectDuringCommand(t *testing.T) {
 	t.Parallel()
 	p := nodetest.New(t, nil)
 	net := newProxy(t, p.URL)
-	started, finish := make(chan struct{}), make(chan struct{})
-	var runs atomic.Int32
+	started, finish := make(chan string, 10), make(chan struct{})
 	d := newDevice(t, net.url, p.Code("a", ""), func(l *Link) {
-		l.Handle(protocol.TypeInstanceControl, func(ctx context.Context, _ protocol.Envelope, _ func(string)) (any, error) {
-			runs.Add(1)
-			close(started)
+		l.Handle(protocol.TypeInstanceControl, func(ctx context.Context, cmd protocol.Envelope, _ func(string)) (any, error) {
+			started <- cmd.ID
 			<-finish
 			return nil, ctx.Err()
 		})
 	}).start().online(p)
-	cmdID := enqueue(t, p, d.nodeID(), "i")
+	first := enqueue(t, p, d.nodeID(), "i")
 	<-started
 	net.cut()
 	eventually(t, "离线", func() bool { return !p.Node.Online(d.nodeID()) })
-	close(finish)
 	net.restore()
-	eventually(t, "命令完成", func() bool { return commandStatus(t, p, cmdID) == "succeeded" })
-	if runs.Load() != 1 {
-		t.Fatalf("执行了 %d 次", runs.Load())
+	d.online(p) // 命令仍在执行，此时面板会重发
+	second := enqueue(t, p, d.nodeID(), "i")
+	eventually(t, "第二条已送达", func() bool { return commandStatus(t, p, second) == "sent" })
+	time.Sleep(50 * time.Millisecond)
+	close(finish)
+	eventually(t, "命令完成", func() bool {
+		return commandStatus(t, p, first) == "succeeded" && commandStatus(t, p, second) == "succeeded"
+	})
+	// 同一实例依次执行：若重发的命令被再次排队，会排在第二条之前。
+	if next := <-started; next != second || len(started) != 0 {
+		t.Fatal("重发的命令被重复执行")
 	}
 }
 
@@ -468,7 +473,7 @@ func TestEnrollResponseLost(t *testing.T) {
 	}))
 	defer lossy.Close()
 	d := newDevice(t, lossy.URL, p.Code("a", ""), nil).start()
-	eventually(t, "多次重试", func() bool { return calls.Load() >= 4 })
+	eventually(t, "多次重试", func() bool { return calls.Load() >= 6 })
 	if d.link.identity().enrolled() {
 		t.Fatal("不应跟随跳转发送注册码")
 	}

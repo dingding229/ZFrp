@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -98,10 +99,18 @@ func validLevel(l protocol.EventLevel) bool {
 	return l == protocol.LevelInfo || l == protocol.LevelWarning || l == protocol.LevelError
 }
 
+// RecordEvent 供其他模块记录由面板发现的节点或实例事件。每次调用都写入一条，去重由调用方负责。
+// 在自己的连接上执行，不要在持有写事务时调用。
+func (m *Module) RecordEvent(ctx context.Context, nodeID string, e protocol.Event) error {
+	if !validLevel(e.Level) || e.Type == "" {
+		return fmt.Errorf("事件无效：level=%q type=%q", e.Level, e.Type)
+	}
+	return m.saveEvent(ctx, nodeID, id.New(id.Event), e)
+}
+
 // recordEvent 记录面板自己产生的节点事件。失败只写日志，不影响主流程。
 func (m *Module) recordEvent(ctx context.Context, nodeID string, level protocol.EventLevel, typ, message string) {
-	e := protocol.Event{Level: level, Type: typ, Message: message, OccurredAt: time.Now()}
-	if err := m.saveEvent(ctx, nodeID, id.New(id.Event), e); err != nil && ctx.Err() == nil {
+	if err := m.RecordEvent(ctx, nodeID, protocol.Event{Level: level, Type: typ, Message: message}); err != nil && ctx.Err() == nil {
 		m.Log.Error("记录事件失败", "node_id", nodeID, "type", typ, "error", err)
 	}
 }
