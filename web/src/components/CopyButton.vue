@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Check, Copy } from 'lucide-vue-next'
 import { NButton, NIcon, useMessage } from 'naive-ui'
-import { onUnmounted, ref } from 'vue'
+import { onUnmounted, ref, type ComponentPublicInstance } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -28,25 +28,45 @@ const props = withDefaults(
 )
 
 const message = useMessage()
+const btnRef = ref<ComponentPublicInstance | null>(null)
 const copied = ref(false)
 let timer: ReturnType<typeof setTimeout> | null = null
 
 function fallbackCopy(value: string): boolean {
   if (typeof document === 'undefined') return false
+  const btnEl = btnRef.value?.$el instanceof HTMLElement ? btnRef.value.$el : null
+  // 将临时 textarea 挂载到当前弹窗/抽屉或父容器内，避免 naive-ui 焦点锁定抢走选区
+  const container =
+    btnEl?.closest('.n-modal, .n-drawer, [role="dialog"]') ??
+    btnEl?.parentElement ??
+    document.body
+
   const textarea = document.createElement('textarea')
   textarea.value = value
   textarea.setAttribute('readonly', '')
   textarea.style.position = 'fixed'
-  textarea.style.left = '-9999px'
-  document.body.appendChild(textarea)
-  textarea.select()
+  textarea.style.top = '0'
+  textarea.style.left = '0'
+  textarea.style.width = '1px'
+  textarea.style.height = '1px'
+  textarea.style.padding = '0'
+  textarea.style.border = '0'
+  textarea.style.opacity = '0'
+  textarea.style.pointerEvents = 'none'
+  container.appendChild(textarea)
+
   let ok = false
   try {
+    textarea.focus({ preventScroll: true })
+    textarea.select()
+    textarea.setSelectionRange(0, value.length)
     ok = document.execCommand('copy')
   } catch {
     ok = false
+  } finally {
+    container.removeChild(textarea)
+    btnEl?.focus({ preventScroll: true })
   }
-  document.body.removeChild(textarea)
   return ok
 }
 
@@ -84,6 +104,7 @@ onUnmounted(() => {
 
 <template>
   <NButton
+    ref="btnRef"
     :size="size"
     :quaternary="quaternary"
     :secondary="!quaternary && secondary"
@@ -92,7 +113,7 @@ onUnmounted(() => {
     :disabled="!text"
     :aria-label="iconOnly ? (copied ? copiedLabel : label) : undefined"
     class="copy-btn"
-    @click="copy"
+    @click.stop="copy"
   >
     <template #icon>
       <NIcon :component="copied ? Check : Copy" aria-hidden="true" />

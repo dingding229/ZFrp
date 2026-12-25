@@ -2,13 +2,17 @@
 import { NTabPane, NTabs } from 'naive-ui'
 import { ref } from 'vue'
 import { PageHeader } from '@/components'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import GeneralSettingsPanel from './settings/GeneralSettingsPanel.vue'
 import SecuritySettingsPanel from './settings/SecuritySettingsPanel.vue'
 import SessionsPanel from './settings/SessionsPanel.vue'
 import SystemInfoPanel from './settings/SystemInfoPanel.vue'
 
-const activeTab = ref('general')
+const TAB_NAMES = ['general', 'security', 'sessions', 'system'] as const
+
+const activeTab = ref<string>('general')
 const sessionsPanelRef = ref<InstanceType<typeof SessionsPanel> | null>(null)
+const { getTabProps } = useTabKeyboard(TAB_NAMES, activeTab)
 
 function handleSessionsInvalidated() {
   sessionsPanelRef.value?.refresh()
@@ -23,19 +27,39 @@ function handleSessionsInvalidated() {
     />
 
     <NTabs v-model:value="activeTab" type="line" animated class="settings-tabs">
-      <NTabPane name="general" tab="全局设置" display-directive="show:lazy">
+      <NTabPane
+        name="general"
+        tab="全局设置"
+        :tab-props="getTabProps('general')"
+        display-directive="show:lazy"
+      >
         <GeneralSettingsPanel />
       </NTabPane>
 
-      <NTabPane name="security" tab="安全验证" display-directive="show:lazy">
+      <NTabPane
+        name="security"
+        tab="安全验证"
+        :tab-props="getTabProps('security')"
+        display-directive="show:lazy"
+      >
         <SecuritySettingsPanel @sessions-invalidated="handleSessionsInvalidated" />
       </NTabPane>
 
-      <NTabPane name="sessions" tab="登录会话" display-directive="show:lazy">
+      <NTabPane
+        name="sessions"
+        tab="登录会话"
+        :tab-props="getTabProps('sessions')"
+        display-directive="show:lazy"
+      >
         <SessionsPanel ref="sessionsPanelRef" />
       </NTabPane>
 
-      <NTabPane name="system" tab="系统信息" display-directive="show:lazy">
+      <NTabPane
+        name="system"
+        tab="系统信息"
+        :tab-props="getTabProps('system')"
+        display-directive="show:lazy"
+      >
         <SystemInfoPanel />
       </NTabPane>
     </NTabs>

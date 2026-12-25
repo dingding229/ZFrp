@@ -39,6 +39,9 @@ export function useConfirm() {
         onClose: () => {
           settle(false)
         },
+        onAfterLeave: () => {
+          settle(false)
+        },
       })
     })
   }

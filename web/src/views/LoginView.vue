@@ -155,35 +155,47 @@ onMounted(() => {
           @submit.prevent="handleSubmit"
         >
           <template v-if="!needsTotp">
-            <NFormItem label="用户名" path="username">
+            <NFormItem
+              label="用户名"
+              path="username"
+              :label-props="{ for: 'login-username' }"
+            >
               <NInput
                 v-model:value="form.username"
                 placeholder="输入管理员用户名"
-                autocomplete="username"
+                :input-props="{ id: 'login-username', autocomplete: 'username' }"
                 :disabled="submitting"
               />
             </NFormItem>
 
-            <NFormItem label="密码" path="password">
+            <NFormItem
+              label="密码"
+              path="password"
+              :label-props="{ for: 'login-password' }"
+            >
               <NInput
                 v-model:value="form.password"
                 type="password"
                 show-password-on="click"
                 placeholder="输入管理员密码"
-                autocomplete="current-password"
+                :input-props="{ id: 'login-password', autocomplete: 'current-password' }"
                 :disabled="submitting"
               />
             </NFormItem>
           </template>
 
           <template v-else>
-            <NFormItem label="验证码或恢复码" path="totp_code">
+            <NFormItem
+              label="验证码或恢复码"
+              path="totp_code"
+              :label-props="{ for: 'login-totp' }"
+            >
               <NInput
                 v-model:value="form.totp_code"
                 placeholder="6 位数字验证码或恢复码"
-                autocomplete="one-time-code"
                 autofocus
                 class="mono"
+                :input-props="{ id: 'login-totp', autocomplete: 'one-time-code' }"
                 :disabled="submitting"
               />
             </NFormItem>

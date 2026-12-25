@@ -16,6 +16,7 @@ const loading = ref(false)
 const revokingId = ref<string | null>(null)
 const revokingAll = ref(false)
 const showRevokeAll = ref(false)
+const revokeAllError = ref<unknown>(null)
 const error = ref<unknown>(null)
 const sessions = ref<SessionItem[]>([])
 
@@ -55,15 +56,21 @@ async function revokeOne(item: SessionItem) {
   }
 }
 
+function openRevokeAllDialog() {
+  revokeAllError.value = null
+  showRevokeAll.value = true
+}
+
 async function revokeAllOthers() {
   revokingAll.value = true
+  revokeAllError.value = null
   try {
     await unwrap(api.DELETE('/auth/sessions'))
     sessions.value = sessions.value.filter((s) => s.current)
     showRevokeAll.value = false
     message.success('已退出其他所有会话')
   } catch (err) {
-    error.value = err
+    revokeAllError.value = err
   } finally {
     revokingAll.value = false
   }
@@ -157,7 +164,7 @@ defineExpose({ refresh: fetchSessions })
             type="error"
             secondary
             :disabled="!hasOtherSessions || loading"
-            @click="showRevokeAll = true"
+            @click="openRevokeAllDialog"
           >
             <template #icon>
               <NIcon :component="LogOut" />
@@ -207,6 +214,7 @@ defineExpose({ refresh: fetchSessions })
       confirm-text="全部下线"
       danger
       :loading="revokingAll"
+      :error="revokeAllError"
       @confirm="revokeAllOthers"
     />
   </div>

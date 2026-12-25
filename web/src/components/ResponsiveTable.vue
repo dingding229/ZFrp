@@ -5,10 +5,10 @@ import {
   NDataTable,
   NPagination,
   NSpin,
-  type DataTableColumn,
+  type DataTableBaseColumn,
   type DataTableColumns,
 } from 'naive-ui'
-import { computed } from 'vue'
+import { computed, defineComponent, type PropType, type VNodeChild } from 'vue'
 import { useViewport } from '@/composables/useViewport'
 import EmptyState from './EmptyState.vue'
 
@@ -51,10 +51,37 @@ const hasSelection = computed(() => props.checkedRowKeys !== undefined)
 
 const displayColumns = computed(() => {
   return props.columns.filter(
-    (col): col is DataTableColumn<T> & { key: string; title: string } =>
-      'key' in col && typeof col.key === 'string' && 'title' in col && typeof col.title === 'string',
+    (col): col is DataTableBaseColumn<T> & { key: string; title: string } =>
+      !('children' in col) &&
+      'key' in col &&
+      typeof col.key === 'string' &&
+      'title' in col &&
+      typeof col.title === 'string',
   )
 })
+
+const RenderVNode = defineComponent({
+  name: 'ResponsiveTableRenderCell',
+  props: {
+    render: {
+      type: Function as PropType<() => VNodeChild>,
+      required: true,
+    },
+  },
+  setup(cellProps) {
+    return () => cellProps.render()
+  },
+})
+
+function shouldIgnoreRowClick(event: MouseEvent): boolean {
+  const target = event.target
+  if (!(target instanceof Element)) return false
+  return Boolean(
+    target.closest(
+      'button, a, input, select, textarea, label, [role="button"], [role="checkbox"], [role="link"], .n-checkbox, .n-data-table-td--selection',
+    ),
+  )
+}
 
 function isRowChecked(row: T): boolean {
   if (!props.checkedRowKeys) return false
@@ -70,9 +97,25 @@ function toggleRow(row: T, checked: boolean) {
   emit('update:checkedRowKeys', [...set])
 }
 
+function handleMobileCheckAreaClick(event: MouseEvent, row: T) {
+  const target = event.target
+  if (target instanceof Element && target.closest('.n-checkbox')) {
+    return
+  }
+  toggleRow(row, !isRowChecked(row))
+}
+
+function handleMobileCardClick(event: MouseEvent, row: T) {
+  if (shouldIgnoreRowClick(event)) return
+  emit('rowClick', row)
+}
+
 function rowProps(row: T) {
   return {
-    onClick: () => emit('rowClick', row),
+    onClick: (event: MouseEvent) => {
+      if (shouldIgnoreRowClick(event)) return
+      emit('rowClick', row)
+    },
   }
 }
 
@@ -128,10 +171,14 @@ function readCellText(row: T, key: string): string {
             :key="rowKey(item)"
             size="small"
             class="mobile-card"
-            @click="emit('rowClick', item)"
+            @click="(ev: MouseEvent) => handleMobileCardClick(ev, item)"
           >
             <div class="mobile-card-inner">
-              <div v-if="hasSelection" class="mobile-card-check" @click.stop>
+              <div
+                v-if="hasSelection"
+                class="mobile-card-check"
+                @click.stop="(ev: MouseEvent) => handleMobileCheckAreaClick(ev, item)"
+              >
                 <NCheckbox
                   :checked="isRowChecked(item)"
                   aria-label="选择此项"
@@ -147,7 +194,13 @@ function readCellText(row: T, key: string): string {
                       class="mobile-card-row"
                     >
                       <dt class="mobile-card-dt">{{ col.title }}</dt>
-                      <dd class="mobile-card-dd">{{ readCellText(item, col.key) }}</dd>
+                      <dd class="mobile-card-dd">
+                        <RenderVNode
+                          v-if="col.render"
+                          :render="() => col.render!(item, index)"
+                        />
+                        <template v-else>{{ readCellText(item, col.key) }}</template>
+                      </dd>
                     </div>
                   </dl>
                 </slot>
@@ -222,6 +275,7 @@ function readCellText(row: T, key: string): string {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  cursor: pointer;
 }
 
 .mobile-card-content {

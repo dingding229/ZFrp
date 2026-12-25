@@ -196,7 +196,10 @@ watch(
       </nav>
     </NLayoutSider>
 
-    <NLayout class="app-main-layout">
+    <NLayout
+      class="app-main-layout"
+      content-style="display: flex; flex-direction: column; height: 100%; min-width: 0;"
+    >
       <NLayoutHeader bordered class="app-header">
         <div class="header-left">
           <NButton
@@ -328,13 +331,12 @@ watch(
 
 <style scoped>
 .app-shell {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
 }
 
 .app-sider {
-  position: sticky;
-  top: 0;
-  height: 100vh;
+  height: 100%;
 }
 
 .brand-box {
@@ -391,15 +393,12 @@ watch(
 }
 
 .app-main-layout {
+  height: 100%;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
 }
 
 .app-header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
+  flex-shrink: 0;
   height: 56px;
   padding: 0 16px;
   display: flex;
@@ -470,6 +469,8 @@ watch(
 }
 
 .app-content {
+  flex: 1 1 auto;
+  min-height: 0;
   min-width: 0;
 }
 

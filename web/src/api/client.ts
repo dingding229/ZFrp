@@ -65,8 +65,10 @@ export async function unwrap<T>(
     // 反向代理返回的错误页不是约定的 JSON 结构。
     const body = result.error as Partial<Schemas['ErrorResponse']> | undefined
     const err = new ApiError(result.response.status, body?.error ?? {})
+    // 仅在明确为会话失效（401 unauthorized）时触发全局跳转，避免将密码错误等误判为会话过期。
     if (
       err.status === 401 &&
+      err.code === 'unauthorized' &&
       !options?.skipUnauthorizedRedirect &&
       !isAuthProbeUrl(result.response.url)
     ) {
@@ -86,7 +88,7 @@ export function isNotImplemented(err: unknown): boolean {
 }
 
 export function isUnauthorized(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 401
+  return err instanceof ApiError && err.status === 401 && err.code === 'unauthorized'
 }
 
 export function getErrorMessage(err: unknown, fallback = '操作失败，请稍后重试'): string {
