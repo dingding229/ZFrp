@@ -1,4 +1,4 @@
-// Package instance 管理 frp 进程实例的期望状态、配置修订与下发。数据表：instances、config_revisions。
+// Package instance 管理 frp 进程实例的期望状态、配置修订与下发。数据表：instances、orphan_instances、config_revisions。
 package instance
 
 import (
@@ -110,6 +110,8 @@ func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("GET /instances/{id}", httpapi.Admin, httpapi.Todo("instance.get"))
 	r.Handle("POST /instances/{id}/control", httpapi.Admin, httpapi.Todo("instance.control"))
 	r.Handle("POST /instances/{id}/redeploy", httpapi.Admin, httpapi.Todo("instance.redeploy"))
+	r.Handle("GET /nodes/{id}/orphans", httpapi.Admin, httpapi.Todo("instance.list_orphans"))
+	r.Handle("DELETE /nodes/{id}/orphans/{instance_id}", httpapi.Admin, httpapi.Todo("instance.remove_orphan"))
 	r.Handle("GET /instances/{id}/revisions", httpapi.Admin, httpapi.Todo("instance.list_revisions"))
 	r.Handle("GET /instances/{id}/revisions/{revision}", httpapi.Admin, httpapi.Todo("instance.get_revision"))
 }

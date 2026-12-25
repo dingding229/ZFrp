@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -67,6 +68,7 @@ type Options struct {
 	AdminAuth      AdminAuthenticator
 	AgentAuth      AgentAuthenticator
 	TrustedProxies []netip.Prefix
+	PublicURL      *url.URL // 可为 nil
 	WebDir         string
 	Ready          func(ctx context.Context) error
 	Modules        []Module

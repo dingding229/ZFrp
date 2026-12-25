@@ -14,6 +14,7 @@ services:
       - "${ZFRP_BIND:-127.0.0.1:8080}:8080"
     environment:
       ZFRP_LOG_LEVEL: ${ZFRP_LOG_LEVEL:-info}
+      ZFRP_PUBLIC_URL: ${ZFRP_PUBLIC_URL:-}
       ZFRP_SETUP_TOKEN: ${ZFRP_SETUP_TOKEN:-}
       ZFRP_TRUSTED_PROXIES: ${ZFRP_TRUSTED_PROXIES:-}
     volumes:

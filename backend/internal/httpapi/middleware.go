@@ -54,12 +54,14 @@ func (r *recorder) Write(b []byte) (int, error) {
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (s *server) middleware(next http.Handler) http.Handler {
-	// 浏览器跨站写请求一律拒绝；agent 与命令行不带 Sec-Fetch-Site/Origin，不受影响。
 	csrf := http.NewCrossOriginProtection()
-	csrf.SetDenyHandler(s.adapt(func(http.ResponseWriter, *http.Request) error {
-		return apierr.New(http.StatusForbidden, "cross_origin_denied", "拒绝跨站请求")
-	}))
-	protected := csrf.Handler(next)
+	protected := s.adapt(func(w http.ResponseWriter, r *http.Request) error {
+		if !s.originAllowed(csrf, r) {
+			return apierr.New(http.StatusForbidden, "cross_origin_denied", "拒绝跨站请求")
+		}
+		next.ServeHTTP(w, r)
+		return nil
+	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -96,6 +98,28 @@ func (s *server) middleware(next http.Handler) http.Handler {
 		}()
 		protected.ServeHTTP(rec, r)
 	})
+}
+
+// originAllowed 拒绝浏览器的跨站写请求；agent 与命令行不带 Origin 和 Sec-Fetch-Site，不受影响。
+//
+// 设置了对外地址时只信任与它完全相同的 Origin，不参考 Host：代理可能改写 Host，
+// 客户端也可以伪造。未设置时按直接连接处理，由标准库比较 Origin 与 Host。
+func (s *server) originAllowed(direct *http.CrossOriginProtection, r *http.Request) bool {
+	if s.PublicURL == nil {
+		return direct.Check(r) == nil
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return origin == s.PublicURL.String()
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "none", "same-origin":
+		return true
+	}
+	return false
 }
 
 // clientIP 仅当直接来源是可信代理时才采用 X-Forwarded-For，并从右向左取第一个不可信地址。
