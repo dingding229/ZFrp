@@ -59,7 +59,10 @@ const message = useMessage()
 
 const DEVICE_TAB_NAMES = ['nodes', 'frpc', 'enrollments', 'orphans'] as const
 const activeTab = ref<string>('nodes')
-const { getTabProps } = useTabKeyboard(DEVICE_TAB_NAMES, activeTab)
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(DEVICE_TAB_NAMES, activeTab, {
+  idPrefix: 'devices-tab',
+  label: '设备与连接页面视图',
+})
 
 // 节点列表状态
 const nodesLoading = ref(false)
@@ -1043,7 +1046,14 @@ onUnmounted(() => {
     </NAlert>
 
     <NTabs v-model:value="activeTab" type="line" animated>
-      <NTabPane name="nodes" :tab="`设备列表 (${nodesPagination.total})`" :tab-props="getTabProps('nodes')">
+      <NTabPane
+        :id="getPanelId('nodes')"
+        name="nodes"
+        :tab="`设备列表 (${nodesPagination.total})`"
+        role="tabpanel"
+        :aria-labelledby="getTabId('nodes')"
+        :tab-props="getTabProps('nodes')"
+      >
         <div class="filter-bar">
           <NInput
             v-model:value="nodeFilters.q"
@@ -1165,7 +1175,14 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="frpc" :tab="`frpc 连接 (${frpcList.length})`" :tab-props="getTabProps('frpc')">
+      <NTabPane
+        :id="getPanelId('frpc')"
+        name="frpc"
+        :tab="`frpc 连接 (${frpcList.length})`"
+        role="tabpanel"
+        :aria-labelledby="getTabId('frpc')"
+        :tab-props="getTabProps('frpc')"
+      >
         <ErrorAlert :error="frpcError" retryable @retry="loadFrpcAndFrps" />
 
         <ResponsiveTable
@@ -1281,7 +1298,14 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="enrollments" :tab="`注册码 (${enrollments.length})`" :tab-props="getTabProps('enrollments')">
+      <NTabPane
+        :id="getPanelId('enrollments')"
+        name="enrollments"
+        :tab="`注册码 (${enrollments.length})`"
+        role="tabpanel"
+        :aria-labelledby="getTabId('enrollments')"
+        :tab-props="getTabProps('enrollments')"
+      >
         <ErrorAlert :error="enrollmentsError" retryable @retry="loadEnrollments" />
 
         <ResponsiveTable
@@ -1344,8 +1368,11 @@ onUnmounted(() => {
       </NTabPane>
 
       <NTabPane
+        :id="getPanelId('orphans')"
         name="orphans"
         :tab="orphans.length > 0 ? `未记录的实例 (${orphans.length})` : '未记录的实例'"
+        role="tabpanel"
+        :aria-labelledby="getTabId('orphans')"
         :tab-props="getTabProps('orphans')"
       >
         <NAlert type="info" class="mb-alert">

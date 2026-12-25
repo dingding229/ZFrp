@@ -52,7 +52,10 @@ const confirm = useConfirm()
 
 const TUNNEL_TAB_NAMES = ['tunnels', 'visitors'] as const
 const activeTab = ref<string>('tunnels')
-const { getTabProps } = useTabKeyboard(TUNNEL_TAB_NAMES, activeTab)
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(TUNNEL_TAB_NAMES, activeTab, {
+  idPrefix: 'tunnels-tab',
+  label: '隧道与访问端页面视图',
+})
 
 const loading = ref(false)
 const loadError = ref<unknown>(null)
@@ -798,7 +801,14 @@ onUnmounted(() => {
     </NAlert>
 
     <NTabs v-model:value="activeTab" type="line" animated>
-      <NTabPane name="tunnels" :tab="`隧道列表 (${pagination.total})`" :tab-props="getTabProps('tunnels')">
+      <NTabPane
+        :id="getPanelId('tunnels')"
+        name="tunnels"
+        :tab="`隧道列表 (${pagination.total})`"
+        role="tabpanel"
+        :aria-labelledby="getTabId('tunnels')"
+        :tab-props="getTabProps('tunnels')"
+      >
         <div class="filter-bar">
           <NInput
             v-model:value="filters.q"
@@ -989,7 +999,14 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="visitors" :tab="`访问端 (${visitors.length})`" :tab-props="getTabProps('visitors')">
+      <NTabPane
+        :id="getPanelId('visitors')"
+        name="visitors"
+        :tab="`访问端 (${visitors.length})`"
+        role="tabpanel"
+        :aria-labelledby="getTabId('visitors')"
+        :tab-props="getTabProps('visitors')"
+      >
         <ErrorAlert :error="visitorsError" retryable @retry="loadVisitors" />
 
         <ResponsiveTable
