@@ -3,6 +3,5 @@
 package deps
 
 import (
-	_ "github.com/coder/websocket" // node、agent、realtime
 	_ "golang.org/x/crypto/argon2" // auth、backup
 )

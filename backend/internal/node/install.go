@@ -1,0 +1,179 @@
+package node
+
+import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/version"
+)
+
+//go:embed install.sh
+var installScript []byte
+
+func (m *Module) handleInstallScript(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(installScript))
+	return nil
+}
+
+// panelURL 返回 agent 应使用的面板地址：优先用设置中的地址，否则用管理员当前访问的地址。
+func (m *Module) panelURL(r *http.Request) (string, error) {
+	s, err := m.Settings.Get(r.Context())
+	if e := apierr.From(err); err != nil && e.Status != http.StatusNotImplemented {
+		return "", err
+	}
+	if s.PublicURL != "" {
+		return strings.TrimRight(s.PublicURL, "/"), nil
+	}
+	// 浏览器的 POST 带有 Origin，其中的协议比猜测反向代理的转发头可靠。跨站请求已被中间件拒绝。
+	if u, err := url.Parse(r.Header.Get("Origin")); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+		return u.Scheme + "://" + u.Host, nil
+	}
+	if r.TLS != nil {
+		return "https://" + r.Host, nil
+	}
+	return "http://" + r.Host, nil
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func installCommand(panel, code string) string {
+	cmd := "curl -fsSL " + shellQuote(panel+"/api/v1/agent/install.sh") + " | sudo sh -s -- --panel " + shellQuote(panel) + " --code " + shellQuote(code)
+	if strings.HasPrefix(panel, "http://") {
+		cmd += " --allow-insecure"
+	}
+	return cmd
+}
+
+// yamlQuote 用 JSON 字符串表示 YAML 值，并避免 Compose 把 $ 当作变量。
+func yamlQuote(s string) string {
+	b, _ := json.Marshal(s) // 字符串总能序列化
+	return strings.ReplaceAll(string(b), "$", "$$")
+}
+
+func composeExample(panel, code string) string {
+	insecure := ""
+	if strings.HasPrefix(panel, "http://") {
+		insecure = "\n      ZFRP_ALLOW_INSECURE: \"true\""
+	}
+	return `name: zfrp-agent
+services:
+  agent:
+    image: ${ZFRP_IMAGE:-zfrp:local}
+    command: [agent]
+    restart: unless-stopped
+    network_mode: host
+    user: "0:0"
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ZFRP_PANEL_URL: ` + yamlQuote(panel) + `
+      ZFRP_ENROLL_CODE: ` + yamlQuote(code) + insecure + `
+    volumes:
+      - agent:/var/lib/zfrp-agent
+volumes:
+  agent:
+`
+}
+
+// binaries 提供各平台的 agent 程序。面板与 agent 是同一个程序，因此总能提供与面板相同平台的版本。
+type binaries struct {
+	dir string
+
+	mu   sync.Mutex
+	sums map[string]checksum
+}
+
+type checksum struct {
+	size    int64
+	modTime time.Time
+	sha256  string
+}
+
+var (
+	agentOS   = []string{"linux", "darwin", "windows", "freebsd"}
+	agentArch = []string{"amd64", "arm64", "arm"}
+)
+
+// open 只接受固定的平台名，路径不受请求内容影响。
+func (b *binaries) open(goos, arch string) (*os.File, error) {
+	if !slices.Contains(agentOS, goos) || !slices.Contains(agentArch, arch) {
+		return nil, fs.ErrNotExist
+	}
+	if b.dir != "" {
+		f, err := os.Open(filepath.Join(b.dir, "zfrp-"+goos+"-"+arch))
+		if !errors.Is(err, fs.ErrNotExist) {
+			return f, err
+		}
+	}
+	if goos != runtime.GOOS || arch != runtime.GOARCH {
+		return nil, fs.ErrNotExist
+	}
+	path, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(path)
+}
+
+func (b *binaries) sum(f *os.File, st fs.FileInfo) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c, ok := b.sums[f.Name()]; ok && c.size == st.Size() && c.modTime.Equal(st.ModTime()) {
+		return c.sha256, nil
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	if b.sums == nil {
+		b.sums = map[string]checksum{}
+	}
+	c := checksum{st.Size(), st.ModTime(), hex.EncodeToString(h.Sum(nil))}
+	b.sums[f.Name()] = c
+	return c.sha256, nil
+}
+
+func (m *Module) handleDownload(w http.ResponseWriter, r *http.Request) error {
+	f, err := m.binaries.open(r.PathValue("os"), r.PathValue("arch"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return apierr.NotFound("该平台的 agent 程序")
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	sum, err := m.binaries.sum(f, st)
+	if err != nil {
+		return err
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Disposition", `attachment; filename="zfrp"`)
+	h.Set("X-Checksum-Sha256", sum)
+	h.Set("X-Agent-Version", version.Version)
+	http.ServeContent(w, r, "", st.ModTime(), f)
+	return nil
+}

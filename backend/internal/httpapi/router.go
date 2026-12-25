@@ -46,8 +46,9 @@ func WithMaxBody(n int64) Option { return func(r *route) { r.maxBody = n } }
 
 // Principal 是通过鉴权的调用者。
 type Principal struct {
-	SessionID string // Admin
-	NodeID    string // Agent
+	SessionID    string // Admin
+	NodeID       string // Agent
+	CredentialID string // Agent
 }
 
 // AdminAuthenticator 由 auth 模块实现。

@@ -68,6 +68,15 @@ func (t Type) IsCommand() bool {
 	return false
 }
 
+// Durable 判断命令是否由面板持久保存并在重连后重发，agent 须记录其结果以保证只执行一次。
+func (t Type) Durable() bool {
+	switch t {
+	case TypeInstanceApply, TypeInstanceControl, TypeInstanceRemove, TypeInstanceUpgrade, TypeCredentialRotate:
+		return true
+	}
+	return false
+}
+
 // Envelope 是每条 WebSocket 文本消息的外层结构。
 type Envelope struct {
 	ID      string          `json:"id"`
@@ -125,6 +134,10 @@ const (
 	ErrInstanceNotFound ErrorCode = "instance_not_found"
 	ErrInterrupted      ErrorCode = "interrupted" // agent 在执行中重启，已恢复到一致状态
 	ErrInternal         ErrorCode = "internal"
+
+	// 以下两个只由面板产生：命令没有送达 agent 就结束了。
+	ErrSuperseded ErrorCode = "superseded" // 离线期间同一实例又有了更新的修订
+	ErrExpired    ErrorCode = "expired"    // 节点离线过久，命令已过期
 )
 
 type Error struct {

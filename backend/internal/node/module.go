@@ -4,11 +4,10 @@ package node
 import (
 	"context"
 	"log/slog"
-	"net/http"
+	"sync"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -36,8 +35,13 @@ type Service interface {
 
 type (
 	// MessageHandler 处理 agent 主动上报的消息；返回 nil 后网关才会对需要确认的消息回 ack。
+	//
+	// 同一节点的消息依次处理，不同节点并行。消息可能重复送达，处理函数必须幂等。返回错误表示暂时无法处理：
+	// 事件、样本与命令结果稍后会再次送达；内容无效、重试也没用的消息应自行记录日志并返回 nil。
+	// 消息内容来自 agent，使用其中的 instance_id 前须核对该实例属于 nodeID。
 	MessageHandler func(ctx context.Context, nodeID string, e protocol.Envelope) error
-	// ConnectHandler 在握手完成后调用，用于按上报的实际状态对账。
+	// ConnectHandler 在握手完成后调用，用于按上报的实际状态对账。返回后才开始发送排队的命令；
+	// 返回错误会断开连接，agent 退避后重连再次对账。
 	ConnectHandler func(ctx context.Context, nodeID string, h protocol.Hello) error
 )
 
@@ -45,9 +49,12 @@ type (
 type Gateway interface {
 	Online(nodeID string) bool
 	// Enqueue 持久化命令并在提交后发送；离线时保留到重连。返回命令 ID。
-	// 结果以 TypeResult 或 TypeProgress 交给 Handle 注册的处理函数。
+	// 结果以 TypeResult 或 TypeProgress 交给 Handle 注册的处理函数，ReplyTo 为命令 ID。
+	//
+	// 每条命令最终都有一个 TypeResult。没有送达就结束的命令由面板生成结果，错误码为 superseded、expired 或 unsupported。
 	Enqueue(ctx context.Context, q store.Querier, nodeID string, t protocol.Type, payload any) (string, error)
 	// Call 发送一次性命令并等待结果，不落库；离线时立即返回错误。用于查日志等只读操作。
+	// agent 返回的错误为 *protocol.Error。ctx 没有期限时最多等待 30 秒。
 	Call(ctx context.Context, nodeID string, t protocol.Type, payload any) (protocol.Envelope, error)
 	// Handle、OnConnect 只能在启动阶段调用；同一类型可注册多个处理函数。
 	Handle(t protocol.Type, h MessageHandler)
@@ -55,15 +62,49 @@ type Gateway interface {
 }
 
 type Deps struct {
-	Log      *slog.Logger
-	DB       *store.DB
-	Secrets  *secret.Box
-	Bus      *events.Bus
-	Audit    auth.Auditor
-	Settings settings.Service
+	Log         *slog.Logger
+	DB          *store.DB
+	Secrets     *secret.Box
+	Bus         *events.Bus
+	Audit       auth.Auditor
+	Settings    settings.Service
+	AgentBinDir string // 各平台 agent 程序所在目录，可为空
 }
 
-type Module struct{ Deps }
+// timing 集中所有时间参数，测试时缩短。
+type timing struct {
+	hello      time.Duration
+	heartbeat  time.Duration // 三个周期没有消息即离线
+	write      time.Duration
+	probe      time.Duration // 判断被取代的旧连接是否仍存活
+	closeGrace time.Duration // 等待对方确认关闭
+	retry      time.Duration // 处理函数暂时失败后，重新向 agent 索取结果的间隔
+	call       time.Duration
+	sweep      time.Duration
+}
+
+var defaultTiming = timing{
+	hello: protocol.HelloTimeout, heartbeat: 15 * time.Second, write: 30 * time.Second, probe: 3 * time.Second,
+	closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute,
+}
+
+type Module struct {
+	Deps
+	timing    timing
+	handlers  map[protocol.Type][]MessageHandler
+	onConnect []ConnectHandler
+	binaries  binaries
+
+	mu      sync.Mutex
+	conns   map[string]*conn // 每个节点当前有效的连接
+	closing bool
+	wg      sync.WaitGroup // 所有连接的处理协程
+	locks   sync.Map       // 节点 ID → *sync.Mutex，保证同一节点的处理函数依次执行
+	flushes chan struct{}  // 限制同时等待写锁的协程，给其他请求留出数据库连接
+
+	stopping context.Context // 面板停止时取消，用于中断尚未完成的握手
+	stop     context.CancelFunc
+}
 
 var (
 	_ Service                    = (*Module)(nil)
@@ -71,41 +112,42 @@ var (
 	_ httpapi.AgentAuthenticator = (*Module)(nil)
 )
 
-func New(d Deps) *Module { return &Module{d} }
-
-func (m *Module) AuthenticateAgent(*http.Request) (httpapi.Principal, error) {
-	return httpapi.Principal{}, apierr.NotImplemented("node.agent_auth")
+func New(d Deps) *Module {
+	m := &Module{Deps: d, timing: defaultTiming, handlers: map[protocol.Type][]MessageHandler{},
+		conns: map[string]*conn{}, flushes: make(chan struct{}, 2), binaries: binaries{dir: d.AgentBinDir}}
+	m.stopping, m.stop = context.WithCancel(context.Background())
+	return m
 }
-func (m *Module) Get(context.Context, string) (Node, error) {
-	return Node{}, apierr.NotImplemented("node.get")
-}
-func (m *Module) List(context.Context) ([]Node, error) {
-	return nil, apierr.NotImplemented("node.list")
-}
-func (m *Module) Online(string) bool { return false }
-func (m *Module) Enqueue(context.Context, store.Querier, string, protocol.Type, any) (string, error) {
-	return "", apierr.NotImplemented("node.enqueue")
-}
-func (m *Module) Call(context.Context, string, protocol.Type, any) (protocol.Envelope, error) {
-	return protocol.Envelope{}, apierr.NotImplemented("node.call")
-}
-func (m *Module) Handle(protocol.Type, MessageHandler) {}
-func (m *Module) OnConnect(ConnectHandler)             {}
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /nodes", httpapi.Admin, httpapi.Todo("node.list"))
-	r.Handle("GET /nodes/{id}", httpapi.Admin, httpapi.Todo("node.get"))
-	r.Handle("PATCH /nodes/{id}", httpapi.Admin, httpapi.Todo("node.update"))
-	r.Handle("DELETE /nodes/{id}", httpapi.Admin, httpapi.Todo("node.delete"))
-	r.Handle("POST /nodes/{id}/credential/revoke", httpapi.Admin, httpapi.Todo("node.revoke_credential"))
-	r.Handle("POST /nodes/{id}/credential/rotate", httpapi.Admin, httpapi.Todo("node.rotate_credential"))
-	r.Handle("GET /enrollments", httpapi.Admin, httpapi.Todo("node.list_enrollments"))
-	r.Handle("POST /enrollments", httpapi.Admin, httpapi.Todo("node.create_enrollment"))
-	r.Handle("DELETE /enrollments/{id}", httpapi.Admin, httpapi.Todo("node.delete_enrollment"))
-	r.Handle("GET /events", httpapi.Admin, httpapi.Todo("node.list_events"))
+	r.Handle("GET /nodes", httpapi.Admin, m.handleList)
+	r.Handle("GET /nodes/{id}", httpapi.Admin, m.handleGet)
+	r.Handle("PATCH /nodes/{id}", httpapi.Admin, m.handleUpdate)
+	r.Handle("DELETE /nodes/{id}", httpapi.Admin, m.handleDelete)
+	r.Handle("POST /nodes/{id}/credential/revoke", httpapi.Admin, m.handleRevoke)
+	r.Handle("POST /nodes/{id}/credential/rotate", httpapi.Admin, m.handleRotate)
+	r.Handle("GET /enrollments", httpapi.Admin, m.handleListEnrollments)
+	r.Handle("POST /enrollments", httpapi.Admin, m.handleCreateEnrollment)
+	r.Handle("DELETE /enrollments/{id}", httpapi.Admin, m.handleDeleteEnrollment)
+	r.Handle("GET /events", httpapi.Admin, m.handleListEvents)
 
-	r.Handle("POST /agent/enroll", httpapi.Public, httpapi.Todo("node.agent_enroll"))
-	r.Handle("GET /agent/ws", httpapi.Agent, httpapi.Todo("node.agent_connect"))
-	r.Handle("GET /agent/install.sh", httpapi.Public, httpapi.Todo("node.agent_install_script"))
-	r.Handle("GET /agent/download/{os}/{arch}", httpapi.Public, httpapi.Todo("node.agent_download"))
+	r.Handle("POST /agent/enroll", httpapi.Public, m.handleEnroll, httpapi.WithMaxBody(16<<10))
+	r.Handle("GET /agent/ws", httpapi.Agent, m.handleConnect)
+	r.Handle("GET /agent/install.sh", httpapi.Public, m.handleInstallScript)
+	r.Handle("GET /agent/download/{os}/{arch}", httpapi.Public, m.handleDownload)
+}
+
+// Run 定期清理过期数据；ctx 取消后断开全部节点并等待处理结束，之后才能安全关闭数据库。
+func (m *Module) Run(ctx context.Context) error {
+	t := time.NewTicker(m.timing.sweep)
+	defer t.Stop()
+	for {
+		m.sweep(ctx)
+		select {
+		case <-ctx.Done():
+			m.shutdown()
+			return nil
+		case <-t.C:
+		}
+	}
 }

@@ -16,6 +16,7 @@ type Server struct {
 	Listen         string         // ZFRP_LISTEN
 	DataDir        string         // ZFRP_DATA_DIR
 	WebDir         string         // ZFRP_WEB_DIR，为空则不提供前端
+	AgentBinDir    string         // ZFRP_AGENT_BIN_DIR，存放 zfrp-<os>-<arch>，为空则只提供与面板相同平台的程序
 	LogLevel       string         // ZFRP_LOG_LEVEL
 	SetupToken     string         // ZFRP_SETUP_TOKEN，为空则首次启动时随机生成并打印
 	TrustedProxies []netip.Prefix // ZFRP_TRUSTED_PROXIES，逗号分隔的 CIDR
@@ -46,11 +47,12 @@ func (g Getenv) or(key, def string) string {
 
 func LoadServer(env Getenv) (Server, error) {
 	c := Server{
-		Listen:     env.or("ZFRP_LISTEN", ":8080"),
-		DataDir:    env.or("ZFRP_DATA_DIR", "./data"),
-		WebDir:     env.or("ZFRP_WEB_DIR", ""),
-		LogLevel:   env.or("ZFRP_LOG_LEVEL", "info"),
-		SetupToken: env.or("ZFRP_SETUP_TOKEN", ""),
+		Listen:      env.or("ZFRP_LISTEN", ":8080"),
+		DataDir:     env.or("ZFRP_DATA_DIR", "./data"),
+		WebDir:      env.or("ZFRP_WEB_DIR", ""),
+		AgentBinDir: env.or("ZFRP_AGENT_BIN_DIR", ""),
+		LogLevel:    env.or("ZFRP_LOG_LEVEL", "info"),
+		SetupToken:  env.or("ZFRP_SETUP_TOKEN", ""),
 	}
 	for part := range strings.SplitSeq(env.or("ZFRP_TRUSTED_PROXIES", ""), ",") {
 		if part = strings.TrimSpace(part); part == "" {

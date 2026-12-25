@@ -1,0 +1,144 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/httpapi"
+	"github.com/dingding229/ZFrp/backend/internal/id"
+	"github.com/dingding229/ZFrp/backend/internal/logging"
+	"github.com/dingding229/ZFrp/backend/internal/store"
+)
+
+// Event 是一条节点或实例事件，对应 openapi 的 NodeEvent。
+type Event struct {
+	ID         string              `json:"id"`
+	NodeID     string              `json:"node_id"`
+	NodeName   string              `json:"node_name"`
+	InstanceID *string             `json:"instance_id"`
+	Level      protocol.EventLevel `json:"level"`
+	Type       string              `json:"type"`
+	Message    string              `json:"message"`
+	OccurredAt time.Time           `json:"occurred_at"`
+}
+
+const maxRecentEvents = 100
+
+// RecentEvents 返回最近的事件，新的在前，供总览使用。limit 限制在 1 至 100。
+func (m *Module) RecentEvents(ctx context.Context, limit int) ([]Event, error) {
+	return m.queryEvents(ctx, `ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?`, min(max(limit, 1), maxRecentEvents))
+}
+
+func (m *Module) queryEvents(ctx context.Context, rest string, args ...any) ([]Event, error) {
+	rows, err := m.DB.QueryContext(ctx, `SELECT e.id, e.node_id, n.name, e.instance_id, e.level, e.type, e.message, e.occurred_at
+		FROM node_events e JOIN nodes n ON n.id = e.node_id `+rest, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Event{}
+	for rows.Next() {
+		var e Event
+		var at int64
+		if err := rows.Scan(&e.ID, &e.NodeID, &e.NodeName, &e.InstanceID, &e.Level, &e.Type, &e.Message, &at); err != nil {
+			return nil, err
+		}
+		e.OccurredAt = store.FromMillis(at)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (m *Module) handleListEvents(w http.ResponseWriter, r *http.Request) error {
+	page, err := httpapi.ParsePage(r)
+	if err != nil {
+		return err
+	}
+	q := r.URL.Query()
+	where, args := `WHERE 1 = 1`, []any{}
+	for _, f := range []struct{ name, op string }{{"from", ">="}, {"to", "<"}} {
+		raw := q.Get(f.name)
+		if raw == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return apierr.Validation(apierr.FieldError{Field: f.name, Code: "invalid", Message: "必须是 RFC 3339 时间"})
+		}
+		where, args = where+` AND e.occurred_at `+f.op+` ?`, append(args, store.Millis(t))
+	}
+	if level := q.Get("level"); level != "" {
+		if !validLevel(protocol.EventLevel(level)) {
+			return apierr.Validation(apierr.FieldError{Field: "level", Code: "invalid", Message: "必须是 info、warning 或 error"})
+		}
+		where, args = where+` AND e.level = ?`, append(args, level)
+	}
+	for _, name := range []string{"node_id", "instance_id"} {
+		if v := q.Get(name); v != "" {
+			where, args = where+` AND e.`+name+` = ?`, append(args, v)
+		}
+	}
+	var total int
+	if err := m.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM node_events e `+where, args...).Scan(&total); err != nil {
+		return err
+	}
+	items, err := m.queryEvents(r.Context(), where+` ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?`, append(args, page.Size, page.Offset())...)
+	if err != nil {
+		return err
+	}
+	return httpapi.WriteJSON(w, http.StatusOK, httpapi.Page[Event]{Items: items, Page: page.Page, PageSize: page.Size, Total: total})
+}
+
+func validLevel(l protocol.EventLevel) bool {
+	return l == protocol.LevelInfo || l == protocol.LevelWarning || l == protocol.LevelError
+}
+
+// recordEvent 记录面板自己产生的节点事件。失败只写日志，不影响主流程。
+func (m *Module) recordEvent(ctx context.Context, nodeID string, level protocol.EventLevel, typ, message string) {
+	e := protocol.Event{Level: level, Type: typ, Message: message, OccurredAt: time.Now()}
+	if err := m.saveEvent(ctx, nodeID, id.New(id.Event), e); err != nil && ctx.Err() == nil {
+		m.Log.Error("记录事件失败", "node_id", nodeID, "type", typ, "error", err)
+	}
+}
+
+// saveEvent 写入事件并通知订阅者；相同 ID 只写入、通知一次。
+func (m *Module) saveEvent(ctx context.Context, nodeID, eventID string, e protocol.Event) error {
+	detail := map[string]string{}
+	for k, v := range e.Detail {
+		if logging.IsSensitive(k) {
+			v = logging.Redacted
+		}
+		detail[clip(k, 64)] = clip(v, 2000)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if e.OccurredAt.IsZero() || e.OccurredAt.After(now) { // 设备时钟可能不准
+		e.OccurredAt = now
+	}
+	var instanceID *string
+	if e.InstanceID != "" {
+		v := clip(e.InstanceID, 64)
+		instanceID = &v
+	}
+	res, err := m.DB.ExecContext(ctx, `INSERT INTO node_events (id, node_id, instance_id, level, type, message, detail, occurred_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+		eventID, nodeID, instanceID, e.Level, clip(e.Type, 64), clip(e.Message, 2000), string(raw), store.Millis(e.OccurredAt), store.Millis(now))
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if list, err := m.queryEvents(ctx, `WHERE e.id = ?`, eventID); err == nil && len(list) == 1 {
+		m.Bus.Publish(events.NodeEvent, nodeID, list[0])
+	}
+	return nil
+}

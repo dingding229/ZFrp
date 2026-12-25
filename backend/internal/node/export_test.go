@@ -1,0 +1,23 @@
+package node
+
+import (
+	"context"
+	"time"
+)
+
+// FastTimers 缩短时间参数，须在建立连接前调用。
+func (m *Module) FastTimers() {
+	m.timing.hello = 500 * time.Millisecond
+	m.timing.probe = 500 * time.Millisecond
+	m.timing.closeGrace = 500 * time.Millisecond
+	m.timing.retry = 50 * time.Millisecond
+	m.timing.call = 500 * time.Millisecond
+}
+
+func (m *Module) SetHeartbeat(d time.Duration) { m.timing.heartbeat = d }
+func (m *Module) Sweep(ctx context.Context)    { m.sweep(ctx) }
+
+var (
+	FreeNameMax = maxNameLen
+	Clip        = clip
+)

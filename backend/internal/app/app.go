@@ -106,7 +106,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 
 	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken})
 	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au})
-	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se})
+	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se, AgentBinDir: cfg.AgentBinDir})
 	in := instance.New(instance.Deps{Log: l("instance"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Gateway: no})
 	fs := frps.New(frps.Deps{Log: l("frps"), DB: db, Secrets: box, Audit: au, Nodes: no, Instances: in})
 	fc := frpc.New(frpc.Deps{Log: l("frpc"), DB: db, Audit: au, Nodes: no, Instances: in, Servers: fs})
