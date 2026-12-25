@@ -18,7 +18,7 @@ import {
 } from 'naive-ui'
 import QRCode from 'qrcode'
 import { computed, reactive, ref } from 'vue'
-import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { api, getFieldErrors, isApiError, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert, StatusBadge } from '@/components'
 import { useSessionStore } from '@/stores/session'
 
@@ -162,6 +162,11 @@ async function enableTotp() {
     message.success('两步验证已开启')
   } catch (err) {
     setupError.value = err
+    if (isApiError(err) && err.code === 'totp_setup_required') {
+      setupStep.value = 'password'
+      setupData.value = null
+      qrDataUrl.value = ''
+    }
   } finally {
     setupLoading.value = false
   }
@@ -234,6 +239,7 @@ async function handleDisableTotp() {
           <NFormItem
             label="当前密码"
             path="current_password"
+            :label-props="{ for: 'pwd-current' }"
             :validation-status="pwdFieldErrors.current_password ? 'error' : undefined"
             :feedback="pwdFieldErrors.current_password"
           >
@@ -241,7 +247,8 @@ async function handleDisableTotp() {
               v-model:value="pwdForm.current_password"
               type="password"
               show-password-on="click"
-              autocomplete="current-password"
+              placeholder="输入当前使用的密码"
+              :input-props="{ id: 'pwd-current', autocomplete: 'current-password' }"
               :disabled="pwdSaving"
             />
           </NFormItem>
@@ -249,6 +256,7 @@ async function handleDisableTotp() {
           <NFormItem
             label="新密码"
             path="new_password"
+            :label-props="{ for: 'pwd-new' }"
             :validation-status="pwdFieldErrors.new_password ? 'error' : undefined"
             :feedback="pwdFieldErrors.new_password"
           >
@@ -257,17 +265,22 @@ async function handleDisableTotp() {
               type="password"
               show-password-on="click"
               placeholder="至少 10 位字符"
-              autocomplete="new-password"
+              :input-props="{ id: 'pwd-new', autocomplete: 'new-password' }"
               :disabled="pwdSaving"
             />
           </NFormItem>
 
-          <NFormItem label="确认新密码" path="confirm_password">
+          <NFormItem
+            label="确认新密码"
+            path="confirm_password"
+            :label-props="{ for: 'pwd-confirm' }"
+          >
             <NInput
               v-model:value="pwdForm.confirm_password"
               type="password"
               show-password-on="click"
-              autocomplete="new-password"
+              placeholder="再次输入新密码"
+              :input-props="{ id: 'pwd-confirm', autocomplete: 'new-password' }"
               :disabled="pwdSaving"
             />
           </NFormItem>
@@ -324,6 +337,7 @@ async function handleDisableTotp() {
           ? '绑定身份验证器'
           : '保存一次性恢复码'
     "
+    :closable="setupStep !== 'recovery' && !setupLoading"
     :mask-closable="setupStep !== 'recovery' && !setupLoading"
     :close-on-esc="setupStep !== 'recovery' && !setupLoading"
     style="width: min(460px, calc(100vw - 24px))"
@@ -332,15 +346,17 @@ async function handleDisableTotp() {
 
     <div v-if="setupStep === 'password'" class="modal-stack">
       <p class="card-hint">生成两步验证密钥前，请先确认当前管理员密码。</p>
-      <NInput
-        v-model:value="setupPassword"
-        type="password"
-        show-password-on="click"
-        placeholder="输入当前密码"
-        autocomplete="current-password"
-        :disabled="setupLoading"
-        @keydown.enter="requestTotpSecret"
-      />
+      <NFormItem label="当前密码" :label-props="{ for: 'totp-setup-password' }" :show-feedback="false">
+        <NInput
+          v-model:value="setupPassword"
+          type="password"
+          show-password-on="click"
+          placeholder="输入当前密码"
+          :input-props="{ id: 'totp-setup-password', autocomplete: 'current-password' }"
+          :disabled="setupLoading"
+          @keydown.enter="requestTotpSecret"
+        />
+      </NFormItem>
     </div>
 
     <div v-else-if="setupStep === 'verify' && setupData" class="modal-stack">
@@ -352,12 +368,17 @@ async function handleDisableTotp() {
         <code class="mono secret-code">{{ setupData.secret }}</code>
         <CopyButton :text="setupData.secret" label="复制密钥" />
       </div>
-      <NFormItem label="输入验证器生成的 6 位验证码" :show-feedback="false">
+      <NFormItem
+        label="输入验证器生成的 6 位验证码"
+        :label-props="{ for: 'totp-verify-code' }"
+        :show-feedback="false"
+      >
         <NInput
           v-model:value="verifyCode"
           placeholder="000000"
           maxlength="6"
           class="mono"
+          :input-props="{ id: 'totp-verify-code', autocomplete: 'one-time-code' }"
           :disabled="setupLoading"
           @keydown.enter="enableTotp"
         />
@@ -411,25 +432,29 @@ async function handleDisableTotp() {
     v-model:show="disableModalOpen"
     preset="card"
     title="关闭两步验证"
+    :closable="!disableLoading"
     :mask-closable="!disableLoading"
+    :close-on-esc="!disableLoading"
     style="width: min(440px, calc(100vw - 24px))"
   >
     <ErrorAlert :error="disableError" />
     <NForm label-placement="top" @submit.prevent="handleDisableTotp">
-      <NFormItem label="当前密码">
+      <NFormItem label="当前密码" :label-props="{ for: 'totp-disable-password' }">
         <NInput
           v-model:value="disableForm.password"
           type="password"
           show-password-on="click"
-          autocomplete="current-password"
+          placeholder="输入当前密码"
+          :input-props="{ id: 'totp-disable-password', autocomplete: 'current-password' }"
           :disabled="disableLoading"
         />
       </NFormItem>
-      <NFormItem label="6 位验证码或恢复码">
+      <NFormItem label="6 位验证码或恢复码" :label-props="{ for: 'totp-disable-code' }">
         <NInput
           v-model:value="disableForm.code"
           placeholder="输入验证码或恢复码"
           class="mono"
+          :input-props="{ id: 'totp-disable-code', autocomplete: 'one-time-code' }"
           :disabled="disableLoading"
           @keydown.enter="handleDisableTotp"
         />

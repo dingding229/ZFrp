@@ -38,7 +38,7 @@ body {
   margin: 0;
   padding: 0;
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
   background-color: var(--zfrp-bg);
   color: var(--zfrp-text);
   -webkit-font-smoothing: antialiased;
@@ -47,7 +47,7 @@ body {
 #app {
   min-height: 100vh;
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 :focus-visible {
@@ -86,7 +86,30 @@ body {
 }
 
 @media (max-width: 767px) {
-  .n-button:not(.n-button--tiny-type) {
+  .n-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .n-input .n-input__input-el,
+  .n-input .n-input__textarea-el,
+  .n-base-selection .n-base-selection-label,
+  .n-input-number .n-input-wrapper {
+    min-height: 44px;
+  }
+
+  .n-pagination .n-pagination-item,
+  .n-pagination .n-pagination-prefix,
+  .n-pagination .n-pagination-suffix {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .n-menu .n-menu-item-content {
+    min-height: 44px;
+  }
+
+  .n-tabs .n-tabs-tab {
     min-height: 44px;
   }
 }

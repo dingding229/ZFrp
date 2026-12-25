@@ -21,6 +21,21 @@ export class ApiError extends Error {
   }
 }
 
+export const PROBE_TIMEOUT_MS = 8000
+
+/** 创建带超时的 AbortSignal；调用方需在 finally 中调用 cleanup()。 */
+export function createTimeoutSignal(timeoutMs = PROBE_TIMEOUT_MS): {
+  signal: AbortSignal
+  cleanup: () => void
+} {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  }
+}
+
 export interface UnwrapOptions {
   /** 设为 true 时不触发全局 401 跳转（如登录页或会话探测）。 */
   skipUnauthorizedRedirect?: boolean
@@ -59,14 +74,24 @@ export async function unwrap<T>(
   try {
     result = await request
   } catch (cause) {
-    throw new ApiError(0, { code: 'network_error', message: '无法连接面板，请检查网络' }, cause)
+    const isTimeout =
+      cause instanceof DOMException && (cause.name === 'AbortError' || cause.name === 'TimeoutError')
+    throw new ApiError(
+      0,
+      isTimeout
+        ? { code: 'request_timeout', message: '请求超时，请检查面板连接后重试' }
+        : { code: 'network_error', message: '无法连接面板，请检查网络' },
+      cause,
+    )
   }
   if (!result.response.ok) {
     // 反向代理返回的错误页不是约定的 JSON 结构。
     const body = result.error as Partial<Schemas['ErrorResponse']> | undefined
     const err = new ApiError(result.response.status, body?.error ?? {})
+    // 仅在明确为会话失效（401 unauthorized）时触发全局跳转，避免将密码错误等误判为会话过期。
     if (
       err.status === 401 &&
+      err.code === 'unauthorized' &&
       !options?.skipUnauthorizedRedirect &&
       !isAuthProbeUrl(result.response.url)
     ) {
@@ -86,7 +111,7 @@ export function isNotImplemented(err: unknown): boolean {
 }
 
 export function isUnauthorized(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 401
+  return err instanceof ApiError && err.status === 401 && err.code === 'unauthorized'
 }
 
 export function getErrorMessage(err: unknown, fallback = '操作失败，请稍后重试'): string {

@@ -23,7 +23,11 @@ export function sanitizeRedirect(raw: unknown): string {
   try {
     const parsed = new URL(trimmed, 'https://zfrp.invalid')
     if (parsed.origin !== 'https://zfrp.invalid') return '/'
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`
+    if (!normalized.startsWith('/') || normalized.startsWith('//') || normalized.startsWith('/\\')) {
+      return '/'
+    }
+    return normalized
   } catch {
     return '/'
   }

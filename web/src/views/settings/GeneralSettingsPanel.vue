@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Save, RotateCcw } from 'lucide-vue-next'
+import { RotateCcw, Save } from 'lucide-vue-next'
 import {
   NButton,
   NCard,
@@ -19,7 +19,7 @@ import {
 } from 'naive-ui'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
-import { ErrorAlert } from '@/components'
+import { EmptyState, ErrorAlert } from '@/components'
 
 const message = useMessage()
 const formRef = ref<FormInst | null>(null)
@@ -154,6 +154,7 @@ onMounted(() => {
     <ErrorAlert :error="saveError" />
 
     <NForm
+      v-if="original"
       ref="formRef"
       :model="form"
       :rules="rules"
@@ -167,13 +168,18 @@ onMounted(() => {
               <NFormItem
                 label="面板外部访问地址"
                 path="public_url"
+                :label-props="{ for: 'settings-public-url' }"
                 :validation-status="serverFieldErrors.public_url ? 'error' : undefined"
-                :feedback="serverFieldErrors.public_url || 'agent 连接面板使用的地址，生成安装命令时使用'"
+                :feedback="
+                  serverFieldErrors.public_url ||
+                  'agent 连接面板使用的地址，仅用于生成安装命令；留空时使用启动配置 ZFRP_PUBLIC_URL'
+                "
               >
                 <NInput
                   v-model:value="form.public_url"
+                  :input-props="{ id: 'settings-public-url', autocomplete: 'url' }"
                   placeholder="https://frp.example.com"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -182,16 +188,18 @@ onMounted(() => {
               <NFormItem
                 label="面板时区"
                 path="timezone"
+                :label-props="{ for: 'settings-timezone' }"
                 :validation-status="serverFieldErrors.timezone ? 'error' : undefined"
                 :feedback="serverFieldErrors.timezone || 'IANA 时区标识，影响按天统计与定时备份'"
               >
                 <NSelect
                   v-model:value="form.timezone"
                   :options="COMMON_TIMEZONES"
+                  :input-props="{ id: 'settings-timezone' }"
                   filterable
                   tag
                   placeholder="选择或输入时区（如 Asia/Shanghai）"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -200,6 +208,7 @@ onMounted(() => {
               <NFormItem
                 label="frp 下载镜像前缀"
                 path="frp_download_mirror"
+                :label-props="{ for: 'settings-frp-mirror' }"
                 :validation-status="serverFieldErrors.frp_download_mirror ? 'error' : undefined"
                 :feedback="
                   serverFieldErrors.frp_download_mirror ||
@@ -208,8 +217,9 @@ onMounted(() => {
               >
                 <NInput
                   v-model:value="form.frp_download_mirror"
+                  :input-props="{ id: 'settings-frp-mirror', autocomplete: 'url' }"
                   placeholder="留空使用官方地址，或填写加速前缀"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -222,15 +232,18 @@ onMounted(() => {
               <NFormItem
                 label="节点事件保留（天）"
                 path="event_retention_days"
+                :label-props="{ for: 'settings-event-days' }"
                 :validation-status="serverFieldErrors.event_retention_days ? 'error' : undefined"
                 :feedback="serverFieldErrors.event_retention_days"
               >
                 <NInputNumber
                   v-model:value="form.event_retention_days"
+                  :input-props="{ id: 'settings-event-days' }"
                   :min="1"
                   :max="3650"
+                  :precision="0"
                   style="width: 100%"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -239,15 +252,18 @@ onMounted(() => {
               <NFormItem
                 label="审计日志保留（天）"
                 path="audit_retention_days"
+                :label-props="{ for: 'settings-audit-days' }"
                 :validation-status="serverFieldErrors.audit_retention_days ? 'error' : undefined"
                 :feedback="serverFieldErrors.audit_retention_days"
               >
                 <NInputNumber
                   v-model:value="form.audit_retention_days"
+                  :input-props="{ id: 'settings-audit-days' }"
                   :min="1"
                   :max="3650"
+                  :precision="0"
                   style="width: 100%"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -256,15 +272,18 @@ onMounted(() => {
               <NFormItem
                 label="小时流量保留（天）"
                 path="hourly_stats_days"
+                :label-props="{ for: 'settings-hourly-days' }"
                 :validation-status="serverFieldErrors.hourly_stats_days ? 'error' : undefined"
                 :feedback="serverFieldErrors.hourly_stats_days"
               >
                 <NInputNumber
                   v-model:value="form.hourly_stats_days"
+                  :input-props="{ id: 'settings-hourly-days' }"
                   :min="1"
                   :max="365"
+                  :precision="0"
                   style="width: 100%"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -273,15 +292,18 @@ onMounted(() => {
               <NFormItem
                 label="按天流量保留（天）"
                 path="daily_stats_days"
+                :label-props="{ for: 'settings-daily-days' }"
                 :validation-status="serverFieldErrors.daily_stats_days ? 'error' : undefined"
                 :feedback="serverFieldErrors.daily_stats_days"
               >
                 <NInputNumber
                   v-model:value="form.daily_stats_days"
+                  :input-props="{ id: 'settings-daily-days' }"
                   :min="1"
                   :max="3650"
+                  :precision="0"
                   style="width: 100%"
-                  :disabled="saving || !!loadError"
+                  :disabled="saving"
                 />
               </NFormItem>
             </NGi>
@@ -294,7 +316,7 @@ onMounted(() => {
               type="primary"
               attr-type="submit"
               :loading="saving"
-              :disabled="!hasChanges || !!loadError"
+              :disabled="!hasChanges"
             >
               <template #icon>
                 <NIcon :component="Save" />
@@ -311,6 +333,13 @@ onMounted(() => {
         </div>
       </div>
     </NForm>
+
+    <EmptyState
+      v-else-if="!loading && !loadError"
+      title="暂无设置数据"
+      description="未能获取到当前全局配置。"
+      compact
+    />
   </NSpin>
 </template>
 

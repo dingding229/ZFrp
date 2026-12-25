@@ -3,7 +3,7 @@ import { Moon, ShieldCheck, Sun } from 'lucide-vue-next'
 import { NButton, NCard, NForm, NFormItem, NIcon, NInput, NSpin, useMessage, type FormInst, type FormRules } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, getFieldErrors, isApiError, unwrap } from '@/api/client'
+import { api, createTimeoutSignal, getFieldErrors, isApiError, unwrap } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
@@ -51,8 +51,9 @@ const rules: FormRules = {
 async function checkStatus() {
   checking.value = true
   loadError.value = null
+  const { signal, cleanup } = createTimeoutSignal()
   try {
-    const res = await unwrap(api.GET('/auth/setup'), { skipUnauthorizedRedirect: true })
+    const res = await unwrap(api.GET('/auth/setup', { signal }), { skipUnauthorizedRedirect: true })
     session.initialized = res.initialized
     if (res.initialized) {
       await router.replace({ name: 'login' })
@@ -61,6 +62,7 @@ async function checkStatus() {
   } catch (err) {
     loadError.value = err
   } finally {
+    cleanup()
     checking.value = false
   }
 }
@@ -154,13 +156,14 @@ onMounted(() => {
             <NFormItem
               label="初始化码"
               path="setup_token"
+              :label-props="{ for: 'setup-token' }"
               :validation-status="serverFieldErrors.setup_token ? 'error' : undefined"
               :feedback="serverFieldErrors.setup_token"
             >
               <NInput
                 v-model:value="form.setup_token"
                 placeholder="输入启动日志中的初始化码"
-                autocomplete="one-time-code"
+                :input-props="{ id: 'setup-token', autocomplete: 'one-time-code' }"
                 :disabled="submitting || !!loadError"
               />
             </NFormItem>
@@ -168,13 +171,14 @@ onMounted(() => {
             <NFormItem
               label="管理员用户名"
               path="username"
+              :label-props="{ for: 'setup-username' }"
               :validation-status="serverFieldErrors.username ? 'error' : undefined"
               :feedback="serverFieldErrors.username"
             >
               <NInput
                 v-model:value="form.username"
                 placeholder="例如 admin"
-                autocomplete="username"
+                :input-props="{ id: 'setup-username', autocomplete: 'username' }"
                 :disabled="submitting || !!loadError"
               />
             </NFormItem>
@@ -182,6 +186,7 @@ onMounted(() => {
             <NFormItem
               label="管理员密码"
               path="password"
+              :label-props="{ for: 'setup-password' }"
               :validation-status="serverFieldErrors.password ? 'error' : undefined"
               :feedback="serverFieldErrors.password"
             >
@@ -190,18 +195,22 @@ onMounted(() => {
                 type="password"
                 show-password-on="click"
                 placeholder="至少 10 位字符"
-                autocomplete="new-password"
+                :input-props="{ id: 'setup-password', autocomplete: 'new-password' }"
                 :disabled="submitting || !!loadError"
               />
             </NFormItem>
 
-            <NFormItem label="确认密码" path="confirm_password">
+            <NFormItem
+              label="确认密码"
+              path="confirm_password"
+              :label-props="{ for: 'setup-confirm-password' }"
+            >
               <NInput
                 v-model:value="form.confirm_password"
                 type="password"
                 show-password-on="click"
                 placeholder="再次输入密码"
-                autocomplete="new-password"
+                :input-props="{ id: 'setup-confirm-password', autocomplete: 'new-password' }"
                 :disabled="submitting || !!loadError"
               />
             </NFormItem>

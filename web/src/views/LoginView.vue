@@ -3,7 +3,7 @@ import { ArrowLeft, KeyRound, Lock, Moon, Sun } from 'lucide-vue-next'
 import { NButton, NCard, NForm, NFormItem, NIcon, NInput, useMessage, type FormInst, type FormRules } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, isApiError, unwrap } from '@/api/client'
+import { api, createTimeoutSignal, isApiError, unwrap } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import { sanitizeRedirect } from '@/router'
 import { useSessionStore } from '@/stores/session'
@@ -16,8 +16,10 @@ const theme = useThemeStore()
 const message = useMessage()
 
 const formRef = ref<FormInst | null>(null)
+const checking = ref(false)
 const submitting = ref(false)
 const needsTotp = ref(false)
+const loadError = ref<unknown>(null)
 const error = ref<unknown>(null)
 
 const form = reactive({
@@ -42,15 +44,21 @@ const rules: FormRules = {
 }
 
 async function ensureInitialized() {
+  checking.value = true
+  loadError.value = null
+  const { signal, cleanup } = createTimeoutSignal()
   try {
-    const res = await unwrap(api.GET('/auth/setup'), { skipUnauthorizedRedirect: true })
+    const res = await unwrap(api.GET('/auth/setup', { signal }), { skipUnauthorizedRedirect: true })
     session.initialized = res.initialized
     if (!res.initialized) {
       await router.replace({ name: 'setup' })
     }
   } catch (err) {
-    // 501 等接口未就绪错误时在页面中展示提示，不阻塞用户查看
-    error.value = err
+    // 501 或请求超时时展示可重试提示，不阻塞用户查看
+    loadError.value = err
+  } finally {
+    cleanup()
+    checking.value = false
   }
 }
 
@@ -145,6 +153,7 @@ onMounted(() => {
           </p>
         </div>
 
+        <ErrorAlert :error="loadError" retryable @retry="ensureInitialized" />
         <ErrorAlert :error="error" />
 
         <NForm
@@ -155,35 +164,47 @@ onMounted(() => {
           @submit.prevent="handleSubmit"
         >
           <template v-if="!needsTotp">
-            <NFormItem label="用户名" path="username">
+            <NFormItem
+              label="用户名"
+              path="username"
+              :label-props="{ for: 'login-username' }"
+            >
               <NInput
                 v-model:value="form.username"
                 placeholder="输入管理员用户名"
-                autocomplete="username"
+                :input-props="{ id: 'login-username', autocomplete: 'username' }"
                 :disabled="submitting"
               />
             </NFormItem>
 
-            <NFormItem label="密码" path="password">
+            <NFormItem
+              label="密码"
+              path="password"
+              :label-props="{ for: 'login-password' }"
+            >
               <NInput
                 v-model:value="form.password"
                 type="password"
                 show-password-on="click"
                 placeholder="输入管理员密码"
-                autocomplete="current-password"
+                :input-props="{ id: 'login-password', autocomplete: 'current-password' }"
                 :disabled="submitting"
               />
             </NFormItem>
           </template>
 
           <template v-else>
-            <NFormItem label="验证码或恢复码" path="totp_code">
+            <NFormItem
+              label="验证码或恢复码"
+              path="totp_code"
+              :label-props="{ for: 'login-totp' }"
+            >
               <NInput
                 v-model:value="form.totp_code"
                 placeholder="6 位数字验证码或恢复码"
-                autocomplete="one-time-code"
                 autofocus
                 class="mono"
+                :input-props="{ id: 'login-totp', autocomplete: 'one-time-code' }"
                 :disabled="submitting"
               />
             </NFormItem>
