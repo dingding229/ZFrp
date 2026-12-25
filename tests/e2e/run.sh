@@ -100,8 +100,8 @@ localPort = 9001
 remotePort = 10001
 CFG
 "${D[@]}" restart frpc3
-for i in {1..30}; do if "${D[@]}" logs frpc3 | grep -q 'port already used'; then break; fi; sleep 1; done
-"${D[@]}" logs frpc3 | grep -q 'port already used'; wait_probe tcp frps1 10001
+for i in {1..30}; do if "${D[@]}" logs frpc3 | grep 'port already used' >/dev/null; then break; fi; sleep 1; done
+"${D[@]}" logs frpc3 | grep 'port already used' >/dev/null; wait_probe tcp frps1 10001
 echo 'PASS port conflict rejected'
 # Wrong token: use a one-shot client and inspect the explicit auth error.
 sed "s/$TOKEN/$(openssl rand -hex 24)/" runtime/frpc2.toml > runtime/bad-token.toml
