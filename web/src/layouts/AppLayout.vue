@@ -1,35 +1,523 @@
 <script setup lang="ts">
-import { NAlert, NLayout, NLayoutContent, NLayoutHeader } from 'naive-ui'
-import { pages } from '@/router/pages'
+import {
+  Activity,
+  Archive,
+  Bell,
+  Cable,
+  Cpu,
+  FileText,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Moon,
+  Package,
+  Server,
+  Settings,
+  Sun,
+  User,
+  Wifi,
+  WifiOff,
+} from 'lucide-vue-next'
+import {
+  NAlert,
+  NButton,
+  NDrawer,
+  NDrawerContent,
+  NDropdown,
+  NIcon,
+  NLayout,
+  NLayoutContent,
+  NLayoutHeader,
+  NLayoutSider,
+  NMenu,
+  type MenuOption,
+} from 'naive-ui'
+import { computed, h, ref, watch, type Component } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { useRealtimeStore } from '@/api/realtime'
+import { useViewport } from '@/composables/useViewport'
+import { pages, type NavGroup } from '@/router/pages'
 import { useSessionStore } from '@/stores/session'
+import { useThemeStore } from '@/stores/theme'
 
+const route = useRoute()
+const router = useRouter()
 const session = useSessionStore()
+const theme = useThemeStore()
+const realtime = useRealtimeStore()
+const { isMobile } = useViewport()
+
+const collapsed = ref(false)
+const drawerOpen = ref(false)
+
+const PAGE_ICONS: Record<string, Component> = {
+  overview: LayoutDashboard,
+  frps: Server,
+  devices: Cpu,
+  tunnels: Cable,
+  stats: Activity,
+  logs: FileText,
+  alerts: Bell,
+  releases: Package,
+  backups: Archive,
+  settings: Settings,
+}
+
+const GROUP_LABELS: Record<NavGroup, string> = {
+  core: '网络与隧道',
+  monitor: '监控与审计',
+  system: '系统管理',
+}
+
+function buildMenuOption(page: (typeof pages)[number]): MenuOption {
+  const icon = PAGE_ICONS[page.name]
+  return {
+    key: page.name,
+    label: () =>
+      h(
+        RouterLink,
+        {
+          to: { name: page.name },
+          onClick: () => {
+            drawerOpen.value = false
+          },
+        },
+        () => page.meta.title,
+      ),
+    icon: icon ? () => h(NIcon, null, { default: () => h(icon) }) : undefined,
+  }
+}
+
+const menuOptions = computed<MenuOption[]>(() => {
+  const groups: NavGroup[] = ['core', 'monitor', 'system']
+  return groups.map((group) => ({
+    type: 'group',
+    key: `group:${group}`,
+    label: GROUP_LABELS[group],
+    children: pages.filter((p) => p.meta.group === group).map(buildMenuOption),
+  }))
+})
+
+const activeKey = computed(() => (typeof route.name === 'string' ? route.name : 'overview'))
+
+const realtimeLabel = computed(() => {
+  switch (realtime.status) {
+    case 'connected':
+      return '实时已连接'
+    case 'connecting':
+      return '实时连接中'
+    case 'reconnecting':
+      return '实时重连中'
+    default:
+      return '实时未连接'
+  }
+})
+
+const userMenuOptions = computed(() => [
+  {
+    key: 'settings',
+    label: '系统与安全设置',
+    icon: () => h(NIcon, null, { default: () => h(Settings) }),
+  },
+  { type: 'divider', key: 'd1' },
+  {
+    key: 'logout',
+    label: '退出登录',
+    icon: () => h(NIcon, null, { default: () => h(LogOut) }),
+  },
+])
+
+async function handleUserAction(key: string) {
+  if (key === 'settings') {
+    await router.push({ name: 'settings' })
+    return
+  }
+  if (key === 'logout') {
+    await session.logout()
+    await router.push({ name: 'login' })
+  }
+}
+
+watch(
+  () => route.fullPath,
+  () => {
+    drawerOpen.value = false
+  },
+)
+
+watch(
+  () => session.status,
+  (next) => {
+    if (next === 'authenticated') {
+      realtime.connect()
+    } else {
+      realtime.disconnect()
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
-  <NLayout>
-    <NLayoutHeader bordered>
+  <a href="#main-content" class="skip-link">跳到主要内容</a>
+
+  <NLayout has-sider class="app-shell">
+    <NLayoutSider
+      v-if="!isMobile"
+      bordered
+      collapse-mode="width"
+      :collapsed="collapsed"
+      :collapsed-width="64"
+      :width="224"
+      show-trigger="bar"
+      class="app-sider"
+      @collapse="collapsed = true"
+      @expand="collapsed = false"
+    >
+      <div class="brand-box" :class="{ 'brand-box-collapsed': collapsed }">
+        <RouterLink to="/" class="brand-link" aria-label="ZFrp 首页">
+          <span class="brand-mark" aria-hidden="true">ZF</span>
+          <span v-if="!collapsed" class="brand-text">
+            <strong>ZFrp</strong>
+            <small>管理面板</small>
+          </span>
+        </RouterLink>
+      </div>
+
       <nav aria-label="主导航">
-        <RouterLink v-for="page in pages" :key="page.name" :to="{ name: page.name }">{{ page.meta.title }}</RouterLink>
+        <NMenu
+          :value="activeKey"
+          :collapsed="collapsed"
+          :collapsed-width="64"
+          :collapsed-icon-size="20"
+          :options="menuOptions"
+          :indent="20"
+        />
       </nav>
-    </NLayoutHeader>
-    <NLayoutContent>
-      <main>
-        <NAlert v-if="session.status === 'unavailable'" type="warning">{{ session.error }}</NAlert>
-        <RouterView />
-      </main>
-    </NLayoutContent>
+    </NLayoutSider>
+
+    <NLayout class="app-main-layout">
+      <NLayoutHeader bordered class="app-header">
+        <div class="header-left">
+          <NButton
+            v-if="isMobile"
+            quaternary
+            class="touch-target header-icon-btn"
+            aria-label="打开导航菜单"
+            :aria-expanded="drawerOpen"
+            @click="drawerOpen = true"
+          >
+            <template #icon>
+              <NIcon :component="Menu" :size="20" />
+            </template>
+          </NButton>
+          <span class="header-page-title">
+            {{ isMobile ? route.meta.title || 'ZFrp' : route.meta.title || '总览' }}
+          </span>
+        </div>
+
+        <div class="header-right">
+          <div
+            v-if="session.status === 'authenticated'"
+            class="realtime-pill"
+            :class="`realtime-pill-${realtime.status}`"
+            :title="realtimeLabel"
+            role="status"
+          >
+            <NIcon
+              :component="realtime.status === 'connected' ? Wifi : WifiOff"
+              :size="14"
+              aria-hidden="true"
+            />
+            <span v-if="!isMobile" class="realtime-pill-text">{{ realtimeLabel }}</span>
+          </div>
+
+          <NButton
+            quaternary
+            class="touch-target header-icon-btn"
+            :aria-label="theme.isDark ? '切换到浅色模式' : '切换到深色模式'"
+            :title="theme.isDark ? '切换到浅色模式' : '切换到深色模式'"
+            @click="theme.toggle()"
+          >
+            <template #icon>
+              <NIcon :component="theme.isDark ? Sun : Moon" :size="18" />
+            </template>
+          </NButton>
+
+          <NDropdown
+            v-if="session.me"
+            trigger="click"
+            :options="userMenuOptions"
+            @select="handleUserAction"
+          >
+            <NButton quaternary class="touch-target user-menu-btn" aria-label="管理员菜单">
+              <template #icon>
+                <NIcon :component="User" :size="18" />
+              </template>
+              <span v-if="!isMobile" class="user-menu-name">{{ session.me.username }}</span>
+            </NButton>
+          </NDropdown>
+        </div>
+      </NLayoutHeader>
+
+      <NLayoutContent class="app-content">
+        <main id="main-content" tabindex="-1" class="app-main">
+          <NAlert
+            v-if="session.status === 'unavailable'"
+            type="warning"
+            title="暂时无法验证登录状态"
+            class="session-banner"
+          >
+            {{ session.error || '鉴权接口未就绪或网络不可达，部分需要登录的功能将显示 501 或请求错误。' }}
+          </NAlert>
+          <RouterView />
+        </main>
+      </NLayoutContent>
+    </NLayout>
   </NLayout>
+
+  <NDrawer
+    v-if="isMobile"
+    v-model:show="drawerOpen"
+    placement="left"
+    :width="272"
+    aria-label="移动端导航抽屉"
+  >
+    <NDrawerContent body-content-style="padding: 8px 0;" closable>
+      <template #header>
+        <div class="drawer-brand">
+          <span class="brand-mark" aria-hidden="true">ZF</span>
+          <span class="brand-text">
+            <strong>ZFrp</strong>
+            <small>管理面板</small>
+          </span>
+        </div>
+      </template>
+
+      <nav aria-label="移动端主导航">
+        <NMenu
+          :value="activeKey"
+          :options="menuOptions"
+          :indent="20"
+        />
+      </nav>
+
+      <template v-if="session.me" #footer>
+        <div class="drawer-footer">
+          <div class="drawer-user">
+            <NIcon :component="User" :size="16" aria-hidden="true" />
+            <span>{{ session.me.username }}</span>
+          </div>
+          <NButton
+            secondary
+            type="error"
+            size="small"
+            class="touch-target"
+            @click="handleUserAction('logout')"
+          >
+            <template #icon>
+              <NIcon :component="LogOut" />
+            </template>
+            退出
+          </NButton>
+        </div>
+      </template>
+    </NDrawerContent>
+  </NDrawer>
 </template>
 
 <style scoped>
-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  padding: 12px 16px;
+.app-shell {
+  min-height: 100vh;
 }
-main {
-  padding: 16px;
+
+.app-sider {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.brand-box {
+  height: 56px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--zfrp-border);
+}
+
+.brand-box-collapsed {
+  justify-content: center;
+  padding: 0;
+}
+
+.brand-link,
+.drawer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--zfrp-text);
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background-color: var(--zfrp-accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  letter-spacing: 0.5px;
+  flex-shrink: 0;
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.brand-text strong {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.brand-text small {
+  font-size: 11px;
+  color: var(--zfrp-text-muted);
+}
+
+.app-main-layout {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 56px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.header-page-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--zfrp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.header-icon-btn {
+  padding: 0 10px;
+}
+
+.user-menu-btn {
+  padding: 0 10px;
+}
+
+.user-menu-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.realtime-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--zfrp-border);
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+  margin-right: 4px;
+}
+
+.realtime-pill-connected {
+  color: var(--zfrp-success);
+  border-color: color-mix(in srgb, var(--zfrp-success) 35%, var(--zfrp-border));
+}
+
+.realtime-pill-reconnecting,
+.realtime-pill-connecting {
+  color: var(--zfrp-warning);
+  border-color: color-mix(in srgb, var(--zfrp-warning) 35%, var(--zfrp-border));
+}
+
+.app-content {
+  min-width: 0;
+}
+
+.app-main {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+  min-width: 0;
+  outline: none;
+}
+
+.session-banner {
+  margin-bottom: 16px;
+}
+
+.drawer-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drawer-user {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  .app-header {
+    padding: 0 8px 0 6px;
+  }
+
+  .app-main {
+    padding: 14px 12px 24px;
+  }
+
+  .realtime-pill {
+    padding: 6px;
+    margin-right: 0;
+  }
 }
 </style>
