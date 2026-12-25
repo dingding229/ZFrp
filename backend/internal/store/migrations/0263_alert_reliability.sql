@@ -1,7 +1,5 @@
 -- Depends on 0262_alert_runtime.sql. All tables belong to alert.
-DROP TABLE alert_signals;
 ALTER TABLE alert_rules ADD COLUMN enabled_at INTEGER NOT NULL DEFAULT 0;
-UPDATE alert_rules SET enabled_at=created_at;
 ALTER TABLE alert_conditions ADD COLUMN healthy_since INTEGER;
 ALTER TABLE alert_conditions ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE alert_channels ADD COLUMN pause_until INTEGER;

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,8 +117,15 @@ func TestDebounceRecoveryRestart(t *testing.T) {
 	evaluate(17, false)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='firing'`, 1)
-	evaluate(20, true)
-	evaluate(21, true)
+	j, err := m.claim(t.Context(), base.Add(21*time.Second))
+	if err != nil || j.key == "" {
+		t.Fatal("claim firing", err)
+	}
+	if err := m.finish(t.Context(), j, base.Add(21*time.Second), nil); err != nil {
+		t.Fatal(err)
+	}
+	evaluate(22, true)
+	evaluate(23, true)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved'`, 1)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='resolved'`, 1)
 	if v := call(t, m.listEvents, "", "", 200); !strings.Contains(v, `"target_name":"edge"`) || !strings.Contains(v, `"channel_name":"renamed"`) {
@@ -175,6 +183,7 @@ func TestOrphanAndOutcomesReconcileWithoutEvents(t *testing.T) {
 	m.Orphans = func(context.Context) ([]OrphanRef, error) { return orphans, nil }
 	m.Backups = func(context.Context) ([]Outcome, error) { return backups, nil }
 	m.Upgrades = func(context.Context) ([]Outcome, error) { return upgrades, nil }
+	m.Instances = &fakeInstanceList{rows: []instance.Instance{{ID: "ins_2"}, {ID: "ins_3"}}}
 	m.Bus = nil // There is no event delivery or memory of previous producers.
 	if err := m.reconcile(t.Context(), now); err != nil {
 		t.Fatal(err)
@@ -375,4 +384,95 @@ func TestRollbackRetentionAndRestore(t *testing.T) {
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 0)
 	count(t, m, `SELECT count(*) FROM alert_channels WHERE pause_until IS NOT NULL`, 0)
+}
+
+func TestRecoveryDisabledStillDeliversOriginalAfterRatePause(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"fixture"}}`)
+	f := &fakeNodes{now: []node.Node{{ID: "nod_1", Name: "edge"}}}
+	m.Nodes = f
+	create(t, m.createRule, `{"name":"nodes","type":"node_offline","notify_recovery":false,"channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	if err := m.reconcile(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	j, err := m.claim(ctx, now.Add(batchWindow))
+	if err != nil || j.key == "" {
+		t.Fatal("claim", err)
+	}
+	if err := m.finish(ctx, j, now.Add(batchWindow), &deliveryError{class: deliveryRate, message: "fixture 429", delay: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	f.now[0].Online = true
+	if err := m.reconcile(ctx, now.Add(10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='resolved'`, 0)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='firing' AND status='pending'`, 1)
+	at := now.Add(batchWindow + time.Minute)
+	j, err = m.claim(ctx, at)
+	if err != nil || j.payload.Kind != "firing" || !strings.Contains(j.payload.Message, "现已恢复") || !strings.Contains(j.payload.Message, now.UTC().Format(time.RFC3339)) {
+		t.Fatalf("missing original alert or its timeline: %+v %v", j.payload, err)
+	}
+	var received atomic.Bool
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		received.Store(strings.Contains(body["text"], "现已恢复"))
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer mock.Close()
+	m.sender.telegramBase = mock.URL
+	if result := m.deliver(ctx, j); result != nil {
+		t.Fatal(result)
+	}
+	if !received.Load() {
+		t.Fatal("recipient never received merged firing")
+	}
+	if err := m.finish(ctx, j, at, nil); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND kind='firing'`, 1)
+}
+
+func TestOutcomeWatermarkSurvivesRollbackAndUpgradeDeletion(t *testing.T) {
+	m := fixture(t)
+	f := &fakeInstanceList{rows: []instance.Instance{{ID: "ins_1"}}}
+	m.Instances = f
+	before := time.Now().Add(time.Hour)
+	earlier := time.Now().Add(-time.Hour)
+	backups := []Outcome{{ID: "old", Status: "failed", Sequence: 10, FinishedAt: before}}
+	upgrades := []Outcome{{ID: "old", InstanceID: "ins_1", Status: "failed", Sequence: 20, FinishedAt: before}}
+	m.Backups = func(context.Context) ([]Outcome, error) { return backups, nil }
+	m.Upgrades = func(context.Context) ([]Outcome, error) { return upgrades, nil }
+	create(t, m.createRule, `{"name":"backup","type":"backup_failed","channel_ids":[]}`)
+	create(t, m.createRule, `{"name":"upgrade","type":"upgrade_failed","channel_ids":[]}`)
+	if err := m.reconcile(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events`, 0)
+	backups = append(backups, Outcome{ID: "new", Status: "failed", Sequence: 11, FinishedAt: earlier})
+	upgrades = append(upgrades, Outcome{ID: "new", InstanceID: "ins_1", Status: "failed", Sequence: 21, FinishedAt: earlier})
+	if err := m.reconcile(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 2)
+	f.rows = nil
+	if err := m.reconcile(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_events WHERE status='resolved' AND rule_type='upgrade_failed'`, 1)
+}
+
+func TestUpgradeParentRowsDoNotReportHealthySource(t *testing.T) {
+	m := fixture(t)
+	m.Instances = &fakeInstanceList{rows: []instance.Instance{{ID: "ins_1"}}}
+	m.Upgrades = func(context.Context) ([]Outcome, error) {
+		return []Outcome{{ID: "legacy-parent", Status: "partial"}}, nil
+	}
+	_, body := create(t, m.createRule, `{"name":"upgrade","type":"upgrade_failed","channel_ids":[]}`)
+	if !strings.Contains(body, `"source_status":"unavailable"`) || strings.Contains(body, "legacy-parent") {
+		t.Fatalf("legacy source projected as working: %s", body)
+	}
 }

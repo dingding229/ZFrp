@@ -59,7 +59,7 @@ func TestPrivateTargets(t *testing.T) {
 	}
 }
 
-func smtpFixture(t *testing.T, cert tls.Certificate, implicit bool, received *atomic.Int32, requests *atomic.Int32) int {
+func smtpFixture(t *testing.T, cert tls.Certificate, implicit bool, received *atomic.Int32, requests *atomic.Int32, observe ...func(string)) int {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -110,7 +110,12 @@ func smtpFixture(t *testing.T, cert tls.Certificate, implicit bool, received *at
 						}
 						fmt.Fprint(conn, "235 ok\r\n")
 					case "MAIL", "RCPT":
-						if verb == "RCPT" && strings.Contains(line, "denied@") {
+						if verb == "RCPT" && len(observe) > 0 {
+							observe[0](line)
+						}
+						if verb == "RCPT" && strings.Contains(line, "grey@") && requests.Load() == 1 {
+							fmt.Fprint(conn, "450 temporary-recipient-marker\r\n")
+						} else if verb == "RCPT" && strings.Contains(line, "denied@") {
 							fmt.Fprint(conn, "550 denied-recipient-marker\r\n")
 						} else {
 							fmt.Fprint(conn, "250 ok\r\n")
@@ -338,19 +343,19 @@ func TestChannelPauseBatchRetryAndMergedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	j = next(first.Add(10 * time.Minute))
-	if j.payload.Kind != "resolved" || !strings.Contains(j.payload.Message, "未送达") {
-		t.Fatalf("missing merged notice: %+v", j.payload)
+	if j.key != "" {
+		t.Fatal("recovery bypassed pending firing")
 	}
-	finish(j, first.Add(10*time.Minute))
 	j = next(first.Add(10*time.Minute + 5*time.Second))
-	if len(j.rows) != 2 {
-		t.Fatal("other alerts were not retried")
+	if len(j.rows) != 3 || !strings.Contains(j.payload.Message, "已恢复") {
+		t.Fatalf("missing merged batch: %+v", j.payload)
 	}
 	finish(j, first.Add(10*time.Minute+5*time.Second))
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 3)
+
 }
 
-func TestOnInterfacePublicAddressAndPermanentConfigError(t *testing.T) {
+func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	dial := guardedDial(nil, func(context.Context, string, string) (net.Conn, error) {
 		t.Error("dialed our own public address")
 		return nil, errors.New("unexpected dial")
@@ -369,7 +374,14 @@ func TestOnInterfacePublicAddressAndPermanentConfigError(t *testing.T) {
 	if err := enqueue(ctx, m.DB, r, "one", "firing", now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private-credential-marker", 401) }))
+	var hits atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			http.Error(w, "private-credential-marker", 404)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
 	defer mock.Close()
 	m.sender.telegramBase = mock.URL
 	j, err := m.claim(ctx, now)
@@ -379,11 +391,33 @@ func TestOnInterfacePublicAddressAndPermanentConfigError(t *testing.T) {
 	if err := m.finish(ctx, j, now, m.deliver(ctx, j)); err != nil {
 		t.Fatal(err)
 	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed' AND attempts=1`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending' AND attempts=1`, 1)
 	body := call(t, m.listChannels, "", "", 200)
-	if !strings.Contains(body, "HTTP 401") || strings.Contains(body, "private-credential-marker") {
+	if !strings.Contains(body, "HTTP 404") || strings.Contains(body, "private-credential-marker") {
 		t.Fatal("channel diagnostics not safely exposed")
 	}
+	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('two',?,'deploy_failed','instance','ins_2','firing','error',?)`, r, now.UnixMilli())
+	if err := enqueue(ctx, m.DB, r, "two", "firing", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := m.claim(ctx, now.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
+		t.Fatalf("probe gate failed: %+v %v", j, err)
+	}
+	for range 2 {
+		at := now.Add(channelProbeInterval)
+		j, err := m.claim(ctx, at)
+		if err != nil || j.key == "" {
+			t.Fatal("probe/backlog", err)
+		}
+		if result := m.deliver(ctx, j); result != nil {
+			t.Fatal(result)
+		}
+		if err := m.finish(ctx, j, at, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 2)
+	count(t, m, `SELECT count(*) FROM alert_channels WHERE config_blocked=0 AND last_error=''`, 1)
 }
 
 func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
@@ -417,10 +451,123 @@ func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
 	if err := m.finish(ctx, j, at, nil); err != nil {
 		t.Fatal(err)
 	}
-	add("expiry")
-	if err := m.maintain(ctx, now.Add(deliveryHorizon)); err != nil {
+	for i := range 23 {
+		add(fmt.Sprintf("expiry_%02d", i))
+	}
+	expiredAt := now.Add(deliveryHorizon)
+	if err := m.maintain(ctx, expiredAt); err != nil {
 		t.Fatal(err)
 	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND event_id='outage'`, 1)
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed' AND event_id='expiry'`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 23)
+	j, err = m.claim(ctx, expiredAt)
+	if err != nil || j.payload.Kind != "digest" || len(j.payload.Targets) != 23 || !strings.Contains(j.payload.Message, "总计 23 条") || !strings.Contains(j.payload.Message, "省略 3 条") {
+		t.Fatalf("invalid expiry digest: %+v %v", j.payload, err)
+	}
+	if err := m.finish(ctx, j, expiredAt, nil); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 24)
+
+}
+
+func TestTemporarySMTPRecipientIsRetriedWithoutRedelivery(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	tlsHTTP := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer tlsHTTP.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(tlsHTTP.Certificate())
+	m.sender.smtpTLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	var stable, grey, received, requests atomic.Int32
+	port := smtpFixture(t, tlsHTTP.TLS.Certificates[0], true, &received, &requests, func(line string) {
+		if strings.Contains(line, "grey@") {
+			grey.Add(1)
+		} else {
+			stable.Add(1)
+		}
+	})
+	c, _ := create(t, m.createChannel, `{"name":"smtp","type":"email","email":{"host":"127.0.0.1","port":`+strconv.Itoa(port)+`,"security":"tls","from":"from@example.com","to":["normal@example.com","grey@example.com"],"username":"u","password":"secret"}}`)
+	r, _ := create(t, m.createRule, `{"name":"deploy","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('grey',?,'deploy_failed','instance','ins_1','firing','ZFrp',?)`, r, now.UnixMilli())
+	if err := enqueue(ctx, m.DB, r, "grey", "firing", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	j, err := m.claim(ctx, now)
+	if err != nil || j.key == "" {
+		t.Fatal("claim", err)
+	}
+	result := m.deliver(ctx, j)
+	if result == nil || result.class != deliveryPartialRetry {
+		t.Fatalf("first delivery: %v", result)
+	}
+	if err := m.finish(ctx, j, now, result); err != nil {
+		t.Fatal(err)
+	}
+	call(t, m.updateChannel, c, `{"name":"renamed after partial delivery"}`, 200)
+	sender := m.sender
+	m = New(m.Deps)
+	m.sender = sender
+	at := now.Add(5 * time.Second)
+	j, err = m.claim(ctx, at)
+	if err != nil || len(j.payload.recipients) != 1 {
+		t.Fatal("resume SMTP subset", err)
+	}
+	result = m.deliver(ctx, j)
+	if result != nil {
+		t.Fatal(result)
+	}
+	if err := m.finish(ctx, j, at, result); err != nil {
+		t.Fatal(err)
+	}
+	if stable.Load() != 1 || grey.Load() != 2 || received.Load() != 2 {
+		t.Fatalf("recipient attempts: normal=%d grey=%d received=%d", stable.Load(), grey.Load(), received.Load())
+	}
+}
+
+func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"fixture"}}`)
+	key, _ := create(t, m.createRule, `{"name":"deploy","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	for _, e := range []string{"one", "two"} {
+		exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES(?,?,'deploy_failed','instance',?,'firing','ZFrp',?)`, e, key, e, now.UnixMilli())
+		if err := enqueue(ctx, m.DB, key, e, "firing", now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hits atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message is too long: do-not-expose"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer mock.Close()
+	m.sender.telegramBase = mock.URL
+	for i := range 2 {
+		j, err := m.claim(ctx, now)
+		if err != nil || j.key == "" {
+			t.Fatal("pending message blocked", err)
+		}
+		got := m.deliver(ctx, j)
+		if i == 0 && (got == nil || got.class != deliveryMessage || strings.Contains(got.message, "do-not-expose")) {
+			t.Fatalf("content rejection: %v", got)
+		}
+		if i == 1 && got != nil {
+			t.Fatal(got)
+		}
+		if err := m.finish(ctx, j, now, got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 1)
+	count(t, m, `SELECT count(*) FROM alert_channels WHERE config_blocked=0 AND last_error=''`, 1)
+	exec(t, m, `UPDATE alert_channels SET pause_until=?,pause_started_at=?,probe_until=?,probe_started_at=?,config_blocked=1,last_error='paused' WHERE id=?`, now.Add(time.Hour).UnixMilli(), now.UnixMilli(), now.Add(time.Minute).UnixMilli(), now.UnixMilli(), c)
+	call(t, m.updateChannel, c, `{"telegram":{"bot_token":"replacement"}}`, 200)
+	count(t, m, `SELECT count(*) FROM alert_channels WHERE pause_until IS NULL AND probe_until IS NULL AND config_blocked=0 AND last_error=''`, 1)
 }

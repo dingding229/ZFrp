@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -56,9 +57,44 @@ func (m *Module) sourceView(ctx context.Context, r *rule) {
 	m.stateMu.Lock()
 	h, ok := m.sources[r.ID]
 	m.stateMu.Unlock()
-	if !ok {
+	if !ok || !r.Enabled {
 		m.inspectSource(ctx, r, time.Now())
 		return
 	}
 	r.SourceStatus, r.SourceMessage = h.status, h.message
+}
+
+// Producers supplying durable sequence numbers must order terminal results
+// globally per source. A read that lacks that contract falls back to wall time.
+func (m *Module) outcomeWatermark(ctx context.Context, typ string) sql.NullInt64 {
+	var source func(context.Context) ([]Outcome, error)
+	switch typ {
+	case backupFailed:
+		source = m.Backups
+	case upgradeFailed:
+		source = m.Upgrades
+	}
+	if source == nil {
+		return sql.NullInt64{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	rows, err := source(ctx)
+	if err != nil {
+		return sql.NullInt64{}
+	}
+	var limit int64
+	for _, o := range rows {
+		if typ == upgradeFailed && (o.InstanceID == "" || o.Status == "partial") {
+			return sql.NullInt64{}
+		}
+		if o.Status != "failed" && o.Status != "succeeded" && o.Status != "rolled_back" && o.Status != "applied" && o.Status != "synced" {
+			continue
+		}
+		if o.Sequence <= 0 || typ == upgradeFailed && o.InstanceID == "" || o.FinishedAt.IsZero() {
+			return sql.NullInt64{}
+		}
+		limit = max(limit, o.Sequence)
+	}
+	return sql.NullInt64{Int64: limit, Valid: true}
 }

@@ -34,20 +34,21 @@ type ruleParams struct {
 	FailureCount  *int     `json:"failure_count,omitempty"`
 }
 type rule struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Type            string     `json:"type"`
-	Enabled         bool       `json:"enabled"`
-	ChannelIDs      []string   `json:"channel_ids"`
-	Params          ruleParams `json:"params"`
-	ForSeconds      int        `json:"for_seconds"`
-	CooldownSeconds int        `json:"cooldown_seconds"`
-	NotifyRecovery  bool       `json:"notify_recovery"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	EnabledAt       time.Time  `json:"-"`
-	SourceStatus    string     `json:"source_status"`
-	SourceMessage   *string    `json:"source_message"`
+	ID               string        `json:"id"`
+	Name             string        `json:"name"`
+	Type             string        `json:"type"`
+	Enabled          bool          `json:"enabled"`
+	ChannelIDs       []string      `json:"channel_ids"`
+	Params           ruleParams    `json:"params"`
+	ForSeconds       int           `json:"for_seconds"`
+	CooldownSeconds  int           `json:"cooldown_seconds"`
+	NotifyRecovery   bool          `json:"notify_recovery"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
+	OutcomeWatermark sql.NullInt64 `json:"-"`
+	EnabledAt        time.Time     `json:"-"`
+	SourceStatus     string        `json:"source_status"`
+	SourceMessage    *string       `json:"source_message"`
 }
 type rulePatch struct {
 	Name            *string     `json:"name"`
@@ -144,14 +145,14 @@ func (r *rule) apply(p rulePatch) error {
 	return nil
 }
 
-const ruleCols = `r.id,r.name,r.type,r.enabled,r.params,r.for_seconds,r.cooldown_seconds,r.notify_recovery,r.created_at,r.updated_at,r.enabled_at,
+const ruleCols = `r.id,r.name,r.type,r.enabled,r.params,r.for_seconds,r.cooldown_seconds,r.notify_recovery,r.created_at,r.updated_at,COALESCE(NULLIF(r.enabled_at,0),r.created_at),r.outcome_watermark,
  (SELECT json_group_array(channel_id ORDER BY channel_id) FROM alert_rule_channels WHERE rule_id=r.id)`
 
 func scanRule(scan func(...any) error) (rule, error) {
 	var r rule
 	var params, channels string
 	var created, updated, enabled int64
-	err := scan(&r.ID, &r.Name, &r.Type, &r.Enabled, &params, &r.ForSeconds, &r.CooldownSeconds, &r.NotifyRecovery, &created, &updated, &enabled, &channels)
+	err := scan(&r.ID, &r.Name, &r.Type, &r.Enabled, &params, &r.ForSeconds, &r.CooldownSeconds, &r.NotifyRecovery, &created, &updated, &enabled, &r.OutcomeWatermark, &channels)
 	if err != nil {
 		return r, err
 	}
@@ -188,9 +189,9 @@ func saveRule(ctx context.Context, tx *sql.Tx, r rule, create bool) error {
 	raw, _ := json.Marshal(r.Params)
 	var err error
 	if create {
-		_, err = tx.ExecContext(ctx, `INSERT INTO alert_rules(id,name,type,enabled,params,for_seconds,cooldown_seconds,notify_recovery,created_at,updated_at,enabled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, r.Type, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.CreatedAt), store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt))
+		_, err = tx.ExecContext(ctx, `INSERT INTO alert_rules(id,name,type,enabled,params,for_seconds,cooldown_seconds,notify_recovery,created_at,updated_at,enabled_at,outcome_watermark) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, r.Type, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.CreatedAt), store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt), r.OutcomeWatermark)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE alert_rules SET name=?,enabled=?,params=?,for_seconds=?,cooldown_seconds=?,notify_recovery=?,updated_at=?,enabled_at=? WHERE id=?`, r.Name, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt), r.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE alert_rules SET name=?,enabled=?,params=?,for_seconds=?,cooldown_seconds=?,notify_recovery=?,updated_at=?,enabled_at=?,outcome_watermark=? WHERE id=?`, r.Name, r.Enabled, string(raw), r.ForSeconds, r.CooldownSeconds, r.NotifyRecovery, store.Millis(r.UpdatedAt), store.Millis(r.EnabledAt), r.OutcomeWatermark, r.ID)
 	}
 	if err != nil {
 		return err
@@ -234,6 +235,9 @@ func (m *Module) createRule(w http.ResponseWriter, req *http.Request) error {
 	if err := r.apply(p.rulePatch); err != nil {
 		return err
 	}
+	if r.Enabled {
+		r.OutcomeWatermark = m.outcomeWatermark(req.Context(), r.Type)
+	}
 	if err := m.DB.Tx(req.Context(), func(tx *sql.Tx) error {
 		if err := saveRule(req.Context(), tx, r, true); err != nil {
 			return err
@@ -255,6 +259,14 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 		return apierr.BadRequest("至少提供一个修改字段")
 	}
 	ctx := req.Context()
+	var baseline sql.NullInt64
+	if p.Enabled != nil && *p.Enabled {
+		before, err := getRule(ctx, m.DB, req.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		baseline = m.outcomeWatermark(ctx, before.Type)
+	}
 	var r rule
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -273,6 +285,7 @@ func (m *Module) updateRule(w http.ResponseWriter, req *http.Request) error {
 		r.UpdatedAt = now
 		if !wasEnabled && r.Enabled {
 			r.EnabledAt = now
+			r.OutcomeWatermark = baseline
 		}
 		if err = saveRule(ctx, tx, r, false); err != nil {
 			return err

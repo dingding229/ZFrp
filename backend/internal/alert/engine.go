@@ -28,9 +28,10 @@ type condition struct {
 	historical           bool
 }
 type snapshot struct {
-	kinds          []string
-	values         map[conditionKey]condition
-	missingUnknown bool
+	kinds           []string
+	values          map[conditionKey]condition
+	missingUnknown  bool
+	activeInstances map[string]bool
 }
 
 func newSnapshot(kinds ...string) snapshot {
@@ -251,8 +252,28 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 		}
 		s := newSnapshot(kind)
 		s.missingUnknown = true
+		if kind == "upgrade" {
+			if m.Instances == nil {
+				return nil, errSourceMissing
+			}
+			instances, err := m.Instances.List(ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.activeInstances = make(map[string]bool, len(instances))
+			for _, i := range instances {
+				s.activeInstances[i.ID] = true
+			}
+		}
+		malformed := 0
 		latest := make(map[string]Outcome)
 		for _, o := range outcomes {
+			// Older O4 readers emitted parent jobs. A partial job (or any
+			// result without an instance) is not an instance outcome.
+			if kind == "upgrade" && (o.InstanceID == "" || o.Status == "partial") {
+				malformed++
+				continue
+			}
 			if o.Status != "failed" && o.Status != "succeeded" && o.Status != "applied" && o.Status != "synced" && o.Status != "rolled_back" {
 				continue
 			}
@@ -260,7 +281,11 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 			if kind == "backup" {
 				key = "panel"
 			}
-			if key == "" {
+			if key == "" || o.FinishedAt.IsZero() {
+				malformed++
+				continue
+			}
+			if s.activeInstances != nil && !s.activeInstances[key] {
 				continue
 			}
 			prev, ok := latest[key]
@@ -281,7 +306,14 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 			if name == "" {
 				name = key
 			}
-			s.values[conditionKey{kind, key}] = condition{name: name, bad: o.Status == "failed" || o.Status == "rolled_back", historical: !o.FinishedAt.IsZero() && o.FinishedAt.Before(r.EnabledAt)}
+			s.values[conditionKey{kind, key}] = condition{name: name, bad: o.Status == "failed" || o.Status == "rolled_back", historical: historicalOutcome(o, r)}
+		}
+		if malformed > 0 {
+			err := errors.New("告警结果缺少实例 ID 或结束时间")
+			if len(latest) == 0 {
+				return nil, err
+			}
+			return []snapshot{s}, err
 		}
 		return []snapshot{s}, nil
 	}
@@ -338,7 +370,7 @@ func (m *Module) applySnapshot(ctx context.Context, r rule, s snapshot, now time
 				k := conditionKey{kind, key}
 				previousKeys[k] = true
 				if _, ok := s.values[k]; !ok {
-					s.values[k] = condition{unknown: s.missingUnknown}
+					s.values[k] = condition{unknown: s.missingUnknown && (s.activeInstances == nil || s.activeInstances[key])}
 				}
 			}
 			err = rows.Err()
@@ -405,8 +437,6 @@ func (m *Module) applySnapshot(ctx context.Context, r rule, s snapshot, now time
 					if err := enqueue(ctx, tx, r.ID, liveID, "resolved", at); err != nil {
 						return err
 					}
-				} else if err := cancelUnsent(ctx, tx, liveID, "告警已结束且未启用恢复通知"); err != nil {
-					return err
 				}
 				changed = append(changed, liveID)
 				continue
@@ -549,4 +579,11 @@ func laterOutcome(a, b Outcome) bool {
 		return a.Sequence > b.Sequence
 	}
 	return a.FinishedAt.After(b.FinishedAt) || (a.FinishedAt.Equal(b.FinishedAt) && a.ID > b.ID)
+}
+
+func historicalOutcome(o Outcome, r rule) bool {
+	if r.OutcomeWatermark.Valid && o.Sequence > 0 {
+		return o.Sequence <= r.OutcomeWatermark.Int64
+	}
+	return o.FinishedAt.Before(r.EnabledAt)
 }

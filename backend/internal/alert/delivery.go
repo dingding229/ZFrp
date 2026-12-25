@@ -35,14 +35,17 @@ const (
 	deliveryConfig
 	deliveryRate
 	deliveryPartial
+	deliveryPartialRetry
+	deliveryMessage
 	deliveryCanceled
 	deliveryBlocked
 )
 
 type deliveryError struct {
-	class   deliveryClass
-	message string
-	delay   time.Duration
+	class     deliveryClass
+	message   string
+	delay     time.Duration
+	remaining []int
 }
 
 func (e *deliveryError) Error() string { return e.message }
@@ -140,13 +143,21 @@ func webhookURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+type notificationTarget struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+}
+
 type notification struct {
-	ID         string `json:"id"`
-	Kind       string `json:"kind"`
-	RuleType   string `json:"rule_type,omitempty"`
-	TargetType string `json:"target_type,omitempty"`
-	TargetID   string `json:"target_id,omitempty"`
-	Message    string `json:"message"`
+	ID         string               `json:"id"`
+	Kind       string               `json:"kind"`
+	RuleType   string               `json:"rule_type,omitempty"`
+	TargetType string               `json:"target_type,omitempty"`
+	TargetID   string               `json:"target_id,omitempty"`
+	Message    string               `json:"message"`
+	Targets    []notificationTarget `json:"targets,omitempty"`
+	recipients []int
 }
 
 type deliverySender struct {
@@ -217,9 +228,10 @@ func (s deliverySender) send(ctx context.Context, c channel, n notification) *de
 }
 
 type telegramReply struct {
-	OK         bool `json:"ok"`
-	ErrorCode  int  `json:"error_code"`
-	Parameters struct {
+	OK          bool   `json:"ok"`
+	ErrorCode   int    `json:"error_code"`
+	Description string `json:"description"`
+	Parameters  struct {
 		RetryAfter int64 `json:"retry_after"`
 	} `json:"parameters"`
 }
@@ -267,6 +279,10 @@ func post(ctx context.Context, client *http.Client, provider, endpoint string, b
 		class := deliveryRetry
 		if code >= 400 && code < 500 && code != 408 && code != 425 {
 			class = deliveryConfig
+		}
+		description := strings.ToLower(reply.Description) // classify only; never log or return it.
+		if code == 413 || code == 422 || telegram && code == 400 && (strings.Contains(description, "message is too long") || strings.Contains(description, "can't parse entities") || strings.Contains(description, "message text is empty")) {
+			return failure(deliveryMessage, fmt.Sprintf("%s 拒绝此通知内容（HTTP %d）", provider, code))
 		}
 		if telegram && class == deliveryConfig {
 			return failure(class, fmt.Sprintf("Telegram 返回 HTTP %d，请检查机器人令牌、聊天 ID 和机器人权限", code))
@@ -358,41 +374,72 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 	if err := client.Mail(c.From); err != nil {
 		return smtpFailure(err, "SMTP 拒绝发件人，请检查地址和发送权限")
 	}
-	accepted := make([]string, 0, len(c.To))
-	rejected, transient := 0, false
-	for _, to := range c.To {
+	indexes := n.recipients
+	if len(indexes) == 0 {
+		indexes = make([]int, len(c.To))
+		for i := range c.To {
+			indexes[i] = i
+		}
+	}
+	accepted := make([]string, 0, len(indexes))
+	temporary := []int{}
+	rejected := 0
+	for _, i := range indexes {
+		if i < 0 || i >= len(c.To) {
+			return failure(deliveryMessage, "邮件待重试收件人索引无效")
+		}
+		to := c.To[i]
 		if err := client.Rcpt(to); err != nil {
 			rejected++
 			var reply *textproto.Error
 			if !errors.As(err, &reply) || reply.Code < 500 {
-				transient = true
+				temporary = append(temporary, i)
 			}
 			continue
 		}
 		accepted = append(accepted, to)
 	}
 	if len(accepted) == 0 {
-		class := deliveryConfig
-		if transient {
-			class = deliveryRetry
+		if len(temporary) > 0 {
+			return failure(deliveryRetry, "SMTP 暂未接受收件人，请检查服务器策略")
 		}
-		return failure(class, "SMTP 拒绝所有收件人，请检查地址和中继权限")
+		if len(n.recipients) > 0 {
+			return failure(deliveryPartial, "SMTP 此前已投递给部分收件人，其余收件人被永久拒绝")
+		}
+		return failure(deliveryConfig, "SMTP 拒绝所有收件人，请检查地址和中继权限")
 	}
 	w, err := client.Data()
 	if err != nil {
-		return smtpFailure(err, "SMTP 拒绝邮件内容，请检查服务器策略")
+		return smtpMessageFailure(err, "SMTP 拒绝邮件内容，请检查服务器策略")
 	}
+
 	_, err = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nDate: %s\r\nMessage-ID: <%s@zfrp.local>\r\nSubject: ZFrp notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s", c.From, strings.Join(accepted, ",\r\n "), time.Now().UTC().Format(time.RFC1123Z), n.ID, encodeMail(n.Message))
 	if err != nil {
 		return failure(deliveryRetry, "SMTP 写入失败，请检查网络")
 	}
 	if err = w.Close(); err != nil {
-		return smtpFailure(err, "SMTP 未接受邮件，请检查服务器策略和网络")
+		return smtpMessageFailure(err, "SMTP 未接受此邮件，请检查服务器策略和网络")
+	}
+	if len(temporary) > 0 {
+		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(temporary)), remaining: temporary}
 	}
 	if rejected > 0 {
 		return failure(deliveryPartial, fmt.Sprintf("SMTP 已投递，但拒绝了 %d 位收件人；请检查地址及权限", rejected))
 	}
 	return nil
+}
+func smtpMessageFailure(err error, text string) *deliveryError {
+	var reply *textproto.Error
+	if errors.As(err, &reply) && reply.Code >= 500 && reply.Code < 600 {
+		// Enhanced media-status codes and bounded fixed content markers scope
+		// a failure to the message. A generic 550/554 or quota response stays
+		// retryable via channel probes. Provider text is never surfaced.
+		details := strings.ToLower(reply.Msg)
+		if strings.HasPrefix(details, "5.6.") || strings.HasPrefix(details, "5.3.4") || strings.Contains(details, "spam") || strings.Contains(details, "content") || strings.Contains(details, "message too large") || strings.Contains(details, "virus") {
+			return failure(deliveryMessage, text)
+		}
+	}
+	return smtpFailure(err, text)
 }
 func mailHostname() string {
 	host, err := os.Hostname()

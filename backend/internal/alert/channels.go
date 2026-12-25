@@ -40,13 +40,13 @@ type channelConfig struct {
 	Webhook  *webhookConfig  `json:"webhook,omitempty"`
 }
 type channel struct {
-	ID, Name, Type           string
-	Enabled                  bool
-	LastError                string
-	Blocked                  bool
-	PauseUntil, PauseStarted sql.NullInt64
-	CreatedAt, UpdatedAt     int64
-	config                   channelConfig
+	ID, Name, Type                       string
+	Enabled                              bool
+	LastError                            string
+	Blocked                              bool
+	PauseUntil, PauseStarted             sql.NullInt64
+	CreatedAt, UpdatedAt, ConfigRevision int64
+	config                               channelConfig
 }
 type channelMetadata struct {
 	Name     *string         `json:"name"`
@@ -232,12 +232,12 @@ func (c channel) view() map[string]any {
 	return v
 }
 
-const channelCols = `id,name,type,enabled,created_at,updated_at,config_enc,last_error,config_blocked,pause_until,pause_started_at`
+const channelCols = `id,name,type,enabled,created_at,updated_at,config_enc,last_error,config_blocked,pause_until,pause_started_at,config_revision`
 
 func (m *Module) scanChannel(scan func(...any) error) (channel, error) {
 	var c channel
 	var ciphertext []byte
-	if err := scan(&c.ID, &c.Name, &c.Type, &c.Enabled, &c.CreatedAt, &c.UpdatedAt, &ciphertext, &c.LastError, &c.Blocked, &c.PauseUntil, &c.PauseStarted); err != nil {
+	if err := scan(&c.ID, &c.Name, &c.Type, &c.Enabled, &c.CreatedAt, &c.UpdatedAt, &ciphertext, &c.LastError, &c.Blocked, &c.PauseUntil, &c.PauseStarted, &c.ConfigRevision); err != nil {
 		return c, err
 	}
 	data, err := m.Secrets.Open("alert.channel:"+c.ID, ciphertext)
@@ -315,6 +315,8 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 		if p.Telegram != nil || p.Email != nil || p.Webhook != nil {
 			c.LastError = ""
 			c.Blocked = false
+			c.ConfigRevision++
+			c.PauseUntil, c.PauseStarted = sql.NullInt64{}, sql.NullInt64{}
 		}
 		if err := m.saveChannel(r.Context(), tx, c, false); err != nil {
 			return err
@@ -340,9 +342,9 @@ func (m *Module) saveChannel(ctx context.Context, tx *sql.Tx, c channel, create 
 	}
 	sealed := m.Secrets.Seal("alert.channel:"+c.ID, raw)
 	if create {
-		_, err = tx.ExecContext(ctx, `INSERT INTO alert_channels(`+channelCols+`) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)`, c.ID, c.Name, c.Type, c.Enabled, c.CreatedAt, c.UpdatedAt, sealed, c.LastError, c.Blocked)
+		_, err = tx.ExecContext(ctx, `INSERT INTO alert_channels(`+channelCols+`) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,0)`, c.ID, c.Name, c.Type, c.Enabled, c.CreatedAt, c.UpdatedAt, sealed, c.LastError, c.Blocked)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE alert_channels SET name=?,enabled=?,updated_at=?,config_enc=?,last_error=?,config_blocked=? WHERE id=?`, c.Name, c.Enabled, c.UpdatedAt, sealed, c.LastError, c.Blocked, c.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE alert_channels SET name=?,enabled=?,updated_at=?,config_enc=?,config_revision=?,last_error=?,config_blocked=?,pause_until=?,pause_started_at=?,probe_until=CASE WHEN ? THEN probe_until ELSE NULL END,probe_started_at=CASE WHEN ? THEN probe_started_at ELSE NULL END WHERE id=?`, c.Name, c.Enabled, c.UpdatedAt, sealed, c.ConfigRevision, c.LastError, c.Blocked, c.PauseUntil, c.PauseStarted, c.Blocked, c.Blocked, c.ID)
 	}
 	return err
 }
@@ -397,7 +399,7 @@ func (m *Module) testChannel(w http.ResponseWriter, r *http.Request) error {
 	if err := m.saveChannelResult(r.Context(), m.DB, c.ID, c.UpdatedAt, result, time.Now()); err != nil {
 		return err
 	}
-	if result != nil && result.class != deliveryPartial {
+	if result != nil && result.class != deliveryPartial && result.class != deliveryPartialRetry {
 		_ = m.audit(r.Context(), nil, "test_failed", "alert_channel", c.ID, c.Type, c.Enabled, true, nil)
 		return apierr.New(502, "delivery_failed", result.Error())
 	}
