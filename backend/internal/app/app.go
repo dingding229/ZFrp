@@ -1,0 +1,183 @@
+// Package app 组装并运行面板。它是唯一知道所有模块具体类型的地方。
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/alert"
+	"github.com/dingding229/ZFrp/backend/internal/auth"
+	"github.com/dingding229/ZFrp/backend/internal/backup"
+	"github.com/dingding229/ZFrp/backend/internal/config"
+	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/frpc"
+	"github.com/dingding229/ZFrp/backend/internal/frps"
+	"github.com/dingding229/ZFrp/backend/internal/httpapi"
+	"github.com/dingding229/ZFrp/backend/internal/instance"
+	"github.com/dingding229/ZFrp/backend/internal/logs"
+	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/overview"
+	"github.com/dingding229/ZFrp/backend/internal/realtime"
+	"github.com/dingding229/ZFrp/backend/internal/release"
+	"github.com/dingding229/ZFrp/backend/internal/secret"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
+	"github.com/dingding229/ZFrp/backend/internal/stats"
+	"github.com/dingding229/ZFrp/backend/internal/store"
+	"github.com/dingding229/ZFrp/backend/internal/tunnel"
+	"github.com/dingding229/ZFrp/backend/internal/version"
+)
+
+// ErrRestart 表示应重新启动面板，例如恢复备份之后。
+var ErrRestart = errors.New("请求重启")
+
+const shutdownTimeout = 15 * time.Second
+
+// Runner 是需要后台任务的模块可选实现的接口。ctx 取消后应尽快返回；提前返回错误会让面板退出。
+type Runner interface {
+	Run(ctx context.Context) error
+}
+
+// Run 运行面板直到 ctx 取消。
+func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("创建数据目录: %w", err)
+	}
+	unlock, err := lockDataDir(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	if err := backup.ApplyPending(cfg.DataDir); err != nil {
+		return err
+	}
+	box, err := loadSecrets(cfg)
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(ctx, cfg.DatabasePath())
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	applied, err := db.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	schema, err := db.SchemaVersion(ctx)
+	if err != nil {
+		return err
+	}
+	log.Info("数据库已就绪", "migrations_applied", applied, "schema_version", schema)
+
+	if cfg.PublicURL == nil {
+		log.Warn("未设置 ZFRP_PUBLIC_URL。直接访问面板时可忽略；面板在 HTTPS 反向代理后面时必须设置，否则登录 Cookie 不带 Secure")
+	}
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	adminAuth, agentAuth, modules := build(cfg, log, db, box, func() { cancel(ErrRestart) })
+	handler, err := httpapi.New(httpapi.Options{
+		Log: log, AdminAuth: adminAuth, AgentAuth: agentAuth, TrustedProxies: cfg.TrustedProxies, PublicURL: cfg.PublicURL,
+		WebDir: cfg.WebDir, Ready: db.PingContext, Modules: modules,
+	})
+	if err != nil {
+		return err
+	}
+	return serve(ctx, cancel, cfg.Listen, handler, modules, log)
+}
+
+func loadSecrets(cfg config.Server) (*secret.Box, error) {
+	_, err := os.Stat(cfg.DatabasePath())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	key, err := secret.LoadOrCreateKey(cfg.KeyPath(), err != nil)
+	if err != nil {
+		return nil, err
+	}
+	return secret.NewBox(key)
+}
+
+// build 按依赖顺序创建模块。依赖方向见 docs/architecture.md。
+func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module) {
+	bus := events.NewBus()
+	l := func(name string) *slog.Logger { return log.With("module", name) }
+
+	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken, PublicURL: cfg.PublicURL})
+	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au})
+	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se})
+	in := instance.New(instance.Deps{Log: l("instance"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Gateway: no})
+	fs := frps.New(frps.Deps{Log: l("frps"), DB: db, Secrets: box, Audit: au, Nodes: no, Instances: in})
+	fc := frpc.New(frpc.Deps{Log: l("frpc"), DB: db, Audit: au, Nodes: no, Instances: in, Servers: fs})
+	tu := tunnel.New(tunnel.Deps{Log: l("tunnel"), DB: db, Secrets: box, Bus: bus, Audit: au, Servers: fs, Clients: fc, Instances: in, Gateway: no})
+	lo := logs.New(logs.Deps{Log: l("logs"), Instances: in, Gateway: no})
+	st := stats.New(stats.Deps{Log: l("stats"), DB: db, Bus: bus, Settings: se, Tunnels: tu, Gateway: no})
+	re := release.New(release.Deps{Log: l("release"), DB: db, Bus: bus, Audit: au, Settings: se, Instances: in, Gateway: no})
+	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st})
+	ba := backup.New(backup.Deps{Log: l("backup"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se,
+		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart})
+	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, PublicURL: cfg.PublicURL})
+	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al})
+
+	in.RegisterRenderer(protocol.KindFRPS, fs)
+	in.RegisterRenderer(protocol.KindFRPC, fc)
+	in.RegisterAssets(re)
+	fc.RegisterProxies(tu)
+
+	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov}
+}
+
+func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h http.Handler, modules []httpapi.Module, log *slog.Logger) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	// 请求使用独立的 context：停止时先让进行中的请求完成，再取消 WebSocket 等长连接。
+	reqCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
+	// 不设 WriteTimeout：备份下载与 WebSocket 会长时间占用连接。
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		BaseContext: func(net.Listener) context.Context { return reqCtx }}
+
+	var wg sync.WaitGroup
+	for _, m := range modules {
+		if r, ok := m.(Runner); ok {
+			wg.Go(func() {
+				if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+					cancel(fmt.Errorf("后台任务 %T: %w", m, err))
+				}
+			})
+		}
+	}
+	wg.Go(func() {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			cancel(err)
+		}
+	})
+	log.Info("面板已启动", "listen", ln.Addr().String(), "version", version.Version)
+
+	<-ctx.Done()
+	log.Info("正在停止")
+	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer stop()
+	shutdownErr := srv.Shutdown(stopCtx)
+	if shutdownErr != nil {
+		srv.Close()
+	}
+	cancelRequests()
+	wg.Wait()
+	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return shutdownErr
+}

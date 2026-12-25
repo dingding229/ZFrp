@@ -1,0 +1,36 @@
+# 面板。首次使用：复制 .env.example 为 .env，然后在 deploy 目录运行 docker compose up -d --build
+name: zfrp
+
+services:
+  panel:
+    image: ${ZFRP_IMAGE:-zfrp:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: [server]
+    restart: unless-stopped
+    ports:
+      # 默认只监听本机，请在前面放置提供 HTTPS 的反向代理。
+      - "${ZFRP_BIND:-127.0.0.1:8080}:8080"
+    environment:
+      ZFRP_LOG_LEVEL: ${ZFRP_LOG_LEVEL:-info}
+      ZFRP_PUBLIC_URL: ${ZFRP_PUBLIC_URL:-}
+      ZFRP_SETUP_TOKEN: ${ZFRP_SETUP_TOKEN:-}
+      ZFRP_TRUSTED_PROXIES: ${ZFRP_TRUSTED_PROXIES:-}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 1s
+      retries: 3
+
+volumes:
+  # 含数据库与主密钥 secret.key，两者缺一不可。
+  data:

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# 在测试服务器上生成、检查、构建。本机只负责同步文件。
+# 用法见 docs/plan.md，或直接运行查看。
+set -euo pipefail
+
+{ # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
+
+cd "$(dirname "$0")/../.."
+steps="init claim gen fmt backend web api check image up smoke logs down clean selftest"
+
+usage() {
+  cat >&2 <<EOF
+用法：deploy/test/remote.sh <步骤>...
+
+  init     首次使用：在服务器上创建专用根目录（必须不存在或为空）
+  claim    认领服务器上已有、但没有归属标记的本任务目录
+  gen      生成 go.sum、前端 lockfile、接口类型，并拷回本地
+  fmt      用 gofmt 格式化后端，并把改动的文件拷回本地
+  backend  Go 格式、vet、构建、测试
+  web      前端类型检查与构建
+  api      校验 openapi.yaml，并检查接口类型是否最新
+  check    api、backend、web 全部执行，后两者并行
+  image    构建镜像
+  up       启动面板，端口自动分配，只绑定服务器的 127.0.0.1
+  smoke    冒烟测试：健康检查、首页、501、重启后重复迁移
+  logs     查看面板日志
+  down     停止面板并删除测试数据
+  clean    删除本任务在服务器上的全部内容
+  selftest 检查清理的边界：不会影响名称相近的其他任务
+EOF
+  exit 2
+}
+
+[ $# -gt 0 ] || usage
+for s in "$@"; do case " $steps " in *" $s "*) ;; *) usage ;; esac; done
+
+env_file=${ZFRP_TEST_ENV:-deploy/test/.env}
+[ -f "$env_file" ] || { echo "缺少 $env_file，请参考 deploy/test/.env.example" >&2; exit 1; }
+task_override=${ZFRP_TEST_TASK:-}
+# shellcheck disable=SC1090
+. "$env_file"
+: "${ZFRP_TEST_HOST:?}" "${ZFRP_TEST_PORT:?}" "${ZFRP_TEST_USER:?}" "${ZFRP_TEST_KEY:?}" "${ZFRP_TEST_ROOT:?}"
+root=$ZFRP_TEST_ROOT
+
+task=${task_override:-${ZFRP_TEST_TASK:-}}
+if [ -z "$task" ]; then
+  # 分支名末段便于辨认，完整分支名的哈希保证不同分支不会得到相同的名称。
+  branch=$(git branch --show-current)
+  [ -n "$branch" ] || { echo "当前不在分支上，请设置 ZFRP_TEST_TASK" >&2; exit 1; }
+  slug=$(printf %s "${branch##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/^-*//' | cut -c1-24)
+  task=${slug:-task}-$(printf %s "$branch" | git hash-object --stdin | cut -c1-8)
+fi
+# 服务器端会再次检查；这里先拦下会破坏命令行的字符。
+[[ $task =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "任务名无效：$task" >&2; exit 1; }
+[[ $root =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "ZFRP_TEST_ROOT 必须是不含空格的绝对路径" >&2; exit 1; }
+
+# 每个 worktree 一个随机标识，保存在 Git 目录中，不会提交。
+owner_file=$(git rev-parse --absolute-git-dir)/zfrp-test-owner
+if [ ! -s "$owner_file" ]; then od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$owner_file"; fi
+owner=$(cat "$owner_file")
+[[ $owner =~ ^[0-9a-f]{32}$ ]] || { echo "$owner_file 内容无效" >&2; exit 1; }
+locks=/run/lock/zfrp-test # 与 steps.sh 一致
+run=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+dir=$root/$task
+
+remote() {
+  ssh -i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+    -o ServerAliveInterval=30 -p "$ZFRP_TEST_PORT" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" "$@"
+}
+
+on_server() { # 始终执行本机这一份脚本，不依赖服务器上的副本
+  remote "bash -s -- $1 '$root' '$task' '$owner' '$run' '${ZFRP_TEST_PANEL_PORT:-}'" <deploy/test/steps.sh
+}
+
+# 同一任务互斥：用一条保持打开的连接持有锁，直到本脚本退出，覆盖同步、执行、拷回与清理。
+# 该连接意外中断后其他调用可以接管，但要等正在执行的步骤结束（步骤锁，见 steps.sh）才更换调用标识。
+holder= tmp=
+release() {
+  { exec 8>&-; } 2>/dev/null || true
+  [ -z "$holder" ] || wait "$holder" 2>/dev/null || true
+  [ -z "$tmp" ] || rm -rf "$tmp"
+}
+trap release EXIT
+acquire() {
+  tmp=$(mktemp -d)
+  mkfifo "$tmp/hold"
+  remote "exec 9>>'$locks/$task.lock' 8>>'$locks/$task.step'; flock -n 9 || { echo busy; exit 1; }
+    flock -n 8 || { echo waiting; flock 8; }
+    printf %s '$run' >'$locks/$task.run'; exec 8>&-; echo locked; cat >/dev/null" <"$tmp/hold" >"$tmp/state" &
+  holder=$!
+  exec 8>"$tmp/hold"
+  local waiting=
+  while :; do
+    case $(tail -n 1 "$tmp/state") in
+      locked) return ;;
+      busy) echo "任务 $task 正在被另一次调用使用" >&2; exit 1 ;;
+      waiting) [ -n "$waiting" ] || { waiting=1; echo "等待上一次中断的调用结束当前步骤……"; } ;;
+    esac
+    kill -0 "$holder" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "无法取得任务锁" >&2
+  exit 1
+}
+
+sync_up() {
+  # macOS 自带的 tar 会附加扩展属性，需要关闭。
+  local tar_flags=()
+  if tar --version | grep -q bsdtar; then tar_flags=(--no-xattrs --no-mac-metadata); fi
+  on_server sync-begin
+  # 只发送 Git 已跟踪和未忽略的文件，.env、密钥不会离开本机。
+  git ls-files -co --exclude-standard -z |
+    while IFS= read -r -d '' f; do if [ -f "$f" ]; then printf '%s\0' "$f"; fi; done |
+    tar ${tar_flags[@]+"${tar_flags[@]}"} --null -T - -czf - |
+    remote "tar --no-same-owner -xzf - -C '$dir/stage.$run'"
+  on_server sync-commit
+}
+
+if [ "$1" = init ]; then on_server init; shift; fi
+[ $# -gt 0 ] || exit 0
+case $1 in
+  claim) on_server claim; shift ;;
+  down | clean | logs) on_server verify ;; # 没有任务标记就退出，不会新建
+  *) on_server open ;;
+esac
+[ $# -gt 0 ] || exit 0
+acquire
+
+synced=
+for step in "$@"; do
+  case $step in
+    init | claim) echo "$step 只能放在最前面" >&2; exit 2 ;;
+    clean | down | logs) ;;
+    *) if [ -z "$synced" ]; then sync_up; synced=1; fi ;;
+  esac
+  echo "== $step ($task)"
+  on_server "$step"
+  case $step in
+    gen) remote "tar -C '$dir/src.$run' -czf - backend/go.mod backend/go.sum web/pnpm-lock.yaml web/src/api/schema.d.ts" | tar -xzf - ;;
+    fmt) remote "tar -C '$dir/src.$run' -czf - -T '$dir/src.$run/.fmt.list'" | tar -xzf - ;; # 列表为空时得到空归档
+    clean)
+      synced=
+      break
+      ;;
+  esac
+done
+exit
+}

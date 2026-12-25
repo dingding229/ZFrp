@@ -1,0 +1,2665 @@
+openapi: 3.1.0
+info:
+  title: ZFrp API
+  version: 1.0.0
+  license:
+    name: 待主人确定
+    identifier: LicenseRef-TBD
+  description: |
+    ZFrp 面板接口约定。前端只通过这里定义的接口与后端交互。
+
+    **鉴权**：每个接口用 `x-access` 标明方式，后端测试会核对它与实际路由一致。
+    - `public`：无需登录。
+    - `admin`：管理员会话，Cookie `zfrp_session`（HttpOnly、SameSite=Strict；对外地址为 HTTPS 时带 Secure）。
+    - `agent`：节点凭证，`Authorization: Bearer <node_id>.<secret>`。
+
+    **跨站防护**：浏览器发起的跨站写请求返回 403 `cross_origin_denied`，前端无需额外处理。
+
+    **格式**：字段用 snake_case；时间为 RFC 3339 UTC；流量单位为字节；空列表返回 `[]`。
+    未知请求字段返回 400。PATCH 只修改出现的字段；`options` 等嵌套对象整体替换。
+
+    **错误**：所有 4xx/5xx 响应都是 `ErrorResponse`。前端按 `error.code` 判断，不要匹配 `message`。
+    通用错误码：`bad_request`、`unauthorized`、`cross_origin_denied`、`not_found`、`conflict`、
+    `payload_too_large`、`validation_failed`、`rate_limited`、`internal_error`、`not_implemented`、`node_offline`。
+    尚未实现的接口返回 501 `not_implemented`；鉴权未实现前，所有 `admin`、`agent` 接口也返回 501。
+
+    **分页**：`page` 从 1 开始，`page_size` 默认 20、最大 100，响应包含 `items`、`page`、`page_size`、`total`。
+
+    **敏感值**：frp token、访问密钥、隧道请求头与响应头的值、通知渠道口令等只写不读，读取时用 `has_*` 表示是否已设置；
+    更新时省略表示不变，传空字符串表示清除。
+
+    **配置下发**：保存成功只表示已写入数据库并排队下发。是否生效看 `sync` 字段，
+    或 WebSocket 的 `revision.changed` 事件。
+servers:
+  - url: /api/v1
+tags:
+  - {name: auth, description: 登录与安全}
+  - {name: settings, description: 全局设置}
+  - {name: overview, description: 总览}
+  - {name: nodes, description: 节点与接入}
+  - {name: agent, description: 供 agent 调用}
+  - {name: instances, description: frp 进程实例与配置修订}
+  - {name: frps, description: frps 服务端}
+  - {name: frpc, description: 设备上的 frpc}
+  - {name: tunnels, description: 隧道与访问端}
+  - {name: logs, description: 日志、事件与审计}
+  - {name: stats, description: 流量统计}
+  - {name: alerts, description: 告警}
+  - {name: backups, description: 备份恢复}
+  - {name: releases, description: frp 版本管理}
+  - {name: realtime, description: 实时数据}
+security:
+  - session: []
+paths:
+  /auth/setup:
+    get:
+      tags: [auth]
+      operationId: getSetupStatus
+      summary: 是否需要初始化
+      x-access: public
+      security: []
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SetupStatus'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [auth]
+      operationId: setup
+      summary: 创建管理员并登录
+      description: |
+        仅在尚无管理员时可用，需提供启动日志中的初始化码（或 `ZFRP_SETUP_TOKEN`）。成功后设置会话 Cookie。
+      x-access: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetupRequest'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Me'}
+        '403':
+          description: '初始化码错误（`invalid_setup_token`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '409':
+          description: '已初始化（`already_initialized`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: 登录
+      description: |
+        开启两步验证时，先不带 `totp_code` 提交会得到 401 `totp_required`，再带上验证码或恢复码重新提交。
+        连续失败按来源 IP 限速，返回 429 与 `Retry-After`。
+      x-access: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Me'}
+        '401':
+          description: '`invalid_credentials`、`totp_required` 或 `invalid_totp`'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: '尝试过多（`rate_limited`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: 退出登录
+      x-access: admin
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /auth/me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: 当前管理员
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Me'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/password:
+    post:
+      tags: [auth]
+      operationId: changePassword
+      summary: 修改密码
+      description: |
+        成功后其他会话全部失效。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangePasswordRequest'}
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /auth/sessions:
+    get:
+      tags: [auth]
+      operationId: listSessions
+      summary: 登录会话
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Session'}}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [auth]
+      operationId: revokeOtherSessions
+      summary: 退出其他所有会话
+      x-access: admin
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /auth/sessions/{id}:
+    delete:
+      tags: [auth]
+      operationId: revokeSession
+      summary: 退出指定会话
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /auth/totp/setup:
+    post:
+      tags: [auth]
+      operationId: setupTotp
+      summary: 生成两步验证密钥
+      description: |
+        只生成待确认的密钥，调用启用接口后才生效。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordConfirm'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TotpSetup'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/totp/enable:
+    post:
+      tags: [auth]
+      operationId: enableTotp
+      summary: 启用两步验证
+      description: |
+        恢复码只在此时返回一次。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TotpCode'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecoveryCodes'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/totp/disable:
+    post:
+      tags: [auth]
+      operationId: disableTotp
+      summary: 关闭两步验证
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TotpDisableRequest'}
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /audit-logs:
+    get:
+      tags: [logs]
+      operationId: listAuditLogs
+      summary: 审计日志
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - {name: action, in: query, schema: {type: string}}
+        - {name: target_id, in: query, schema: {type: string}}
+        - {name: result, in: query, schema: {type: string, enum: [success, failure]}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/AuditLog'}}
+        default: {$ref: '#/components/responses/Error'}
+  /settings:
+    get:
+      tags: [settings]
+      operationId: getSettings
+      summary: 读取全局设置
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Settings'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [settings]
+      operationId: updateSettings
+      summary: 修改全局设置
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SettingsPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Settings'}
+        default: {$ref: '#/components/responses/Error'}
+  /overview:
+    get:
+      tags: [overview]
+      operationId: getOverview
+      summary: 总览数据
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Overview'}
+        default: {$ref: '#/components/responses/Error'}
+  /system/info:
+    get:
+      tags: [overview]
+      operationId: getSystemInfo
+      summary: 面板版本与运行信息
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SystemInfo'}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes:
+    get:
+      tags: [nodes]
+      operationId: listNodes
+      summary: 节点列表
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - {name: role, in: query, schema: {type: string, enum: [frps, frpc, hybrid]}}
+        - {name: online, in: query, schema: {type: boolean}}
+        - {name: q, in: query, schema: {type: string}, description: 按名称、备注或主机名搜索}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/Node'}}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}:
+    get:
+      tags: [nodes]
+      operationId: getNode
+      summary: 节点详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Node'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [nodes]
+      operationId: updateNode
+      summary: 修改名称或备注
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NodePatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Node'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [nodes]
+      operationId: deleteNode
+      summary: 删除节点
+      description: |
+        同时吊销凭证。节点上仍有 frps 或 frpc 时拒绝。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        '409':
+          description: '仍有实例（`node_in_use`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/credential/revoke:
+    post:
+      tags: [nodes]
+      operationId: revokeNodeCredential
+      summary: 吊销节点凭证
+      description: |
+        立即断开 agent 并拒绝其重连，未完成的凭证更换一并作废。设备上已运行的 frp 不会停止；要彻底阻止该设备，请同时轮换对应 frps 的 token。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/credential/rotate:
+    post:
+      tags: [nodes]
+      operationId: rotateNodeCredential
+      summary: 更换节点凭证
+      description: |
+        由 agent 生成新密钥；用新密钥重连成功后旧凭证才失效。上一次更换未完成时不会创建第二次。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '202':
+          description: 已受理，后台执行
+        '409':
+          description: '节点离线（`node_offline`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/orphans:
+    get:
+      tags: [instances]
+      operationId: listOrphanInstances
+      summary: 面板没有记录的实例
+      description: |
+        节点上存在、但面板没有记录的 frp 实例，通常出现在恢复旧备份之后。
+        它们会继续运行，不会被自动删除。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/OrphanInstance'}}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/orphans/{instance_id}:
+    delete:
+      tags: [instances]
+      operationId: removeOrphanInstance
+      summary: 确认移除未记录的实例
+      description: |
+        停止该 frp 进程并删除其本地文件，不可恢复。节点离线时在重连后执行。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - {name: instance_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '202':
+          description: 已受理，后台执行
+        default: {$ref: '#/components/responses/Error'}
+  /enrollments:
+    get:
+      tags: [nodes]
+      operationId: listEnrollments
+      summary: 注册码列表
+      description: |
+        不返回注册码原文。
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Enrollment'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [nodes]
+      operationId: createEnrollment
+      summary: 创建一次性注册码
+      description: |
+        注册码原文只在此时返回一次。填写 `node_id` 可让已有节点重新接入，完成后其旧凭证失效。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EnrollmentCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EnrollmentCreated'}
+        default: {$ref: '#/components/responses/Error'}
+  /enrollments/{id}:
+    delete:
+      tags: [nodes]
+      operationId: deleteEnrollment
+      summary: 作废注册码
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /events:
+    get:
+      tags: [logs]
+      operationId: listEvents
+      summary: 节点与实例事件
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - {name: node_id, in: query, schema: {type: string}}
+        - {name: instance_id, in: query, schema: {type: string}}
+        - {name: level, in: query, schema: {type: string, enum: [info, warning, error]}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/NodeEvent'}}
+        default: {$ref: '#/components/responses/Error'}
+  /agent/enroll:
+    post:
+      tags: [agent]
+      operationId: enrollAgent
+      summary: 用注册码接入
+      description: |
+        用相同注册码和相同 `secret_sha256` 重试会返回相同结果。
+      x-access: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AgentEnrollRequest'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AgentEnrollResponse'}
+        '401':
+          description: '注册码无效、过期或已使用（`invalid_enrollment`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /agent/ws:
+    get:
+      tags: [agent]
+      operationId: connectAgent
+      summary: agent 长连接
+      description: |
+        WebSocket，消息格式见 docs/agent-protocol.md。
+      x-access: agent
+      security:
+        - agentCredential: []
+      responses:
+        '101': {description: 切换为 WebSocket}
+        default: {$ref: '#/components/responses/Error'}
+  /agent/install.sh:
+    get:
+      tags: [agent]
+      operationId: getInstallScript
+      summary: agent 安装脚本
+      description: |
+        脚本不含任何凭证；注册码由用户在命令行传入。
+      x-access: public
+      security: []
+      responses:
+        '200':
+          description: Shell 脚本
+          content:
+            text/x-shellscript:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /agent/download/{os}/{arch}:
+    get:
+      tags: [agent]
+      operationId: downloadAgent
+      summary: 下载 agent 单文件程序
+      x-access: public
+      security: []
+      parameters:
+        - {name: os, in: path, required: true, schema: {type: string, enum: [linux, darwin, windows, freebsd]}}
+        - {name: arch, in: path, required: true, schema: {type: string, enum: [amd64, arm64, arm]}}
+      responses:
+        '200':
+          description: 可执行文件
+          headers:
+            X-Checksum-Sha256: {schema: {type: string}, description: 文件的 SHA-256}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '404':
+          description: '没有该平台的程序'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /instances:
+    get:
+      tags: [instances]
+      operationId: listInstances
+      summary: 全部 frp 实例
+      x-access: admin
+      parameters:
+        - {name: node_id, in: query, schema: {type: string}}
+        - {name: kind, in: query, schema: {type: string, enum: [frps, frpc]}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Instance'}}
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}:
+    get:
+      tags: [instances]
+      operationId: getInstance
+      summary: 实例状态
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Instance'}
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}/control:
+    post:
+      tags: [instances]
+      operationId: controlInstance
+      summary: 启动、停止或重启
+      description: |
+        启动和停止会改变期望状态，节点离线时在重连后执行。重启只在节点在线时可用。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InstanceControl'}
+      responses:
+        '202':
+          description: 已受理，后台执行
+        '409':
+          description: '节点离线（`node_offline`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}/redeploy:
+    post:
+      tags: [instances]
+      operationId: redeployInstance
+      summary: 重新下发当前配置
+      description: |
+        用于失败后重试，会生成新的修订。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '202':
+          description: 已受理，后台执行
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}/revisions:
+    get:
+      tags: [instances]
+      operationId: listRevisions
+      summary: 配置修订历史
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/Revision'}}
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}/revisions/{revision}:
+    get:
+      tags: [instances]
+      operationId: getRevision
+      summary: 修订详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - {name: revision, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /instances/{id}/logs:
+    get:
+      tags: [logs]
+      operationId: getInstanceLogs
+      summary: 读取 frp 日志
+      description: |
+        日志保存在设备上，需要节点在线。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - {name: cursor, in: query, schema: {type: string}, description: 上一页返回的 next_cursor；为空则取最新日志}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
+        - {name: level, in: query, schema: {type: string, enum: [trace, debug, info, warn, error]}}
+        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: 包含的文字}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        '409':
+          description: '节点离线（`node_offline`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /frps:
+    get:
+      tags: [frps]
+      operationId: listFrps
+      summary: frps 列表
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Frps'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [frps]
+      operationId: createFrps
+      summary: 在节点上新建 frps
+      description: |
+        省略 `auth_token` 时自动生成。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FrpsCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frps'}
+        '409':
+          description: '名称或监听端口冲突（`name_conflict`、`port_conflict`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /frps/{id}:
+    get:
+      tags: [frps]
+      operationId: getFrps
+      summary: frps 详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frps'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [frps]
+      operationId: updateFrps
+      summary: 修改 frps
+      description: |
+        会重启 frps，其上所有隧道短暂中断。若新端口范围或域名设置会使现有隧道失效则拒绝。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FrpsPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frps'}
+        '409':
+          description: '与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [frps]
+      operationId: deleteFrps
+      summary: 删除 frps
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '202':
+          description: 已受理，后台执行
+        '409':
+          description: '仍有 frpc 连接到它（`frps_in_use`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /frps/{id}/rotate-token:
+    post:
+      tags: [frps]
+      operationId: rotateFrpsToken
+      summary: 更换 frp token
+      description: |
+        同时下发给 frps 和所有相关 frpc，期间隧道短暂中断。离线设备在重新连上面板后才能恢复。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RotateTokenRequest'}
+      responses:
+        '202':
+          description: 已受理，后台执行
+        default: {$ref: '#/components/responses/Error'}
+  /frpc:
+    get:
+      tags: [frpc]
+      operationId: listFrpc
+      summary: frpc 列表
+      x-access: admin
+      parameters:
+        - {name: node_id, in: query, schema: {type: string}}
+        - {name: frps_id, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Frpc'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [frpc]
+      operationId: createFrpc
+      summary: 让设备连接一台 frps
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FrpcCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frpc'}
+        '409':
+          description: '该设备已连接这台 frps（`already_connected`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /frpc/{id}:
+    get:
+      tags: [frpc]
+      operationId: getFrpc
+      summary: frpc 详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frpc'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [frpc]
+      operationId: updateFrpc
+      summary: 修改 frpc 公共参数
+      description: |
+        会重启该 frpc。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FrpcPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Frpc'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [frpc]
+      operationId: deleteFrpc
+      summary: 断开并删除 frpc
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '202':
+          description: 已受理，后台执行
+        '409':
+          description: '仍有隧道或访问端（`frpc_in_use`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /tunnels:
+    get:
+      tags: [tunnels]
+      operationId: listTunnels
+      summary: 隧道列表
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - {name: frps_id, in: query, schema: {type: string}}
+        - {name: frpc_id, in: query, schema: {type: string}}
+        - {name: node_id, in: query, schema: {type: string}}
+        - {name: type, in: query, schema: {$ref: '#/components/schemas/TunnelType'}}
+        - {name: enabled, in: query, schema: {type: boolean}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/TunnelStatus'}}
+        - {name: q, in: query, schema: {type: string}, description: 按名称、备注、端口或域名搜索}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/Tunnel'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [tunnels]
+      operationId: createTunnel
+      summary: 新建隧道
+      description: |
+        tcp、udp 省略 `remote_port` 时由面板从允许范围内分配一个固定端口。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TunnelCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tunnel'}
+        '409':
+          description: '冲突（`port_conflict`、`domain_conflict`、`name_conflict`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /tunnels/check:
+    post:
+      tags: [tunnels]
+      operationId: checkTunnel
+      summary: 保存前检查冲突
+      description: |
+        只检查，不保留端口；保存时仍会再次检查。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TunnelCheckRequest'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TunnelCheckResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /tunnels/batch:
+    post:
+      tags: [tunnels]
+      operationId: batchTunnels
+      summary: 批量启用、停用或删除
+      description: |
+        逐条处理，部分失败时其余仍生效。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TunnelBatchRequest'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /tunnels/{id}:
+    get:
+      tags: [tunnels]
+      operationId: getTunnel
+      summary: 隧道详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tunnel'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [tunnels]
+      operationId: updateTunnel
+      summary: 修改隧道
+      description: |
+        不能修改类型和所属 frpc。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TunnelPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tunnel'}
+        '409':
+          description: '冲突（`port_conflict`、`domain_conflict`、`name_conflict`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [tunnels]
+      operationId: deleteTunnel
+      summary: 删除隧道
+      description: |
+        同时删除指向它的访问端，并重新下发所有受影响设备的配置。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /visitors:
+    get:
+      tags: [tunnels]
+      operationId: listVisitors
+      summary: 访问端列表
+      x-access: admin
+      parameters:
+        - {name: tunnel_id, in: query, schema: {type: string}}
+        - {name: frpc_id, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Visitor'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [tunnels]
+      operationId: createVisitor
+      summary: 新建访问端
+      description: |
+        目标必须是 stcp、sudp 或 xtcp 隧道，且与访问端 frpc 在同一台 frps 上。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VisitorCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Visitor'}
+        '409':
+          description: '冲突（`port_conflict`、`name_conflict`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /visitors/{id}:
+    get:
+      tags: [tunnels]
+      operationId: getVisitor
+      summary: 访问端详情
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Visitor'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [tunnels]
+      operationId: updateVisitor
+      summary: 修改访问端
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VisitorPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Visitor'}
+        '409':
+          description: '冲突（`port_conflict`、`name_conflict`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [tunnels]
+      operationId: deleteVisitor
+      summary: 删除访问端
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /stats/traffic:
+    get:
+      tags: [stats]
+      operationId: getTraffic
+      summary: 流量曲线
+      description: |
+        缺少数据的时间段不返回对应点，前端不要当作 0。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - {name: granularity, in: query, schema: {type: string, enum: [hour, day], default: hour}}
+        - {name: frps_id, in: query, schema: {type: string}}
+        - {name: node_id, in: query, schema: {type: string}}
+        - {name: tunnel_id, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TrafficSeries'}
+        default: {$ref: '#/components/responses/Error'}
+  /stats/top:
+    get:
+      tags: [stats]
+      operationId: getTopTraffic
+      summary: 流量排行
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - {name: by, in: query, schema: {type: string, enum: [tunnel, node, frps], default: tunnel}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 10}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TrafficTop'}
+        default: {$ref: '#/components/responses/Error'}
+  /alert-channels:
+    get:
+      tags: [alerts]
+      operationId: listAlertChannels
+      summary: 通知渠道
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/AlertChannel'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [alerts]
+      operationId: createAlertChannel
+      summary: 新建通知渠道
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AlertChannelCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertChannel'}
+        default: {$ref: '#/components/responses/Error'}
+  /alert-channels/{id}:
+    patch:
+      tags: [alerts]
+      operationId: updateAlertChannel
+      summary: 修改通知渠道
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AlertChannelPatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertChannel'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [alerts]
+      operationId: deleteAlertChannel
+      summary: 删除通知渠道
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /alert-channels/{id}/test:
+    post:
+      tags: [alerts]
+      operationId: testAlertChannel
+      summary: 发送测试通知
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        '502':
+          description: '发送失败（`delivery_failed`），`message` 为已脱敏的原因'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /alert-rules:
+    get:
+      tags: [alerts]
+      operationId: listAlertRules
+      summary: 告警规则
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/AlertRule'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [alerts]
+      operationId: createAlertRule
+      summary: 新建告警规则
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AlertRuleCreate'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertRule'}
+        default: {$ref: '#/components/responses/Error'}
+  /alert-rules/{id}:
+    patch:
+      tags: [alerts]
+      operationId: updateAlertRule
+      summary: 修改告警规则
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AlertRulePatch'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertRule'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [alerts]
+      operationId: deleteAlertRule
+      summary: 删除告警规则
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /alert-events:
+    get:
+      tags: [alerts]
+      operationId: listAlertEvents
+      summary: 告警记录
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - {name: status, in: query, schema: {type: string, enum: [firing, resolved]}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/AlertEvent'}}
+        default: {$ref: '#/components/responses/Error'}
+  /backups:
+    get:
+      tags: [backups]
+      operationId: listBackups
+      summary: 备份列表
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/Backup'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [backups]
+      operationId: createBackup
+      summary: 立即备份
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackupCreate'}
+      responses:
+        '202':
+          description: 已受理，后台执行
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Backup'}
+        default: {$ref: '#/components/responses/Error'}
+  /backups/{id}:
+    delete:
+      tags: [backups]
+      operationId: deleteBackup
+      summary: 删除备份
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '204':
+          description: 成功，无内容
+        default: {$ref: '#/components/responses/Error'}
+  /backups/{id}/download:
+    get:
+      tags: [backups]
+      operationId: downloadBackup
+      summary: 下载备份文件
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 已加密的备份文件
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Error'}
+  /backups/restore:
+    post:
+      tags: [backups]
+      operationId: restoreBackup
+      summary: 从备份恢复
+      description: |
+        先完整校验，再自动备份当前数据，最后重启面板使其生效。会话 Cookie 随之失效，需要重新登录。
+        最大 1 GiB。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [passphrase, admin_password, file]
+              properties:
+                passphrase: {type: string, description: 备份口令}
+                admin_password: {type: string, description: 当前管理员密码}
+                file: {type: string, format: binary}
+      responses:
+        '202':
+          description: 已受理，后台执行
+        '422':
+          description: '口令错误、文件损坏或来自更新版本（`invalid_backup`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /backup-schedule:
+    get:
+      tags: [backups]
+      operationId: getBackupSchedule
+      summary: 定时备份设置
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackupSchedule'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      tags: [backups]
+      operationId: updateBackupSchedule
+      summary: 修改定时备份
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackupScheduleUpdate'}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackupSchedule'}
+        default: {$ref: '#/components/responses/Error'}
+  /frp-releases:
+    get:
+      tags: [releases]
+      operationId: listFrpReleases
+      summary: 可用的 frp 版本
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/FrpRelease'}}
+        default: {$ref: '#/components/responses/Error'}
+  /frp-releases/refresh:
+    post:
+      tags: [releases]
+      operationId: refreshFrpReleases
+      summary: 从官方仓库刷新版本
+      x-access: admin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/FrpRelease'}}
+        '502':
+          description: '无法访问官方仓库（`upstream_unavailable`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /upgrades:
+    get:
+      tags: [releases]
+      operationId: listUpgrades
+      summary: 版本切换任务
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/UpgradeJob'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [releases]
+      operationId: createUpgrade
+      summary: 切换 frp 版本
+      description: |
+        升级和降级都用此接口，逐个实例执行；某个实例失败时自动恢复旧版本与旧配置。离线节点不可选。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpgradeCreate'}
+      responses:
+        '202':
+          description: 已受理，后台执行
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UpgradeJob'}
+        '409':
+          description: '实例正在切换或节点离线（`upgrade_in_progress`、`node_offline`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /upgrades/{id}:
+    get:
+      tags: [releases]
+      operationId: getUpgrade
+      summary: 版本切换进度
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UpgradeJob'}
+        default: {$ref: '#/components/responses/Error'}
+  /ws:
+    get:
+      tags: [realtime]
+      operationId: connectRealtime
+      summary: 浏览器实时连接
+      description: |
+        WebSocket，使用会话 Cookie 鉴权并核对 Origin。文本消息均为 JSON，结构见 `WsClientMessage` 与 `WsServerMessage`。
+        
+        - 连接后先收到 `ready`，再发送 `subscribe`。重复订阅无副作用。
+        - 普通主题（`node.changed`、`instance.changed`、`tunnel.changed`、`revision.changed`、`upgrade.changed`、
+          `traffic.updated`、`alert.changed`、`backup.changed`、`node.event`）只作为变更通知，
+          收到后按 `entity_id` 重新请求对应接口。
+        - 主题 `logs:<instance_id>` 推送实时日志，`data` 为 `LogChunk`。
+        - 事件不保证送达。收到 `resync` 或重连后，应重新请求页面上的数据。
+        - 服务端每 30 秒发送 WebSocket ping。会话失效时以 4401 关闭，前端跳转登录；其他情况按 1、2、4……最多 30 秒退避重连。
+      x-access: admin
+      responses:
+        '101': {description: 切换为 WebSocket}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    session: {type: apiKey, in: cookie, name: zfrp_session}
+    agentCredential: {type: http, scheme: bearer}
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string}}
+    Page: {name: page, in: query, schema: {type: integer, minimum: 1, maximum: 1000000, default: 1}}
+    PageSize: {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+    From: {name: from, in: query, schema: {type: string, format: date-time}, description: 起始时间（含）}
+    To: {name: to, in: query, schema: {type: string, format: date-time}, description: 结束时间（不含），默认当前时间}
+  responses:
+    Error:
+      description: 错误
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+  schemas:
+    # ---------- 通用 ----------
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: {type: string, examples: [port_conflict]}
+            message: {type: string, description: 可直接显示的中文说明}
+            request_id: {type: string}
+            fields:
+              type: array
+              items: {$ref: '#/components/schemas/FieldError'}
+    FieldError:
+      type: object
+      required: [field, code, message]
+      properties:
+        field: {type: string, description: 字段路径，如 options.health_check.path}
+        code: {type: string}
+        message: {type: string}
+    PageInfo:
+      type: object
+      required: [page, page_size, total]
+      properties:
+        page: {type: integer}
+        page_size: {type: integer}
+        total: {type: integer}
+    Port: {type: integer, minimum: 1, maximum: 65535}
+    PortRange:
+      type: object
+      required: [start, end]
+      properties:
+        start: {$ref: '#/components/schemas/Port'}
+        end: {$ref: '#/components/schemas/Port'}
+    Sync:
+      type: object
+      description: 数据库中的配置是否已在设备上生效
+      required: [status, latest_revision, applied_revision]
+      properties:
+        status:
+          type: string
+          enum: [synced, pending, applying, failed]
+          description: failed 表示最近一次下发失败，设备仍在使用 applied_revision
+        latest_revision: {type: integer}
+        applied_revision: {type: integer}
+        error: {type: string}
+    # ---------- 登录与安全 ----------
+    SetupStatus:
+      type: object
+      required: [initialized]
+      properties:
+        initialized: {type: boolean}
+    SetupRequest:
+      type: object
+      required: [setup_token, username, password]
+      properties:
+        setup_token: {type: string}
+        username: {type: string, minLength: 1, maxLength: 64}
+        password: {type: string, minLength: 10, maxLength: 128}
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password: {type: string}
+        totp_code: {type: string, description: 6 位验证码或一次性恢复码}
+    Me:
+      type: object
+      required: [username, totp_enabled, session_expires_at]
+      properties:
+        username: {type: string}
+        totp_enabled: {type: boolean}
+        session_expires_at: {type: string, format: date-time}
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: {type: string}
+        new_password: {type: string, minLength: 10, maxLength: 128}
+    PasswordConfirm:
+      type: object
+      required: [password]
+      properties:
+        password: {type: string}
+    TotpSetup:
+      type: object
+      required: [secret, otpauth_url]
+      properties:
+        secret: {type: string}
+        otpauth_url: {type: string, description: 前端本地生成二维码，不要发送给第三方}
+    TotpCode:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string, pattern: '^\d{6}$'}
+    TotpDisableRequest:
+      type: object
+      required: [password, code]
+      properties:
+        password: {type: string}
+        code: {type: string, description: 验证码或恢复码}
+    RecoveryCodes:
+      type: object
+      required: [codes]
+      properties:
+        codes: {type: array, items: {type: string}}
+    Session:
+      type: object
+      required: [id, current, ip, user_agent, created_at, last_seen_at, expires_at]
+      properties:
+        id: {type: string}
+        current: {type: boolean}
+        ip: {type: string}
+        user_agent: {type: string}
+        created_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+    AuditLog:
+      type: object
+      required: [id, actor, action, target_type, target_id, ip, result, detail, created_at]
+      properties:
+        id: {type: string}
+        actor: {type: string, enum: [admin, system, agent]}
+        action: {type: string, examples: [tunnel.create]}
+        target_type: {type: string}
+        target_id: {type: string}
+        ip: {type: string}
+        result: {type: string, enum: [success, failure]}
+        detail: {type: object, additionalProperties: true, description: 已脱敏}
+        created_at: {type: string, format: date-time}
+    # ---------- 设置与总览 ----------
+    Settings:
+      type: object
+      required: [public_url, timezone, frp_download_mirror, event_retention_days, audit_retention_days, hourly_stats_days, daily_stats_days]
+      properties:
+        public_url: {type: string, description: agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL}
+        timezone: {type: string, description: IANA 时区，影响按天统计和定时备份, examples: [Asia/Shanghai]}
+        frp_download_mirror: {type: string, description: frp 下载地址前缀，空为官方 Release；校验值始终取自官方}
+        event_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        audit_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        hourly_stats_days: {type: integer, minimum: 1, maximum: 365}
+        daily_stats_days: {type: integer, minimum: 1, maximum: 3650}
+    SettingsPatch:
+      type: object
+      minProperties: 1
+      properties:
+        public_url: {type: string, description: agent 连接面板用的地址，仅用于生成安装命令；为空则取启动配置 ZFRP_PUBLIC_URL}
+        timezone: {type: string, description: IANA 时区，影响按天统计和定时备份, examples: [Asia/Shanghai]}
+        frp_download_mirror: {type: string, description: frp 下载地址前缀，空为官方 Release；校验值始终取自官方}
+        event_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        audit_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        hourly_stats_days: {type: integer, minimum: 1, maximum: 365}
+        daily_stats_days: {type: integer, minimum: 1, maximum: 3650}
+    Overview:
+      type: object
+      required: [nodes, frps, frpc, tunnels, traffic_today, firing_alerts, recent_events]
+      properties:
+        nodes:
+          type: object
+          required: [total, online]
+          properties: {total: {type: integer}, online: {type: integer}}
+        frps: {$ref: '#/components/schemas/InstanceCounts'}
+        frpc: {$ref: '#/components/schemas/InstanceCounts'}
+        tunnels:
+          type: object
+          required: [total, enabled, running, error]
+          properties: {total: {type: integer}, enabled: {type: integer}, running: {type: integer}, error: {type: integer}}
+        traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+        firing_alerts: {type: integer}
+        recent_events:
+          type: array
+          description: 最近 10 条
+          items: {$ref: '#/components/schemas/NodeEvent'}
+    InstanceCounts:
+      type: object
+      required: [total, running, failed]
+      properties: {total: {type: integer}, running: {type: integer}, failed: {type: integer}}
+    SystemInfo:
+      type: object
+      required: [version, commit, schema_version, frp_baseline_version, agent_protocol, started_at]
+      properties:
+        version: {type: string}
+        commit: {type: string}
+        schema_version: {type: integer}
+        frp_baseline_version: {type: string}
+        agent_protocol:
+          type: object
+          required: [min, max]
+          properties: {min: {type: integer}, max: {type: integer}}
+        started_at: {type: string, format: date-time}
+    # ---------- 节点 ----------
+    NodeRole: {type: string, enum: [frps, frpc, hybrid], description: 用途；hybrid 可同时运行 frps 与 frpc}
+    Node:
+      type: object
+      required: [id, name, role, remark, hostname, os, arch, agent_version, capabilities, online, credential_status, last_ip, last_seen_at, created_at]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        role: {$ref: '#/components/schemas/NodeRole'}
+        remark: {type: string}
+        hostname: {type: string}
+        os: {type: string}
+        arch: {type: string}
+        agent_version: {type: string}
+        capabilities: {type: array, items: {type: string}}
+        online: {type: boolean}
+        credential_status: {type: string, enum: [active, revoked]}
+        last_ip: {type: string}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+    NodePatch:
+      type: object
+      minProperties: 1
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        remark: {type: string, maxLength: 500}
+    Enrollment:
+      type: object
+      required: [id, node_name, role, status, expires_at, created_at]
+      properties:
+        id: {type: string}
+        node_id: {type: [string, 'null'], description: 重新接入的目标节点}
+        node_name: {type: string}
+        role: {$ref: '#/components/schemas/NodeRole'}
+        status: {type: string, enum: [pending, used, expired]}
+        used_node_id: {type: [string, 'null']}
+        expires_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+    EnrollmentCreate:
+      type: object
+      description: 新节点必须填 node_name 与 role；重新接入只填 node_id
+      properties:
+        node_name: {type: string, minLength: 1, maxLength: 64}
+        role: {$ref: '#/components/schemas/NodeRole'}
+        node_id: {type: string}
+        expires_in_minutes: {type: integer, minimum: 5, maximum: 1440, default: 30}
+    EnrollmentCreated:
+      type: object
+      required: [enrollment, code, install_command, compose]
+      properties:
+        enrollment: {$ref: '#/components/schemas/Enrollment'}
+        code: {type: string}
+        install_command: {type: string, description: 单文件安装命令}
+        compose: {type: string, description: Docker Compose 示例}
+    AgentEnrollRequest:
+      type: object
+      required: [code, secret_sha256, hostname, os, arch, agent_version]
+      properties:
+        code: {type: string}
+        secret_sha256: {type: string, pattern: '^[0-9a-f]{64}$', description: agent 自行生成的密钥的 SHA-256}
+        hostname: {type: string}
+        os: {type: string}
+        arch: {type: string}
+        agent_version: {type: string}
+    AgentEnrollResponse:
+      type: object
+      required: [node_id, node_name]
+      properties:
+        node_id: {type: string}
+        node_name: {type: string}
+    NodeEvent:
+      type: object
+      required: [id, node_id, node_name, level, type, message, occurred_at]
+      properties:
+        id: {type: string}
+        node_id: {type: string}
+        node_name: {type: string}
+        instance_id: {type: [string, 'null']}
+        level: {type: string, enum: [info, warning, error]}
+        type: {type: string, examples: [instance.crashed]}
+        message: {type: string}
+        occurred_at: {type: string, format: date-time}
+    # ---------- 实例 ----------
+    InstanceState: {type: string, enum: [unknown, starting, running, stopped, failed], description: 节点离线时为 unknown}
+    Instance:
+      type: object
+      required: [id, node_id, node_name, kind, name, desired_state, state, desired_version, version, sync, last_error, status_at]
+      properties:
+        id: {type: string, description: 与对应 frps 或 frpc 的 id 相同}
+        node_id: {type: string}
+        node_name: {type: string}
+        kind: {type: string, enum: [frps, frpc]}
+        name: {type: string}
+        desired_state: {type: string, enum: [running, stopped]}
+        state: {$ref: '#/components/schemas/InstanceState'}
+        desired_version: {type: string}
+        version: {type: string, description: 实际运行的 frp 版本，未知时为空}
+        sync: {$ref: '#/components/schemas/Sync'}
+        last_error: {type: string}
+        deleting: {type: boolean, description: 正在等待节点确认移除}
+        status_at: {type: [string, 'null'], format: date-time}
+    OrphanInstance:
+      type: object
+      required: [instance_id, kind, state, version, removing, first_seen_at, last_seen_at]
+      properties:
+        instance_id: {type: string}
+        kind: {type: string, enum: [frps, frpc]}
+        state: {$ref: '#/components/schemas/InstanceState'}
+        version: {type: string}
+        removing: {type: boolean, description: 已确认移除，等待节点执行}
+        first_seen_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
+    InstanceControl:
+      type: object
+      required: [action]
+      properties:
+        action: {type: string, enum: [start, stop, restart]}
+    Revision:
+      type: object
+      required: [revision, status, reason, frp_version, created_at, finished_at]
+      properties:
+        revision: {type: integer}
+        status: {type: string, enum: [pending, applying, applied, rolled_back, failed, superseded]}
+        reason: {type: string}
+        frp_version: {type: string}
+        error_code: {type: string}
+        error_message: {type: string}
+        created_at: {type: string, format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    RevisionDetail:
+      allOf:
+        - $ref: '#/components/schemas/Revision'
+        - type: object
+          required: [config]
+          properties:
+            config: {type: string, description: 格式化的 frp JSON 配置，敏感值已替换}
+    # ---------- frps ----------
+    FrpsOptions:
+      type: object
+      description: 对应 frps 配置中的同名 camelCase 字段；省略则用 frp 默认值
+      additionalProperties: false
+      properties:
+        proxy_bind_addr: {type: string}
+        vhost_http_timeout: {type: integer, minimum: 1, description: 秒}
+        tcpmux_passthrough: {type: boolean}
+        max_ports_per_client: {type: integer, minimum: 0}
+        user_conn_timeout: {type: integer, minimum: 1, description: 秒}
+        udp_packet_size: {type: integer, minimum: 1, description: 必须与所有 frpc 一致；面板会同步给它们}
+        detailed_errors_to_client: {type: boolean}
+        transport:
+          type: object
+          additionalProperties: false
+          properties:
+            tcp_mux: {type: boolean, description: 必须与所有 frpc 一致；面板会同步给它们}
+            max_pool_count: {type: integer, minimum: 0}
+            heartbeat_timeout: {type: integer}
+            tls_force: {type: boolean}
+        log_level: {type: string, enum: [trace, debug, info, warn, error]}
+        log_max_days: {type: integer, minimum: 1, maximum: 90}
+    FrpsFields:
+      type: object
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        public_host: {type: string, description: frpc 与访问者使用的域名或 IP}
+        bind_addr: {type: string}
+        bind_port: {$ref: '#/components/schemas/Port'}
+        kcp_bind_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        quic_bind_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        vhost_http_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        vhost_https_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        tcpmux_connect_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        subdomain_host: {type: string, description: 使用子域名时必填，如 t.example.com}
+        allow_ports:
+          type: array
+          description: 允许隧道使用的端口，空为不限制
+          items: {$ref: '#/components/schemas/PortRange'}
+        options: {$ref: '#/components/schemas/FrpsOptions'}
+    Frps:
+      allOf:
+        - $ref: '#/components/schemas/FrpsFields'
+        - type: object
+          required: [id, node_id, name, public_host, bind_addr, bind_port, subdomain_host, allow_ports, options, instance, frpc_count, tunnel_count, created_at, updated_at]
+          properties:
+            id: {type: string}
+            node_id: {type: string}
+            instance: {$ref: '#/components/schemas/Instance'}
+            frpc_count: {type: integer}
+            tunnel_count: {type: integer}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    FrpsCreate:
+      allOf:
+        - $ref: '#/components/schemas/FrpsFields'
+        - type: object
+          required: [node_id, name, public_host, bind_port]
+          properties:
+            node_id: {type: string, description: 角色为 frps 或 hybrid 的节点}
+            auth_token: {type: string, writeOnly: true, minLength: 16}
+            frp_version: {type: string, description: 默认使用基准版本}
+    FrpsPatch:
+      allOf:
+        - $ref: '#/components/schemas/FrpsFields'
+        - {type: object, minProperties: 1}
+    RotateTokenRequest:
+      type: object
+      properties:
+        auth_token: {type: string, writeOnly: true, minLength: 16, description: 省略则自动生成}
+    # ---------- frpc ----------
+    FrpcTransport: {type: string, enum: [tcp, kcp, quic, websocket, wss]}
+    FrpcOptions:
+      type: object
+      description: 对应 frpc 公共配置；省略则用 frp 默认值
+      additionalProperties: false
+      properties:
+        server_addr_override: {type: string, description: 设备需用不同地址访问 frps 时填写，如内网 IP}
+        dns_server: {type: string}
+        nat_hole_stun_server: {type: string}
+        transport:
+          type: object
+          additionalProperties: false
+          properties:
+            pool_count: {type: integer, minimum: 0}
+            dial_server_timeout: {type: integer, minimum: 1}
+            heartbeat_interval: {type: integer}
+            heartbeat_timeout: {type: integer}
+        log_level: {type: string, enum: [trace, debug, info, warn, error]}
+        log_max_days: {type: integer, minimum: 1, maximum: 90}
+    Frpc:
+      type: object
+      required: [id, node_id, frps_id, frps_name, name, transport_protocol, options, instance, tunnel_count, created_at, updated_at]
+      properties:
+        id: {type: string}
+        node_id: {type: string}
+        frps_id: {type: string}
+        frps_name: {type: string}
+        name: {type: string}
+        transport_protocol: {$ref: '#/components/schemas/FrpcTransport'}
+        options: {$ref: '#/components/schemas/FrpcOptions'}
+        instance: {$ref: '#/components/schemas/Instance'}
+        tunnel_count: {type: integer}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    FrpcCreate:
+      type: object
+      required: [node_id, frps_id]
+      properties:
+        node_id: {type: string, description: 角色为 frpc 或 hybrid 的节点}
+        frps_id: {type: string}
+        name: {type: string, minLength: 1, maxLength: 64, description: 默认取 frps 名称}
+        transport_protocol: {$ref: '#/components/schemas/FrpcTransport'}
+        options: {$ref: '#/components/schemas/FrpcOptions'}
+        frp_version: {type: string, description: 默认与对应 frps 相同}
+    FrpcPatch:
+      type: object
+      minProperties: 1
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        transport_protocol: {$ref: '#/components/schemas/FrpcTransport'}
+        options: {$ref: '#/components/schemas/FrpcOptions'}
+    # ---------- 隧道 ----------
+    TunnelType: {type: string, enum: [tcp, udp, http, https, tcpmux, stcp, sudp, xtcp]}
+    TunnelStatus:
+      type: string
+      enum: [unknown, waiting, running, error, offline]
+      description: offline 表示节点离线或实例已停止；停用的隧道看 enabled
+    HeaderValues:
+      type: object
+      description: 头名称到值，名称不区分大小写。只写不读；出现的名称被设置，值为 null 表示删除，未出现的保持不变
+      additionalProperties: {type: [string, 'null']}
+    HeaderNames:
+      type: object
+      description: 已设置的头名称；值可能含密钥，因此从不返回
+      required: [request_headers, response_headers, plugin_request_headers]
+      properties:
+        request_headers: {type: array, items: {type: string}}
+        response_headers: {type: array, items: {type: string}}
+        plugin_request_headers: {type: array, items: {type: string}}
+    TunnelPlugin:
+      type: object
+      description: frpc 客户端插件；使用后不填 local_ip 与 local_port
+      required: [type]
+      additionalProperties: false
+      properties:
+        type: {type: string, enum: [http_proxy, socks5, static_file, unix_domain_socket, http2https, https2http, https2https, http2http, tls2raw]}
+        local_addr: {type: string}
+        local_path: {type: string}
+        strip_prefix: {type: string}
+        unix_path: {type: string}
+        username: {type: string, description: http_proxy、static_file 的 httpUser 或 socks5 的 username；口令见 secrets.plugin_password}
+        host_header_rewrite: {type: string}
+        enable_http2: {type: boolean}
+        crt_path: {type: string, description: 设备上的证书路径}
+        key_path: {type: string, description: 设备上的私钥路径}
+    TunnelOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        use_encryption: {type: boolean}
+        use_compression: {type: boolean}
+        bandwidth_limit: {type: string, pattern: '^\d+(\.\d+)?(KB|MB)$', examples: [1MB]}
+        bandwidth_limit_mode: {type: string, enum: [client, server]}
+        proxy_protocol_version: {type: string, enum: [v1, v2]}
+        health_check:
+          type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type: {type: string, enum: [tcp, http]}
+            timeout_seconds: {type: integer, minimum: 1}
+            max_failed: {type: integer, minimum: 1}
+            interval_seconds: {type: integer, minimum: 1}
+            path: {type: string, description: http 必填}
+        locations: {type: array, items: {type: string}, description: 仅 http，URL 路径前缀}
+        http_user: {type: string, description: http、tcpmux}
+        host_header_rewrite: {type: string, description: 仅 http}
+        route_by_http_user: {type: string, description: http、tcpmux}
+        plugin: {$ref: '#/components/schemas/TunnelPlugin'}
+    TunnelSecrets:
+      type: object
+      writeOnly: true
+      additionalProperties: false
+      properties:
+        secret_key: {type: string, description: stcp、sudp、xtcp；新建时省略则自动生成}
+        http_password: {type: string}
+        lb_group_key: {type: string}
+        plugin_password: {type: string}
+        request_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，转发给内网服务时设置}
+        response_headers: {$ref: '#/components/schemas/HeaderValues', description: 仅 http，返回给访问者时设置}
+        plugin_request_headers: {$ref: '#/components/schemas/HeaderValues', description: http2https、https2http、https2https、http2http 插件}
+    TunnelFields:
+      type: object
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        enabled: {type: boolean, default: true}
+        local_ip: {type: string, default: 127.0.0.1}
+        local_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535, description: 仅 tcp、udp}
+        custom_domains: {type: array, items: {type: string}, description: http、https、tcpmux；与 subdomain 至少填一个}
+        subdomain: {type: [string, 'null'], description: http、https、tcpmux；不含点和星号}
+        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名}
+        remark: {type: string, maxLength: 500}
+        options: {$ref: '#/components/schemas/TunnelOptions'}
+    Tunnel:
+      allOf:
+        - $ref: '#/components/schemas/TunnelFields'
+        - type: object
+          required: [id, frpc_id, frps_id, node_id, frpc_name, frps_name, node_name, name, type, enabled, custom_domains, remark, options, secrets_set, header_names, access_addresses, status, status_error, sync, traffic_today, created_at, updated_at]
+          properties:
+            id: {type: string}
+            frpc_id: {type: string}
+            frps_id: {type: string}
+            node_id: {type: string}
+            frpc_name: {type: string}
+            frps_name: {type: string}
+            node_name: {type: string}
+            type: {$ref: '#/components/schemas/TunnelType'}
+            secrets_set:
+              type: array
+              description: 已设置的敏感字段名
+              items: {type: string, enum: [secret_key, http_password, lb_group_key, plugin_password]}
+            header_names: {$ref: '#/components/schemas/HeaderNames'}
+            access_addresses: {type: array, items: {type: string}, description: 访问地址；stcp、sudp、xtcp 为空}
+            status: {$ref: '#/components/schemas/TunnelStatus'}
+            status_error: {type: string}
+            sync: {$ref: '#/components/schemas/Sync'}
+            traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    TunnelCreate:
+      allOf:
+        - $ref: '#/components/schemas/TunnelFields'
+        - type: object
+          required: [frpc_id, name, type]
+          properties:
+            frpc_id: {type: string}
+            type: {$ref: '#/components/schemas/TunnelType'}
+            secrets: {$ref: '#/components/schemas/TunnelSecrets'}
+    TunnelPatch:
+      allOf:
+        - $ref: '#/components/schemas/TunnelFields'
+        - type: object
+          minProperties: 1
+          properties:
+            secrets: {$ref: '#/components/schemas/TunnelSecrets'}
+    TunnelCheckRequest:
+      type: object
+      required: [frpc_id, type]
+      properties:
+        frpc_id: {type: string}
+        type: {$ref: '#/components/schemas/TunnelType'}
+        exclude_tunnel_id: {type: string, description: 编辑时排除自身}
+        name: {type: string}
+        remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        custom_domains: {type: array, items: {type: string}}
+        subdomain: {type: [string, 'null']}
+        lb_group: {type: string}
+        locations: {type: array, items: {type: string}}
+        route_by_http_user: {type: string}
+    TunnelCheckResult:
+      type: object
+      required: [ok, conflicts]
+      properties:
+        ok: {type: boolean}
+        suggested_port: {type: [integer, 'null'], description: 可用的远程端口建议，仅 tcp、udp}
+        conflicts:
+          type: array
+          items:
+            type: object
+            required: [field, code, message]
+            properties:
+              field: {type: string}
+              code: {type: string, enum: [port_conflict, port_not_allowed, port_reserved, domain_conflict, domain_not_allowed, name_conflict, feature_disabled]}
+              message: {type: string}
+              tunnel_id: {type: [string, 'null']}
+    TunnelBatchRequest:
+      type: object
+      required: [action, ids]
+      properties:
+        action: {type: string, enum: [enable, disable, delete]}
+        ids: {type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: {type: string}}
+    BatchResult:
+      type: object
+      required: [succeeded, failed]
+      properties:
+        succeeded: {type: array, items: {type: string}}
+        failed:
+          type: array
+          items:
+            type: object
+            required: [id, code, message]
+            properties: {id: {type: string}, code: {type: string}, message: {type: string}}
+    VisitorOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        use_encryption: {type: boolean}
+        use_compression: {type: boolean}
+        protocol: {type: string, enum: [quic, kcp], description: 仅 xtcp}
+        keep_tunnel_open: {type: boolean, description: 仅 xtcp}
+        max_retries_an_hour: {type: integer, minimum: 1, description: 仅 xtcp}
+        min_retry_interval: {type: integer, minimum: 1, description: 仅 xtcp，秒}
+    VisitorFields:
+      type: object
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        enabled: {type: boolean, default: true}
+        bind_addr: {type: string, default: 127.0.0.1}
+        bind_port: {$ref: '#/components/schemas/Port'}
+        options: {$ref: '#/components/schemas/VisitorOptions'}
+    Visitor:
+      allOf:
+        - $ref: '#/components/schemas/VisitorFields'
+        - type: object
+          required: [id, frpc_id, node_id, node_name, tunnel_id, tunnel_name, type, name, enabled, bind_addr, bind_port, options, sync, created_at, updated_at]
+          properties:
+            id: {type: string}
+            frpc_id: {type: string}
+            node_id: {type: string}
+            node_name: {type: string}
+            tunnel_id: {type: string}
+            tunnel_name: {type: string}
+            type: {type: string, enum: [stcp, sudp, xtcp]}
+            sync: {$ref: '#/components/schemas/Sync'}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    VisitorCreate:
+      allOf:
+        - $ref: '#/components/schemas/VisitorFields'
+        - type: object
+          required: [frpc_id, tunnel_id, name, bind_port]
+          properties:
+            frpc_id: {type: string}
+            tunnel_id: {type: string}
+    VisitorPatch:
+      allOf:
+        - $ref: '#/components/schemas/VisitorFields'
+        - {type: object, minProperties: 1}
+    # ---------- 日志 ----------
+    LogLine:
+      type: object
+      required: [text]
+      properties:
+        time: {type: [string, 'null'], format: date-time}
+        level: {type: string}
+        text: {type: string, description: 已脱敏的原始文本，必须按纯文本显示}
+    LogPage:
+      type: object
+      required: [lines, next_cursor]
+      properties:
+        lines: {type: array, description: 按时间升序, items: {$ref: '#/components/schemas/LogLine'}}
+        next_cursor: {type: [string, 'null'], description: 继续读取更早日志；空表示没有更多}
+    LogChunk:
+      type: object
+      required: [lines, dropped]
+      properties:
+        lines: {type: array, items: {$ref: '#/components/schemas/LogLine'}}
+        dropped: {type: integer, description: 因限速丢弃的行数}
+    # ---------- 流量 ----------
+    TrafficAmount:
+      type: object
+      description: 方向以 frps 为准：in 为访问者发往内网服务，out 为内网服务返回
+      required: [bytes_in, bytes_out]
+      properties:
+        bytes_in: {type: integer, format: int64}
+        bytes_out: {type: integer, format: int64}
+    TrafficSeries:
+      type: object
+      required: [granularity, total, points]
+      properties:
+        granularity: {type: string, enum: [hour, day]}
+        total: {$ref: '#/components/schemas/TrafficAmount'}
+        points:
+          type: array
+          items:
+            type: object
+            required: [at, bytes_in, bytes_out, max_conns]
+            properties:
+              at: {type: string, format: date-time}
+              bytes_in: {type: integer, format: int64}
+              bytes_out: {type: integer, format: int64}
+              max_conns: {type: integer}
+    TrafficTop:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, name, deleted, bytes_in, bytes_out]
+            properties:
+              id: {type: string}
+              name: {type: string}
+              deleted: {type: boolean, description: 对象已删除，仅保留历史}
+              bytes_in: {type: integer, format: int64}
+              bytes_out: {type: integer, format: int64}
+    # ---------- 告警 ----------
+    AlertChannelType: {type: string, enum: [telegram, email, webhook]}
+    TelegramConfig:
+      type: object
+      required: [chat_id]
+      additionalProperties: false
+      properties:
+        chat_id: {type: string}
+        bot_token: {type: string, writeOnly: true}
+        has_bot_token: {type: boolean, readOnly: true}
+    EmailConfig:
+      type: object
+      required: [host, port, security, from, to]
+      additionalProperties: false
+      properties:
+        host: {type: string}
+        port: {$ref: '#/components/schemas/Port'}
+        security: {type: string, enum: [starttls, tls, none]}
+        username: {type: string}
+        password: {type: string, writeOnly: true}
+        has_password: {type: boolean, readOnly: true}
+        from: {type: string, format: email}
+        to: {type: array, minItems: 1, items: {type: string, format: email}}
+    WebhookConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        url: {type: string, format: uri, writeOnly: true, description: 地址本身常含密钥，故不返回}
+        url_host: {type: string, readOnly: true}
+        signing_secret: {type: string, writeOnly: true, description: 设置后请求带 X-ZFrp-Signature（HMAC-SHA256）}
+        has_signing_secret: {type: boolean, readOnly: true}
+    AlertChannelFields:
+      type: object
+      description: 按 type 填写 telegram、email、webhook 之一
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        enabled: {type: boolean, default: true}
+        telegram: {$ref: '#/components/schemas/TelegramConfig'}
+        email: {$ref: '#/components/schemas/EmailConfig'}
+        webhook: {$ref: '#/components/schemas/WebhookConfig'}
+    AlertChannel:
+      allOf:
+        - $ref: '#/components/schemas/AlertChannelFields'
+        - type: object
+          required: [id, name, type, enabled, created_at, updated_at]
+          properties:
+            id: {type: string}
+            type: {$ref: '#/components/schemas/AlertChannelType'}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    AlertChannelCreate:
+      allOf:
+        - $ref: '#/components/schemas/AlertChannelFields'
+        - type: object
+          required: [name, type]
+          properties:
+            type: {$ref: '#/components/schemas/AlertChannelType'}
+    AlertChannelPatch:
+      allOf:
+        - $ref: '#/components/schemas/AlertChannelFields'
+        - {type: object, minProperties: 1}
+    AlertRuleType:
+      type: string
+      enum: [node_offline, instance_down, tunnel_error, deploy_failed, upgrade_failed, traffic_threshold, login_failed, backup_failed]
+    AlertRuleFields:
+      type: object
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        enabled: {type: boolean, default: true}
+        channel_ids: {type: array, uniqueItems: true, items: {type: string}}
+        for_seconds: {type: integer, minimum: 0, maximum: 86400, description: 状态持续多久后告警}
+        cooldown_seconds: {type: integer, minimum: 0, maximum: 604800, default: 3600}
+        notify_recovery: {type: boolean, default: true}
+        params:
+          type: object
+          additionalProperties: false
+          properties:
+            target_ids: {type: array, items: {type: string}, description: 限定对象，空为全部}
+            traffic_bytes: {type: integer, format: int64, minimum: 1, description: traffic_threshold 必填}
+            traffic_period: {type: string, enum: [day, month]}
+            failure_count: {type: integer, minimum: 1, description: login_failed 的 10 分钟内次数}
+    AlertRule:
+      allOf:
+        - $ref: '#/components/schemas/AlertRuleFields'
+        - type: object
+          required: [id, name, type, enabled, channel_ids, for_seconds, cooldown_seconds, notify_recovery, params, created_at, updated_at]
+          properties:
+            id: {type: string}
+            type: {$ref: '#/components/schemas/AlertRuleType'}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    AlertRuleCreate:
+      allOf:
+        - $ref: '#/components/schemas/AlertRuleFields'
+        - type: object
+          required: [name, type, channel_ids]
+          properties:
+            type: {$ref: '#/components/schemas/AlertRuleType'}
+    AlertRulePatch:
+      allOf:
+        - $ref: '#/components/schemas/AlertRuleFields'
+        - {type: object, minProperties: 1}
+    AlertEvent:
+      type: object
+      required: [id, rule_id, rule_type, target_type, target_id, target_name, status, message, fired_at, resolved_at, deliveries]
+      properties:
+        id: {type: string}
+        rule_id: {type: [string, 'null']}
+        rule_type: {$ref: '#/components/schemas/AlertRuleType'}
+        target_type: {type: string}
+        target_id: {type: string}
+        target_name: {type: string}
+        status: {type: string, enum: [firing, resolved]}
+        message: {type: string}
+        fired_at: {type: string, format: date-time}
+        resolved_at: {type: [string, 'null'], format: date-time}
+        deliveries:
+          type: array
+          items:
+            type: object
+            required: [channel_name, kind, status, last_error]
+            properties:
+              channel_name: {type: string}
+              kind: {type: string, enum: [firing, resolved]}
+              status: {type: string, enum: [pending, sent, failed]}
+              last_error: {type: string}
+    # ---------- 备份 ----------
+    Backup:
+      type: object
+      required: [id, file_name, trigger, status, size_bytes, app_version, error, created_at, finished_at]
+      properties:
+        id: {type: string}
+        file_name: {type: string}
+        trigger: {type: string, enum: [manual, scheduled, pre_restore, pre_migration]}
+        status: {type: string, enum: [running, succeeded, failed]}
+        size_bytes: {type: integer, format: int64}
+        sha256: {type: string}
+        app_version: {type: string}
+        error: {type: string}
+        created_at: {type: string, format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    BackupCreate:
+      type: object
+      required: [passphrase]
+      properties:
+        passphrase: {type: string, writeOnly: true, minLength: 10, description: 用于加密备份，面板不保存；遗失无法恢复}
+    BackupSchedule:
+      type: object
+      required: [enabled, time_of_day, interval_days, keep_count, has_passphrase, last_run_at]
+      properties:
+        enabled: {type: boolean}
+        time_of_day: {type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$'}
+        interval_days: {type: integer, minimum: 1, maximum: 30}
+        keep_count: {type: integer, minimum: 1, maximum: 365}
+        has_passphrase: {type: boolean}
+        last_run_at: {type: [string, 'null'], format: date-time}
+    BackupScheduleUpdate:
+      type: object
+      required: [enabled, time_of_day, interval_days, keep_count]
+      properties:
+        enabled: {type: boolean}
+        time_of_day: {type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$'}
+        interval_days: {type: integer, minimum: 1, maximum: 30}
+        keep_count: {type: integer, minimum: 1, maximum: 365}
+        passphrase: {type: string, writeOnly: true, minLength: 10, description: 首次启用必填，加密保存}
+    # ---------- 版本 ----------
+    FrpRelease:
+      type: object
+      required: [version, support, prerelease, published_at, notes_url, platforms]
+      properties:
+        version: {type: string, examples: [0.72.1]}
+        support: {type: string, enum: [baseline, tested, untested, blocked], description: blocked 不可安装；untested 需用户确认}
+        prerelease: {type: boolean}
+        published_at: {type: [string, 'null'], format: date-time}
+        notes_url: {type: string}
+        platforms: {type: array, items: {type: string}, examples: [[linux/amd64]]}
+    UpgradeCreate:
+      type: object
+      required: [version, instance_ids]
+      properties:
+        version: {type: string}
+        instance_ids: {type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: {type: string}}
+        allow_untested: {type: boolean, default: false}
+    UpgradeJob:
+      type: object
+      required: [id, target_version, status, items, created_at, finished_at]
+      properties:
+        id: {type: string}
+        target_version: {type: string}
+        status: {type: string, enum: [pending, running, succeeded, partial, failed]}
+        items:
+          type: array
+          items:
+            type: object
+            required: [instance_id, instance_name, node_name, from_version, status, error_code, error_message]
+            properties:
+              instance_id: {type: string}
+              instance_name: {type: string}
+              node_name: {type: string}
+              from_version: {type: string}
+              status: {type: string, enum: [pending, downloading, verifying, switching, checking, succeeded, rolled_back, failed]}
+              error_code: {type: string}
+              error_message: {type: string}
+        created_at: {type: string, format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    # ---------- WebSocket ----------
+    WsClientMessage:
+      type: object
+      required: [type, topics]
+      properties:
+        type: {type: string, enum: [subscribe, unsubscribe]}
+        topics: {type: array, minItems: 1, maxItems: 50, items: {type: string}, examples: [[node.changed, 'logs:ins_01jabc']]}
+    WsServerMessage:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [ready, event, resync, error]}
+        topic: {type: string}
+        entity_id: {type: string}
+        at: {type: string, format: date-time}
+        data: {description: 随主题而定；logs 主题为 LogChunk}
+        error:
+          type: object
+          description: 订阅失败的原因
+          required: [code, message]
+          properties: {code: {type: string}, message: {type: string}}

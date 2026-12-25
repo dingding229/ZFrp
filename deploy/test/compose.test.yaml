@@ -1,0 +1,15 @@
+# 测试时叠加在 compose.yaml 上，给资源加归属标签，清理脚本据此判断能否删除。
+services:
+  panel:
+    labels:
+      zfrp.owner: ${ZFRP_TEST_OWNER:?}
+
+networks:
+  default:
+    labels:
+      zfrp.owner: ${ZFRP_TEST_OWNER:?}
+
+volumes:
+  data:
+    labels:
+      zfrp.owner: ${ZFRP_TEST_OWNER:?}
