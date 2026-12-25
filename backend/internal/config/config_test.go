@@ -27,7 +27,7 @@ func TestPublicURL(t *testing.T) {
 		"https://u:p@panel.example.com":  "",
 		"ftp://panel.example.com":        "",
 	} {
-		c, err := LoadServer(env(map[string]string{"ZFRP_PUBLIC_URL": raw}))
+		c, err := LoadServer(env(map[string]string{"ZFRP_PUBLIC_URL": raw, "ZFRP_TRUSTED_PROXIES": "127.0.0.1/32"}))
 		if want == "" {
 			if err == nil {
 				t.Errorf("应拒绝 %q", raw)
@@ -53,5 +53,21 @@ func TestLoadAgentRequiresTLS(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("%+v: err=%v", tc, err)
 		}
+	}
+}
+
+func TestPublicHTTPSRequiresNarrowTrustedProxy(t *testing.T) {
+	for _, raw := range []string{"", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"} {
+		if _, err := LoadServer(env(map[string]string{"ZFRP_PUBLIC_URL": "https://panel.example", "ZFRP_TRUSTED_PROXIES": raw})); err == nil {
+			t.Fatalf("不安全的代理配置被接受：%q", raw)
+		}
+	}
+	for _, raw := range []string{"127.0.0.1/32,::1/128", "172.20.0.0/24"} {
+		if _, err := LoadServer(env(map[string]string{"ZFRP_PUBLIC_URL": "https://panel.example", "ZFRP_TRUSTED_PROXIES": raw})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := LoadServer(env(nil)); err != nil {
+		t.Fatal("本机直连不应受影响", err)
 	}
 }
