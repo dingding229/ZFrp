@@ -6,8 +6,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/settings"
@@ -27,26 +28,53 @@ type Service interface {
 	Total(ctx context.Context, s Scope, from, to time.Time) (Traffic, error)
 }
 
+// StreamGate holds the authenticated connection and handshake's stream binding
+// current for fn's entire lifetime (including commit). It must also check that
+// the reporting node owns the specified frps instance. A stale connection or
+// unexpected stream must return an error without calling fn.
+type StreamGate interface {
+	WithStream(ctx context.Context, nodeID, instanceID, streamID string, fn func() error) error
+}
+
+// MeasuredService is optional for consumers that need a nullable total.
+type MeasuredService interface {
+	TotalMeasured(ctx context.Context, s Scope, from, to time.Time) (total Traffic, measured bool, err error)
+}
+
 type Deps struct {
 	Log      *slog.Logger
 	DB       *store.DB
 	Bus      *events.Bus
 	Settings settings.Service
 	Tunnels  tunnel.Service
-	Gateway  node.Gateway // 订阅 stats.batch
+	Gateway  node.Gateway
+	Streams  StreamGate
+	Nodes    node.Service
+	Servers  frps.Service
 }
 
 type Module struct{ Deps }
 
-var _ Service = (*Module)(nil)
+var (
+	_ Service         = (*Module)(nil)
+	_ MeasuredService = (*Module)(nil)
+)
 
-func New(d Deps) *Module { return &Module{d} }
-
-func (m *Module) Total(context.Context, Scope, time.Time, time.Time) (Traffic, error) {
-	return Traffic{}, apierr.NotImplemented("stats.total")
+func New(d Deps) *Module {
+	if d.Streams == nil {
+		d.Streams, _ = d.Gateway.(StreamGate)
+	}
+	if d.Nodes == nil {
+		d.Nodes, _ = d.Gateway.(node.Service)
+	}
+	m := &Module{d}
+	if d.Gateway != nil {
+		d.Gateway.Handle(protocol.TypeStatsBatch, m.handleBatch)
+	}
+	return m
 }
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /stats/traffic", httpapi.Admin, httpapi.Todo("stats.traffic"))
-	r.Handle("GET /stats/top", httpapi.Admin, httpapi.Todo("stats.top"))
+	r.Handle("GET /stats/traffic", httpapi.Admin, m.handleTraffic)
+	r.Handle("GET /stats/top", httpapi.Admin, m.handleTop)
 }
