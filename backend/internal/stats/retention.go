@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"database/sql"
+ "github.com/dingding229/ZFrp/backend/internal/apierr"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/settings"
@@ -17,7 +18,8 @@ func (m *Module) Location(ctx context.Context) (*time.Location, error) {
 }
 
 func (m *Module) policy(ctx context.Context) (*time.Location, settings.Settings, error) {
-	cfg, err := m.Settings.Get(ctx)
+	if m.Settings==nil{return nil,settings.Settings{},apierr.NotImplemented("stats.settings")}
+ cfg, err := m.Settings.Get(ctx)
 	if err != nil {
 		return nil, cfg, err
 	}
@@ -43,21 +45,30 @@ func (m *Module) prune(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_hourly WHERE bucket_at<?`, store.Millis(hourCutoff(now, cfg.HourlyStatsDays))); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_daily WHERE day<?`, dayCutoff(now, loc, cfg.DailyStatsDays)); err != nil {
-			return err
-		}
-		// Never discard active baselines or stream history based on time. Only
-		// absent proxies older than any retention window can lose their metadata.
-		_, err := tx.ExecContext(ctx, `DELETE FROM traffic_cursors WHERE present=0 AND received_at<?`, store.Millis(now.UTC().AddDate(0, 0, -max(cfg.HourlyStatsDays, cfg.DailyStatsDays))))
-		return err
-	})
+ // Each short transaction releases the SQLite writer so other modules can proceed.
+ for _,v:=range []struct{sql string;cutoff any}{
+  {`DELETE FROM traffic_hourly WHERE (bucket_at,frps_id,tunnel_id) IN (SELECT bucket_at,frps_id,tunnel_id FROM traffic_hourly WHERE bucket_at<? ORDER BY bucket_at,frps_id,tunnel_id LIMIT ?)`,store.Millis(hourCutoff(now,cfg.HourlyStatsDays))},
+  {`DELETE FROM traffic_daily WHERE (day,frps_id,tunnel_id) IN (SELECT day,frps_id,tunnel_id FROM traffic_daily WHERE day<? ORDER BY day,frps_id,tunnel_id LIMIT ?)`,dayCutoff(now,loc,cfg.DailyStatsDays)},
+  {`DELETE FROM traffic_cursors WHERE (frps_id,proxy_name) IN (SELECT frps_id,proxy_name FROM traffic_cursors WHERE present=0 AND received_at<? ORDER BY received_at LIMIT ?)`,store.Millis(now.UTC().AddDate(0,0,-max(cfg.HourlyStatsDays,cfg.DailyStatsDays)))},
+ }{
+  for {
+   if err:=ctx.Err();err!=nil{return err}
+   var n int64
+   err:=m.DB.Tx(ctx,func(tx *sql.Tx)error{
+    res,err:=tx.ExecContext(ctx,v.sql,v.cutoff,pruneBatchSize)
+    if err!=nil{return err};n,err=res.RowsAffected();return err
+   })
+   if err!=nil{return err}
+   if n<pruneBatchSize{break}
+  }
+ }
+ return nil
 }
 
+const pruneBatchSize=2000
+
 func (m *Module) Run(ctx context.Context) error {
+ if m.DB==nil{<-ctx.Done();return nil}
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {

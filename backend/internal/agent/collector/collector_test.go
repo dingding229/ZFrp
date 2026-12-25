@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+ "path/filepath"
+
 	"strings"
 	"testing"
 	"time"
@@ -193,4 +195,33 @@ func TestOfflineCompactionKeepsProxyDisappearance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestPrepareHelloAndReconnectPacing(t *testing.T){
+ dir:=t.TempDir();q:=openQueue(t,dir)
+ st,err:=q.EnsureStream("s1");if err!=nil||st.ID==""||st.Sequence!=0{t.Fatalf("stream=%+v err=%v",st,err)}
+ q=openQueue(t,dir)
+ reports,bound,err:=q.PrepareHello([]protocol.InstanceReport{{InstanceID:"s1",Kind:protocol.KindFRPS},{InstanceID:"client",Kind:protocol.KindFRPC}})
+ if err!=nil||reports[0].StreamID!=st.ID||len(bound)!=1{t.Fatalf("hello: %+v %+v %v",reports,bound,err)}
+ b:=batch("run","2026-12-01",1);b.InstanceID="s2"
+ if err:=q.Record(b);err!=nil{t.Fatal(err)}
+ if got,err:=q.Ready(bound);err!=nil||len(got)!=0{t.Fatalf("unannounced flow offered: %+v %v",got,err)}
+ now:=time.Now()
+ if !q.RequestReconnect(bound,now)||q.RequestReconnect(bound,now.Add(time.Minute)){t.Fatal("a pending stream should request exactly one reconnect")}
+ b.InstanceID="s3";if err:=q.Record(b);err!=nil{t.Fatal(err)}
+ if q.RequestReconnect(bound,now.Add(time.Second))||!q.RequestReconnect(bound,now.Add(time.Minute)){t.Fatal("reconnect rate limit did not apply across streams")}
+}
+
+func TestFloodingInstanceEvictsItsOwnHistoryAndReportsDrop(t *testing.T){
+ q:=openQueue(t,t.TempDir());old:=batch("old","2026-12-01",1);old.InstanceID="quiet"
+ if err:=q.Record(old);err!=nil{t.Fatal(err)}
+ for i:=0;i<maxPending+1;i++ {if err:=q.Record(batch(time.Unix(int64(i),0).String(),"2026-12-02",1));err!=nil{t.Fatal(err)}}
+ got:=heads(t,q)
+ if len(got)!=2||decoded(t,got[0]).InstanceID!="quiet"||q.Dropped()!=2{t.Fatalf("quiet instance lost: %v (drop=%d)",got,q.Dropped())}
+ var events []protocol.Event
+ c:=Collector{Queue:q,EmitWarning:func(e protocol.Event)error{events=append(events,e);return nil}}
+ if err:=c.emitDrops();err!=nil{t.Fatal(err)}
+ q=openQueue(t,filepath.Dir(q.path));c.Queue=q;c.lastNotice=time.Time{}
+ if err:=c.emitDrops();err!=nil{t.Fatal(err)}
+ if len(events)!=1||events[0].Detail["dropped"]!="2"{t.Fatalf("drop reports: %+v",events)}
 }

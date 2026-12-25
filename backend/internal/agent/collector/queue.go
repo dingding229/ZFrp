@@ -24,6 +24,7 @@ const (
 	maxEnvelope = 512 << 10
 	maxStreams  = 256
 	maxState    = 36 << 20
+ reconnectInterval=30*time.Second
 )
 
 var ErrQueueFull = errors.New("流量待发队列已满且仍在等待确认")
@@ -44,7 +45,8 @@ type pending struct {
 type queueState struct {
 	Streams map[string]Stream `json:"streams"`
 	Pending []pending         `json:"pending"`
-	Dropped uint64            `json:"dropped"`
+	Dropped uint64 `json:"dropped"`
+ ReportedDropped uint64 `json:"reported_dropped,omitempty"`
 }
 
 // Queue has one writer per agent state directory. Sequence high-water marks
@@ -55,6 +57,8 @@ type Queue struct {
 	path    string
 	state   queueState
 	blocked error
+ reconnectAt time.Time
+ attempted map[string]string
 }
 
 func Open(dir string) (*Queue, error) {
@@ -94,14 +98,19 @@ func Open(dir string) (*Queue, error) {
 }
 
 func validState(s queueState) bool {
-	if s.Streams == nil || len(s.Streams) > maxStreams || len(s.Pending) > maxPending {
+	if s.Streams == nil || len(s.Streams) > maxStreams || len(s.Pending) > maxPending || s.ReportedDropped>s.Dropped {
 		return false
 	}
 	for k, v := range s.Streams {
-		if !validID(k) || !validID(v.ID) || !validID(v.Epoch) || v.Sequence <= 0 {
+		if !validID(k) || !validID(v.ID) || v.Sequence < 0 {
 			return false
 		}
-		if _, err := time.Parse(time.DateOnly, v.Day); err != nil {
+  if v.Sequence==0 {
+   if v.Epoch!=""||v.Day!=""{return false}
+   continue
+  }
+  if !validID(v.Epoch){return false}
+  if _, err := time.Parse(time.DateOnly, v.Day); err != nil {
 			return false
 		}
 	}
@@ -135,6 +144,48 @@ func validBatch(b protocol.StatsBatch) bool {
 		seen[p.Name] = true
 	}
 	return true
+}
+
+// EnsureStream persists the stream before the frps process/dashboard is ready.
+// Call for every local frps (including stopped ones) before sending hello.
+func(q *Queue) EnsureStream(instanceID string)(Stream,error){
+ if !validID(instanceID){return Stream{},errors.New("无效的 frps 实例标识")}
+ q.mu.Lock();defer q.mu.Unlock()
+ if q.blocked!=nil{return Stream{},q.blocked}
+ if st,ok:=q.state.Streams[instanceID];ok{return st,nil}
+ if len(q.state.Streams)>=maxStreams{return Stream{},errors.New("frps 流数量超限")}
+ next:=q.state;next.Streams=maps.Clone(next.Streams)
+ st:=Stream{ID:id.New("str")};next.Streams[instanceID]=st
+ if err:=q.save(next);err!=nil{return Stream{},err};return st,nil
+}
+
+// PrepareHello adds the already durable frps stream IDs to a copy of the reports.
+// Return the exact map that the link should later pass to Ready/RequestReconnect.
+func (q *Queue) PrepareHello(reports []protocol.InstanceReport)([]protocol.InstanceReport,map[string]string,error){
+ out:=slices.Clone(reports);bound:=map[string]string{}
+ for i,r:=range out{
+  if r.Kind!=protocol.KindFRPS{continue}
+  st,err:=q.EnsureStream(r.InstanceID);if err!=nil{return nil,nil,err}
+  out[i].StreamID=st.ID;bound[r.InstanceID]=st.ID
+ }
+ return out,bound,nil
+}
+
+// RequestReconnect tells link to make one fresh hello when unannounced
+// streams acquire pending samples. Do not send those samples on this socket.
+// Requests are paced per Queue (across reconnects), with at most one request
+// per stream. One hello can advertise all streams included in this request.
+func(q *Queue) RequestReconnect(bound map[string]string,now time.Time)bool{
+ q.mu.Lock();defer q.mu.Unlock()
+ if q.blocked!=nil || !q.reconnectAt.IsZero()&&now.Sub(q.reconnectAt)<reconnectInterval{return false}
+ if q.attempted==nil{q.attempted=make(map[string]string)}
+ request:=false
+ for _,p:=range q.state.Pending{
+  id,stream:=p.Batch.InstanceID,p.Batch.StreamID
+  if bound[id]!=stream && q.attempted[id]!=stream{q.attempted[id]=stream;request=true}
+ }
+ if request{q.reconnectAt=now}
+ return request
 }
 
 // Streams is a snapshot for the link adapter's handshake. A replacement
@@ -201,7 +252,7 @@ func (q *Queue) Record(b protocol.StatsBatch) error {
 		break
 	}
 	if len(next.Pending) >= maxPending {
-		i := slices.IndexFunc(next.Pending, func(p pending) bool { return !p.Offered })
+  i := evictionIndex(next.Pending,b.InstanceID)
 		if i < 0 {
 			return ErrQueueFull
 		}
@@ -212,6 +263,29 @@ func (q *Queue) Record(b protocol.StatsBatch) error {
 	}
 	next.Pending = append(next.Pending, it)
 	return q.save(next)
+}
+
+// Evict the oldest unsent batch of the instance using most slots. Count
+// the incoming batch too; a flapping frps should exhaust its own history first.
+func evictionIndex(items []pending,incoming string)int{
+ counts:=map[string]int{incoming:1}
+ for _,p:=range items{counts[p.Batch.InstanceID]++}
+ index,best:=-1,-1
+ for i,p:=range items{
+  if n:=counts[p.Batch.InstanceID];!p.Offered&&n>best{index,best=i,n}
+ }
+ return index
+}
+
+func (q *Queue) dropNotice()(total,delta uint64){
+ q.mu.Lock();defer q.mu.Unlock();return q.state.Dropped,q.state.Dropped-q.state.ReportedDropped
+}
+
+func(q *Queue) markDropNotice(total uint64)error{
+ q.mu.Lock();defer q.mu.Unlock()
+ if q.blocked!=nil{return q.blocked}
+ if total<=q.state.ReportedDropped{return nil}
+ next:=q.state;next.ReportedDropped=min(total,next.Dropped);return q.save(next)
 }
 
 func covers(b, old protocol.StatsBatch) bool {
@@ -308,7 +382,7 @@ func (q *Queue) Forget(instanceID string) error {
 	next := q.state
 	next.Streams = maps.Clone(next.Streams)
 	delete(next.Streams, instanceID)
-	return q.save(next)
+ if err:=q.save(next);err!=nil{return err};delete(q.attempted,instanceID);return nil
 }
 
 func (q *Queue) save(next queueState) error {

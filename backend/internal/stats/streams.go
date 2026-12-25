@@ -34,7 +34,11 @@ func (m *Module) ownsServer(ctx context.Context, q store.Querier, nodeID, frpsID
 }
 
 func (m *Module) handleConnect(ctx context.Context, nodeID string, h protocol.Hello) error {
-	reports := make([]protocol.InstanceReport, 0)
+	if err:=m.readiness();err!=nil {
+  m.warnStream(ctx,nodeID,"","stats.unavailable","流量统计未接线，跳过流量握手")
+  return nil // stats must not prevent a node from accepting commands
+ }
+ reports := make([]protocol.InstanceReport, 0)
 	seen := map[string]string{}
 	for _, r := range h.Instances {
 		if r.Kind != protocol.KindFRPS || r.StreamID == "" {
@@ -103,14 +107,25 @@ func insertStream(ctx context.Context, q store.Querier, frpsID, streamID string,
 	return err
 }
 
-func (m *Module) warnStream(ctx context.Context, nodeID, frpsID, kind, message string) {
-	if m.Log != nil {
-		m.Log.Warn(message, "node_id", nodeID, "frps_id", frpsID, "event_type", kind)
-	}
-	if m.Warnings != nil {
-		err := m.Warnings.RecordEvent(ctx, nodeID, protocol.Event{InstanceID: frpsID, Level: protocol.LevelWarning, Type: kind, Message: message, OccurredAt: time.Now().UTC()})
-		if err != nil && m.Log != nil {
-			m.Log.Warn("保存流量告警事件失败", "error", err)
-		}
-	}
+const warningInterval = 5*time.Minute
+const maxWarningKeys = 1024
+
+// Limit by authenticated node and reason (not agent-controlled stream IDs).
+func (m *Module) warnStream(ctx context.Context,nodeID,frpsID,kind,message string){
+ now:=time.Now()
+ m.warningMu.Lock()
+ if m.warningAt==nil{m.warningAt=make(map[[2]string]time.Time)}
+ k:=[2]string{nodeID,kind}
+ if last,ok:=m.warningAt[k];ok&&now.Sub(last)<warningInterval{m.warningMu.Unlock();return}
+ if len(m.warningAt)>=maxWarningKeys{
+  for key,t:=range m.warningAt{if now.Sub(t)>=warningInterval{delete(m.warningAt,key)}}
+  if len(m.warningAt)>=maxWarningKeys{m.warningMu.Unlock();return}
+ }
+ m.warningAt[k]=now
+ m.warningMu.Unlock()
+ if m.Log!=nil{m.Log.Warn(message,"node_id",nodeID,"frps_id",frpsID,"event_type",kind)}
+ if m.Warnings!=nil{
+  err:=m.Warnings.RecordEvent(ctx,nodeID,protocol.Event{InstanceID:frpsID,Level:protocol.LevelWarning,Type:kind,Message:message,OccurredAt:now.UTC()})
+  if err!=nil&&m.Log!=nil{m.Log.Warn("保存流量告警事件失败","error",err)}
+ }
 }
