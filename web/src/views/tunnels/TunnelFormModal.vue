@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CheckCircle2, Plus, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import { CheckCircle2, ShieldCheck } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
@@ -22,6 +22,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert } from '@/components'
+import HeaderSecretsEditor from './HeaderSecretsEditor.vue'
 import {
   getTunnelTypeMeta,
   PLUGIN_TYPES,
@@ -32,6 +33,7 @@ import {
 } from './tunnelMeta'
 
 type Frpc = Schemas['Frpc']
+type HeaderValues = Schemas['HeaderValues']
 type TunnelCheckResult = Schemas['TunnelCheckResult']
 type TunnelOptions = Schemas['TunnelOptions']
 type TunnelSecrets = Schemas['TunnelSecrets']
@@ -57,11 +59,7 @@ const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
 
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
-
-interface HeaderPair {
-  key: string
-  value: string
-}
+const headerResetKey = ref(0)
 
 const form = reactive({
   frpc_id: '',
@@ -100,8 +98,8 @@ const form = reactive({
   health_check_max_failed: null as number | null,
   health_check_interval: null as number | null,
   health_check_path: '',
-  request_headers: [] as HeaderPair[],
-  response_headers: [] as HeaderPair[],
+  request_headers: undefined as HeaderValues | undefined,
+  response_headers: undefined as HeaderValues | undefined,
   // 客户端插件
   use_plugin: false,
   plugin_type: 'http_proxy' as TunnelPluginType,
@@ -114,7 +112,7 @@ const form = reactive({
   plugin_enable_http2: false,
   plugin_crt_path: '',
   plugin_key_path: '',
-  plugin_request_headers: [] as HeaderPair[],
+  plugin_request_headers: undefined as HeaderValues | undefined,
 })
 
 const isEdit = computed(() => props.editing !== null)
@@ -159,21 +157,8 @@ function hasSecretSet(name: 'secret_key' | 'http_password' | 'lb_group_key' | 'p
   return props.editing?.secrets_set?.includes(name) ?? false
 }
 
-function mapToPairs(obj?: Record<string, string>): HeaderPair[] {
-  if (!obj) return []
-  return Object.entries(obj).map(([key, value]) => ({ key, value }))
-}
-
-function pairsToMap(pairs: HeaderPair[]): Record<string, string> | undefined {
-  const out: Record<string, string> = {}
-  for (const p of pairs) {
-    const k = p.key.trim()
-    if (k) out[k] = p.value
-  }
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
 function resetForm() {
+  headerResetKey.value += 1
   submitError.value = null
   checkError.value = null
   checkResult.value = null
@@ -219,8 +204,8 @@ function resetForm() {
     form.health_check_interval = opts.health_check?.interval_seconds ?? null
     form.health_check_path = opts.health_check?.path ?? ''
 
-    form.request_headers = mapToPairs(opts.request_headers)
-    form.response_headers = mapToPairs(opts.response_headers)
+    form.request_headers = undefined
+    form.response_headers = undefined
 
     if (opts.plugin) {
       form.use_plugin = true
@@ -234,7 +219,7 @@ function resetForm() {
       form.plugin_enable_http2 = opts.plugin.enable_http2 ?? false
       form.plugin_crt_path = opts.plugin.crt_path ?? ''
       form.plugin_key_path = opts.plugin.key_path ?? ''
-      form.plugin_request_headers = mapToPairs(opts.plugin.request_headers)
+      form.plugin_request_headers = undefined
     } else {
       form.use_plugin = false
       form.plugin_type = 'http_proxy'
@@ -247,7 +232,7 @@ function resetForm() {
       form.plugin_enable_http2 = false
       form.plugin_crt_path = ''
       form.plugin_key_path = ''
-      form.plugin_request_headers = []
+      form.plugin_request_headers = undefined
     }
   } else {
     form.frpc_id = props.defaultFrpcId || props.frpcList[0]?.id || ''
@@ -286,8 +271,8 @@ function resetForm() {
     form.health_check_max_failed = null
     form.health_check_interval = null
     form.health_check_path = ''
-    form.request_headers = []
-    form.response_headers = []
+    form.request_headers = undefined
+    form.response_headers = undefined
 
     form.use_plugin = false
     form.plugin_type = 'http_proxy'
@@ -300,7 +285,7 @@ function resetForm() {
     form.plugin_enable_http2 = false
     form.plugin_crt_path = ''
     form.plugin_key_path = ''
-    form.plugin_request_headers = []
+    form.plugin_request_headers = undefined
   }
 }
 
@@ -363,10 +348,6 @@ function buildOptions(): TunnelOptions {
     if (form.host_header_rewrite.trim()) {
       opts.host_header_rewrite = form.host_header_rewrite.trim()
     }
-    const reqH = pairsToMap(form.request_headers)
-    if (reqH) opts.request_headers = reqH
-    const respH = pairsToMap(form.response_headers)
-    if (respH) opts.response_headers = respH
   }
   if (form.use_plugin) {
     const plugin: NonNullable<TunnelOptions['plugin']> = {
@@ -383,8 +364,6 @@ function buildOptions(): TunnelOptions {
     if (form.plugin_enable_http2) plugin.enable_http2 = true
     if (form.plugin_crt_path.trim()) plugin.crt_path = form.plugin_crt_path.trim()
     if (form.plugin_key_path.trim()) plugin.key_path = form.plugin_key_path.trim()
-    const pHeaders = pairsToMap(form.plugin_request_headers)
-    if (pHeaders) plugin.request_headers = pHeaders
     opts.plugin = plugin
   }
   return opts
@@ -404,9 +383,19 @@ function buildSecrets(): TunnelSecrets | undefined {
     if (form.clear_lb_group_key) secrets.lb_group_key = ''
     else if (form.lb_group_key.trim()) secrets.lb_group_key = form.lb_group_key.trim()
   }
+  if (typeMeta.value.supportsHostRewrite) {
+    if (form.request_headers) secrets.request_headers = form.request_headers
+    if (form.response_headers) secrets.response_headers = form.response_headers
+  }
   if (form.use_plugin) {
     if (form.clear_plugin_password) secrets.plugin_password = ''
     else if (form.plugin_password.trim()) secrets.plugin_password = form.plugin_password.trim()
+    if (
+      ['http2https', 'https2http', 'https2https', 'http2http'].includes(form.plugin_type) &&
+      form.plugin_request_headers
+    ) {
+      secrets.plugin_request_headers = form.plugin_request_headers
+    }
   }
   return Object.keys(secrets).length > 0 ? secrets : undefined
 }
@@ -755,14 +744,23 @@ function goConnectFrps() {
 
           <div
             v-if="['http2https', 'https2http', 'https2https', 'http2http'].includes(form.plugin_type)"
-            class="form-row-2"
+            class="plugin-sub-block"
           >
-            <NFormItem label="Host 重写（host_header_rewrite）">
-              <NInput v-model:value="form.plugin_host_header_rewrite" placeholder="可选" />
-            </NFormItem>
-            <NFormItem label="启用 HTTP/2（enable_http2）">
-              <NSwitch v-model:value="form.plugin_enable_http2" />
-            </NFormItem>
+            <div class="form-row-2">
+              <NFormItem label="Host 重写（host_header_rewrite）">
+                <NInput v-model:value="form.plugin_host_header_rewrite" placeholder="可选" />
+              </NFormItem>
+              <NFormItem label="启用 HTTP/2（enable_http2）">
+                <NSwitch v-model:value="form.plugin_enable_http2" />
+              </NFormItem>
+            </div>
+            <HeaderSecretsEditor
+              label="插件请求头（secrets.plugin_request_headers）"
+              hint="仅写不读：已设置的头值不可回显，可覆盖新值或标记删除"
+              :existing-names="editing?.header_names?.plugin_request_headers ?? []"
+              :reset-key="headerResetKey"
+              @update:value="(v) => (form.plugin_request_headers = v)"
+            />
           </div>
         </div>
 
@@ -954,37 +952,21 @@ function goConnectFrps() {
             </div>
 
             <template v-if="typeMeta.supportsHostRewrite">
-              <NFormItem label="自定义请求头（request_headers）">
-                <div class="kv-list">
-                  <div v-for="(pair, idx) in form.request_headers" :key="idx" class="kv-row">
-                    <NInput v-model:value="pair.key" placeholder="Header 名称" />
-                    <NInput v-model:value="pair.value" placeholder="Header 值" />
-                    <NButton quaternary type="error" aria-label="删除请求头" @click="form.request_headers.splice(idx, 1)">
-                      <template #icon><NIcon :component="Trash2" /></template>
-                    </NButton>
-                  </div>
-                  <NButton size="small" secondary @click="form.request_headers.push({ key: '', value: '' })">
-                    <template #icon><NIcon :component="Plus" /></template>
-                    添加请求头
-                  </NButton>
-                </div>
-              </NFormItem>
+              <HeaderSecretsEditor
+                label="自定义请求头（secrets.request_headers）"
+                hint="转发给内网服务时设置；值加密存储、只写不读，可覆盖或删除"
+                :existing-names="editing?.header_names?.request_headers ?? []"
+                :reset-key="headerResetKey"
+                @update:value="(v) => (form.request_headers = v)"
+              />
 
-              <NFormItem label="自定义响应头（response_headers）">
-                <div class="kv-list">
-                  <div v-for="(pair, idx) in form.response_headers" :key="idx" class="kv-row">
-                    <NInput v-model:value="pair.key" placeholder="Header 名称" />
-                    <NInput v-model:value="pair.value" placeholder="Header 值" />
-                    <NButton quaternary type="error" aria-label="删除响应头" @click="form.response_headers.splice(idx, 1)">
-                      <template #icon><NIcon :component="Trash2" /></template>
-                    </NButton>
-                  </div>
-                  <NButton size="small" secondary @click="form.response_headers.push({ key: '', value: '' })">
-                    <template #icon><NIcon :component="Plus" /></template>
-                    添加响应头
-                  </NButton>
-                </div>
-              </NFormItem>
+              <HeaderSecretsEditor
+                label="自定义响应头（secrets.response_headers）"
+                hint="返回给访问者时设置；值加密存储、只写不读，可覆盖或删除"
+                :existing-names="editing?.header_names?.response_headers ?? []"
+                :reset-key="headerResetKey"
+                @update:value="(v) => (form.response_headers = v)"
+              />
             </template>
           </NCollapseItem>
         </NCollapse>
@@ -1098,18 +1080,10 @@ function goConnectFrps() {
   margin-bottom: 10px;
 }
 
-.kv-list {
+.plugin-sub-block {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 100%;
-}
-
-.kv-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  gap: 8px;
-  align-items: center;
+  gap: 4px;
 }
 
 .advanced-collapse {

@@ -182,6 +182,23 @@ async function handleRedeploy() {
                 {{ tunnel.secrets_set.length > 0 ? tunnel.secrets_set.join(', ') : '无' }}
               </dd>
             </div>
+            <div v-if="(tunnel.header_names?.request_headers?.length ?? 0) > 0" class="detail-row">
+              <dt>已设请求头名</dt>
+              <dd class="mono">{{ tunnel.header_names.request_headers.join(', ') }}（值已隐藏）</dd>
+            </div>
+            <div v-if="(tunnel.header_names?.response_headers?.length ?? 0) > 0" class="detail-row">
+              <dt>已设响应头名</dt>
+              <dd class="mono">{{ tunnel.header_names.response_headers.join(', ') }}（值已隐藏）</dd>
+            </div>
+            <div
+              v-if="(tunnel.header_names?.plugin_request_headers?.length ?? 0) > 0"
+              class="detail-row"
+            >
+              <dt>已设插件请求头名</dt>
+              <dd class="mono">
+                {{ tunnel.header_names.plugin_request_headers.join(', ') }}（值已隐藏）
+              </dd>
+            </div>
             <div v-if="tunnel.remark" class="detail-row">
               <dt>备注</dt>
               <dd>{{ tunnel.remark }}</dd>
