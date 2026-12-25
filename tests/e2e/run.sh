@@ -64,6 +64,8 @@ exec 9>"${E2E_LOCK_FILE:-/root/docker/ZFrp/.build.lock}"
 if ((interrupted == 0)); then
   setsid bash ./main.sh &
   worker=$!
+  if ((interrupted)); then cancel; fi
+
   sleep "${E2E_TIMEOUT:-600}" &
   timer=$!
   completed=''
