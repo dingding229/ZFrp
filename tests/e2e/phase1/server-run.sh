@@ -33,6 +33,7 @@ trap interrupted HUP INT TERM
 cleanup() {
   local rc=$? failed=0
   trap - EXIT HUP INT TERM
+  COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-badhttps" timeout 60s docker compose -f proxy/bad-https.yml down --volumes --remove-orphans || failed=1
   PROXY_IP=127.0.0.1 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-proxy" timeout 60s docker compose -f proxy/compose.yml down --volumes --remove-orphans || failed=1
   timeout 60s "${D[@]}" down --volumes --remove-orphans || failed=1
   docker image rm "$E2E_IMAGE" >/dev/null 2>&1 || true
@@ -41,7 +42,7 @@ cleanup() {
   local stable=0 deadline=$((SECONDS + 90)) pass
   while ((SECONDS < deadline && stable < 5)); do
     pass=1
-    for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy"; do
+    for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy" "${COMPOSE_PROJECT_NAME}-badhttps"; do
       for kind in container network volume; do
         if [[ $kind == container ]]; then
           found=$(timeout 5s docker ps -aq --filter "label=com.docker.compose.project=$project") || pass=0
@@ -96,5 +97,6 @@ else
   echo 'PASS: inverted setup assertion failed as expected'
 fi
 
+run_bounded 180s bash proxy/bad-https.sh
 run_bounded 600s bash proxy/run.sh
 fi
