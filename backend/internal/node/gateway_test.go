@@ -892,3 +892,77 @@ func TestPendingNeedsOpenRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestRevokeNode(t *testing.T) {
+	t.Parallel()
+	var r results
+	p := newPanel(t, func(m *node.Module) { m.Handle(protocol.TypeResult, r.handle) })
+	c, other := newNode(t, p, "a"), newNode(t, p, "b")
+	conn := connect(t, p, c)
+	stop := protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionStop}
+	sent := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, stop)
+	conn.recv()
+	unrelated := enqueue(t, p, other.nodeID, protocol.TypeInstanceControl, stop)
+
+	// 回滚后一切照旧。
+	boom := errors.New("回滚")
+	if err := p.DB.Tx(t.Context(), func(tx *sql.Tx) error {
+		if _, err := p.Node.RevokeNode(t.Context(), tx, c.nodeID); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if !p.Node.Online(c.nodeID) || status(p, sent) != "sent" {
+		t.Fatal("回滚后不应有变化")
+	}
+
+	var queued string
+	var after func()
+	if err := p.DB.Tx(t.Context(), func(tx *sql.Tx) (err error) {
+		if queued, err = p.Node.Enqueue(t.Context(), tx, c.nodeID, protocol.TypeInstanceApply, apply("i1", 1)); err != nil {
+			return err
+		}
+		after, err = p.Node.RevokeNode(t.Context(), tx, c.nodeID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 提交后、断开之前到达的结果也不得交付。
+	conn.send(protocol.TypeResult, sent, protocol.InstanceReport{InstanceID: "i1"})
+	sync := conn.send(protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "sync"})
+	if e := conn.recv(); e.ReplyTo != sync {
+		t.Fatalf("不应再发送命令: %+v", e)
+	}
+	after()
+	if p.Node.Online(c.nodeID) {
+		t.Fatal("after 返回后仍在线")
+	}
+	conn.closed(protocol.CloseCredentialRevoked)
+	if _, code := dial(t, p, "Bearer "+c.String()); code != 401 {
+		t.Fatalf("凭证仍有效: %d", code)
+	}
+	for _, cmdID := range []string{sent, queued} {
+		if s := status(p, cmdID); s != "expired/expired" {
+			t.Errorf("%s", s)
+		}
+	}
+	p.Node.Sweep(t.Context())
+	if got := r.list(); len(got) != 0 {
+		t.Fatalf("不应交付结果: %+v", got)
+	}
+
+	// 重新接入后，解除之前的命令不会重发。
+	secret := protocol.NewSecret()
+	if s, _ := enroll(t, p, p.Code("", c.nodeID), hashOf(t, secret)); s != 200 {
+		t.Fatal(s)
+	}
+	connect(t, p, credential{c.nodeID, secret}).silent()
+	if s := status(p, unrelated); s != "pending" {
+		t.Fatalf("影响了其他节点: %s", s)
+	}
+	if _, err := p.Node.RevokeNode(t.Context(), p.DB, "nod_x"); err == nil {
+		t.Fatal("节点不存在应报错")
+	}
+}

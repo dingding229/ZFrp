@@ -102,7 +102,7 @@ func credentialActive(ctx context.Context, q store.Querier, credentialID string)
 }
 
 // revokeCredentials 吊销节点的全部凭证，并结束针对旧凭证的更换命令。
-func revokeCredentials(ctx context.Context, tx *sql.Tx, nodeID string) (int64, error) {
+func revokeCredentials(ctx context.Context, tx store.Querier, nodeID string) (int64, error) {
 	now := store.Millis(time.Now())
 	res, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status IN ('active', 'pending')`, now, nodeID)
 	if err != nil {
@@ -132,13 +132,36 @@ func (m *Module) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	// 提交之后再断开：此刻起新的连接一定会被拒绝。
+	m.afterRevoke(ctx, nodeID, revoked)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (m *Module) afterRevoke(ctx context.Context, nodeID string, revoked int64) {
 	m.disconnect(nodeID, "", protocol.CloseCredentialRevoked, "credential revoked")
 	if revoked > 0 {
 		m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.credential_revoked", "节点凭证已被吊销")
 	}
 	m.publishNode(nodeID)
-	w.WriteHeader(http.StatusNoContent)
-	return nil
+}
+
+// RevokeNode 在调用方的事务中吊销节点的全部凭证，并把未结束的命令全部标为 expired：不再发送，也不交付结果。
+// 提交成功后必须调用 after，断开现有连接并发布变化；回滚时不得调用。审计由调用方记录。
+//
+// 提交时已经在处理中的那一条结果仍会交给处理函数，处理函数应以自己事务中读到的状态为准。
+func (m *Module) RevokeNode(ctx context.Context, q store.Querier, nodeID string) (after func(), err error) {
+	if _, err := m.node(ctx, q, nodeID); err != nil {
+		return nil, err
+	}
+	revoked, err := revokeCredentials(ctx, q, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := q.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = '节点已解除管理', finished_at = ?
+		WHERE node_id = ? AND status IN ('pending', 'sent')`, protocol.ErrExpired, store.Millis(time.Now()), nodeID); err != nil {
+		return nil, err
+	}
+	return func() { m.afterRevoke(context.WithoutCancel(ctx), nodeID, revoked) }, nil
 }
 
 func (m *Module) handleRotate(w http.ResponseWriter, r *http.Request) error {
