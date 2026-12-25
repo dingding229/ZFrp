@@ -91,7 +91,7 @@ trap finish EXIT
 
 # Lock FD is inherited by the worker and stays open in this supervisor through cleanup.
 : "${ZFRP_TEST_ROOT:?Set ZFRP_TEST_ROOT to the dedicated test root}"
-: "${E2E_LOCK_FILE:=$ZFRP_TEST_ROOT/.build.lock}"
+E2E_LOCK_FILE="$ZFRP_TEST_ROOT/.build.lock"
 [[ ! -L $E2E_LOCK_FILE ]] || { echo 'FAIL: unsafe root lock' >&2; exit 1; }
 lock_dir=/run/lock/zfrp-test
 mkdir -p -m 700 "$lock_dir"
