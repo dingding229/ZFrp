@@ -242,7 +242,14 @@ func issue(field, code, msg, id string) conflict {
 	return v
 }
 func conflictError(cs []conflict) error {
-	e := apierr.Conflict(cs[0].Code, cs[0].Message)
+	primary := cs[0]
+	for _, c := range cs {
+		if c.Code != "lb_group_mismatch" {
+			primary = c
+			break
+		}
+	}
+	e := apierr.Conflict(primary.Code, primary.Message)
 	for _, c := range cs {
 		field := c.Field
 		if c.Code == "lb_group_mismatch" && c.TunnelID != nil {
@@ -346,7 +353,9 @@ func intersect(a, b map[routeKey]bool) bool {
 
 // analyze runs on the same immediate write transaction as the eventual mutation.
 // The partial unique index is a second guard for ungrouped remote ports.
-func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blockedPorts map[int]conflict, checkKeys bool, originalGroup string) ([]conflict, *int, error) {
+type conflictChecks struct{ keys, options bool }
+
+func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blockedPorts map[int]conflict, checks conflictChecks, originalGroup string) ([]conflict, *int, error) {
 	out := append([]conflict{}, serverIssues(s, t)...)
 	groupIssue := func(code, msg, id string) conflict {
 		if originalGroup != "" && originalGroup == t.LBGroup {
@@ -390,7 +399,7 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blocked
 		}
 
 		sameKey := sameGroup
-		if checkKeys && sameGroup {
+		if checks.keys && sameGroup {
 			if err := m.open(&other); err != nil {
 				return nil, nil, err
 			}
@@ -415,8 +424,8 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blocked
 		} else if isDomain(t.Type) {
 			otherRoutes := effectiveRoutes(s, other)
 			if sameGroup {
-				sameAuth := !checkKeys || t.Options.HTTPUser == other.Options.HTTPUser && t.Secrets.HTTPPassword == other.Secrets.HTTPPassword
-				sameHTTP := !checkKeys || t.Type != "http" || t.Options.HostHeaderRewrite == other.Options.HostHeaderRewrite && maps.Equal(t.Secrets.RequestHeaders, other.Secrets.RequestHeaders) && maps.Equal(t.Secrets.ResponseHeaders, other.Secrets.ResponseHeaders)
+				sameAuth := (!checks.options || t.Options.HTTPUser == other.Options.HTTPUser) && (!checks.keys || t.Secrets.HTTPPassword == other.Secrets.HTTPPassword)
+				sameHTTP := t.Type != "http" || (!checks.options || t.Options.HostHeaderRewrite == other.Options.HostHeaderRewrite) && (!checks.keys || maps.Equal(t.Secrets.RequestHeaders, other.Secrets.RequestHeaders) && maps.Equal(t.Secrets.ResponseHeaders, other.Secrets.ResponseHeaders))
 				if !sameKey || !sameAuth || !sameHTTP || !maps.Equal(routes, otherRoutes) {
 					out = append(out, groupIssue("domain_conflict", "同组的域名、路径、认证、头设置及组密钥必须一致", other.ID))
 				}

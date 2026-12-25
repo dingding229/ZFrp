@@ -332,7 +332,7 @@ func TestGroupPreflightAndMismatchScope(t *testing.T) {
 	create(t, f, h)
 	check := func(group string, port int, apply bool) (bool, []conflict) {
 		t.Helper()
-		b, _ := json.Marshal(checkRequest{FrpcID: ta.FrpcID, Type: ta.Type, Exclude: ta.ID, LBGroup: group, RemotePort: ptr(port), ApplyToGroup: apply})
+		b, _ := json.Marshal(object{"frpc_id": ta.FrpcID, "type": ta.Type, "exclude_tunnel_id": ta.ID, "lb_group": group, "remote_port": port, "apply_to_group": apply})
 		w := httptest.NewRecorder()
 		if err := f.checkTunnel(w, httptest.NewRequest(http.MethodPost, "/tunnels/check", bytes.NewReader(b))); err != nil {
 			t.Fatal(err)
@@ -443,4 +443,95 @@ func TestSiblingFRPSSocketConflicts(t *testing.T) {
 	proposed.BindPort = 9201
 	err := f.DB.Tx(f.ctx, func(tx *sql.Tx) error { return f.CheckServerChange(f.ctx, tx, proposed) })
 	expectCode(t, err, "tunnels_affected")
+}
+
+func TestCheckPatchUsesEffectiveDraftAndPrioritizesExternalConflict(t *testing.T) {
+	f := newFixture(t)
+	site := request("a", "http", "Site A", nil)
+	site.LBGroup = "web"
+	site.Subdomain = ptr("demo")
+	site.CustomDomains = nil
+	site.Options.Locations = []string{"/old"}
+	site.Options.RouteByHTTPUser = "tenant"
+	a := create(t, f, site)
+	site.FrpcID = "b"
+	site.Name = "Site B"
+	b := create(t, f, site)
+	site.FrpcID = "a"
+	site.Name = "external"
+	site.LBGroup = ""
+	site.Options.Locations = nil
+	site.Options.RouteByHTTPUser = ""
+	external := create(t, f, site)
+	check := func(changes object, edit bool) (bool, []conflict, error) {
+		t.Helper()
+		changes["frpc_id"] = a.FrpcID
+		changes["type"] = a.Type
+		if edit {
+			changes["exclude_tunnel_id"] = a.ID
+		}
+		payload, err := json.Marshal(changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		if err = f.checkTunnel(w, httptest.NewRequest(http.MethodPost, "/tunnels/check", bytes.NewReader(payload))); err != nil {
+			return false, nil, err
+		}
+		var out struct {
+			OK        bool
+			Conflicts []conflict
+		}
+		if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.OK, out.Conflicts, nil
+	}
+	if ok, cs, err := check(object{"name": "rename only"}, true); err != nil || !ok || len(cs) != 0 {
+		t.Fatalf("omitted domain/group/options must be retained: %v %+v %v", ok, cs, err)
+	}
+	if err := func() error {
+		_, err := f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, &tunnelPatch{Name: set("rename only")})
+		return err
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := check(object{"subdomain": nil}, true)
+	expectCode(t, err, "validation_failed")
+	_, _, err = check(object{"apply_to_group": true}, false)
+	expectCode(t, err, "validation_failed")
+	for _, group := range []string{"", "different"} {
+		_, _, err = check(object{"apply_to_group": true, "lb_group": group}, true)
+		expectCode(t, err, "validation_failed")
+	}
+	_, _, err = check(object{"options": object{}, "locations": []string{"/legacy"}}, true)
+	expectCode(t, err, "validation_failed")
+	checkIDs := func(cs []conflict, want map[string]string) {
+		t.Helper()
+		got := map[string]string{}
+		for _, c := range cs {
+			if c.TunnelID != nil {
+				got[*c.TunnelID] = c.Code
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got conflicts %v, want %v", got, want)
+		}
+	}
+	ok, cs, err := check(object{"options": object{}}, true)
+	if err != nil || ok {
+		t.Fatalf("empty options must replace and clear route fields: %v %v", ok, err)
+	}
+	checkIDs(cs, map[string]string{b.ID: "lb_group_mismatch", external.ID: "domain_conflict"})
+	patch := tunnelPatch{Options: set(options{})}
+	_, err = f.tunnelMutation(f.ctx, "tunnel.update", a.ID, nil, &patch)
+	expectCode(t, err, "domain_conflict")
+	// Exercise both orders independently of generated database IDs.
+	expectCode(t, conflictError([]conflict{{Code: "lb_group_mismatch"}, {Code: "domain_conflict"}}), "domain_conflict")
+	expectCode(t, conflictError([]conflict{{Code: "domain_conflict"}, {Code: "lb_group_mismatch"}}), "domain_conflict")
+	ok, cs, err = check(object{"options": object{}, "apply_to_group": true}, true)
+	if err != nil || ok {
+		t.Fatalf("group apply must still reject external conflicts: %v %v", ok, err)
+	}
+	checkIDs(cs, map[string]string{external.ID: "domain_conflict"})
 }

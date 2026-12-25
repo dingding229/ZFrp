@@ -90,57 +90,30 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				return err
 			}
 		} else {
-			if err := checkShape(&t, false); err != nil {
-				return err
-			}
-			if isPrivate(t.Type) && t.Secrets.SecretKey == "" {
-				return invalid("secrets.secret_key", "私有隧道密钥不能为空")
-			}
 			s, err := m.Servers.Get(ctx, tx, t.FrpsID)
 			if err != nil {
 				return err
 			}
-			others, err := readRows(ctx, tx, scanTunnel, tunnelSelect+` WHERE frps_id=? AND id<>? ORDER BY id`, t.FrpsID, t.ID)
+			var original *tunnelRow
+			if !create {
+				original = &previous
+			}
+			members, cs, port, err := m.planTunnelChange(ctx, tx, s, &t, original, p != nil && p.ApplyToGroup.value, conflictChecks{keys: true, options: true})
 			if err != nil {
 				return err
 			}
-			var peers map[int]tunnelRow
-			if p != nil && p.ApplyToGroup.value {
-				if previous.LBGroup == "" || previous.LBGroup != t.LBGroup {
-					return invalid("apply_to_group", "仅可就地修改已有组的共享字段；不能同时改变组成员资格")
-				}
-				peers = map[int]tunnelRow{}
-				nongroup := make([]tunnelRow, 0, len(others))
-				for i, other := range others {
-					if other.LBGroup != t.LBGroup || other.Type != t.Type {
-						nongroup = append(nongroup, other)
-						continue
-					}
-					if err := m.open(&other); err != nil {
-						return err
-					}
-					peers[i] = other
-				}
-				// Preview the complete resulting group, not a sequence of intermediate
-				// states. In particular a requested null TCP port allocates once for all.
-				if t.Type == "tcp" && t.RemotePort == nil {
-					if err := m.assignAndCheck(ctx, tx, s, &t, nongroup, previous.LBGroup); err != nil {
-						return err
-					}
-				}
-				for i, member := range peers {
-					others[i] = member
-					copySharedFields(&others[i], t)
-					if err := checkShape(&others[i], false); err != nil {
-						return err
-					}
-				}
+			if len(cs) > 0 {
+				return conflictError(cs)
 			}
-			if err := m.assignAndCheck(ctx, tx, s, &t, others, previous.LBGroup); err != nil {
-				return err
+			if isPort(t.Type) && t.RemotePort == nil {
+				t.RemotePort = port
 			}
-			for i, old := range peers {
-				next := &others[i]
+			for _, member := range members {
+				old, next := member.before, &member.after
+				if isPort(t.Type) {
+					next.RemotePort = t.RemotePort
+				}
+
 				if reflect.DeepEqual(groupFields(old), groupFields(*next)) {
 					continue
 				}
@@ -236,22 +209,58 @@ func copySharedFields(dst *tunnelRow, src tunnelRow) {
 	dst.Secrets.ResponseHeaders = maps.Clone(f.Response)
 }
 
-func (m *Module) assignAndCheck(ctx context.Context, q store.Querier, s frps.Server, t *tunnelRow, others []tunnelRow, originalGroup string) error {
+// planTunnelChange is shared by advisory checks and transactional saves. With
+// group apply, validation sees the projected peers rather than old listeners.
+// In particular a null TCP port is allocated once, against group outsiders.
+type memberChange struct{ before, after tunnelRow }
+
+func (m *Module) planTunnelChange(ctx context.Context, q store.Querier, s frps.Server, t *tunnelRow, original *tunnelRow, apply bool, checks conflictChecks) ([]memberChange, []conflict, *int, error) {
+	originalGroup := ""
+	if original != nil && original.ID == t.ID && original.FrpsID == t.FrpsID && original.Type == t.Type && original.LBGroup == t.LBGroup {
+		originalGroup = original.LBGroup
+	}
+	if apply && originalGroup == "" {
+		return nil, nil, nil, invalid("apply_to_group", "仅可就地修改已有组的共享字段；不能同时改变组成员资格")
+	}
+	if original != nil && !validName(t.Name) {
+		return nil, nil, nil, invalid("name", "名称须为 1 至 64 字符且不能全为空白")
+	}
+	if err := checkShape(t, !checks.keys); err != nil {
+		return nil, nil, nil, err
+	}
+	if checks.keys && isPrivate(t.Type) && t.Secrets.SecretKey == "" {
+		return nil, nil, nil, invalid("secrets.secret_key", "私有隧道密钥不能为空")
+	}
+	others, err := readRows(ctx, q, scanTunnel, tunnelSelect+` WHERE frps_id=? AND id<>? ORDER BY id`, t.FrpsID, t.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var members []memberChange
+	if apply {
+		for i, old := range others {
+			if old.LBGroup != originalGroup || old.Type != t.Type {
+				continue
+			}
+			if checks.keys {
+				if err := m.open(&old); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+			next := old
+			copySharedFields(&next, *t)
+			if err := checkShape(&next, !checks.keys); err != nil {
+				return nil, nil, nil, err
+			}
+			others[i] = next
+			members = append(members, memberChange{old, next})
+		}
+	}
 	blocked, err := m.blockedProxyPorts(ctx, q, s, t.Type)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
-	cs, port, err := m.analyze(s, *t, others, blocked, true, originalGroup)
-	if err != nil {
-		return err
-	}
-	if len(cs) > 0 {
-		return conflictError(cs)
-	}
-	if isPort(t.Type) && t.RemotePort == nil {
-		t.RemotePort = port
-	}
-	return nil
+	cs, port, err := m.analyze(s, *t, others, blocked, checks, originalGroup)
+	return members, cs, port, err
 }
 
 func (m *Module) persistMutation(ctx context.Context, q store.Querier, previous tunnelRow, t *tunnelRow, create bool, toDeploy, changedIDs map[string]bool) error {

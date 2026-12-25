@@ -199,17 +199,18 @@ func (m *Module) deleteTunnel(w http.ResponseWriter, r *http.Request) error {
 }
 
 type checkRequest struct {
-	ApplyToGroup    bool     `json:"apply_to_group"`
-	FrpcID          string   `json:"frpc_id"`
-	Type            string   `json:"type"`
-	Exclude         string   `json:"exclude_tunnel_id"`
-	Name            string   `json:"name"`
-	RemotePort      *int     `json:"remote_port"`
-	CustomDomains   []string `json:"custom_domains"`
-	Subdomain       *string  `json:"subdomain"`
-	LBGroup         string   `json:"lb_group"`
-	Locations       []string `json:"locations"`
-	RouteByHTTPUser string   `json:"route_by_http_user"`
+	ApplyToGroup    bool                 `json:"apply_to_group"`
+	FrpcID          string               `json:"frpc_id"`
+	Type            string               `json:"type"`
+	Exclude         string               `json:"exclude_tunnel_id"`
+	Name            fieldPatch[string]   `json:"name"`
+	RemotePort      fieldPatch[*int]     `json:"remote_port"`
+	CustomDomains   fieldPatch[[]string] `json:"custom_domains"`
+	Subdomain       fieldPatch[*string]  `json:"subdomain"`
+	LBGroup         fieldPatch[string]   `json:"lb_group"`
+	Options         fieldPatch[options]  `json:"options"`
+	Locations       fieldPatch[[]string] `json:"locations"`
+	RouteByHTTPUser fieldPatch[string]   `json:"route_by_http_user"`
 }
 
 func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
@@ -221,51 +222,48 @@ func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
 	if in.FrpcID == "" {
 		return invalid("frpc_id", "请选择 frpc")
 	}
-	t := tunnelRow{ID: in.Exclude, FrpcID: in.FrpcID, Type: in.Type, fields: fields{Name: in.Name, RemotePort: in.RemotePort, CustomDomains: in.CustomDomains, Subdomain: in.Subdomain, LBGroup: in.LBGroup, Options: options{Locations: in.Locations, RouteByHTTPUser: in.RouteByHTTPUser}}}
-	if err := checkShape(&t, true); err != nil {
-		return err
+	if in.ApplyToGroup && in.Exclude == "" {
+		return invalid("apply_to_group", "整组检查必须指定正在编辑的隧道")
+	}
+	if in.Options.set && (in.Locations.set || in.RouteByHTTPUser.set) {
+		return invalid("options", "不能同时使用 options 与平铺的路由字段")
 	}
 	c, err := m.Clients.Get(ctx, m.DB, in.FrpcID)
 	if err != nil {
 		return err
 	}
-	originalGroup := ""
+	s, err := m.Servers.Get(ctx, m.DB, c.FrpsID)
+	if err != nil {
+		return err
+	}
+	t := tunnelRow{FrpcID: c.ID, FrpsID: c.FrpsID, Type: in.Type}
+	var original *tunnelRow
 	if in.Exclude != "" {
 		old, err := getTunnel(ctx, m.DB, in.Exclude)
 		if err != nil {
 			return err
 		}
-		if old.FrpcID != c.ID || old.Type != in.Type {
+		if old.FrpcID != c.ID || old.FrpsID != c.FrpsID || old.Type != in.Type {
 			return invalid("exclude_tunnel_id", "只能排除正在编辑的同类型隧道")
 		}
-		originalGroup = old.LBGroup
+		original = &old
+		t = old
 	}
-	s, err := m.Servers.Get(ctx, m.DB, c.FrpsID)
+	in.Name.apply(&t.Name)
+	in.RemotePort.apply(&t.RemotePort)
+	in.CustomDomains.apply(&t.CustomDomains)
+	in.Subdomain.apply(&t.Subdomain)
+	in.LBGroup.apply(&t.LBGroup)
+	in.Options.apply(&t.Options)
+	in.Locations.apply(&t.Options.Locations)
+	in.RouteByHTTPUser.apply(&t.Options.RouteByHTTPUser)
+	// The check endpoint does not accept secrets. Save also validates any
+	// credentials and header values in the same transaction as the mutation.
+	_, cs, p, err := m.planTunnelChange(ctx, m.DB, s, &t, original, in.ApplyToGroup, conflictChecks{options: original != nil || in.Options.set})
 	if err != nil {
 		return err
 	}
-	others, err := readRows(ctx, m.DB, scanTunnel, tunnelSelect+` WHERE frps_id=? AND id<>? ORDER BY id`, s.ID, t.ID)
-	if err != nil {
-		return err
-	}
-	if in.ApplyToGroup {
-		if originalGroup == "" || originalGroup != t.LBGroup {
-			return invalid("apply_to_group", "仅可就地修改已有组的共享字段；不能同时改变组成员资格")
-		}
-		for i := range others {
-			if others[i].LBGroup == originalGroup && others[i].Type == t.Type {
-				copySharedFields(&others[i], t)
-			}
-		}
-	}
-	blocked, err := m.blockedProxyPorts(ctx, m.DB, s, t.Type)
-	if err != nil {
-		return err
-	}
-	cs, p, err := m.analyze(s, t, others, blocked, false, originalGroup)
-	if err != nil {
-		return err
-	}
+
 	return httpapi.WriteJSON(w, http.StatusOK, struct {
 		OK        bool       `json:"ok"`
 		Suggested *int       `json:"suggested_port"`
