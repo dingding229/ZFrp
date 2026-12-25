@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ArrowRight, CheckCircle2, Terminal } from 'lucide-vue-next'
+import { ArrowRight, CheckCircle2, KeyRound, Terminal } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
+  NCheckbox,
   NForm,
   NFormItem,
   NIcon,
@@ -19,6 +20,9 @@ import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert } from '@/components'
 
 type EnrollmentCreated = Schemas['EnrollmentCreated']
+type EnrollmentCreateWithInsecure = Schemas['EnrollmentCreate'] & {
+  allow_insecure?: boolean
+}
 type NodeRole = Schemas['NodeRole']
 type NodeItem = Schemas['Node']
 
@@ -37,15 +41,44 @@ const router = useRouter()
 const submitting = ref(false)
 const submitError = ref<unknown>(null)
 const result = ref<EnrollmentCreated | null>(null)
+const settingsPublicUrl = ref<string | null>(null)
+let settingsSeq = 0
 
 const form = reactive({
   node_name: '',
   role: 'frpc' as NodeRole,
   expires_in_minutes: 30 as number | null,
+  allow_insecure: false,
 })
 
 const isReEnroll = computed(() => Boolean(props.targetNode))
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
+
+const effectivePanelUrl = computed(() => {
+  const custom = settingsPublicUrl.value?.trim()
+  if (custom) return custom
+  return typeof window !== 'undefined' ? window.location.origin : ''
+})
+
+const isHttpPanelUrl = computed(
+  () => Boolean(effectivePanelUrl.value) && !effectivePanelUrl.value.toLowerCase().startsWith('https://'),
+)
+
+const isCommandBlockedByHttp = computed(() =>
+  Boolean(result.value?.install_command?.trimStart().startsWith('#')),
+)
+
+async function loadPanelUrlSetting() {
+  const seq = ++settingsSeq
+  try {
+    const s = await unwrap(api.GET('/settings'))
+    if (seq !== settingsSeq) return
+    settingsPublicUrl.value = s.public_url?.trim() || null
+  } catch {
+    if (seq !== settingsSeq) return
+    settingsPublicUrl.value = null
+  }
+}
 
 watch(
   () => props.show,
@@ -53,6 +86,7 @@ watch(
     if (open) {
       submitError.value = null
       result.value = null
+      settingsPublicUrl.value = null
       if (props.targetNode) {
         form.node_name = props.targetNode.name
         form.role = props.targetNode.role
@@ -61,9 +95,13 @@ watch(
         form.role = props.defaultRole ?? 'frpc'
       }
       form.expires_in_minutes = 30
+      form.allow_insecure = false
+      void loadPanelUrlSetting()
     } else {
+      settingsSeq += 1
       result.value = null
       submitError.value = null
+      form.allow_insecure = false
     }
   },
   { immediate: true },
@@ -73,20 +111,20 @@ const nextStepGuidance = computed(() => {
   const role = result.value?.enrollment.role ?? form.role
   if (role === 'frps') {
     return {
-      text: '在公网节点执行上方安装命令。待设备在列表显示“在线”后，前往「服务端」页面新建 frps 实例。',
+      text: '先复制上方「一次性注册码」与安装命令并在公网节点执行（脚本提示输入时粘贴注册码）。待设备显示“在线”后，前往「服务端」页面新建 frps 实例。',
       actionLabel: '前往「服务端」',
       to: { name: 'frps', query: { action: 'create' } },
     }
   }
   if (role === 'hybrid') {
     return {
-      text: '在目标设备执行上方安装命令。设备上线后，可在「服务端」新建 frps，也可在此页为设备连接 frps。',
+      text: '先复制上方「一次性注册码」与安装命令并在目标设备执行（脚本提示输入时粘贴注册码）。设备上线后，可在「服务端」新建 frps，也可在此页为设备连接 frps。',
       actionLabel: '前往「服务端」',
       to: { name: 'frps' },
     }
   }
   return {
-    text: '在内网设备执行上方安装命令。待设备显示“在线”后，点击「连接 frps」将其连接到服务端。',
+    text: '先复制上方「一次性注册码」与安装命令并在内网设备执行（脚本提示输入时粘贴注册码）。待设备显示“在线”后，点击「连接 frps」将其连接到服务端。',
     actionLabel: null,
     to: null,
   }
@@ -101,8 +139,11 @@ async function handleCreate() {
 
   submitting.value = true
   try {
-    const body: Schemas['EnrollmentCreate'] = {
+    const body: EnrollmentCreateWithInsecure = {
       expires_in_minutes: form.expires_in_minutes ?? 30,
+    }
+    if (isHttpPanelUrl.value && form.allow_insecure) {
+      body.allow_insecure = true
     }
     if (props.targetNode) {
       body.node_id = props.targetNode.id
@@ -110,7 +151,9 @@ async function handleCreate() {
       body.node_name = form.node_name.trim()
       body.role = form.role
     }
-    const created = await unwrap(api.POST('/enrollments', { body }))
+    const created = await unwrap(
+      api.POST('/enrollments', { body: body as Schemas['EnrollmentCreate'] }),
+    )
     result.value = created
     emit('created', created)
   } catch (err) {
@@ -201,36 +244,54 @@ function goNextRoute() {
             style="width: 100%"
           />
         </NFormItem>
+
+        <NAlert v-if="isHttpPanelUrl" type="warning" title="面板使用 HTTP 地址，存在明文传输风险">
+          <div class="insecure-confirm-box">
+            <span>
+              当前面板地址（<span class="mono">{{ effectivePanelUrl }}</span>）未使用 HTTPS，注册码及节点凭证将在网络中明文传输。未勾选时仍可生成注册码，但不会生成可执行的单文件安装命令；勾选确认风险后再创建即可生成安装命令（allow_insecure=true）。
+            </span>
+            <NCheckbox v-model:checked="form.allow_insecure" :disabled="submitting">
+              我已了解明文传输风险，允许通过 HTTP 传输注册码和凭证以生成安装命令（allow_insecure）
+            </NCheckbox>
+          </div>
+        </NAlert>
       </NForm>
     </div>
 
     <div v-else class="enroll-result">
-      <NAlert type="warning" title="请立即保存或执行命令">
-        注册码原文只在此时展示一次，关闭窗口后将无法再次查看完整命令。
+      <NAlert type="warning" title="请立即复制注册码与安装命令（注册码只显示一次）">
+        为防止注册码残留于命令行历史和进程列表，单文件安装命令与 Docker Compose 示例不再包含注册码；执行安装脚本并在终端提示输入时粘贴下方注册码，关闭本窗口后将无法再次查看。
       </NAlert>
 
       <div class="cmd-block">
         <div class="cmd-header">
-          <span class="cmd-label">一次性注册码</span>
-          <CopyButton :text="result.code" label="复制注册码" />
+          <span class="cmd-label">
+            <NIcon :component="KeyRound" :size="15" aria-hidden="true" />
+            一次性注册码（执行命令出现输入提示时粘贴）
+          </span>
+          <CopyButton :text="result.code" label="复制注册码" type="primary" />
         </div>
         <pre class="cmd-pre mono">{{ result.code }}</pre>
       </div>
 
-      <div class="cmd-block">
+      <NAlert v-if="isCommandBlockedByHttp" type="warning" title="未生成可执行单文件安装命令">
+        {{ result.install_command.replace(/^#\s*/, '') }}（可配合下方 Docker Compose 使用注册码，或关闭后勾选「允许明文传输」重新创建以获取单文件安装命令。）
+      </NAlert>
+
+      <div v-else class="cmd-block">
         <div class="cmd-header">
           <span class="cmd-label">
             <NIcon :component="Terminal" :size="15" aria-hidden="true" />
-            单文件一键安装命令
+            单文件一键安装命令（不含注册码，运行时粘贴）
           </span>
-          <CopyButton :text="result.install_command" label="复制安装命令" type="primary" />
+          <CopyButton :text="result.install_command" label="复制安装命令" />
         </div>
         <pre class="cmd-pre mono">{{ result.install_command }}</pre>
       </div>
 
       <div class="cmd-block">
         <div class="cmd-header">
-          <span class="cmd-label">Docker Compose 示例</span>
+          <span class="cmd-label">Docker Compose 示例（需在 .env 填入 ZFRP_ENROLL_CODE）</span>
           <CopyButton :text="result.compose" label="复制 Compose" />
         </div>
         <pre class="cmd-pre mono">{{ result.compose }}</pre>
@@ -284,6 +345,12 @@ function goNextRoute() {
 
 .mb-alert {
   margin-bottom: 4px;
+}
+
+.insecure-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .cmd-block {
