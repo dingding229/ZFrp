@@ -1,0 +1,237 @@
+package auth
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"database/sql"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/httpapi"
+	"github.com/dingding229/ZFrp/backend/internal/secret"
+	"github.com/dingding229/ZFrp/backend/internal/store"
+)
+
+const setupRequest = `{"setup_token":"fixture-initialization","username":"owner","password":"fictional long password"}`
+const loginRequest = `{"username":"owner","password":"fictional long password"}`
+
+type authFixture struct {
+	*Module
+	handler http.Handler
+}
+
+func (f authFixture) AuthenticateAgent(*http.Request) (httpapi.Principal, error) {
+	return httpapi.Principal{}, apierr.Unauthorized()
+}
+
+func fixture(t *testing.T) *authFixture {
+	t.Helper()
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "zfrp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	box, err := secret.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	f := &authFixture{Module: New(Deps{DB: db, Log: log, Secrets: box, SetupToken: "fixture-initialization"})}
+	f.handler, err = httpapi.New(httpapi.Options{Log: log, AdminAuth: f, AgentAuth: f, Ready: db.PingContext, Modules: []httpapi.Module{f}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *authFixture) request(method, path, body string, cookie *http.Cookie, edit func(*http.Request)) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "http://panel.example"+httpapi.Prefix+path, strings.NewReader(body))
+	r.RemoteAddr = "192.0.2.10:12345"
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	if edit != nil {
+		edit(r)
+	}
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	return w
+}
+
+func expectStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status %d, want %d: %s", w.Code, status, w.Body.String())
+	}
+}
+
+func findCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range w.Result().Cookies() {
+		if c.Name == cookieName {
+			return c
+		}
+	}
+	t.Fatal("no session cookie")
+	return nil
+}
+
+func TestSetupRequiresCodeAndHasSingleWinner(t *testing.T) {
+	f := fixture(t)
+	w := f.request("GET", "/auth/setup", "", nil, nil)
+	expectStatus(t, w, http.StatusOK)
+	if !strings.Contains(w.Body.String(), `"initialized":false`) {
+		t.Fatal(w.Body.String())
+	}
+	for _, token := range []string{"", "wrong"} {
+		w = f.request("POST", "/auth/setup", strings.Replace(setupRequest, "fixture-initialization", token, 1), nil, nil)
+		expectStatus(t, w, http.StatusForbidden)
+		if len(w.Result().Cookies()) != 0 {
+			t.Fatal("invalid setup issued a session")
+		}
+	}
+	var wg sync.WaitGroup
+	results := make(chan int, 2)
+	for range 2 {
+		wg.Go(func() { results <- f.request("POST", "/auth/setup", setupRequest, nil, nil).Code })
+	}
+	wg.Wait()
+	close(results)
+	counts := map[int]int{}
+	for status := range results {
+		counts[status]++
+	}
+	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != 1 {
+		t.Fatal(counts)
+	}
+	for _, table := range []string{"admin", "sessions", "audit_logs"} {
+		var n int
+		if err := f.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("%s: count %d, err %v", table, n, err)
+		}
+	}
+}
+
+func TestLoginRotatesSessionAndStoresOnlyHashes(t *testing.T) {
+	f := fixture(t)
+	fixation := &http.Cookie{Name: cookieName, Value: randomToken(32)}
+	w := f.request("POST", "/auth/setup", setupRequest, fixation, func(r *http.Request) { r.TLS = &tls.ConnectionState{} })
+	expectStatus(t, w, http.StatusCreated)
+	first := findCookie(t, w)
+	if first.Value == fixation.Value || !first.Secure || !first.HttpOnly || first.SameSite != http.SameSiteStrictMode || first.Domain != "" {
+		t.Fatal("invalid session cookie policy")
+	}
+	expectStatus(t, f.request("GET", "/auth/me", "", fixation, nil), http.StatusUnauthorized)
+	expectStatus(t, f.request("GET", "/auth/me", "", first, nil), http.StatusOK)
+	w = f.request("POST", "/auth/login", loginRequest, first, func(r *http.Request) {
+		r.Header.Set("Origin", "https://panel.example")
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	})
+	expectStatus(t, w, http.StatusOK)
+	second := findCookie(t, w)
+	if !second.Secure || second.Value == first.Value {
+		t.Fatal("session not rotated with Secure cookie behind TLS termination")
+	}
+	expectStatus(t, f.request("GET", "/auth/me", "", first, nil), http.StatusUnauthorized)
+	var stored []byte
+	var sid, password string
+	err := f.DB.QueryRowContext(t.Context(), `SELECT sessions.id, token_hash, password_hash FROM sessions CROSS JOIN admin`).Scan(&sid, &stored, &password)
+	want := sha256.Sum256([]byte(second.Value))
+	if err != nil || string(stored) != string(want[:]) || sid == second.Value || !strings.HasPrefix(password, passwordPrefix) || strings.Contains(password, "fictional long password") {
+		t.Fatalf("unexpected stored session or password representation (%v)", err)
+	}
+	w = f.request("GET", "/auth/sessions", "", second, nil)
+	expectStatus(t, w, http.StatusOK)
+	if strings.Contains(w.Body.String(), second.Value) || !strings.Contains(w.Body.String(), `"current":true`) {
+		t.Fatal("invalid session list")
+	}
+	expectStatus(t, f.request("POST", "/auth/logout", "", second, func(r *http.Request) {
+		r.Header.Set("Origin", "https://attacker.example")
+	}), http.StatusForbidden)
+	w = f.request("POST", "/auth/logout", "", second, nil)
+	expectStatus(t, w, http.StatusNoContent)
+	if findCookie(t, w).MaxAge >= 0 {
+		t.Fatal("logout did not clear cookie")
+	}
+	expectStatus(t, f.request("GET", "/auth/me", "", second, nil), http.StatusUnauthorized)
+}
+
+func TestUnknownUserAndWrongPasswordSameError(t *testing.T) {
+	f := fixture(t)
+	missing := f.request("POST", "/auth/login", loginRequest, nil, nil)
+	expectStatus(t, f.request("POST", "/auth/setup", setupRequest, nil, nil), http.StatusCreated)
+	unknown := f.request("POST", "/auth/login", strings.Replace(loginRequest, "owner", "not-owner", 1), nil, nil)
+	bad := f.request("POST", "/auth/login", strings.Replace(loginRequest, "fictional long password", "wrong password", 1), nil, nil)
+	for _, w := range []*httptest.ResponseRecorder{missing, unknown, bad} {
+		expectStatus(t, w, http.StatusUnauthorized)
+		if !strings.Contains(w.Body.String(), `"code":"invalid_credentials"`) || len(w.Result().Cookies()) != 0 {
+			t.Fatal(w.Body.String())
+		}
+	}
+}
+
+func TestExpiredSessionAndCrossSiteLoginDenied(t *testing.T) {
+	f := fixture(t)
+	w := f.request("POST", "/auth/setup", setupRequest, nil, nil)
+	expectStatus(t, w, http.StatusCreated)
+	cookie := findCookie(t, w)
+	for _, site := range []string{"cross-site", "same-site"} {
+		w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", site)
+		})
+		expectStatus(t, w, http.StatusForbidden)
+	}
+	w = f.request("POST", "/auth/login", loginRequest, nil, func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") })
+	expectStatus(t, w, http.StatusUnsupportedMediaType)
+	if _, err := f.DB.ExecContext(t.Context(), `UPDATE sessions SET expires_at = ?`, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	expectStatus(t, f.request("GET", "/auth/me", "", cookie, nil), http.StatusUnauthorized)
+}
+
+func TestAuditorRedactsNestedDetailsAndUsesTransaction(t *testing.T) {
+	f := fixture(t)
+	entry := AuditEntry{Actor: "system", Action: "test.fixture", Detail: map[string]any{
+		"count": 1, "nested": []any{map[string]string{"authToken": "fake access token", "private-key": "fake private key", "recoveryCodes": "fake recovery codes"}},
+		"options": struct{ Password string }{"fake database password"},
+	}}
+	rollback := errors.New("test rollback")
+	err := f.DB.Tx(t.Context(), func(tx *sql.Tx) error {
+		if err := f.Record(t.Context(), tx, entry); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT count(*) FROM audit_logs`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("audit did not roll back: %d, %v", count, err)
+	}
+	if err := f.Record(context.Background(), nil, entry); err != nil {
+		t.Fatal(err)
+	}
+	var detail string
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT detail FROM audit_logs`).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(detail, "fake ") || strings.Count(detail, "[已脱敏]") != 4 || !strings.Contains(detail, `"count":1`) {
+		t.Fatal(detail)
+	}
+}
