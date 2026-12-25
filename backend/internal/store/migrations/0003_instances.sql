@@ -12,14 +12,28 @@ CREATE TABLE instances (
     actual_version       TEXT NOT NULL DEFAULT '',
     latest_revision      INTEGER NOT NULL DEFAULT 0,    -- 已分配的最大修订号
     applied_revision     INTEGER NOT NULL DEFAULT 0,    -- agent 确认正在使用的修订号
+    latest_seq           INTEGER NOT NULL DEFAULT 0,    -- 已分配的最大命令序号
     last_error           TEXT NOT NULL DEFAULT '',
     status_at            INTEGER,
     deleting_at          INTEGER,                       -- 非空：等待 agent 确认移除
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL,
     UNIQUE (node_id, kind, name),
-    UNIQUE (id, kind)
+    UNIQUE (id, kind),
+    UNIQUE (id, kind, node_id)                          -- 供 frpc_clients 引用，保证两处节点一致
 ) STRICT;
+
+-- agent 上报、但面板没有记录的实例，通常出现在恢复旧备份之后。只隔离，由管理员确认后才移除。
+CREATE TABLE orphan_instances (
+    node_id       TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+    instance_id   TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('frps', 'frpc')),
+    report        TEXT NOT NULL,                        -- 最近一次 InstanceReport，JSON
+    removing_at   INTEGER,                              -- 非空：管理员已确认，等待 agent 移除
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL,
+    PRIMARY KEY (node_id, instance_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE config_revisions (
     instance_id    TEXT NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
@@ -68,7 +82,7 @@ CREATE TABLE frps_allow_ports (
 CREATE TABLE frpc_clients (
     id                 TEXT PRIMARY KEY,
     kind               TEXT NOT NULL DEFAULT 'frpc' CHECK (kind = 'frpc'),
-    node_id            TEXT NOT NULL REFERENCES nodes (id) ON DELETE RESTRICT,
+    node_id            TEXT NOT NULL,                   -- 必须与 instances.node_id 相同
     frps_id            TEXT NOT NULL REFERENCES frps_servers (id) ON DELETE RESTRICT,
     transport_protocol TEXT NOT NULL DEFAULT 'tcp'
                        CHECK (transport_protocol IN ('tcp', 'kcp', 'quic', 'websocket', 'wss')),
@@ -77,6 +91,6 @@ CREATE TABLE frpc_clients (
     updated_at         INTEGER NOT NULL,
     UNIQUE (node_id, frps_id),
     UNIQUE (id, frps_id),
-    FOREIGN KEY (id, kind) REFERENCES instances (id, kind) ON DELETE CASCADE
+    FOREIGN KEY (id, kind, node_id) REFERENCES instances (id, kind, node_id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX idx_frpc_clients_frps ON frpc_clients (frps_id);

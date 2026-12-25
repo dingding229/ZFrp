@@ -36,12 +36,12 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 | `auth` | 登录、会话、两步验证、审计 | `admin` `admin_recovery_codes` `sessions` `login_attempts` `audit_logs` |
 | `settings` | 可在界面修改的全局设置 | `settings` |
 | `node` | 节点、注册、凭证、agent 连接、命令、事件 | `nodes` `node_credentials` `enrollments` `node_commands` `node_events` |
-| `instance` | 实例状态、修订、下发与对账 | `instances` `config_revisions` |
+| `instance` | 实例状态、修订、下发与对账 | `instances` `orphan_instances` `config_revisions` |
 | `frps` | frps 参数与配置渲染 | `frps_servers` `frps_allow_ports` |
 | `frpc` | frpc 公共参数与配置渲染 | `frpc_clients` |
 | `tunnel` | 隧道、访问端、冲突检查 | `tunnels` `tunnel_domains` `visitors` |
 | `logs` | 从 agent 读取和转发 frp 日志 | 无 |
-| `stats` | 流量累计与查询 | `traffic_cursors` `traffic_hourly` `traffic_daily` |
+| `stats` | 流量累计与查询 | `traffic_streams` `traffic_cursors` `traffic_hourly` `traffic_daily` |
 | `alert` | 告警规则、渠道、发送 | `alert_*` |
 | `backup` | 备份、定时、恢复 | `backups` `backup_schedule` |
 | `release` | frp 官方版本、校验值、版本切换任务 | `frp_releases` `frp_release_assets` `upgrade_jobs` `upgrade_job_items` |
@@ -98,15 +98,20 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 1. 业务模块在一个事务里改自己的表，并调用 `instance.RequestDeploy`。
 2. `instance` 合并短时间内的多次请求，调用 `Renderer` 生成完整配置，写成新修订并创建命令。
    渲染结果与当前修订一致则不下发。
-3. 在线则立即发送；离线则等重连。重连时先对账，只发送最新修订，较旧的标记为 `superseded`。
+3. 在线则立即发送；离线则等重连。只发送最新修订，较旧的标记为 `superseded`。
 4. agent 依次执行：
    1. 核对摘要与修订号；
    2. 写入候选配置，用目标版本的 `frps/frpc verify` 校验。失败则结束，运行中的进程不受影响；
-   3. 保留当前配置为备份，原子替换；
+   3. 先持久记录旧配置、旧版本和旧期望状态，再切换（切换日志见 [agent-protocol.md](agent-protocol.md)）；
    4. 生效：frpc 仅隧道或访问端变化时调用 `/api/reload`；frpc 公共字段变化、frps 任何变化都重启进程；
    5. 健康检查：进程稳定运行、本地接口可用；frpc 还需已登录 frps（frps 不可达不算失败，见下）；
    6. 失败则恢复备份并重新生效，返回 `rolled_back`；恢复也失败返回 `rollback_failed`。
-5. 面板更新修订状态。失败后不自动重试同一修订，由管理员修改或点“重新下发”。
+5. 面板更新修订状态。失败后不自动重试同一修订，由管理员修改或点“重新下发”；
+   唯一例外是 `interrupted`（agent 中途重启，与配置无关），自动以新修订重试一次。
+
+**一次改动可能影响多个 frpc。** 删除或修改隧道会影响指向它的访问端，这些访问端可能在其他设备上。
+必须在同一事务中先查出全部受影响的 frpc（隧道所属的，加上所有目标为它的访问端所属的），
+再执行删除或修改，最后对每一个调用 `RequestDeploy`。先删后查会因级联删除而漏掉其他设备。
 
 判断标准：
 
@@ -138,6 +143,7 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 
 frps 的流量计数保存在内存中，按 frps 所在机器的日期归零，重启也归零。agent 定期上报当日累计值、日期和进程启动标识，
 面板与上次样本比较：日期和标识都相同且数值未变小时取差值，否则取当前值。
+样本按 agent 持久保存的序号去重和排序，设备时钟回拨不会丢数据；去重、游标、汇总在同一事务中更新，提交后才回复 ack。
 最后一次采样到重启或零点之间的流量会丢失，误差上限为一个采样周期。
 
 ### 备份与恢复
@@ -145,26 +151,80 @@ frps 的流量计数保存在内存中，按 frps 所在机器的日期归零，
 - 备份包含数据库快照（`VACUUM INTO`）和主密钥，用管理员输入的口令经 argon2id 派生密钥后加密。
 - `pre_restore`、`pre_migration` 自动备份无人输入口令，用主密钥加密，只能在本机恢复。
 - 恢复：完整校验 → 备份当前数据 → 写入 `restore-pending` → 面板在进程内重启 → 打开数据库前替换文件。
-- 恢复后，备份之后接入的节点需要重新注册。agent 拒绝比已见过的更小的修订号，面板据此把修订号提高后重新下发。
+- 恢复时把数据库中所有未结束的命令标记为 `expired`，不重发备份时刻的旧命令。
+- 恢复后，备份之后接入或更换过凭证的节点需要重新注册。面板按 agent 上报的最大序号和修订号提高自己的计数，再重新下发。
+- 备份之后新建的实例在面板中没有记录，但仍在设备上运行。它们列为“未记录的实例”，由管理员确认后才移除，不会自动删除。
 
 ## 安全设计
 
 | 项目 | 做法 |
 |---|---|
-| 初始化 | 必须提供启动日志中的初始化码（或 `ZFRP_SETUP_TOKEN`），防止他人抢先创建管理员 |
+| 初始化 | 必须提供启动日志中的一次性随机初始化码，或自行设置的 `ZFRP_SETUP_TOKEN`（至少 16 个字符的随机值），防止他人抢先创建管理员 |
 | 密码 | argon2id |
-| 会话 | 随机令牌，库中只存 SHA-256；HttpOnly、SameSite=Strict；改密码后其他会话失效 |
+| 会话 | 随机令牌，库中只存 SHA-256；HttpOnly、SameSite=Strict，对外地址为 HTTPS 时带 Secure；改密码后其他会话失效 |
 | 登录保护 | 按来源 IP 限速；可选 TOTP 与一次性恢复码，验证码不可重复使用 |
-| 跨站请求 | `http.CrossOriginProtection` 拒绝跨站写请求；WebSocket 另行核对 Origin |
+| 跨站请求 | 拒绝浏览器的跨站写请求；WebSocket 用相同规则核对 Origin，见“对外地址” |
 | 真实 IP | 仅当直接来源在 `ZFRP_TRUSTED_PROXIES` 中才采用 `X-Forwarded-For` |
+| 隧道的头 | 请求头、响应头的值可能是密钥，一律加密存储、只写不读，接口、修订详情和审计只显示名称 |
 | 敏感字段 | AES-256-GCM，附带用途标识防止密文挪用；主密钥为 `secret.key`（0600） |
 | 主密钥缺失 | 数据库已存在但密钥不在时拒绝启动，不会生成新密钥 |
+| 数据目录 | 面板运行期间独占加锁，第二个进程直接报错退出 |
 | 节点凭证 | 每台独立，可单独吊销；默认要求 HTTPS |
 | 日志 | 按字段名脱敏；不记录查询参数与请求体；frp 日志由 agent 脱敏后再上传 |
 | frp 程序 | 核对官方 SHA256 后才解压，解压时拒绝越界路径与链接 |
 | 容器 | 面板以非 root 运行、只读根文件系统、去除全部 capability |
 
 **吊销节点凭证不等于断开隧道。** 设备仍持有 frp token。要彻底阻止一台设备，应同时更换对应 frps 的 token。
+
+### 对外地址
+
+`ZFRP_PUBLIC_URL` 是浏览器访问面板的地址，不含路径。
+
+| | 已设置 | 未设置（直接连接） |
+|---|---|---|
+| Cookie 的 Secure | 地址为 `https` 时带 | 本次连接为 TLS 时带 |
+| 写请求与 WebSocket 的 Origin | 必须与该地址完全相同，不看 Host | 与请求的 Host 相同 |
+
+不根据 `X-Forwarded-Proto` 或 `X-Forwarded-Host` 判断。WebSocket 请求必须带 Origin。
+经反向代理提供 HTTPS 时必须设置它，否则 Cookie 不带 Secure。未设置时面板启动会输出一条告警，
+直接访问面板可以忽略，在 HTTPS 反向代理后面则应立即补上并重启。
+
+### 反向代理
+
+- 面板使用**独立的主机名**和 HTTPS。不要与不可信的隧道共用主机名，端口不同也不行：Cookie 不按端口隔离，
+  同一主机名上的其他服务能收到面板的会话 Cookie。
+- 两步验证和登录限速完成之前，不要把面板暴露到公网。
+- 将代理所在网段填入 `ZFRP_TRUSTED_PROXIES`，否则登录限速看到的都是代理的地址。
+
+nginx 示例：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name panel.example.com;   # 对应 ZFRP_PUBLIC_URL=https://panel.example.com
+    # ssl_certificate、ssl_certificate_key 略
+
+    client_max_body_size 1g;         # 上传备份
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;   # 不用 $host，它会丢掉端口
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 120s;            # 大于 30 秒的 ping 间隔
+        proxy_request_buffering off;
+    }
+}
+```
+
+不要删除或改写 `Origin`、`Sec-Fetch-Site`、`Cookie`、`Authorization`。
 
 ## 配置项
 
@@ -173,7 +233,9 @@ frps 的流量计数保存在内存中，按 frps 所在机器的日期归零，
 | `ZFRP_LISTEN` | `:8080` | 面板监听地址 |
 | `ZFRP_DATA_DIR` | `./data`，镜像内 `/data` | 数据库、主密钥、备份 |
 | `ZFRP_WEB_DIR` | 空，镜像内 `/app/web` | 前端目录，空则只提供接口 |
-| `ZFRP_SETUP_TOKEN` | 空 | 初始化码，空则随机生成并写入启动日志 |
+| `ZFRP_AGENT_BIN_DIR` | 空 | 供下载的 agent 程序目录，文件名为 `zfrp-<os>-<arch>`；空则只提供与面板相同平台的 |
+| `ZFRP_PUBLIC_URL` | 空 | 浏览器访问面板的地址，使用反向代理时必填 |
+| `ZFRP_SETUP_TOKEN` | 空 | 初始化码，至少 16 个字符；空则随机生成并写入启动日志 |
 | `ZFRP_TRUSTED_PROXIES` | 空 | 可信反向代理网段 |
 | `ZFRP_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error`，两种模式通用 |
 | `ZFRP_PANEL_URL` | 必填 | agent：面板地址 |

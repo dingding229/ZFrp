@@ -16,9 +16,11 @@ type Server struct {
 	Listen         string         // ZFRP_LISTEN
 	DataDir        string         // ZFRP_DATA_DIR
 	WebDir         string         // ZFRP_WEB_DIR，为空则不提供前端
+	AgentBinDir    string         // ZFRP_AGENT_BIN_DIR，存放 zfrp-<os>-<arch>，为空则只提供与面板相同平台的程序
 	LogLevel       string         // ZFRP_LOG_LEVEL
 	SetupToken     string         // ZFRP_SETUP_TOKEN，为空则首次启动时随机生成并打印
 	TrustedProxies []netip.Prefix // ZFRP_TRUSTED_PROXIES，逗号分隔的 CIDR
+	PublicURL      *url.URL       // ZFRP_PUBLIC_URL，浏览器访问面板的地址；nil 表示直接连接
 }
 
 func (s Server) DatabasePath() string { return filepath.Join(s.DataDir, "zfrp.db") }
@@ -46,11 +48,12 @@ func (g Getenv) or(key, def string) string {
 
 func LoadServer(env Getenv) (Server, error) {
 	c := Server{
-		Listen:     env.or("ZFRP_LISTEN", ":8080"),
-		DataDir:    env.or("ZFRP_DATA_DIR", "./data"),
-		WebDir:     env.or("ZFRP_WEB_DIR", ""),
-		LogLevel:   env.or("ZFRP_LOG_LEVEL", "info"),
-		SetupToken: env.or("ZFRP_SETUP_TOKEN", ""),
+		Listen:      env.or("ZFRP_LISTEN", ":8080"),
+		DataDir:     env.or("ZFRP_DATA_DIR", "./data"),
+		WebDir:      env.or("ZFRP_WEB_DIR", ""),
+		AgentBinDir: env.or("ZFRP_AGENT_BIN_DIR", ""),
+		LogLevel:    env.or("ZFRP_LOG_LEVEL", "info"),
+		SetupToken:  env.or("ZFRP_SETUP_TOKEN", ""),
 	}
 	for part := range strings.SplitSeq(env.or("ZFRP_TRUSTED_PROXIES", ""), ",") {
 		if part = strings.TrimSpace(part); part == "" {
@@ -61,6 +64,24 @@ func LoadServer(env Getenv) (Server, error) {
 			return c, fmt.Errorf("ZFRP_TRUSTED_PROXIES 含无效 CIDR %q", part)
 		}
 		c.TrustedProxies = append(c.TrustedProxies, p)
+	}
+	if raw := env.or("ZFRP_PUBLIC_URL", ""); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+			strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return c, errors.New("ZFRP_PUBLIC_URL 应形如 https://panel.example.com，不含路径")
+		}
+		host := strings.ToLower(u.Host)
+		// 浏览器的 Origin 不含默认端口，去掉后才能直接比较。
+		if u.Scheme == "https" {
+			host = strings.TrimSuffix(host, ":443")
+		} else {
+			host = strings.TrimSuffix(host, ":80")
+		}
+		c.PublicURL = &url.URL{Scheme: u.Scheme, Host: host}
+	}
+	if c.SetupToken != "" && len(c.SetupToken) < 16 {
+		return c, errors.New("ZFRP_SETUP_TOKEN 至少需要 16 个字符，请使用随机值；也可留空，由程序生成")
 	}
 	return c, nil
 }
