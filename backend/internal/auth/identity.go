@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -42,7 +43,34 @@ func readAdmin(ctx context.Context, q store.Querier) (administrator, error) {
 
 // Run 在空数据库首次启动时输出随机初始化码，不回显用户配置的码。
 func (m *Module) Run(ctx context.Context) error {
-	return m.announceSetup(ctx, os.Stdout)
+	if err := m.announceSetup(ctx, os.Stdout); err != nil {
+		return err
+	}
+	cleanup := time.NewTicker(time.Hour)
+	defer cleanup.Stop()
+	summary := time.NewTicker(time.Minute)
+	defer summary.Stop()
+	purge := func() {
+		if err := m.purge(ctx, time.Now()); err != nil && ctx.Err() == nil && m.Log != nil {
+			m.Log.Warn("清理过期鉴权状态失败", "error", err)
+		}
+	}
+	purge()
+	for {
+		select {
+		case <-ctx.Done():
+			final, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = m.flushThrottle(final)
+			return nil
+		case <-cleanup.C:
+			purge()
+		case <-summary.C:
+			if err := m.flushThrottle(ctx); err != nil && ctx.Err() == nil && m.Log != nil {
+				m.Log.Warn("写入鉴权失败汇总失败", "error", err)
+			}
+		}
+	}
 }
 
 func (m *Module) announceSetup(ctx context.Context, out io.Writer) error {
@@ -94,6 +122,10 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
+	attempt, err := m.reserveAttempt(w, r)
+	if err != nil {
+		return err
+	}
 	got, want := sha256.Sum256([]byte(body.SetupToken)), sha256.Sum256([]byte(m.setupCode))
 	if !m.validSetupCode() || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 		return apierr.New(http.StatusForbidden, "invalid_setup_token", "初始化码无效")
@@ -105,13 +137,13 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx := r.Context()
-	if err := m.acquirePassword(ctx); err != nil {
+	if err := m.acquireForRequest(w, r); err != nil {
 		return err
 	}
 	hash := hashPassword(body.Password)
 	m.releasePassword()
 	var session issuedSession
-	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		now := store.Millis(time.Now())
 		res, err := tx.ExecContext(ctx, `INSERT INTO admin (id, username, password_hash, password_changed_at, created_at, updated_at)
 			VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`, body.Username, hash, now, now, now)
@@ -127,6 +159,9 @@ func (m *Module) setup(w http.ResponseWriter, r *http.Request) error {
 		}
 		session, err = issueSession(r, tx)
 		if err != nil {
+			return err
+		}
+		if err := acceptAttempt(ctx, tx, attempt); err != nil {
 			return err
 		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.setup", TargetType: "admin"})
@@ -151,12 +186,16 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
+	attempt, err := m.reserveAttempt(w, r)
+	if err != nil {
+		return err
+	}
 	ctx := r.Context()
 	a, err := readAdmin(ctx, m.DB)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if err := m.acquirePassword(ctx); err != nil {
+	if err := m.acquireForRequest(w, r); err != nil {
 		return err
 	}
 	claimed, actual := sha256.Sum256([]byte(body.Username)), sha256.Sum256([]byte(a.username))
@@ -164,6 +203,7 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 	m.releasePassword()
 	var session issuedSession
 	var rejected error
+	var omitted bool
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		current, err := readAdmin(ctx, tx)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -171,12 +211,28 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 		}
 		if matched != 1 || current != a {
 			rejected = invalidCredentials()
-			return m.recordLoginFailure(ctx, tx)
+			omitted, err = m.recordLoginFailure(ctx, tx)
+			return err
 		}
 		if current.totp {
-			// 在验证码验证上线前，已启用两步验证的数据库必须拒绝登录。
-			rejected = apierr.New(http.StatusUnauthorized, "totp_required", "需要两步验证码")
-			return nil
+			if body.TOTPCode == "" {
+				rejected = apierr.New(http.StatusUnauthorized, "totp_required", "需要两步验证码")
+				// 正确的密码进入验证码步骤，不算一次失败。
+				_, err := tx.ExecContext(ctx, `DELETE FROM login_attempts WHERE id = ?`, attempt)
+				return err
+			}
+			ok, err := m.consumeFactor(ctx, tx, body.TOTPCode, m.factorTime())
+			if err != nil {
+				return err
+			}
+			if !ok {
+				rejected = invalidFactor()
+				omitted, err = m.recordLoginFailure(ctx, tx)
+				return err
+			}
+		}
+		if err := acceptAttempt(ctx, tx, attempt); err != nil {
+			return err
 		}
 		session, err = issueSession(r, tx)
 		if err != nil {
@@ -188,6 +244,12 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if rejected != nil {
+		if omitted {
+			m.throttle.note(httpapi.ClientIP(ctx), false)
+		}
+		if apierr.From(rejected).Code != "totp_required" && m.Bus != nil {
+			m.Bus.Publish(events.LoginFailed, "", nil)
+		}
 		return rejected
 	}
 	m.writeCookie(w, r, session.token, session.expires)

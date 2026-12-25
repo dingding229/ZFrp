@@ -71,17 +71,42 @@ func redactDetail(value any) {
 	}
 }
 
-// recordLoginFailure 限制攻击者借失败请求扩大审计表。调用方持有写事务；
-// 同一滚动分钟最多保留 12 笔失败登录，正常业务审计不受影响。
-func (m *Module) recordLoginFailure(ctx context.Context, q store.Querier) error {
+const (
+	perSourceFailureAuditLimit = 3
+	globalFailureAuditLimit    = 120
+)
+
+// recordLoginFailure 只限量失败记录；不影响真正的限速、失败事件或成功审计。
+// 返回是否省略，调用方应在事务提交后更新汇总。
+func (m *Module) recordLoginFailure(ctx context.Context, q store.Querier) (bool, error) {
 	var recent int
+	now := time.Now()
+	start, end := store.Millis(now.Add(-time.Minute)), store.Millis(now)
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs
-		WHERE created_at > ? AND action = 'auth.login' AND result = 'failure' LIMIT 12)`,
-		store.Millis(time.Now().Add(-time.Minute))).Scan(&recent); err != nil {
-		return err
+		WHERE action = 'auth.login' AND result = 'failure' AND ip = ? AND created_at > ? AND created_at <= ? LIMIT ?)`,
+		httpapi.ClientIP(ctx), start, end, perSourceFailureAuditLimit).Scan(&recent); err != nil {
+		return false, err
 	}
-	if recent >= 12 {
-		return nil
+	if recent >= perSourceFailureAuditLimit {
+		return true, nil
 	}
-	return m.Record(ctx, q, AuditEntry{Actor: "admin", Action: "auth.login", Failed: true})
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs
+		WHERE action = 'auth.login' AND result = 'failure' AND created_at > ? AND created_at <= ? LIMIT ?)`,
+		start, end, globalFailureAuditLimit).Scan(&recent); err != nil {
+		return false, err
+	}
+	if recent >= globalFailureAuditLimit {
+		return true, nil
+	}
+	return false, m.Record(ctx, q, AuditEntry{Actor: "admin", Action: "auth.login", Failed: true})
+}
+
+// PruneAuditBefore 删除一个小批次，以便保留策略可以释放写锁后再继续。
+func (m *Module) PruneAuditBefore(ctx context.Context, q store.Querier, cutoff time.Time) (int64, error) {
+	result, err := q.ExecContext(ctx, `DELETE FROM audit_logs WHERE id IN (
+		SELECT id FROM audit_logs WHERE created_at < ? ORDER BY created_at, id LIMIT 1000)`, store.Millis(cutoff))
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

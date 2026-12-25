@@ -5,6 +5,8 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
+	"sync/atomic"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -19,7 +21,7 @@ type AuditEntry struct {
 	TargetType string
 	TargetID   string
 	Failed     bool
-	Detail     map[string]any // 写入前按字段名脱敏
+	Detail     map[string]any // 按字段名脱敏；不得传原始请求、自由文本或用 field/value 等键拆开名称与值
 }
 
 // Auditor 供所有模块记录写操作。传入事务可让审计与业务改动一起提交。
@@ -42,6 +44,9 @@ type Module struct {
 	generatedSetupCode bool
 	passwordSlots      chan struct{}
 	passwordAdmission  chan struct{}
+	totpClock          func() time.Time
+	throttle           throttleState
+	lastSeenWarning    atomic.Int64
 }
 
 var (
@@ -65,12 +70,12 @@ func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("POST /auth/login", httpapi.Public, m.login, httpapi.WithMaxBody(authBody))
 	r.Handle("POST /auth/logout", httpapi.Admin, m.logout)
 	r.Handle("GET /auth/me", httpapi.Admin, m.me)
-	r.Handle("POST /auth/password", httpapi.Admin, httpapi.Todo("auth.change_password"))
+	r.Handle("POST /auth/password", httpapi.Admin, m.changePassword, httpapi.WithMaxBody(authBody))
 	r.Handle("GET /auth/sessions", httpapi.Admin, m.listSessions)
 	r.Handle("DELETE /auth/sessions", httpapi.Admin, m.revokeOtherSessions)
 	r.Handle("DELETE /auth/sessions/{id}", httpapi.Admin, m.revokeSession)
-	r.Handle("POST /auth/totp/setup", httpapi.Admin, httpapi.Todo("auth.totp_setup"))
-	r.Handle("POST /auth/totp/enable", httpapi.Admin, httpapi.Todo("auth.totp_enable"))
-	r.Handle("POST /auth/totp/disable", httpapi.Admin, httpapi.Todo("auth.totp_disable"))
-	r.Handle("GET /audit-logs", httpapi.Admin, httpapi.Todo("auth.list_audit_logs"))
+	r.Handle("POST /auth/totp/setup", httpapi.Admin, m.setupTOTP, httpapi.WithMaxBody(authBody))
+	r.Handle("POST /auth/totp/enable", httpapi.Admin, m.enableTOTP, httpapi.WithMaxBody(authBody))
+	r.Handle("POST /auth/totp/disable", httpapi.Admin, m.disableTOTP, httpapi.WithMaxBody(authBody))
+	r.Handle("GET /audit-logs", httpapi.Admin, m.listAuditLogs)
 }
