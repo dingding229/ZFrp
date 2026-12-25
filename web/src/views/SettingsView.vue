@@ -12,7 +12,10 @@ const TAB_NAMES = ['general', 'security', 'sessions', 'system'] as const
 
 const activeTab = ref<string>('general')
 const sessionsPanelRef = ref<InstanceType<typeof SessionsPanel> | null>(null)
-const { getTabProps } = useTabKeyboard(TAB_NAMES, activeTab)
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(TAB_NAMES, activeTab, {
+  idPrefix: 'settings-tab',
+  label: '系统与安全设置分类',
+})
 
 function handleSessionsInvalidated() {
   sessionsPanelRef.value?.refresh()
@@ -28,8 +31,11 @@ function handleSessionsInvalidated() {
 
     <NTabs v-model:value="activeTab" type="line" animated class="settings-tabs">
       <NTabPane
+        :id="getPanelId('general')"
         name="general"
         tab="全局设置"
+        role="tabpanel"
+        :aria-labelledby="getTabId('general')"
         :tab-props="getTabProps('general')"
         display-directive="show:lazy"
       >
@@ -37,8 +43,11 @@ function handleSessionsInvalidated() {
       </NTabPane>
 
       <NTabPane
+        :id="getPanelId('security')"
         name="security"
         tab="安全验证"
+        role="tabpanel"
+        :aria-labelledby="getTabId('security')"
         :tab-props="getTabProps('security')"
         display-directive="show:lazy"
       >
@@ -46,8 +55,11 @@ function handleSessionsInvalidated() {
       </NTabPane>
 
       <NTabPane
+        :id="getPanelId('sessions')"
         name="sessions"
         tab="登录会话"
+        role="tabpanel"
+        :aria-labelledby="getTabId('sessions')"
         :tab-props="getTabProps('sessions')"
         display-directive="show:lazy"
       >
@@ -55,8 +67,11 @@ function handleSessionsInvalidated() {
       </NTabPane>
 
       <NTabPane
+        :id="getPanelId('system')"
         name="system"
         tab="系统信息"
+        role="tabpanel"
+        :aria-labelledby="getTabId('system')"
         :tab-props="getTabProps('system')"
         display-directive="show:lazy"
       >

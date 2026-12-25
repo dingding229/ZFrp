@@ -3,7 +3,7 @@ import { ArrowLeft, KeyRound, Lock, Moon, Sun } from 'lucide-vue-next'
 import { NButton, NCard, NForm, NFormItem, NIcon, NInput, useMessage, type FormInst, type FormRules } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, isApiError, unwrap } from '@/api/client'
+import { api, createTimeoutSignal, isApiError, unwrap } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import { sanitizeRedirect } from '@/router'
 import { useSessionStore } from '@/stores/session'
@@ -16,8 +16,10 @@ const theme = useThemeStore()
 const message = useMessage()
 
 const formRef = ref<FormInst | null>(null)
+const checking = ref(false)
 const submitting = ref(false)
 const needsTotp = ref(false)
+const loadError = ref<unknown>(null)
 const error = ref<unknown>(null)
 
 const form = reactive({
@@ -42,15 +44,21 @@ const rules: FormRules = {
 }
 
 async function ensureInitialized() {
+  checking.value = true
+  loadError.value = null
+  const { signal, cleanup } = createTimeoutSignal()
   try {
-    const res = await unwrap(api.GET('/auth/setup'), { skipUnauthorizedRedirect: true })
+    const res = await unwrap(api.GET('/auth/setup', { signal }), { skipUnauthorizedRedirect: true })
     session.initialized = res.initialized
     if (!res.initialized) {
       await router.replace({ name: 'setup' })
     }
   } catch (err) {
-    // 501 等接口未就绪错误时在页面中展示提示，不阻塞用户查看
-    error.value = err
+    // 501 或请求超时时展示可重试提示，不阻塞用户查看
+    loadError.value = err
+  } finally {
+    cleanup()
+    checking.value = false
   }
 }
 
@@ -145,6 +153,7 @@ onMounted(() => {
           </p>
         </div>
 
+        <ErrorAlert :error="loadError" retryable @retry="ensureInitialized" />
         <ErrorAlert :error="error" />
 
         <NForm

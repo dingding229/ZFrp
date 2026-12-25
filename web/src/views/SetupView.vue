@@ -3,7 +3,7 @@ import { Moon, ShieldCheck, Sun } from 'lucide-vue-next'
 import { NButton, NCard, NForm, NFormItem, NIcon, NInput, NSpin, useMessage, type FormInst, type FormRules } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, getFieldErrors, isApiError, unwrap } from '@/api/client'
+import { api, createTimeoutSignal, getFieldErrors, isApiError, unwrap } from '@/api/client'
 import { ErrorAlert } from '@/components'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
@@ -51,8 +51,9 @@ const rules: FormRules = {
 async function checkStatus() {
   checking.value = true
   loadError.value = null
+  const { signal, cleanup } = createTimeoutSignal()
   try {
-    const res = await unwrap(api.GET('/auth/setup'), { skipUnauthorizedRedirect: true })
+    const res = await unwrap(api.GET('/auth/setup', { signal }), { skipUnauthorizedRedirect: true })
     session.initialized = res.initialized
     if (res.initialized) {
       await router.replace({ name: 'login' })
@@ -61,6 +62,7 @@ async function checkStatus() {
   } catch (err) {
     loadError.value = err
   } finally {
+    cleanup()
     checking.value = false
   }
 }

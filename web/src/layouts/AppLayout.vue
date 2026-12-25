@@ -11,6 +11,7 @@ import {
   Menu,
   Moon,
   Package,
+  RefreshCw,
   Server,
   Settings,
   Sun,
@@ -30,6 +31,7 @@ import {
   NLayoutHeader,
   NLayoutSider,
   NMenu,
+  type LayoutInst,
   type MenuOption,
 } from 'naive-ui'
 import { computed, h, ref, watch, type Component } from 'vue'
@@ -49,6 +51,7 @@ const { isMobile } = useViewport()
 
 const collapsed = ref(false)
 const drawerOpen = ref(false)
+const contentRef = ref<LayoutInst | null>(null)
 
 const PAGE_ICONS: Record<string, Component> = {
   overview: LayoutDashboard,
@@ -144,6 +147,31 @@ watch(
     drawerOpen.value = false
   },
 )
+
+watch(
+  () => route.path,
+  () => {
+    contentRef.value?.scrollTo({ top: 0 })
+    const scroller = document.querySelector<HTMLElement>(
+      '.app-content > .n-layout-scroll-container',
+    )
+    if (scroller) scroller.scrollTop = 0
+    window.scrollTo(0, 0)
+  },
+  { flush: 'post' },
+)
+
+async function retrySession() {
+  await session.load(true)
+  if (session.status === 'anonymous') {
+    const initialized = await session.checkSetup(true)
+    if (initialized === false) {
+      await router.replace({ name: 'setup' })
+      return
+    }
+    await router.replace({ name: 'login', query: { redirect: route.fullPath } })
+  }
+}
 
 watch(
   () => session.status,
@@ -263,7 +291,7 @@ watch(
         </div>
       </NLayoutHeader>
 
-      <NLayoutContent class="app-content">
+      <NLayoutContent ref="contentRef" class="app-content">
         <main id="main-content" tabindex="-1" class="app-main">
           <NAlert
             v-if="session.status === 'unavailable'"
@@ -271,7 +299,25 @@ watch(
             title="暂时无法验证登录状态"
             class="session-banner"
           >
-            {{ session.error || '鉴权接口未就绪或网络不可达，部分需要登录的功能将显示 501 或请求错误。' }}
+            <div class="session-banner-body">
+              <span>
+                {{
+                  session.error ||
+                  '鉴权接口未就绪或网络不可达，部分需要登录的功能将显示 501 或请求错误。'
+                }}
+              </span>
+              <NButton
+                size="small"
+                secondary
+                :loading="session.loading"
+                @click="retrySession"
+              >
+                <template #icon>
+                  <NIcon :component="RefreshCw" />
+                </template>
+                重试
+              </NButton>
+            </div>
           </NAlert>
           <RouterView />
         </main>
@@ -485,6 +531,14 @@ watch(
 
 .session-banner {
   margin-bottom: 16px;
+}
+
+.session-banner-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
 .drawer-footer {
