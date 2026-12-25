@@ -12,6 +12,7 @@ import (
 )
 
 // 本程序支持的协议版本范围。不兼容的改动才增加版本；新增可选字段或能力不增加。
+// 首次发布前协议仍可修改，版本保持为 1。
 const (
 	MinVersion = 1
 	MaxVersion = 1
@@ -136,7 +137,7 @@ const (
 	ErrInternal         ErrorCode = "internal"
 
 	// 以下两个只由面板产生：命令没有得到 agent 的结果就结束了。
-	ErrSuperseded ErrorCode = "superseded" // 离线期间同一实例又有了更新的修订
+	ErrSuperseded ErrorCode = "superseded" // 尚未发送就被同一实例更新的修订取代，两者之间没有其他命令
 	ErrExpired    ErrorCode = "expired"    // 命令超过有效期
 )
 
