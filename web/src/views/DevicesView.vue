@@ -131,7 +131,11 @@ let nodesSeq = 0
 let frpcSeq = 0
 let enrollmentsSeq = 0
 let orphansSeq = 0
+let selectedNodeSeq = 0
+let selectedFrpcSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshWindowStart: number | null = null
+const MAX_REFRESH_WAIT_MS = 1500
 const pendingTopics = new Set<string>()
 const eventRefreshTick = ref(0)
 
@@ -177,6 +181,28 @@ function nodeFrpcCount(nodeId: string): number {
   return frpcList.value.filter((c) => c.node_id === nodeId).length
 }
 
+async function refreshSelectedNode(nodeId: string) {
+  const seq = ++selectedNodeSeq
+  try {
+    const item = await unwrap(api.GET('/nodes/{id}', { params: { path: { id: nodeId } } }))
+    if (seq !== selectedNodeSeq || selectedNodeId.value !== nodeId) return
+    cachedSelectedNode.value = item
+  } catch {
+    // 单独刷新失败时保留现有缓存，避免详情闪断
+  }
+}
+
+async function refreshSelectedFrpc(frpcId: string) {
+  const seq = ++selectedFrpcSeq
+  try {
+    const item = await unwrap(api.GET('/frpc/{id}', { params: { path: { id: frpcId } } }))
+    if (seq !== selectedFrpcSeq || selectedFrpcId.value !== frpcId) return
+    cachedSelectedFrpc.value = item
+  } catch {
+    // 单独刷新失败时保留现有缓存，避免详情闪断
+  }
+}
+
 async function loadNodes() {
   const seq = ++nodesSeq
   nodesLoading.value = true
@@ -206,9 +232,14 @@ async function loadNodes() {
     }
     nodes.value = res.items
     nodesPagination.total = res.total
-    if (selectedNodeId.value) {
+    if (nodeDetailOpen.value && selectedNodeId.value) {
       const fresh = res.items.find((n) => n.id === selectedNodeId.value)
-      if (fresh) cachedSelectedNode.value = fresh
+      if (fresh) {
+        selectedNodeSeq += 1
+        cachedSelectedNode.value = fresh
+      } else {
+        void refreshSelectedNode(selectedNodeId.value)
+      }
     }
   } catch (err) {
     if (seq !== nodesSeq) return
@@ -230,9 +261,14 @@ async function loadFrpcAndFrps() {
     if (seq !== frpcSeq) return
     frpcList.value = frpcRes.items
     frpsList.value = frpsRes.items
-    if (selectedFrpcId.value) {
+    if (frpcDetailOpen.value && selectedFrpcId.value) {
       const fresh = frpcRes.items.find((c) => c.id === selectedFrpcId.value)
-      if (fresh) cachedSelectedFrpc.value = fresh
+      if (fresh) {
+        selectedFrpcSeq += 1
+        cachedSelectedFrpc.value = fresh
+      } else {
+        void refreshSelectedFrpc(selectedFrpcId.value)
+      }
     }
   } catch (err) {
     if (seq !== frpcSeq) return
@@ -265,6 +301,7 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
     orphans.value = []
     orphansError.value = null
     failedOrphanNodes.value = []
+    orphansLoading.value = false
     return
   }
   orphansLoading.value = true
@@ -316,31 +353,52 @@ async function loadAll() {
   await loadOrphans()
 }
 
+function flushTopicRefresh() {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  refreshWindowStart = null
+  const topics = new Set(pendingTopics)
+  pendingTopics.clear()
+  if (topics.size === 0) return
+
+  const needNodes = topics.has('*') || topics.has('node.changed')
+  const needFrpc =
+    topics.has('*') ||
+    topics.has('node.changed') ||
+    topics.has('instance.changed') ||
+    topics.has('revision.changed')
+  const needEnrollments = topics.has('*') || topics.has('node.changed')
+  const needOrphans = needNodes || topics.has('instance.changed')
+
+  const tasks: Array<Promise<void>> = []
+  if (needNodes) tasks.push(loadNodes())
+  if (needFrpc) tasks.push(loadFrpcAndFrps())
+  if (needEnrollments) tasks.push(loadEnrollments())
+
+  void Promise.all(tasks).then(() => {
+    if (needOrphans) return loadOrphans()
+  })
+  if (topics.has('node.event') && nodeDetailOpen.value) {
+    eventRefreshTick.value += 1
+  }
+}
+
 function scheduleTopicRefresh(topic: string) {
   pendingTopics.add(topic)
+  const now = Date.now()
+  if (refreshWindowStart === null) {
+    refreshWindowStart = now
+  }
+  const elapsed = now - refreshWindowStart
+  if (elapsed >= MAX_REFRESH_WAIT_MS) {
+    flushTopicRefresh()
+    return
+  }
   if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    const topics = new Set(pendingTopics)
-    pendingTopics.clear()
-    refreshTimer = null
-
-    const needNodes = topics.has('*') || topics.has('node.changed')
-    const needFrpc =
-      topics.has('*') || topics.has('instance.changed') || topics.has('revision.changed')
-    const needOrphans = needNodes || topics.has('instance.changed')
-
-    const tasks: Array<Promise<void>> = []
-    if (needNodes) tasks.push(loadNodes())
-    if (needFrpc) tasks.push(loadFrpcAndFrps())
-    if (topics.has('*')) tasks.push(loadEnrollments())
-
-    void Promise.all(tasks).then(() => {
-      if (needOrphans) return loadOrphans()
-    })
-    if (topics.has('node.event') && nodeDetailOpen.value) {
-      eventRefreshTick.value += 1
-    }
-  }, 250)
+  const delay = Math.min(250, MAX_REFRESH_WAIT_MS - elapsed)
+  refreshTimer = setTimeout(flushTopicRefresh, delay)
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
@@ -362,12 +420,14 @@ function openEditFrpc(frpc: Frpc) {
 }
 
 function openNodeDetail(node: NodeItem) {
+  selectedNodeSeq += 1
   selectedNodeId.value = node.id
   cachedSelectedNode.value = node
   nodeDetailOpen.value = true
 }
 
 function openFrpcDetail(frpc: Frpc) {
+  selectedFrpcSeq += 1
   selectedFrpcId.value = frpc.id
   cachedSelectedFrpc.value = frpc
   frpcDetailOpen.value = true

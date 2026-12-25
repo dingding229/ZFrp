@@ -108,7 +108,10 @@ const createdBannerTunnel = ref<Tunnel | null>(null)
 let tunnelsSeq = 0
 let refsSeq = 0
 let visitorsSeq = 0
+let selectedTunnelSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshWindowStart: number | null = null
+const MAX_REFRESH_WAIT_MS = 1500
 const pendingTopics = new Set<string>()
 
 // 缓存已打开详情抽屉的隧道对象，避免筛选/翻页引起空白
@@ -148,6 +151,17 @@ const enabledFilterOptions: SelectOption[] = [
   { label: '仅已停用', value: 'false' },
 ]
 
+async function refreshSelectedTunnel(tunnelId: string) {
+  const seq = ++selectedTunnelSeq
+  try {
+    const item = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id: tunnelId } } }))
+    if (seq !== selectedTunnelSeq || selectedTunnelId.value !== tunnelId) return
+    cachedSelectedTunnel.value = item
+  } catch {
+    // 单独刷新失败时保留现有缓存，避免详情闪断
+  }
+}
+
 async function loadTunnels() {
   const seq = ++tunnelsSeq
   loading.value = true
@@ -185,9 +199,14 @@ async function loadTunnels() {
     pagination.total = res.total
     const idSet = new Set(res.items.map((t) => t.id))
     checkedIds.value = checkedIds.value.filter((id) => idSet.has(String(id)))
-    if (selectedTunnelId.value) {
+    if (detailOpen.value && selectedTunnelId.value) {
       const fresh = res.items.find((t) => t.id === selectedTunnelId.value)
-      if (fresh) cachedSelectedTunnel.value = fresh
+      if (fresh) {
+        selectedTunnelSeq += 1
+        cachedSelectedTunnel.value = fresh
+      } else {
+        void refreshSelectedTunnel(selectedTunnelId.value)
+      }
     }
   } catch (err) {
     if (seq !== tunnelsSeq) return
@@ -228,36 +247,53 @@ async function loadAll() {
   await Promise.all([loadTunnels(), loadRefs(), loadVisitors()])
 }
 
+function flushTopicRefresh() {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  refreshWindowStart = null
+  const topics = new Set(pendingTopics)
+  pendingTopics.clear()
+  if (topics.size === 0) return
+
+  if (topics.has('*')) {
+    void loadAll()
+    return
+  }
+  const needTunnels =
+    topics.has('traffic.updated') ||
+    topics.has('tunnel.changed') ||
+    topics.has('instance.changed') ||
+    topics.has('revision.changed') ||
+    topics.has('node.changed')
+  const needVisitors =
+    topics.has('tunnel.changed') ||
+    topics.has('instance.changed') ||
+    topics.has('revision.changed') ||
+    topics.has('node.changed')
+  const needRefs =
+    topics.has('instance.changed') || topics.has('node.changed')
+
+  if (needTunnels) void loadTunnels()
+  if (needVisitors) void loadVisitors()
+  if (needRefs) void loadRefs()
+}
+
 function scheduleTopicRefresh(topic: string) {
   pendingTopics.add(topic)
+  const now = Date.now()
+  if (refreshWindowStart === null) {
+    refreshWindowStart = now
+  }
+  const elapsed = now - refreshWindowStart
+  if (elapsed >= MAX_REFRESH_WAIT_MS) {
+    flushTopicRefresh()
+    return
+  }
   if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    const topics = new Set(pendingTopics)
-    pendingTopics.clear()
-    refreshTimer = null
-
-    if (topics.has('*')) {
-      void loadAll()
-      return
-    }
-    const needTunnels =
-      topics.has('traffic.updated') ||
-      topics.has('tunnel.changed') ||
-      topics.has('instance.changed') ||
-      topics.has('revision.changed') ||
-      topics.has('node.changed')
-    const needVisitors =
-      topics.has('tunnel.changed') ||
-      topics.has('instance.changed') ||
-      topics.has('revision.changed') ||
-      topics.has('node.changed')
-    const needRefs =
-      topics.has('instance.changed') || topics.has('node.changed')
-
-    if (needTunnels) void loadTunnels()
-    if (needVisitors) void loadVisitors()
-    if (needRefs) void loadRefs()
-  }, 250)
+  const delay = Math.min(250, MAX_REFRESH_WAIT_MS - elapsed)
+  refreshTimer = setTimeout(flushTopicRefresh, delay)
 }
 
 function applyFilters() {
@@ -277,6 +313,7 @@ function openEditTunnel(tunnel: Tunnel) {
 }
 
 function openDetail(tunnel: Tunnel) {
+  selectedTunnelSeq += 1
   selectedTunnelId.value = tunnel.id
   cachedSelectedTunnel.value = tunnel
   detailOpen.value = true

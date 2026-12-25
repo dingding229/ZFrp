@@ -290,7 +290,13 @@ export function getSyncHelpText(sync: Schemas['Sync']): string {
 
 export function getTunnelStatusAdvice(tunnel: Tunnel): string {
   if (!tunnel.enabled) {
-    return '隧道已停用，配置不会在设备上激活（固定端口仍保留占用）。'
+    if (tunnel.sync.status === 'synced') {
+      return '隧道已停用，配置不会在设备上激活（固定端口仍保留占用）。'
+    }
+    if (tunnel.sync.status === 'failed') {
+      return `停用尚未在设备生效，隧道可能仍可访问。${getSyncHelpText(tunnel.sync)}`
+    }
+    return `停用尚未在设备生效，隧道可能仍可访问。${getSyncHelpText(tunnel.sync)}`
   }
   if (tunnel.sync.status !== 'synced') {
     return getSyncHelpText(tunnel.sync)

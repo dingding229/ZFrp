@@ -33,6 +33,7 @@ const nodes = ref<NodeItem[]>([])
 
 let loadSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshWindowStart = 0
 
 const formOpen = ref(false)
 const editingFrps = ref<Frps | null>(null)
@@ -97,11 +98,16 @@ async function loadAll() {
 }
 
 function scheduleRefresh() {
+  const now = Date.now()
+  if (refreshWindowStart === 0) refreshWindowStart = now
+  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
+  const delay = Math.min(250, remaining)
   if (refreshTimer !== null) clearTimeout(refreshTimer)
   refreshTimer = setTimeout(() => {
     refreshTimer = null
+    refreshWindowStart = 0
     void loadAll()
-  }, 250)
+  }, delay)
 }
 
 function openCreate() {

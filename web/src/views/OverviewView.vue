@@ -31,6 +31,7 @@ const systemInfoError = ref<unknown>(null)
 
 let loadSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshWindowStart = 0
 
 // 当 /overview 尚未实现（如返回 501）时，分别记录各个接口是否成功，失败项不视为 0
 const fallbackCounts = ref<{
@@ -60,6 +61,7 @@ async function loadFallbackCounts(seq: number) {
   if (seq !== loadSeq) return
 
   let onlineCount = 0
+  let nodesKnown = nodesRes.status === 'fulfilled'
   if (nodesRes.status === 'fulfilled') {
     onlineCount = nodesRes.value.items.filter((n) => n.online).length
     if (nodesRes.value.total > nodesRes.value.items.length) {
@@ -67,7 +69,11 @@ async function loadFallbackCounts(seq: number) {
         api.GET('/nodes', { params: { query: { page: 1, page_size: 1, online: true } } }),
       ).catch(() => null)
       if (seq !== loadSeq) return
-      if (onlineRes) onlineCount = onlineRes.total
+      if (onlineRes) {
+        onlineCount = onlineRes.total
+      } else {
+        nodesKnown = false
+      }
     }
   }
 
@@ -78,7 +84,7 @@ async function loadFallbackCounts(seq: number) {
     frpcTotal: frpcRes.status === 'fulfilled' ? frpcRes.value.items.length : 0,
     tunnelsTotal: tunnelsRes.status === 'fulfilled' ? tunnelsRes.value.total : 0,
     known: {
-      nodes: nodesRes.status === 'fulfilled',
+      nodes: nodesKnown,
       frps: frpsRes.status === 'fulfilled',
       frpc: frpcRes.status === 'fulfilled',
       tunnels: tunnelsRes.status === 'fulfilled',
@@ -121,11 +127,16 @@ async function loadAll() {
 }
 
 function scheduleRefresh() {
+  const now = Date.now()
+  if (refreshWindowStart === 0) refreshWindowStart = now
+  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
+  const delay = Math.min(250, remaining)
   if (refreshTimer !== null) clearTimeout(refreshTimer)
   refreshTimer = setTimeout(() => {
     refreshTimer = null
+    refreshWindowStart = 0
     void loadAll()
-  }, 250)
+  }, delay)
 }
 
 const guideCounts = computed(() => {
