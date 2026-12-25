@@ -3,8 +3,8 @@ info:
   title: ZFrp API
   version: 1.0.0
   license:
-    name: 待主人确定
-    identifier: LicenseRef-TBD
+    name: MIT
+    identifier: MIT
   description: |
     ZFrp 面板接口约定。前端只通过这里定义的接口与后端交互。
 
@@ -700,7 +700,7 @@ paths:
         '202':
           description: 已受理，后台执行
         '409':
-          description: '节点离线（`node_offline`）'
+          description: '节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`）'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -861,7 +861,11 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Frps'}
         '409':
-          description: '与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道'
+          description: |
+            - `tunnels_affected`：与现有隧道冲突，`error.fields` 列出受影响的隧道
+            - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
+            - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+            - `name_conflict`、`deleting`
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1124,7 +1128,10 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Tunnel'}
         '409':
-          description: '冲突（`port_conflict`、`domain_conflict`、`name_conflict`）'
+          description: |
+            - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突
+            - `lb_group_mismatch`：会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+            - `stale_object`：隧道在读取之后已被修改，需重新加载
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -2240,7 +2247,7 @@ components:
         remote_port: {type: [integer, 'null'], minimum: 1, maximum: 65535, description: 仅 tcp、udp}
         custom_domains: {type: array, items: {type: string}, description: http、https、tcpmux；与 subdomain 至少填一个}
         subdomain: {type: [string, 'null'], description: http、https、tcpmux；不含点和星号}
-        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名}
+        lb_group: {type: string, description: 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝}
         remark: {type: string, maxLength: 500}
         options: {$ref: '#/components/schemas/TunnelOptions'}
     Tunnel:
@@ -2266,7 +2273,11 @@ components:
             status: {$ref: '#/components/schemas/TunnelStatus'}
             status_error: {type: string}
             sync: {$ref: '#/components/schemas/Sync'}
-            traffic_today: {$ref: '#/components/schemas/TrafficAmount'}
+            traffic_today:
+              description: 当日流量；尚无统计数据时为 null，不代表 0
+              oneOf:
+                - $ref: '#/components/schemas/TrafficAmount'
+                - {type: 'null'}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
     TunnelCreate:
@@ -2285,6 +2296,15 @@ components:
           minProperties: 1
           properties:
             secrets: {$ref: '#/components/schemas/TunnelSecrets'}
+            apply_to_group:
+              type: boolean
+              description: |
+                省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+                http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+            expected_updated_at:
+              type: string
+              format: date-time
+              description: 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
     TunnelCheckRequest:
       type: object
       required: [frpc_id, type]

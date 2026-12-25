@@ -1,9 +1,14 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"io/fs"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func open(t *testing.T) *DB {
@@ -57,6 +62,94 @@ func TestMigrateGuards(t *testing.T) {
 		if _, err := db.migrateFS(ctx, fsys); err == nil {
 			t.Errorf("%s: 应报错", name)
 		}
+	}
+}
+
+// 多个独立连接（相当于多个进程）同时迁移同一个新数据库，每个迁移只能执行一次。
+func TestMigrateConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	total := make(chan int, 8)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range cap(total) {
+		db, err := Open(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		wg.Go(func() {
+			<-start
+			n, err := db.Migrate(t.Context())
+			if err != nil {
+				t.Error(err)
+			}
+			total <- n
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(total)
+	sum := 0
+	for n := range total {
+		sum += n
+	}
+	all, err := loadMigrations(mustSub(t))
+	if err != nil || sum != len(all) {
+		t.Fatalf("共执行 %d 次，应为 %d；err=%v", sum, len(all), err)
+	}
+}
+
+func mustSub(t *testing.T) fs.FS {
+	t.Helper()
+	sub, err := fs.Sub(embedded, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+// 旧程序在等待写锁期间，新程序提交了它不认识的迁移：旧程序必须报错，而不是当作成功。
+func TestMigrateSeesConcurrentUnknown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	file := func(s string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(s)} }
+	base := fstest.MapFS{"0001_a.sql": file("CREATE TABLE a (x);")}
+	newer := fstest.MapFS{"0001_a.sql": base["0001_a.sql"], "0002_b.sql": file("CREATE TABLE b (x);")}
+	old, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	other, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	done := make(chan error, 1)
+	err = other.Tx(t.Context(), func(tx *sql.Tx) error { // 持有写锁时启动旧程序
+		go func() { _, err := old.migrateFS(context.Background(), base); done <- err }()
+		time.Sleep(100 * time.Millisecond)
+		all, err := loadMigrations(newer)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT`); err != nil {
+			return err
+		}
+		for _, m := range all {
+			if _, err := tx.Exec(m.sql); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO schema_migrations VALUES (?, ?, ?, 0)`, m.version, m.name, m.checksum); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("应发现未知迁移")
 	}
 }
 

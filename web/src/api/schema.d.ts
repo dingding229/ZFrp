@@ -1730,7 +1730,7 @@ export interface components {
             custom_domains?: string[];
             /** @description http、https、tcpmux；不含点和星号 */
             subdomain?: string | null;
-            /** @description 负载均衡组，同组隧道可共用端口或域名 */
+            /** @description 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝 */
             lb_group?: string;
             remark?: string;
             options?: components["schemas"]["TunnelOptions"];
@@ -1752,7 +1752,8 @@ export interface components {
             status: components["schemas"]["TunnelStatus"];
             status_error: string;
             sync: components["schemas"]["Sync"];
-            traffic_today: components["schemas"]["TrafficAmount"];
+            /** @description 当日流量；尚无统计数据时为 null，不代表 0 */
+            traffic_today: components["schemas"]["TrafficAmount"] | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -1765,6 +1766,17 @@ export interface components {
         };
         TunnelPatch: components["schemas"]["TunnelFields"] & {
             secrets?: components["schemas"]["TunnelSecrets"];
+            /**
+             * @description 把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+             *     http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+             * @default false
+             */
+            apply_to_group: boolean;
+            /**
+             * Format: date-time
+             * @description 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
+             */
+            expected_updated_at?: string;
         };
         TunnelCheckRequest: {
             frpc_id: string;
@@ -3065,7 +3077,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description 节点离线（`node_offline`） */
+            /** @description 节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3323,7 +3335,12 @@ export interface operations {
                     "application/json": components["schemas"]["Frps"];
                 };
             };
-            /** @description 与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道 */
+            /**
+             * @description - `tunnels_affected`：与现有隧道冲突，`error.fields` 列出受影响的隧道
+             *     - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
+             *     - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+             *     - `name_conflict`、`deleting`
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3686,7 +3703,11 @@ export interface operations {
                     "application/json": components["schemas"]["Tunnel"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`） */
+            /**
+             * @description - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突
+             *     - `lb_group_mismatch`：会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+             *     - `stale_object`：隧道在读取之后已被修改，需重新加载
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
