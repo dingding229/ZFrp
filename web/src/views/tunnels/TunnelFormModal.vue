@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { CheckCircle2, ShieldCheck } from 'lucide-vue-next'
+import { CheckCircle2, ChevronDown, ChevronRight, ShieldCheck } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
   NCheckbox,
-  NCollapse,
-  NCollapseItem,
   NDynamicTags,
   NForm,
   NFormItem,
@@ -13,16 +11,18 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NRadio,
+  NRadioGroup,
   NSelect,
   NSpace,
   NSwitch,
+  useMessage,
   type SelectOption,
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, ApiError, getFieldErrors, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert } from '@/components'
-import { useConfirm } from '@/composables/useConfirm'
 import HeaderSecretsEditor from './HeaderSecretsEditor.vue'
 import {
   buildHeaderValues,
@@ -59,19 +59,48 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
-const confirm = useConfirm()
+const message = useMessage()
 
 const saving = ref(false)
 const checking = ref(false)
 const submitError = ref<unknown>(null)
 const checkError = ref<unknown>(null)
 const checkResult = ref<TunnelCheckResult | null>(null)
+const advancedExpanded = ref(false)
+
+interface AutoMergedField {
+  label: string
+  from: string
+  to: string
+}
+
+interface ConflictMergeItem {
+  key: string
+  label: string
+  latestDisplay: string
+  mineDisplay: string
+  choice: 'latest' | 'mine'
+  applyChoice: (choice: 'latest' | 'mine') => void
+}
+
 const staleObjectError = ref(false)
+const staleFetchError = ref<unknown>(null)
+const staleResolutionPending = ref(false)
+const autoMergedFields = ref<AutoMergedField[]>([])
+const mergeConflicts = ref<ConflictMergeItem[]>([])
+const staleHasUnreadableNotice = ref(false)
 const reloadingLatest = ref(false)
 const reloadedNotice = ref<string | null>(null)
 const baselineTunnel = ref<Tunnel | null>(null)
+const latestFetchedTunnel = ref<Tunnel | null>(null)
 const groupPeers = ref<Tunnel[]>([])
 const lbGroupMismatchPeers = ref<Array<{ id: string; name?: string; message: string }>>([])
+
+const groupConfirmOpen = ref(false)
+const groupConfirmTitle = ref('')
+const groupConfirmFieldsText = ref('')
+const groupConfirmPeers = ref<string[]>([])
+let groupConfirmResolve: ((ok: boolean) => void) | null = null
 
 const allFrpcList = ref<Frpc[]>([])
 const frpcLoaded = ref(false)
@@ -80,6 +109,7 @@ const frpcError = ref<unknown>(null)
 let frpcSeq = 0
 let groupPeersSeq = 0
 let checkEpoch = 0
+let suppressDirtyWatch = false
 
 const busy = computed(() => saving.value || checking.value)
 const fieldErrors = computed(() => getFieldErrors(submitError.value))
@@ -528,13 +558,21 @@ function applyEditingValues(e: Tunnel) {
 }
 
 function resetForm() {
+  suppressDirtyWatch = true
   checkEpoch += 1
   submitError.value = null
   checkError.value = null
   checkResult.value = null
   staleObjectError.value = false
+  staleFetchError.value = null
+  staleResolutionPending.value = false
+  autoMergedFields.value = []
+  mergeConflicts.value = []
+  staleHasUnreadableNotice.value = false
+  latestFetchedTunnel.value = null
   reloadedNotice.value = null
   lbGroupMismatchPeers.value = []
+  advancedExpanded.value = false
 
   if (props.editing) {
     baselineTunnel.value = props.editing
@@ -594,6 +632,7 @@ function resetForm() {
     form.plugin_crt_path = ''
     form.plugin_key_path = ''
   }
+  suppressDirtyWatch = false
 }
 
 watch(
@@ -611,11 +650,19 @@ watch(
       groupPeersSeq += 1
       groupPeers.value = []
       staleObjectError.value = false
+      staleFetchError.value = null
+      staleResolutionPending.value = false
+      autoMergedFields.value = []
+      mergeConflicts.value = []
+      latestFetchedTunnel.value = null
       lbGroupMismatchPeers.value = []
+      resolveGroupConfirm(false)
+      suppressDirtyWatch = true
       form.secret_key = ''
       form.http_password = ''
       form.lb_group_key = ''
       form.plugin_password = ''
+      suppressDirtyWatch = false
     }
   },
   { immediate: true },
@@ -640,24 +687,27 @@ watch(canKeepExistingPluginPassword, (ok) => {
   if (!ok) form.clear_plugin_password = false
 })
 
-// 字段变化时作废进行中或已完成的冲突检查结果
+// 任意表单内容变化时作废检查结果、已有报错与先前的整组确认/不一致状态，避免跳过重新检查与确认
 watch(
-  () => [
-    form.frpc_id,
-    form.type,
-    form.name,
-    form.remote_port,
-    form.custom_domains.join(','),
-    form.subdomain,
-    form.lb_group,
-    form.locations.join(','),
-    form.route_by_http_user,
-  ],
+  () =>
+    JSON.stringify([
+      form,
+      requestHeadersState.value,
+      responseHeadersState.value,
+      pluginHeadersState.value,
+    ]),
   () => {
+    if (suppressDirtyWatch) return
     checkEpoch += 1
     checkResult.value = null
     lbGroupMismatchPeers.value = []
+    reloadedNotice.value = null
+    if (!staleResolutionPending.value) {
+      submitError.value = null
+      checkError.value = null
+    }
   },
+  { flush: 'sync' },
 )
 
 function buildOptions(): TunnelOptions {
@@ -810,30 +860,632 @@ function buildCheckBody(applyToGroup = false): Schemas['TunnelCheckRequest'] {
   return body
 }
 
-async function reloadLatestTunnel(overwriteInputs = false) {
+type JsonLike = unknown
+
+function normalizedDomainList(domains: string[]): string[] {
+  return [...domains.map((d) => d.trim().toLowerCase()).filter(Boolean)].sort()
+}
+
+function canonicalTunnelOptions(opts: TunnelOptions | undefined | null): TunnelOptions {
+  const o = opts ?? {}
+  const out: TunnelOptions = {}
+  if (o.use_encryption) out.use_encryption = true
+  if (o.use_compression) out.use_compression = true
+  if (o.bandwidth_limit?.trim()) {
+    out.bandwidth_limit = o.bandwidth_limit.trim()
+    out.bandwidth_limit_mode = o.bandwidth_limit_mode || 'client'
+  }
+  if (o.proxy_protocol_version) out.proxy_protocol_version = o.proxy_protocol_version
+  if (o.health_check?.type) {
+    const hc: NonNullable<TunnelOptions['health_check']> = { type: o.health_check.type }
+    if (o.health_check.timeout_seconds != null) hc.timeout_seconds = o.health_check.timeout_seconds
+    if (o.health_check.max_failed != null) hc.max_failed = o.health_check.max_failed
+    if (o.health_check.interval_seconds != null) hc.interval_seconds = o.health_check.interval_seconds
+    if (o.health_check.type === 'http' && o.health_check.path?.trim()) {
+      hc.path = o.health_check.path.trim()
+    }
+    out.health_check = hc
+  }
+  const locs = (o.locations ?? []).map((s) => s.trim()).filter(Boolean)
+  if (locs.length > 0) out.locations = locs
+  if (o.http_user?.trim()) out.http_user = o.http_user.trim()
+  if (o.host_header_rewrite?.trim()) out.host_header_rewrite = o.host_header_rewrite.trim()
+  if (o.route_by_http_user?.trim()) out.route_by_http_user = o.route_by_http_user.trim()
+  if (o.plugin?.type) {
+    const p: NonNullable<TunnelOptions['plugin']> = { type: o.plugin.type }
+    if (o.plugin.local_addr?.trim()) p.local_addr = o.plugin.local_addr.trim()
+    if (o.plugin.local_path?.trim()) p.local_path = o.plugin.local_path.trim()
+    if (o.plugin.strip_prefix?.trim()) p.strip_prefix = o.plugin.strip_prefix.trim()
+    if (o.plugin.unix_path?.trim()) p.unix_path = o.plugin.unix_path.trim()
+    if (o.plugin.username?.trim()) p.username = o.plugin.username.trim()
+    if (o.plugin.host_header_rewrite?.trim()) p.host_header_rewrite = o.plugin.host_header_rewrite.trim()
+    if (typeof o.plugin.enable_http2 === 'boolean') p.enable_http2 = o.plugin.enable_http2
+    if (o.plugin.crt_path?.trim()) p.crt_path = o.plugin.crt_path.trim()
+    if (o.plugin.key_path?.trim()) p.key_path = o.plugin.key_path.trim()
+    out.plugin = p
+  }
+  return out
+}
+
+function canonicalEq(a: JsonLike, b: JsonLike): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function fmtScalar(v: JsonLike): string {
+  if (v === null || v === undefined || v === '') return '空'
+  if (typeof v === 'boolean') return v ? '是' : '否'
+  if (Array.isArray(v)) return v.length > 0 ? v.join(', ') : '空'
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+
+interface MergeFieldSpec<V> {
+  key: string
+  label: string
+  applicable?: () => boolean
+  fromForm: () => V
+  fromTunnel: (t: Tunnel) => V
+  applyToForm: (v: V) => void
+  format?: (v: V) => string
+}
+
+function buildMergeSpecs(): Array<MergeFieldSpec<JsonLike>> {
+  return [
+    {
+      key: 'name',
+      label: '隧道名称',
+      fromForm: () => form.name.trim(),
+      fromTunnel: (t) => t.name ?? '',
+      applyToForm: (v) => {
+        form.name = String(v ?? '')
+      },
+    },
+    {
+      key: 'enabled',
+      label: '启用状态',
+      fromForm: () => form.enabled,
+      fromTunnel: (t) => t.enabled,
+      applyToForm: (v) => {
+        form.enabled = Boolean(v)
+      },
+      format: (v) => (v ? '启用' : '停用'),
+    },
+    {
+      key: 'use_plugin',
+      label: '使用客户端插件',
+      applicable: () => typeMeta.value.supportsPlugin,
+      fromForm: () => effectiveUsePlugin.value,
+      fromTunnel: (t) => Boolean(t.options?.plugin && getTunnelTypeMeta(t.type).supportsPlugin),
+      applyToForm: (v) => {
+        form.use_plugin = Boolean(v)
+      },
+      format: (v) => (v ? '启用插件' : '直连本地端口'),
+    },
+    {
+      key: 'local_ip',
+      label: '本地地址',
+      fromForm: () => (effectiveUsePlugin.value ? '' : form.local_ip.trim() || '127.0.0.1'),
+      fromTunnel: (t) => (t.options?.plugin ? '' : t.local_ip || '127.0.0.1'),
+      applyToForm: (v) => {
+        form.local_ip = String(v || '127.0.0.1')
+      },
+    },
+    {
+      key: 'local_port',
+      label: '本地端口',
+      fromForm: () => (effectiveUsePlugin.value ? null : form.local_port),
+      fromTunnel: (t) => (t.options?.plugin ? null : (t.local_port ?? null)),
+      applyToForm: (v) => {
+        form.local_port = typeof v === 'number' ? v : null
+      },
+    },
+    {
+      key: 'remote_port',
+      label: '远程端口',
+      applicable: () => typeMeta.value.supportsRemotePort,
+      fromForm: () => form.remote_port,
+      fromTunnel: (t) => t.remote_port ?? null,
+      applyToForm: (v) => {
+        form.remote_port = typeof v === 'number' ? v : null
+      },
+    },
+    {
+      key: 'custom_domains',
+      label: '自定义域名',
+      applicable: () => typeMeta.value.supportsDomain,
+      fromForm: () => normalizedDomainList(form.custom_domains),
+      fromTunnel: (t) => normalizedDomainList(t.custom_domains ?? []),
+      applyToForm: (v) => {
+        form.custom_domains = Array.isArray(v) ? v.map(String) : []
+      },
+    },
+    {
+      key: 'subdomain',
+      label: '子域名',
+      applicable: () => typeMeta.value.supportsDomain,
+      fromForm: () => form.subdomain.trim().toLowerCase() || null,
+      fromTunnel: (t) => (t.subdomain ? t.subdomain.trim().toLowerCase() : null),
+      applyToForm: (v) => {
+        form.subdomain = typeof v === 'string' ? v : ''
+      },
+    },
+    {
+      key: 'lb_group',
+      label: '负载均衡组',
+      applicable: () => typeMeta.value.supportsLbGroup,
+      fromForm: () => form.lb_group.trim(),
+      fromTunnel: (t) => (t.lb_group ?? '').trim(),
+      applyToForm: (v) => {
+        form.lb_group = String(v ?? '')
+      },
+    },
+    {
+      key: 'remark',
+      label: '备注',
+      fromForm: () => form.remark.trim(),
+      fromTunnel: (t) => (t.remark ?? '').trim(),
+      applyToForm: (v) => {
+        form.remark = String(v ?? '')
+      },
+    },
+    {
+      key: 'locations',
+      label: 'URL 路径前缀',
+      applicable: () => typeMeta.value.supportsLocations,
+      fromForm: () => form.locations.map((s) => s.trim()).filter(Boolean),
+      fromTunnel: (t) => (t.options?.locations ?? []).map((s) => s.trim()).filter(Boolean),
+      applyToForm: (v) => {
+        form.locations = Array.isArray(v) ? v.map(String) : []
+      },
+    },
+    {
+      key: 'host_header_rewrite',
+      label: 'Host 重写',
+      applicable: () => typeMeta.value.supportsHostRewrite,
+      fromForm: () => form.host_header_rewrite.trim(),
+      fromTunnel: (t) => t.options?.host_header_rewrite ?? '',
+      applyToForm: (v) => {
+        form.host_header_rewrite = String(v ?? '')
+      },
+    },
+    {
+      key: 'http_user',
+      label: 'HTTP 用户名',
+      applicable: () => typeMeta.value.supportsHttpAuth,
+      fromForm: () => form.http_user.trim(),
+      fromTunnel: (t) => t.options?.http_user ?? '',
+      applyToForm: (v) => {
+        form.http_user = String(v ?? '')
+      },
+    },
+    {
+      key: 'route_by_http_user',
+      label: '按 HTTP 用户路由',
+      applicable: () => typeMeta.value.supportsHttpAuth,
+      fromForm: () => form.route_by_http_user.trim(),
+      fromTunnel: (t) => t.options?.route_by_http_user ?? '',
+      applyToForm: (v) => {
+        form.route_by_http_user = String(v ?? '')
+      },
+    },
+    {
+      key: 'use_encryption',
+      label: '传输加密',
+      fromForm: () => form.use_encryption,
+      fromTunnel: (t) => Boolean(t.options?.use_encryption),
+      applyToForm: (v) => {
+        form.use_encryption = Boolean(v)
+      },
+    },
+    {
+      key: 'use_compression',
+      label: '传输压缩',
+      fromForm: () => form.use_compression,
+      fromTunnel: (t) => Boolean(t.options?.use_compression),
+      applyToForm: (v) => {
+        form.use_compression = Boolean(v)
+      },
+    },
+    {
+      key: 'bandwidth_limit',
+      label: '带宽限制',
+      fromForm: () => (form.bandwidth_limit.trim() ? `${form.bandwidth_limit.trim()} (${form.bandwidth_limit_mode})` : ''),
+      fromTunnel: (t) =>
+        t.options?.bandwidth_limit?.trim()
+          ? `${t.options.bandwidth_limit.trim()} (${t.options.bandwidth_limit_mode || 'client'})`
+          : '',
+      applyToForm: (v) => {
+        const s = String(v ?? '')
+        if (!s) {
+          form.bandwidth_limit = ''
+          form.bandwidth_limit_mode = 'client'
+        } else {
+          const m = s.match(/^(.+)\s+\((client|server)\)$/)
+          form.bandwidth_limit = m ? m[1]! : s
+          form.bandwidth_limit_mode = m?.[2] === 'server' ? 'server' : 'client'
+        }
+      },
+    },
+    {
+      key: 'proxy_protocol_version',
+      label: 'Proxy Protocol',
+      fromForm: () => form.proxy_protocol_version,
+      fromTunnel: (t) => t.options?.proxy_protocol_version ?? '',
+      applyToForm: (v) => {
+        form.proxy_protocol_version = v === 'v1' || v === 'v2' ? v : ''
+      },
+    },
+    {
+      key: 'health_check',
+      label: '健康检查',
+      fromForm: () => canonicalTunnelOptions(buildOptions()).health_check ?? null,
+      fromTunnel: (t) => canonicalTunnelOptions(t.options).health_check ?? null,
+      applyToForm: (v) => {
+        const hc = v as TunnelOptions['health_check'] | null
+        form.health_check_type = hc?.type ?? ''
+        form.health_check_timeout = hc?.timeout_seconds ?? null
+        form.health_check_max_failed = hc?.max_failed ?? null
+        form.health_check_interval = hc?.interval_seconds ?? null
+        form.health_check_path = hc?.path ?? ''
+      },
+    },
+    {
+      key: 'plugin',
+      label: '客户端插件配置',
+      applicable: () => typeMeta.value.supportsPlugin,
+      fromForm: () => canonicalTunnelOptions(buildOptions()).plugin ?? null,
+      fromTunnel: (t) => canonicalTunnelOptions(t.options).plugin ?? null,
+      applyToForm: (v) => {
+        const p = v as TunnelOptions['plugin'] | null
+        if (!p) {
+          form.use_plugin = false
+          form.plugin_type = 'http_proxy'
+          form.plugin_local_addr = ''
+          form.plugin_local_path = ''
+          form.plugin_strip_prefix = ''
+          form.plugin_unix_path = ''
+          form.plugin_username = ''
+          form.plugin_host_header_rewrite = ''
+          form.plugin_enable_http2 = 'default'
+          form.plugin_crt_path = ''
+          form.plugin_key_path = ''
+        } else {
+          form.use_plugin = true
+          form.plugin_type = p.type
+          form.plugin_local_addr = p.local_addr ?? ''
+          form.plugin_local_path = p.local_path ?? ''
+          form.plugin_strip_prefix = p.strip_prefix ?? ''
+          form.plugin_unix_path = p.unix_path ?? ''
+          form.plugin_username = p.username ?? ''
+          form.plugin_host_header_rewrite = p.host_header_rewrite ?? ''
+          form.plugin_enable_http2 =
+            p.enable_http2 === true ? 'true' : p.enable_http2 === false ? 'false' : 'default'
+          form.plugin_crt_path = p.crt_path ?? ''
+          form.plugin_key_path = p.key_path ?? ''
+        }
+      },
+    },
+  ]
+}
+
+function runThreeWayMerge(orig: Tunnel, latest: Tunnel) {
+  const autoItems: AutoMergedField[] = []
+  const conflicts: ConflictMergeItem[] = []
+  let hasUnreadable = latest.secrets_set.length > 0
+
+  suppressDirtyWatch = true
+  try {
+    for (const spec of buildMergeSpecs()) {
+      if (spec.applicable && !spec.applicable()) continue
+      const o = spec.fromTunnel(orig)
+      const l = spec.fromTunnel(latest)
+      const m = spec.fromForm()
+      if (canonicalEq(o, l)) continue
+      const fmt = spec.format ?? fmtScalar
+      if (canonicalEq(o, m)) {
+        spec.applyToForm(l)
+        autoItems.push({ label: spec.label, from: fmt(o), to: fmt(l) })
+      } else if (!canonicalEq(m, l)) {
+        conflicts.push({
+          key: spec.key,
+          label: spec.label,
+          latestDisplay: fmt(l),
+          mineDisplay: fmt(m),
+          choice: 'latest',
+          applyChoice: (choice) => {
+            if (choice === 'latest') {
+              spec.applyToForm(l)
+            }
+          },
+        })
+      }
+    }
+
+    const secretSpecs: Array<{
+      key: 'secret_key' | 'http_password' | 'lb_group_key' | 'plugin_password'
+      label: string
+      touched: () => boolean
+      resetInput: () => void
+    }> = [
+      {
+        key: 'secret_key',
+        label: '访问密钥（secret_key）',
+        touched: () => Boolean(form.secret_key.trim()),
+        resetInput: () => {
+          form.secret_key = ''
+        },
+      },
+      {
+        key: 'http_password',
+        label: 'HTTP 认证密码（http_password）',
+        touched: () => form.clear_http_password || Boolean(form.http_password.trim()),
+        resetInput: () => {
+          form.http_password = ''
+          form.clear_http_password = false
+        },
+      },
+      {
+        key: 'lb_group_key',
+        label: '负载均衡组密钥（lb_group_key）',
+        touched: () => form.clear_lb_group_key || Boolean(form.lb_group_key.trim()),
+        resetInput: () => {
+          form.lb_group_key = ''
+          form.clear_lb_group_key = false
+        },
+      },
+      {
+        key: 'plugin_password',
+        label: '插件口令（plugin_password）',
+        touched: () => form.clear_plugin_password || Boolean(form.plugin_password.trim()),
+        resetInput: () => {
+          form.plugin_password = ''
+          form.clear_plugin_password = false
+        },
+      },
+    ]
+
+    for (const s of secretSpecs) {
+      const wasSet = orig.secrets_set?.includes(s.key) ?? false
+      const nowSet = latest.secrets_set?.includes(s.key) ?? false
+      if (wasSet === nowSet) continue
+      if (!s.touched()) {
+        autoItems.push({
+          label: s.label,
+          from: wasSet ? '已设置' : '未设置',
+          to: nowSet ? '已设置（已被修改）' : '已清除（已被修改）',
+        })
+      } else {
+        conflicts.push({
+          key: `secret:${s.key}`,
+          label: s.label,
+          latestDisplay: nowSet ? '已被修改为已设置状态' : '已被修改为已清除状态',
+          mineDisplay: '保留我的密码输入 / 清除操作',
+          choice: 'latest',
+          applyChoice: (choice) => {
+            if (choice === 'latest') s.resetInput()
+          },
+        })
+      }
+    }
+
+    const headerGroups: Array<{
+      field: 'request_headers' | 'response_headers' | 'plugin_request_headers'
+      label: string
+      stateRef: typeof requestHeadersState
+    }> = [
+      { field: 'request_headers', label: '自定义请求头', stateRef: requestHeadersState },
+      { field: 'response_headers', label: '自定义响应头', stateRef: responseHeadersState },
+      { field: 'plugin_request_headers', label: '插件请求头', stateRef: pluginHeadersState },
+    ]
+
+    for (const hg of headerGroups) {
+      const initNames = orig.header_names?.[hg.field] ?? []
+      const latestNames = latest.header_names?.[hg.field] ?? []
+      if (latestNames.length > 0) hasUnreadable = true
+      const initMap = new Map(initNames.map((n) => [n.toLowerCase(), n]))
+      const latestMap = new Map(latestNames.map((n) => [n.toLowerCase(), n]))
+
+      // 对方新增的头
+      for (const [lower, latestName] of latestMap) {
+        if (initMap.has(lower)) continue
+        const addedMatch = hg.stateRef.value.added.find((p) => p.key.trim().toLowerCase() === lower)
+        if (!addedMatch) {
+          hg.stateRef.value.existing[latestName] = { action: 'keep', value: '', allowEmpty: false }
+          autoItems.push({
+            label: `${hg.label}「${latestName}」`,
+            from: '未设置',
+            to: '对方已新增（已被修改）',
+          })
+        } else {
+          conflicts.push({
+            key: `hdr:${hg.field}:${latestName}`,
+            label: `${hg.label}「${latestName}」`,
+            latestDisplay: '对方已新增（已被修改，不显示值）',
+            mineDisplay: '使用我新增的值',
+            choice: 'latest',
+            applyChoice: (choice) => {
+              hg.stateRef.value.added = hg.stateRef.value.added.filter(
+                (p) => p.key.trim().toLowerCase() !== lower,
+              )
+              if (choice === 'latest') {
+                hg.stateRef.value.existing[latestName] = {
+                  action: 'keep',
+                  value: '',
+                  allowEmpty: false,
+                }
+              } else {
+                hg.stateRef.value.existing[latestName] = {
+                  action: 'override',
+                  value: addedMatch.value,
+                  allowEmpty: addedMatch.allowEmpty,
+                }
+              }
+            },
+          })
+        }
+      }
+
+      // 对方删除的头
+      for (const [lower, initName] of initMap) {
+        if (latestMap.has(lower)) continue
+        const existingEntry = hg.stateRef.value.existing[initName]
+        if (!existingEntry || existingEntry.action !== 'override') {
+          delete hg.stateRef.value.existing[initName]
+          autoItems.push({
+            label: `${hg.label}「${initName}」`,
+            from: '已设置',
+            to: '对方已删除',
+          })
+        } else {
+          const captured = { ...existingEntry }
+          conflicts.push({
+            key: `hdr:${hg.field}:${initName}`,
+            label: `${hg.label}「${initName}」`,
+            latestDisplay: '对方已删除（已被修改）',
+            mineDisplay: '按我的输入重新设置该请求头',
+            choice: 'latest',
+            applyChoice: (choice) => {
+              delete hg.stateRef.value.existing[initName]
+              if (choice === 'mine') {
+                hg.stateRef.value.added.push({
+                  key: initName,
+                  value: captured.value,
+                  allowEmpty: captured.allowEmpty,
+                })
+              }
+            },
+          })
+        }
+      }
+    }
+  } finally {
+    suppressDirtyWatch = false
+  }
+
+  latestFetchedTunnel.value = latest
+  autoMergedFields.value = autoItems
+  mergeConflicts.value = conflicts
+  staleHasUnreadableNotice.value = hasUnreadable
+  staleResolutionPending.value = true
+}
+
+async function fetchLatestAndMerge(autoTriggered = false) {
   const id = activeBaseline.value?.id
-  if (!id || reloadingLatest.value || busy.value) return
+  if (!id || reloadingLatest.value) return
+  if (!autoTriggered && busy.value) return
+  const orig = activeBaseline.value
+  if (!orig) return
   reloadingLatest.value = true
+  staleFetchError.value = null
   try {
     const fresh = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id } } }))
-    baselineTunnel.value = fresh
-    staleObjectError.value = false
-    submitError.value = null
-    checkResult.value = null
-    lbGroupMismatchPeers.value = []
     emit('reloaded', fresh)
     void loadGroupPeers(fresh)
-    if (overwriteInputs) {
-      applyEditingValues(fresh)
-      reloadedNotice.value = '已重新加载最新隧道配置并重置表单。'
-    } else {
-      reloadedNotice.value = '已重新加载最新隧道版本（您的当前修改已保留），核对后请点击保存修改。'
-    }
+    runThreeWayMerge(orig, fresh)
   } catch (err) {
-    submitError.value = err
+    staleFetchError.value = err
   } finally {
     reloadingLatest.value = false
   }
+}
+
+function confirmMergeResolution() {
+  const latest = latestFetchedTunnel.value
+  if (!latest) return
+  suppressDirtyWatch = true
+  try {
+    for (const item of mergeConflicts.value) {
+      item.applyChoice(item.choice)
+    }
+    baselineTunnel.value = latest
+    latestFetchedTunnel.value = null
+    staleObjectError.value = false
+    staleFetchError.value = null
+    staleResolutionPending.value = false
+    submitError.value = null
+    checkResult.value = null
+    lbGroupMismatchPeers.value = []
+    autoMergedFields.value = []
+    mergeConflicts.value = []
+    reloadedNotice.value = '已合并最新版本（您的修改已保留，未改字段已采用最新值），请核对后点击「保存修改」。'
+  } finally {
+    suppressDirtyWatch = false
+  }
+}
+
+function resetAllToLatest() {
+  const latest = latestFetchedTunnel.value
+  if (!latest) return
+  suppressDirtyWatch = true
+  try {
+    baselineTunnel.value = latest
+    applyEditingValues(latest)
+    latestFetchedTunnel.value = null
+    staleObjectError.value = false
+    staleFetchError.value = null
+    staleResolutionPending.value = false
+    submitError.value = null
+    checkResult.value = null
+    lbGroupMismatchPeers.value = []
+    autoMergedFields.value = []
+    mergeConflicts.value = []
+    reloadedNotice.value = '已放弃本地修改并加载服务器最新配置。'
+  } finally {
+    suppressDirtyWatch = false
+  }
+}
+
+function buildEditPatchBody(
+  base: Tunnel,
+  secrets: TunnelSecrets | undefined,
+  applyToGroup: boolean,
+): { patch: Schemas['TunnelPatch']; hasContentChanges: boolean } {
+  const patch: Partial<Schemas['TunnelPatch']> = {}
+  const nextName = form.name.trim()
+  if (nextName !== (base.name ?? '')) patch.name = nextName
+  if (form.enabled !== base.enabled) patch.enabled = form.enabled
+
+  const nextLocalIp = effectiveUsePlugin.value ? '' : form.local_ip.trim() || '127.0.0.1'
+  if (nextLocalIp !== (base.local_ip ?? '')) patch.local_ip = nextLocalIp
+
+  const nextLocalPort = effectiveUsePlugin.value ? null : form.local_port
+  if (nextLocalPort !== (base.local_port ?? null)) patch.local_port = nextLocalPort
+
+  if (typeMeta.value.supportsRemotePort) {
+    if ((form.remote_port ?? null) !== (base.remote_port ?? null)) {
+      patch.remote_port = form.remote_port
+    }
+  }
+  if (typeMeta.value.supportsDomain) {
+    const nextDomains = normalizedDomainList(form.custom_domains)
+    const baseDomains = normalizedDomainList(base.custom_domains ?? [])
+    if (!sameStringArray(nextDomains, baseDomains)) {
+      patch.custom_domains = nextDomains
+    }
+    const nextSub = form.subdomain.trim().toLowerCase() || null
+    const baseSub = base.subdomain ? base.subdomain.trim().toLowerCase() : null
+    if (nextSub !== baseSub) {
+      patch.subdomain = nextSub
+    }
+  }
+  if (typeMeta.value.supportsLbGroup) {
+    const nextGroup = form.lb_group.trim()
+    const baseGroup = (base.lb_group ?? '').trim()
+    if (nextGroup !== baseGroup) patch.lb_group = nextGroup
+  }
+  const nextRemark = form.remark.trim()
+  if (nextRemark !== (base.remark ?? '').trim()) patch.remark = nextRemark
+
+  const nextOptions = buildOptions()
+  if (!canonicalEq(canonicalTunnelOptions(nextOptions), canonicalTunnelOptions(base.options))) {
+    patch.options = nextOptions
+  }
+  if (secrets) patch.secrets = secrets
+
+  const hasContentChanges = Object.keys(patch).length > 0
+  if (applyToGroup) patch.apply_to_group = true
+  patch.expected_updated_at = base.updated_at
+  return { patch: patch as Schemas['TunnelPatch'], hasContentChanges }
 }
 
 async function runConflictCheck(): Promise<TunnelCheckResult | null> {
@@ -932,20 +1584,33 @@ function validateBasicFields(): string | null {
   return null
 }
 
-async function confirmGroupSync(peerLines: string[], changedLabels: string[], groupName: string): Promise<boolean> {
-  const fieldsText = changedLabels.length > 0 ? changedLabels.join('、') : '组共享字段'
-  return confirm({
-    title: `确认同步修改负载均衡组「${groupName}」？`,
-    content: `本次修改涉及共享字段（${fieldsText}）。为保持组内配置一致，以下 ${peerLines.length} 条同组隧道将一并更新：\n${peerLines.join('\n')}\n\n确认后将带上 apply_to_group 同步修改整组，任一隧道冲突则全部回滚。`,
-    confirmText: '确认整组同步并保存',
+function resolveGroupConfirm(ok: boolean) {
+  groupConfirmOpen.value = false
+  const resolve = groupConfirmResolve
+  groupConfirmResolve = null
+  if (resolve) resolve(ok)
+}
+
+function confirmGroupSync(peerLines: string[], changedLabels: string[], groupName: string): Promise<boolean> {
+  if (groupConfirmResolve) {
+    groupConfirmResolve(false)
+    groupConfirmResolve = null
+  }
+  groupConfirmTitle.value = `确认同步修改负载均衡组「${groupName}」？`
+  groupConfirmFieldsText.value = changedLabels.length > 0 ? changedLabels.join('、') : '组共享字段'
+  groupConfirmPeers.value = peerLines
+  groupConfirmOpen.value = true
+  return new Promise((resolve) => {
+    groupConfirmResolve = resolve
   })
 }
 
 async function handleSubmit(forceApplyToGroup = false) {
-  if (busy.value) return
+  if (busy.value || staleResolutionPending.value) return
   submitError.value = null
   checkError.value = null
   staleObjectError.value = false
+  staleFetchError.value = null
   reloadedNotice.value = null
   lbGroupMismatchPeers.value = []
 
@@ -963,7 +1628,19 @@ async function handleSubmit(forceApplyToGroup = false) {
   const peersSnapshot = [...groupPeers.value]
   const initialApplyToGroup = forceApplyToGroup && sameGroupStaying
 
-  const common: Schemas['TunnelFields'] = {
+  const secrets = buildSecrets()
+  let patchSnapshot: Schemas['TunnelPatch'] | null = null
+  if (isEdit.value && editTarget) {
+    const built = buildEditPatchBody(editTarget, secrets, initialApplyToGroup)
+    if (!built.hasContentChanges) {
+      message.info('未修改任何配置')
+      emit('update:show', false)
+      return
+    }
+    patchSnapshot = built.patch
+  }
+
+  const createCommon: Schemas['TunnelFields'] = {
     name: form.name.trim(),
     enabled: form.enabled,
     local_ip: effectiveUsePlugin.value ? '' : form.local_ip.trim() || '127.0.0.1',
@@ -972,16 +1649,15 @@ async function handleSubmit(forceApplyToGroup = false) {
     options: buildOptions(),
   }
   if (typeMeta.value.supportsRemotePort) {
-    common.remote_port = form.remote_port
+    createCommon.remote_port = form.remote_port
   }
   if (typeMeta.value.supportsDomain) {
-    common.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
-    common.subdomain = form.subdomain.trim() || null
+    createCommon.custom_domains = form.custom_domains.map((d) => d.trim()).filter(Boolean)
+    createCommon.subdomain = form.subdomain.trim() || null
   }
   if (typeMeta.value.supportsLbGroup) {
-    common.lb_group = form.lb_group.trim()
+    createCommon.lb_group = form.lb_group.trim()
   }
-  const secrets = buildSecrets()
   const createFrpcId = form.frpc_id
   const createType = form.type
 
@@ -1115,13 +1791,9 @@ async function handleSubmit(forceApplyToGroup = false) {
     }
 
     let saved: Tunnel
-    if (isEdit.value && editTarget) {
-      const body: Schemas['TunnelPatch'] = {
-        ...common,
-        apply_to_group: applyToGroup,
-        expected_updated_at: editTarget.updated_at,
-      }
-      if (secrets) body.secrets = secrets
+    if (isEdit.value && editTarget && patchSnapshot) {
+      const body: Schemas['TunnelPatch'] = { ...patchSnapshot }
+      if (applyToGroup) body.apply_to_group = true
       saved = await unwrap(
         api.PATCH('/tunnels/{id}', {
           params: { path: { id: editTarget.id } },
@@ -1131,9 +1803,9 @@ async function handleSubmit(forceApplyToGroup = false) {
       emit('saved', saved, false)
     } else {
       const body: Schemas['TunnelCreate'] = {
-        ...common,
+        ...createCommon,
         frpc_id: createFrpcId,
-        name: common.name ?? '',
+        name: createCommon.name ?? '',
         type: createType,
       }
       if (secrets) body.secrets = secrets
@@ -1145,6 +1817,7 @@ async function handleSubmit(forceApplyToGroup = false) {
     if (err instanceof ApiError && err.code === 'stale_object') {
       staleObjectError.value = true
       submitError.value = err
+      void fetchLatestAndMerge(true)
       return
     }
     if (err instanceof ApiError && err.code === 'lb_group_mismatch') {
@@ -1230,27 +1903,59 @@ function goConnectFrps() {
         title="隧道在打开编辑后已被其他操作修改（stale_object）"
       >
         <div class="conflict-wrap">
-          <span>为防止覆盖他处更新，本次保存已拒绝。您当前的全部表单输入均已保留，请先重新加载最新版本核对后再保存。</span>
-          <NSpace>
-            <NButton
-              size="small"
-              type="primary"
-              :loading="reloadingLatest"
-              :disabled="busy || reloadingLatest"
-              @click="reloadLatestTunnel(false)"
-            >
-              重新加载最新版本（保留当前输入）
-            </NButton>
-            <NButton
-              size="small"
-              secondary
-              :loading="reloadingLatest"
-              :disabled="busy || reloadingLatest"
-              @click="reloadLatestTunnel(true)"
-            >
-              用服务器最新值重置表单
-            </NButton>
-          </NSpace>
+          <span v-if="reloadingLatest">正在读取服务器最新版本并与当前输入进行三方比较…</span>
+          <template v-else-if="staleFetchError">
+            <span>读取最新隧道版本失败，您的当前输入已全部保留：</span>
+            <ErrorAlert :error="staleFetchError" retryable @retry="fetchLatestAndMerge(false)" />
+          </template>
+          <template v-else-if="staleResolutionPending">
+            <span>已按「打开表单时的值 / 对方最新值 / 我的输入」完成三方比较：</span>
+            <div v-if="autoMergedFields.length > 0" class="merge-section">
+              <strong>您未修改以下字段，已自动采用他人最新值：</strong>
+              <ul class="conflict-list">
+                <li v-for="(item, idx) in autoMergedFields" :key="idx">
+                  {{ item.label }}：<span class="mono">{{ item.from }}</span> → <span class="mono">{{ item.to }}</span>
+                </li>
+              </ul>
+            </div>
+            <div v-else class="merge-section">
+              <span>他人未修改您未编辑的普通字段。</span>
+            </div>
+
+            <div v-if="mergeConflicts.length > 0" class="merge-section">
+              <strong>以下字段双方均已修改，请逐项选择保留哪一方（默认采用最新值）：</strong>
+              <div v-for="c in mergeConflicts" :key="c.key" class="merge-conflict-row">
+                <span class="merge-conflict-label">{{ c.label }}</span>
+                <NRadioGroup v-model:value="c.choice" size="small">
+                  <NSpace vertical>
+                    <NRadio value="latest">采用最新值（默认）：{{ c.latestDisplay }}</NRadio>
+                    <NRadio value="mine">保留我的输入：{{ c.mineDisplay }}</NRadio>
+                  </NSpace>
+                </NRadioGroup>
+              </div>
+            </div>
+
+            <span v-if="staleHasUnreadableNotice" class="merge-hint">
+              说明：口令、头的值与组密钥内容只写不读；若对方仅替换了原有名称的值，未冲突项将保留最新设置。
+            </span>
+
+            <NSpace>
+              <NButton
+                size="small"
+                type="primary"
+                @click="confirmMergeResolution"
+              >
+                确认以上合并结果
+              </NButton>
+              <NButton
+                size="small"
+                secondary
+                @click="resetAllToLatest"
+              >
+                放弃我的修改并采用最新配置
+              </NButton>
+            </NSpace>
+          </template>
         </div>
       </NAlert>
 
@@ -1313,6 +2018,9 @@ function goConnectFrps() {
           <ul class="conflict-list">
             <li v-for="(c, idx) in checkResult.conflicts" :key="idx">
               <span class="mono">{{ c.field }}</span>（{{ c.code }}）：{{ c.message }}
+              <template v-if="c.tunnel_id">
+                — 受影响隧道：<span class="mono">{{ formatPeerDisplay(c.tunnel_id) }}</span>
+              </template>
             </li>
           </ul>
           <div v-if="checkResult.suggested_port" class="suggest-port">
@@ -1324,7 +2032,7 @@ function goConnectFrps() {
         </div>
       </NAlert>
 
-      <NForm label-placement="top" :disabled="busy" @submit.prevent="handleSubmit(false)">
+      <NForm label-placement="top" :disabled="busy || staleResolutionPending" @submit.prevent="handleSubmit(false)">
         <div class="form-row-2">
           <NFormItem
             label="所属设备连接（frpc）"
@@ -1726,9 +2434,22 @@ function goConnectFrps() {
           <NInput v-model:value="form.remark" placeholder="可选备注说明" maxlength="500" />
         </NFormItem>
 
-        <!-- 高级选项默认收起，状态保存在父组件以防折叠丢失编辑 -->
-        <NCollapse class="advanced-collapse">
-          <NCollapseItem title="高级选项（加密、压缩、限速、健康检查、请求头）" name="advanced">
+        <!-- 高级选项默认收起，使用真实按钮支持键盘聚焦和回车/空格展开 -->
+        <div class="advanced-section">
+          <NButton
+            secondary
+            block
+            class="collapse-toggle-btn"
+            :aria-expanded="advancedExpanded"
+            aria-controls="tunnel-advanced-panel"
+            @click="advancedExpanded = !advancedExpanded"
+          >
+            <template #icon>
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+            </template>
+            高级选项（加密、压缩、限速、健康检查、请求头）
+          </NButton>
+          <div v-show="advancedExpanded" id="tunnel-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
                 <NSwitch v-model:value="form.use_encryption" :disabled="busy" />
@@ -1791,8 +2512,8 @@ function goConnectFrps() {
                 :disabled="busy"
               />
             </template>
-          </NCollapseItem>
-        </NCollapse>
+          </div>
+        </div>
       </NForm>
     </div>
 
@@ -1801,7 +2522,7 @@ function goConnectFrps() {
         <NButton
           secondary
           :loading="checking"
-          :disabled="busy || !form.frpc_id"
+          :disabled="busy || staleResolutionPending || !form.frpc_id"
           @click="runConflictCheck"
         >
           <template #icon>
@@ -1814,13 +2535,38 @@ function goConnectFrps() {
           <NButton
             type="primary"
             :loading="saving"
-            :disabled="busy || (!isEdit && effectiveFrpcList.length === 0)"
+            :disabled="busy || staleResolutionPending || (!isEdit && effectiveFrpcList.length === 0)"
             @click="handleSubmit(false)"
           >
             {{ isEdit ? '保存修改' : '创建隧道' }}
           </NButton>
         </NSpace>
       </div>
+    </template>
+  </NModal>
+
+  <NModal
+    :show="groupConfirmOpen"
+    preset="card"
+    :title="groupConfirmTitle"
+    :mask-closable="false"
+    style="width: min(520px, calc(100vw - 24px))"
+    @update:show="(v) => !v && resolveGroupConfirm(false)"
+  >
+    <div class="conflict-wrap">
+      <span>本次修改涉及共享字段（{{ groupConfirmFieldsText }}）。为保持组内配置一致，以下 {{ groupConfirmPeers.length }} 条同组隧道将一并更新：</span>
+      <ul class="conflict-list">
+        <li v-for="(peerLine, idx) in groupConfirmPeers" :key="idx">
+          {{ peerLine }}
+        </li>
+      </ul>
+      <span class="merge-hint">确认后将带上 apply_to_group 同步修改整组，任一隧道冲突则全部回滚。</span>
+    </div>
+    <template #footer>
+      <NSpace justify="end">
+        <NButton @click="resolveGroupConfirm(false)">取消</NButton>
+        <NButton type="primary" @click="resolveGroupConfirm(true)">确认整组同步并保存</NButton>
+      </NSpace>
     </template>
   </NModal>
 </template>
@@ -1916,8 +2662,44 @@ function goConnectFrps() {
   gap: 4px;
 }
 
-.advanced-collapse {
+.advanced-section {
   margin-top: 4px;
+}
+
+.collapse-toggle-btn {
+  justify-content: flex-start;
+}
+
+.advanced-panel {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zfrp-border);
+}
+
+.merge-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.merge-conflict-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--zfrp-border);
+  background-color: var(--zfrp-surface);
+}
+
+.merge-conflict-label {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.merge-hint {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
 }
 
 .modal-footer-bar {
