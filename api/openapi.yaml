@@ -3,8 +3,8 @@ info:
   title: ZFrp API
   version: 1.0.0
   license:
-    name: 待主人确定
-    identifier: LicenseRef-TBD
+    name: MIT
+    identifier: MIT
   description: |
     ZFrp 面板接口约定。前端只通过这里定义的接口与后端交互。
 
