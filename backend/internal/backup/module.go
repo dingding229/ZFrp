@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
@@ -52,9 +53,12 @@ type Deps struct {
 
 type Module struct {
 	Deps
-	gate  sync.Mutex // one expensive KDF/snapshot/restore operation at a time
-	jobs  chan backupJob
-	ready atomic.Bool
+	upload          sync.Mutex
+	uploadIdle      time.Duration
+	publicationSync func(string) error
+	gate            sync.Mutex // one expensive KDF/snapshot/restore operation at a time
+	jobs            chan backupJob
+	ready           atomic.Bool
 }
 
 type backupJob struct {

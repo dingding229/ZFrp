@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -110,6 +111,32 @@ func (c *frameCodec) read(r io.Reader, buf []byte, max uint32) ([]byte, error) {
 	return out, nil
 }
 
+const maxLocalDBLen int64 = 1 << 44 // SQLite plus filesystem free-space limits apply offline.
+
+type cancelReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r cancelReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+type cancelWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (w cancelWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.w.Write(p)
+}
+
 func encode(w io.Writer, db *os.File, dbKey, passphrase, localKey []byte, version string) error {
 	if len(dbKey) != 32 || len(version) == 0 || len(version) > maxVersionLen {
 		return errInvalidBackup
@@ -118,8 +145,12 @@ func encode(w io.Writer, db *os.File, dbKey, passphrase, localKey []byte, versio
 	if err != nil {
 		return err
 	}
-	if st.Size() <= 0 || st.Size() > maxDBLen {
-		return errors.New("数据库超出备份大小限制")
+	limit := int64(maxDBLen)
+	if localKey != nil {
+		limit = maxLocalDBLen
+	}
+	if st.Size() <= 0 || st.Size() > limit {
+		return errTooLarge
 	}
 	var header [headerSize]byte
 	copy(header[:], magic)
@@ -161,6 +192,9 @@ func encode(w io.Writer, db *os.File, dbKey, passphrase, localKey []byte, versio
 }
 
 func decode(r io.Reader, db io.Writer, passphrase, localKey []byte) ([]byte, string, error) {
+	return decodeBound(r, db, passphrase, localKey, maxDBLen)
+}
+func decodeBound(r io.Reader, db io.Writer, passphrase, localKey []byte, maxBytes int64) ([]byte, string, error) {
 	var header [headerSize]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, "", errInvalidBackup
@@ -194,7 +228,7 @@ func decode(r io.Reader, db io.Writer, passphrase, localKey []byte) ([]byte, str
 			return key, version, nil
 		}
 		length += int64(len(plain))
-		if lastShort || length > maxDBLen {
+		if lastShort || length > maxBytes {
 			clear(key)
 			return nil, "", errInvalidBackup
 		}

@@ -182,12 +182,6 @@ func TestRejectInvalidBeforeSafetyCopy(t *testing.T) {
 	mutate := func(at int) []byte { x := bytes.Clone(good); x[at] ^= 1; return x }
 	newerFormat := bytes.Clone(good)
 	newerFormat[8]++
-	futureRelease := func() []byte {
-		old := version.Version
-		defer func() { version.Version = old }()
-		version.Version = "999999.0.0"
-		return portable(t, src)
-	}()
 	differentSchema := fixture(t)
 	sqlExec(t, differentSchema.DB, `CREATE TABLE unrecognized_table (id INTEGER PRIMARY KEY)`)
 	withFutureMigration := fixture(t)
@@ -201,7 +195,6 @@ func TestRejectInvalidBeforeSafetyCopy(t *testing.T) {
 		{"truncated-last-frame", good[:len(good)-1], testPhrase}, {"corrupt-db-frame", mutate(len(good) / 2), testPhrase},
 		{"trailing-byte", append(bytes.Clone(good), 0), testPhrase}, {"future-format", newerFormat, testPhrase},
 		{"future-migration", portable(t, withFutureMigration), testPhrase},
-		{"future-release", futureRelease, testPhrase},
 		{"unknown-schema", portable(t, differentSchema), testPhrase},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,15 +221,15 @@ func upload(t *testing.T, archive []byte, password, code string) *http.Request {
 	t.Helper()
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	p, err := w.CreateFormFile("file", "../../should-not-be-used")
-	must(t, err)
-	_, err = p.Write(archive)
-	must(t, err)
 	must(t, w.WriteField("admin_password", password))
 	if code != "" {
 		must(t, w.WriteField("totp_code", code))
 	}
 	must(t, w.WriteField("passphrase", testPhrase))
+	p, err := w.CreateFormFile("file", "../../should-not-be-used")
+	must(t, err)
+	_, err = p.Write(archive)
+	must(t, err)
 	must(t, w.Close())
 	r := httptest.NewRequest("POST", "/backups/restore", &b)
 	r.Header.Set("Content-Type", w.FormDataContentType())
@@ -363,22 +356,6 @@ func TestPreMigrationUsesLocalKey(t *testing.T) {
 	}
 }
 
-func TestVersionOrdering(t *testing.T) {
-	for _, tt := range []struct {
-		a, b string
-		yes  bool
-	}{
-		{"dev", "dev", true}, {"0.1.0", "dev", false}, {"dev", "0.1.0", false},
-		{"v0.2.0", "0.10.0", true}, {"0.10.0", "v0.2.0", false}, {"1.0.0", "1.0.0-rc.10", false},
-		{"1.0.0-rc.2", "1.0.0-rc.10", true}, {"1.0.0-rc.10", "1.0.0-rc.2", false}, {"1.0.0-rc.02", "1.0.0", false},
-		{"1.0.0+build.9", "1.0.0+build.1", true},
-	} {
-		if got := compatibleVersion(tt.a, tt.b); got != tt.yes {
-			t.Errorf("%s into %s: %t", tt.a, tt.b, got)
-		}
-	}
-}
-
 func TestCrashCutProcess(t *testing.T) {
 	point := os.Getenv("ZFRP_TEST_RESTORE_CUT")
 	if point == "" {
@@ -401,7 +378,7 @@ func TestCrashCutProcess(t *testing.T) {
 }
 
 func TestRestoreCrashRecovery(t *testing.T) {
-	for _, point := range []string{"publish:stage-synced", "publish:published", "publish:publication-synced", "remove-wal", "remove-shm", "remove-journal", "sidecars-synced", "link-" + dbName, "replace-" + dbName, "link-" + keyName, "replace-" + keyName, "pair-synced", "retired", "retirement-synced", "retired-removed"} {
+	for _, point := range []string{"publish:stage-synced", "publish:published", "publish:publication-synced", "previous-synced", "remove-wal", "remove-shm", "remove-journal", "sidecars-synced", "link-" + dbName, "replace-" + dbName, "link-" + keyName, "replace-" + keyName, "pair-synced", "retired", "retirement-synced", "retired-removed"} {
 		t.Run(point, func(t *testing.T) {
 			dir := t.TempDir()
 			stage := filepath.Join(dir, stagePrefix+"fixture")

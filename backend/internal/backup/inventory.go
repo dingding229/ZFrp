@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -75,6 +77,9 @@ func validID(id string) bool {
 }
 
 func backupName(id string) string { return id + ".zfrpbak" }
+func validArchiveName(name string) bool {
+	return len(name) > len(".zfrpbak") && strings.HasSuffix(name, ".zfrpbak") && filepath.Base(name) == name && !strings.ContainsAny(name, "/\\\x00")
+}
 
 func (m *Module) ensureDir() error {
 	if err := os.Mkdir(m.Dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -115,7 +120,7 @@ func (m *Module) finished(id, status string) {
 	}
 }
 
-func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Backup, error) {
+func (m *Module) newRecord(ctx context.Context, trigger string) (Backup, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return Backup{}, err
@@ -126,6 +131,15 @@ func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Bac
 		return Backup{}, err
 	}
 	b := Backup{ID: id, FileName: backupName(id), Trigger: trigger, Status: "running", Version: version.Version, Schema: schema, Created: time.Now().UTC()}
+	return b, nil
+}
+
+func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Backup, error) {
+	b, err := m.newRecord(ctx, trigger)
+	if err != nil {
+		return b, err
+	}
+	id := b.ID
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, insertBackup, b.values()...); err != nil {
 			return err
@@ -141,13 +155,28 @@ func (m *Module) start(ctx context.Context, trigger string, userAudit bool) (Bac
 	return b, err
 }
 
-func (m *Module) artifact(ctx context.Context, name string, passphrase, localKey []byte) (int64, string, error) {
+func (m *Module) artifact(ctx context.Context, b Backup, passphrase, localKey []byte) (int64, string, error) {
 	if err := m.ensureDir(); err != nil {
+		return 0, "", err
+	}
+	name := b.FileName
+	var dbSize int64
+	if err := m.DB.QueryRowContext(ctx, `SELECT (SELECT page_count FROM pragma_page_count)*(SELECT page_size FROM pragma_page_size)`).Scan(&dbSize); err != nil {
+		return 0, "", err
+	}
+	limit := maxLocalDBLen
+	if passphrase != nil {
+		limit = maxDBLen
+	}
+	if dbSize > limit {
+		return 0, "", errTooLarge
+	}
+	if err := requireSpace(m.Dir, 3*dbSize); err != nil {
 		return 0, "", err
 	}
 	master, err := secret.LoadOrCreateKey(m.KeyPath, false)
 	if err != nil {
-		return 0, "", err
+		return 0, "", errKey
 	}
 	defer clear(master)
 	stage, err := os.MkdirTemp(m.Dir, ".backup-stage-")
@@ -182,7 +211,7 @@ func (m *Module) artifact(ctx context.Context, name string, passphrase, localKey
 	if passphrase == nil && localKey == nil {
 		localKey = master
 	}
-	err = encode(io.MultiWriter(out, hash), db, master, passphrase, localKey, version.Version)
+	err = encode(cancelWriter{ctx, io.MultiWriter(out, hash)}, db, master, passphrase, localKey, b.Version)
 	if err == nil {
 		err = out.Sync()
 	}
@@ -196,54 +225,59 @@ func (m *Module) artifact(ctx context.Context, name string, passphrase, localKey
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
+	sum := hex.EncodeToString(hash.Sum(nil))
+	if err := writeReceipt(stage, m.Dir, name, receipt{b.Trigger, b.Version, b.Schema, st.Size(), sum}); err != nil {
+		return 0, "", err
+	}
 	dst := filepath.Join(m.Dir, name)
 	if err := os.Link(out.Name(), dst); err != nil {
 		return 0, "", err
 	}
 	if err := syncDir(m.Dir); err != nil {
-		_ = os.Remove(dst)
 		return 0, "", err
 	}
-	return st.Size(), hex.EncodeToString(hash.Sum(nil)), nil
+	return st.Size(), sum, nil
 }
 
 func (m *Module) finish(ctx context.Context, b *Backup, passphrase, localKey []byte) error {
-	n, checksum, err := m.artifact(ctx, b.FileName, passphrase, localKey)
+	n, checksum, err := m.artifact(ctx, *b, passphrase, localKey)
 	b.Status, b.Size, b.SHA256 = "succeeded", n, checksum
 	if err != nil {
-		b.Status, b.Error = "failed", "创建备份失败"
+		b.Status, b.Error = "failed", failureCode(err)
 	}
 	finished := time.Now().UTC()
 	b.Finished = &finished
-	updateErr := m.saveResult(ctx, b)
-	if updateErr != nil && err == nil {
-		_ = os.Remove(filepath.Join(m.Dir, b.FileName))
-		_ = syncDir(m.Dir)
-	}
-	return errors.Join(err, updateErr)
+	return errors.Join(err, m.saveResult(ctx, b))
 }
 
 func (m *Module) saveResult(ctx context.Context, b *Backup) error {
 	// Graceful shutdown still records the result of an interrupted operation.
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	result, err := m.DB.ExecContext(commit, `UPDATE backups SET status=?,size_bytes=?,sha256=?,error_message=?,finished_at=? WHERE id=? AND status='running'`, b.Status, b.Size, b.SHA256, b.Error, store.Millis(*b.Finished), b.ID)
-	if err != nil {
+	if err := durableTx(commit, m.DB.DB, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(commit, `UPDATE backups SET status=?,size_bytes=?,sha256=?,error_message=?,finished_at=? WHERE id=? AND status='running'`, b.Status, b.Size, b.SHA256, b.Error, store.Millis(*b.Finished), b.ID)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed != 1 {
+			return errors.New("找不到进行中的备份记录")
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if changed != 1 {
-		return errors.New("找不到进行中的备份记录")
 	}
 	m.finished(b.ID, b.Status)
 	return nil
 }
 
-// CreatePreMigration is for the startup owner to call under the data-directory
-// lock, on a previously initialized database immediately before migrating it.
+// CreatePreMigration writes a durable archive without using the backups table.
+// The app owner invokes BeforeMigration only for an existing database with
+// pending migrations while holding the data-dir lock. After migration, the
+// runner or RegisterArchives imports this receipt into the new schema.
 func (m *Module) CreatePreMigration(ctx context.Context) (Backup, error) {
 	if !m.gate.TryLock() {
 		return Backup{}, busy()
@@ -252,12 +286,25 @@ func (m *Module) CreatePreMigration(ctx context.Context) (Backup, error) {
 	if err := m.requireNoPending(); err != nil {
 		return Backup{}, err
 	}
-	b, err := m.start(ctx, "pre_migration", false)
+	b, err := m.newRecord(ctx, "pre_migration")
 	if err != nil {
 		return b, err
 	}
-	err = m.finish(ctx, &b, nil, nil)
-	return b, err
+	b.Size, b.SHA256, err = m.artifact(ctx, b, nil, nil)
+	if err != nil {
+		return b, err
+	}
+	finished := time.Now().UTC()
+	b.Status, b.Finished = "succeeded", &finished
+	return b, nil
+}
+
+func startupBackup(db *store.DB, dataDir string) *Module {
+	return New(Deps{DB: db, DataDir: dataDir, Dir: filepath.Join(dataDir, "backups"), KeyPath: filepath.Join(dataDir, keyName)})
+}
+
+func BeforeMigration(ctx context.Context, db *store.DB, dataDir string) (Backup, error) {
+	return startupBackup(db, dataDir).CreatePreMigration(ctx)
 }
 
 func (m *Module) copyInventory(ctx context.Context, destination *store.DB) error {
@@ -272,7 +319,7 @@ func (m *Module) copyInventory(ctx context.Context, destination *store.DB) error
 			if err != nil {
 				return err
 			}
-			if !validID(b.ID) || b.FileName != backupName(b.ID) {
+			if !validID(b.ID) || !validArchiveName(b.FileName) {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, insertBackup, b.values()...); err != nil {
@@ -361,7 +408,7 @@ func (m *Module) find(ctx context.Context, id string) (Backup, error) {
 	if err != nil {
 		return Backup{}, err
 	}
-	if b.FileName != backupName(id) {
+	if !validArchiveName(b.FileName) {
 		return Backup{}, errors.New("备份文件名无效")
 	}
 	return b, nil
@@ -372,7 +419,7 @@ func (m *Module) download(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if b.Status != "succeeded" {
+	if b.Status == "running" {
 		return apierr.NotFound("备份文件")
 	}
 	if err := m.ensureDir(); err != nil {
@@ -397,8 +444,11 @@ func (m *Module) download(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer f.Close()
+	if err := m.audit(r.Context(), m.DB, "backup.download", b.ID, false); err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+b.FileName+`"`)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": b.FileName}))
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, b.FileName, b.Created, f)
 	return nil
@@ -427,13 +477,13 @@ func (m *Module) delete(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (m *Module) remove(ctx context.Context, b Backup, actor string) error {
-	if !validID(b.ID) || b.FileName != backupName(b.ID) {
+	if !validID(b.ID) || !validArchiveName(b.FileName) {
 		return errors.New("备份文件名无效")
 	}
 	if err := m.ensureDir(); err != nil {
 		return err
 	}
-	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	if err := durableTx(ctx, m.DB.DB, func(tx *sql.Tx) error {
 		if err := m.auditActor(ctx, tx, actor, "backup.delete", b.ID, false); err != nil {
 			return err
 		}
@@ -444,6 +494,9 @@ func (m *Module) remove(ctx context.Context, b Backup, actor string) error {
 	}
 	m.changed(b.ID)
 	if err := removeIfPresent(filepath.Join(m.Dir, b.FileName)); err != nil {
+		return err
+	}
+	if err := removeIfPresent(filepath.Join(m.Dir, receiptName(b.FileName))); err != nil {
 		return err
 	}
 	return syncDir(m.Dir)

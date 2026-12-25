@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/agent"
 	"github.com/dingding229/ZFrp/backend/internal/app"
+	"github.com/dingding229/ZFrp/backend/internal/backup"
 	"github.com/dingding229/ZFrp/backend/internal/config"
 	"github.com/dingding229/ZFrp/backend/internal/logging"
 	"github.com/dingding229/ZFrp/backend/internal/version"
@@ -23,12 +25,13 @@ const usage = `用法：zfrp <命令>
   server    运行管理面板
   agent     运行节点程序，管理本机的 frps/frpc
   version   显示版本
+  restore-offline <归档> [口令文件]   面板停止时离线恢复；不指定文件则从标准输入读取
 
 所有选项通过环境变量设置，见 docs/architecture.md。
 `
 
 func main() {
-	if len(os.Args) != 2 {
+	if len(os.Args) < 2 || (os.Args[1] != "restore-offline" && len(os.Args) != 2) {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -39,6 +42,8 @@ func main() {
 	switch os.Args[1] {
 	case "server":
 		err = runServer(ctx)
+	case "restore-offline":
+		err = runOfflineRestore(ctx, os.Args[2:])
 	case "agent":
 		err = runAgent(ctx)
 	case "version":
@@ -70,6 +75,34 @@ func runServer(ctx context.Context) error {
 		}
 		log.Info("正在重新启动")
 	}
+}
+
+func runOfflineRestore(ctx context.Context, args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("用法：zfrp restore-offline <归档> [口令文件]")
+	}
+	cfg, err := config.LoadServer(os.Getenv)
+	if err != nil {
+		return err
+	}
+	var input io.Reader = os.Stdin
+	if len(args) == 2 {
+		st, err := os.Lstat(args[1])
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
+			return errors.New("口令文件必须是私有常规文件")
+		}
+		f, err := os.Open(args[1])
+		if err != nil {
+			return errors.New("无法读取口令文件")
+		}
+		defer f.Close()
+		input = f
+	}
+	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "已离线恢复。启动面板后重新登录并检查设备凭证及进行中的操作；若原库无法读取，节点需要重新注册。")
+	return nil
 }
 
 func runAgent(ctx context.Context) error {

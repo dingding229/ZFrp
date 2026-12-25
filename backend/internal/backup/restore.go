@@ -7,17 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/secret"
 	"github.com/dingding229/ZFrp/backend/internal/store"
-	"github.com/dingding229/ZFrp/backend/internal/version"
 )
 
 const (
@@ -27,7 +28,7 @@ const (
 	stagePrefix        = ".restore-stage-"
 	maxCredentialBytes = 4096
 	credentialWarning  = "备份后新接入或更换凭证的节点需要用新的注册码重新接入；设备上运行的实例不会被自动删除。"
-	accountWarning     = "恢复会使当前会话失效。备份时的管理员旧密码及备份时仍有效的两步验证恢复码会重新生效。"
+	accountWarning     = "恢复会使当前会话失效。备份时的管理员旧密码及当时仍有效的两步验证恢复码会重新生效，定时备份口令也会恢复为旧口令。"
 	restoreAction      = "backup.restore"
 	adminPasswordField = "admin_password"
 	totpCodeField      = "totp_code"
@@ -62,7 +63,7 @@ func applyPending(dataDir string, check func(string) error) error {
 	}
 	marker := filepath.Join(dataDir, pendingDir)
 	retired := filepath.Join(dataDir, retiredDir)
-	if err := os.RemoveAll(retired); err != nil {
+	if err := retirePrevious(dataDir, retired); err != nil {
 		return err
 	}
 	ents, err := os.ReadDir(dataDir)
@@ -100,6 +101,15 @@ func applyPending(dataDir string, check func(string) error) error {
 		if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 || st.Size() == 0 {
 			return errors.New("恢复日志文件无效")
 		}
+	}
+	if err := preserveBeforeSwitch(dataDir, marker); err != nil {
+		return err
+	}
+	if err := syncDir(dataDir); err != nil {
+		return err
+	}
+	if err := check("previous-synced"); err != nil {
+		return err
 	}
 	// Persist removal before replacing the main database. WAL/journal files
 	// from the old database must never be opened against the restored one.
@@ -159,7 +169,7 @@ func applyPending(dataDir string, check func(string) error) error {
 	if err := check("retirement-synced"); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(retired); err != nil {
+	if err := retirePrevious(dataDir, retired); err != nil {
 		return err
 	}
 	if err := check("retired-removed"); err != nil {
@@ -168,11 +178,16 @@ func applyPending(dataDir string, check func(string) error) error {
 	return syncDir(dataDir)
 }
 
+// The rename is the point of no return. A later sync error may leave the
+// marker visible; tell the caller it committed and restart immediately.
 func publishRestore(dataDir, stage string, check func(string) error) error {
+	return publishRestoreWithSync(dataDir, stage, check, syncDir, nil)
+}
+func publishRestoreWithSync(dataDir, stage string, check func(string) error, sync func(string) error, warn func()) error {
 	if check == nil {
 		check = func(string) error { return nil }
 	}
-	if err := syncDir(stage); err != nil {
+	if err := sync(stage); err != nil {
 		return err
 	}
 	if err := check("stage-synced"); err != nil {
@@ -181,13 +196,91 @@ func publishRestore(dataDir, stage string, check func(string) error) error {
 	if err := os.Rename(stage, filepath.Join(dataDir, pendingDir)); err != nil {
 		return err
 	}
-	if err := check("published"); err != nil {
+	if err := check("published"); err != nil && warn != nil {
+		warn()
+	}
+	if err := sync(dataDir); err != nil {
+		if warn != nil {
+			warn()
+		}
+		return nil
+	}
+	_ = check("publication-synced")
+	return nil
+}
+
+func preserveBeforeSwitch(root, marker string) error {
+	previous := filepath.Join(marker, "previous")
+	if st, err := os.Lstat(previous); err == nil {
+		if !st.IsDir() {
+			return errors.New("invalid previous restore directory")
+		}
+		return syncDir(marker)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := syncDir(dataDir); err != nil {
+	stage := filepath.Join(marker, ".previous-stage")
+	if err := os.RemoveAll(stage); err != nil {
 		return err
 	}
-	return check("publication-synced")
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{dbName, dbName + "-wal", dbName + "-journal", keyName} {
+		path := filepath.Join(root, name)
+		st, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() {
+			return errors.New("invalid live restore file")
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+		if err := os.Link(path, filepath.Join(stage, name)); err != nil {
+			return err
+		}
+	}
+	if err := syncDir(stage); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, previous); err != nil {
+		return err
+	}
+	return syncDir(marker)
+}
+
+func retirePrevious(root, retired string) error {
+	previous := filepath.Join(retired, "previous")
+	if _, err := os.Lstat(previous); err == nil {
+		retained, err := os.MkdirTemp(root, "restore-previous-")
+		if err != nil {
+			return err
+		}
+		if err := syncDir(root); err != nil {
+			return err
+		}
+		if err := os.Rename(previous, filepath.Join(retained, "previous")); err != nil {
+			return err
+		}
+		if err := syncDir(retained); err != nil {
+			return err
+		}
+		if err := syncDir(retired); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.RemoveAll(retired)
 }
 
 func writeKey(path string, key []byte) error {
@@ -210,13 +303,18 @@ func writeKey(path string, key []byte) error {
 // never cross the restore boundary. Keep all instance sequences/revisions and
 // active node credential hashes; node hello reconciliation uses device maxima.
 func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	// Read-only immutable first pass: never attach sidecars named by the upload.
 	dsn := (&url.URL{Scheme: "file", Opaque: url.PathEscape(path), RawQuery: "mode=ro&immutable=1&_pragma=trusted_schema(OFF)"}).String()
 	raw, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	err = validateDB(ctx, raw)
+	err = checkCatalog(ctx, raw)
+	if err == nil {
+		err = validateDB(ctx, raw)
+	}
 	err = errors.Join(err, raw.Close())
 	if err != nil {
 		return nil, err
@@ -233,6 +331,20 @@ func prepareDB(ctx context.Context, path string, live *store.DB) (*store.DB, err
 	if _, err := candidate.Migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if live == nil {
+		reference, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		defer reference.Close()
+		reference.SetMaxOpenConns(1)
+		live = &store.DB{DB: reference}
+		if _, err := live.Migrate(ctx); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := compareSchema(ctx, live, candidate); err != nil {
 		db.Close()
@@ -286,7 +398,7 @@ func invalidateRestoreState(ctx context.Context, db *store.DB, now int64, hooks 
 // migrated private copy with the live schema before any restore-time updates
 // can run attacker-supplied triggers, or the file reaches a normal connection.
 func compareSchema(ctx context.Context, live, candidate *store.DB) error {
-	const query = `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema ORDER BY type,name COLLATE BINARY`
+	const query = `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT IN ('sqlite_stat1','sqlite_stat4') ORDER BY type,name COLLATE BINARY`
 	a, err := live.QueryContext(ctx, query)
 	if err != nil {
 		return err
@@ -318,6 +430,22 @@ func compareSchema(ctx context.Context, live, candidate *store.DB) error {
 	return errors.Join(a.Err(), b.Err())
 }
 
+// pragma_table_list reports virtual and shadow tables without evaluating
+// view definitions, table expressions, triggers or application SQL.
+func checkCatalog(ctx context.Context, db *sql.DB) error {
+	var bad, receiptTable int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type IN ('view','trigger')`).Scan(&bad); err != nil || bad != 0 {
+		return errInvalidBackup
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type IN ('virtual','shadow')`).Scan(&bad); err != nil || bad != 0 {
+		return errInvalidBackup
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schema_migrations'`).Scan(&receiptTable); err != nil || receiptTable != 1 {
+		return errInvalidBackup
+	}
+	return nil
+}
+
 func validateDB(ctx context.Context, db *sql.DB) error {
 	var result string
 	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check(1)`).Scan(&result); err != nil || result != "ok" {
@@ -339,6 +467,11 @@ func validateDB(ctx context.Context, db *sql.DB) error {
 }
 
 func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	if err := requireSpace(m.DataDir, archiveEstimate(upload)); err != nil {
+		return err
+	}
 	stage, err := os.MkdirTemp(m.DataDir, stagePrefix)
 	if err != nil {
 		return err
@@ -355,13 +488,10 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 		return err
 	}
 	defer clear(localKey)
-	key, producer, err := decode(upload, f, passphrase, localKey)
+	key, _, err := decode(cancelReader{ctx, upload}, f, passphrase, localKey)
 	defer clear(key)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
-	}
-	if !compatibleVersion(producer, version.Version) {
-		return errInvalidBackup
 	}
 	if err := writeKey(filepath.Join(stage, keyName), key); err != nil {
 		return err
@@ -371,7 +501,7 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 		return errInvalidBackup
 	} // don't log attacker-controlled SQLite details
 	defer candidate.Close()
-	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now()), m.RestoreHooks...); err != nil {
+	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now()), append([]RestoreHook{preserveSecurityAndSchedule(m.DB, time.Now())}, m.RestoreHooks...)...); err != nil {
 		return err
 	}
 
@@ -385,20 +515,6 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := m.finish(ctx, &before, nil, key); err != nil {
 		return err
 	}
-	defer func() {
-		// If preparation failed before publishing, the replacement key
-		// won't become active. Do not leave an unusable rollback archive.
-		if _, err := os.Lstat(filepath.Join(m.DataDir, pendingDir)); !os.IsNotExist(err) {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if _, err := m.DB.ExecContext(cleanup, `DELETE FROM backups WHERE id=?`, before.ID); err == nil {
-			_ = removeIfPresent(filepath.Join(m.Dir, before.FileName))
-			_ = syncDir(m.Dir)
-			m.changed(before.ID)
-		}
-	}()
 	if err := m.copyInventory(ctx, candidate); err != nil {
 		return err
 	}
@@ -426,12 +542,151 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return publishRestore(m.DataDir, stage, nil)
+	publishSync := m.publicationSync
+	if publishSync == nil {
+		publishSync = syncDir
+	}
+	return publishRestoreWithSync(m.DataDir, stage, nil, publishSync, func() {
+		if m.Log != nil {
+			m.Log.Warn("恢复已发布；父目录同步失败，将立即重启重放")
+		}
+	})
+}
+
+func archiveEstimate(r io.Reader) int64 {
+	if f, ok := r.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if st, err := f.Stat(); err == nil {
+			return 2 * st.Size()
+		}
+	}
+	if s, ok := r.(interface{ Len() int }); ok {
+		return 2 * int64(s.Len())
+	}
+	return 2 * maxBackupLen
+}
+
+const uploadIdle = 30 * time.Second
+const uploadTotal = 15 * time.Minute
+
+type uploadReader struct {
+	io.ReadCloser
+	controller *http.ResponseController
+	end        time.Time
+	idle       time.Duration
+}
+
+func (r uploadReader) Read(p []byte) (int, error) {
+	deadline := time.Now().Add(r.idle)
+	if deadline.After(r.end) {
+		deadline = r.end
+	}
+	if err := r.controller.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return r.ReadCloser.Read(p)
+}
+
+func fieldOrder(field string) error {
+	return apierr.Validation(apierr.FieldError{Field: field, Code: "invalid_order", Message: "字段须按 admin_password、可选 totp_code、passphrase、file 的顺序提交"})
 }
 
 func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	if m.SensitiveOperationConfirmer == nil || m.Restart == nil || len(m.RestoreHooks) == 0 {
 		return apierr.NotImplemented(restoreAction)
+	}
+	if !m.ready.Load() || !m.upload.TryLock() {
+		return busy()
+	}
+	defer m.upload.Unlock()
+	if err := m.requireNoPending(); err != nil {
+		return err
+	}
+	if r.ContentLength > maxBackupLen {
+		return uploadTooLarge()
+	}
+	controller := http.NewResponseController(w)
+	defer controller.SetReadDeadline(time.Time{})
+	idle := m.uploadIdle
+	if idle <= 0 {
+		idle = uploadIdle
+	}
+	r.Body = http.MaxBytesReader(w, uploadReader{r.Body, controller, time.Now().Add(uploadTotal), idle}, maxBackupLen)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		return apierr.BadRequest("需要 multipart/form-data")
+	}
+	password, err := readRestoreField(reader, adminPasswordField)
+	if err != nil {
+		return err
+	}
+	defer clear(password)
+	if len(password) == 0 {
+		return apierr.Validation(apierr.FieldError{Field: adminPasswordField, Code: "required", Message: "请输入当前管理员密码"})
+	}
+	p, err := reader.NextRawPart()
+	if err != nil {
+		return restorePartError(err, "passphrase")
+	}
+	var code []byte
+	if p.FormName() == totpCodeField {
+		code, err = readRestoreCredential(p)
+		if err != nil {
+			return err
+		}
+		defer clear(code)
+		p, err = reader.NextRawPart()
+		if err != nil {
+			return restorePartError(err, "passphrase")
+		}
+	}
+	if p.FormName() != "passphrase" {
+		return fieldOrder("passphrase")
+	}
+	passphrase, err := readRestoreCredential(p)
+	if err != nil {
+		return err
+	}
+	defer clear(passphrase)
+	p, err = reader.NextRawPart()
+	if err != nil {
+		return restorePartError(err, "file")
+	}
+	if p.FormName() != "file" {
+		return fieldOrder("file")
+	}
+	if err := m.SensitiveOperationConfirmer.ConfirmSensitiveOperation(w, r, string(password), string(code), restoreAction, adminPasswordField, totpCodeField); err != nil {
+		return err
+	}
+	need := r.ContentLength
+	if need < 0 {
+		need = maxBackupLen
+	}
+	if err := requireSpace(m.DataDir, 2*need); err != nil {
+		return restoreFailure(err)
+	}
+	spool, err := os.CreateTemp(m.DataDir, ".restore-upload-")
+	if err != nil {
+		return restoreFailure(err)
+	}
+	defer os.Remove(spool.Name())
+	defer spool.Close()
+	if _, err := io.Copy(spool, p); err != nil {
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+			return restoreFailure(err)
+		}
+		return multipartError(err)
+	}
+	if _, err := reader.NextRawPart(); err == nil {
+		return fieldOrder("file")
+	} else if !errors.Is(err, io.EOF) {
+		return multipartError(err)
+	}
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		return multipartError(err)
+	}
+	_ = controller.SetReadDeadline(time.Time{})
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return restoreFailure(err)
 	}
 	if !m.tryLock() {
 		return busy()
@@ -440,101 +695,60 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	if err := m.requireNoPending(); err != nil {
 		return err
 	}
-	if r.ContentLength > maxBackupLen {
-		return uploadTooLarge()
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxBackupLen)
-	reader, err := r.MultipartReader()
-	if err != nil {
-		return apierr.BadRequest("需要 multipart/form-data")
-	}
-	// Stream to a private spool; ParseMultipartForm can spill to a shared temp
-	// directory and buffers form fields without our field-specific limits.
-	spool, err := os.CreateTemp(m.DataDir, ".restore-upload-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(spool.Name())
-	defer spool.Close()
-	seen := map[string]bool{}
-	var passphrase, password, code []byte
-	defer func() { clear(passphrase); clear(password); clear(code) }()
-	for {
-		p, err := reader.NextRawPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return multipartError(err)
-		}
-		name := p.FormName()
-		if seen[name] {
-			return apierr.BadRequest("重复的恢复表单字段")
-		}
-		seen[name] = true
-		switch name {
-		case "file":
-			if _, err := io.Copy(spool, p); err != nil {
-				return multipartError(err)
-			}
-		case "passphrase", adminPasswordField, totpCodeField:
-			v, err := io.ReadAll(io.LimitReader(p, maxCredentialBytes+1))
-			if err != nil {
-				return multipartError(err)
-			}
-			if len(v) > maxCredentialBytes {
-				clear(v)
-				return apierr.Validation(apierr.FieldError{Field: name, Code: "invalid_length", Message: "恢复凭证过长"})
-			}
-			switch name {
-			case "passphrase":
-				passphrase = v
-			case adminPasswordField:
-				password = v
-			case totpCodeField:
-				code = v
-			}
-		default:
-			return apierr.BadRequest("未知的恢复表单字段")
-		}
-	}
-	if _, err := io.Copy(io.Discard, r.Body); err != nil {
-		return multipartError(err)
-	}
-	var missing []apierr.FieldError
-	if !seen["file"] {
-		missing = append(missing, apierr.FieldError{Field: "file", Code: "required", Message: "请选择备份文件"})
-	}
-	if !seen["passphrase"] {
-		missing = append(missing, apierr.FieldError{Field: "passphrase", Code: "required", Message: "请提供备份口令字段；本地安全归档留空"})
-	}
-	if len(password) == 0 {
-		missing = append(missing, apierr.FieldError{Field: adminPasswordField, Code: "required", Message: "请输入当前管理员密码"})
-	}
-	if len(missing) != 0 {
-		return apierr.Validation(missing...)
-	}
-	if err := m.SensitiveOperationConfirmer.ConfirmSensitiveOperation(w, r, string(password), string(code), restoreAction, adminPasswordField, totpCodeField); err != nil {
-		return err
-	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
 	if err := m.stage(r.Context(), spool, passphrase); err != nil {
 		_ = m.audit(r.Context(), m.DB, restoreAction, "", true)
 		if errors.Is(err, errInvalidBackup) {
-			return apierr.New(422, "invalid_backup", "备份口令错误、文件损坏或备份来自更新版本")
+			return apierr.New(422, "invalid_backup", "备份口令错误、文件损坏或数据库版本不兼容")
 		}
-		return fmt.Errorf("准备恢复: %w", err)
+		return restoreFailure(err)
 	}
 	defer m.Restart()
 	return httpapiRestoreAccepted(w)
+}
+
+func restoreFailure(err error) error {
+	code := failureCode(err)
+	if code == "insufficient_space" {
+		return apierr.New(507, code, "剩余磁盘空间不足")
+	}
+	return apierr.New(500, code, "无法准备恢复")
+}
+
+func restorePartError(err error, field string) error {
+	if errors.Is(err, io.EOF) {
+		return fieldOrder(field)
+	}
+	return multipartError(err)
+}
+func readRestoreField(reader *multipart.Reader, name string) ([]byte, error) {
+	p, err := reader.NextRawPart()
+	if err != nil {
+		return nil, restorePartError(err, name)
+	}
+	if p.FormName() != name {
+		return nil, fieldOrder(name)
+	}
+	return readRestoreCredential(p)
+}
+func readRestoreCredential(p *multipart.Part) ([]byte, error) {
+	v, err := io.ReadAll(io.LimitReader(p, maxCredentialBytes+1))
+	if err != nil {
+		return nil, multipartError(err)
+	}
+	if len(v) > maxCredentialBytes {
+		clear(v)
+		return nil, apierr.Validation(apierr.FieldError{Field: p.FormName(), Code: "invalid_length", Message: "恢复凭证过长"})
+	}
+	return v, nil
 }
 
 func multipartError(err error) error {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		return uploadTooLarge()
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return apierr.New(408, "upload_timeout", "恢复上传超时")
 	}
 	return apierr.BadRequest("恢复表单不完整或无效")
 }

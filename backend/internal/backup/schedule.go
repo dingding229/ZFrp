@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -116,7 +115,7 @@ func due(s schedule, now time.Time) bool {
 	if !s.Enabled || now.Format("15:04") < s.TimeOfDay {
 		return false
 	}
-	return s.LastRunAt == nil || !calendarDay(now).Before(calendarDay(s.LastRunAt.In(now.Location())).AddDate(0, 0, s.IntervalDays))
+	return s.LastRunAt == nil || calendarDay(s.LastRunAt.In(now.Location())).After(calendarDay(now)) || !calendarDay(now).Before(calendarDay(s.LastRunAt.In(now.Location())).AddDate(0, 0, s.IntervalDays))
 }
 
 func (m *Module) tick(ctx context.Context, now time.Time) error {
@@ -154,26 +153,51 @@ func (m *Module) tick(ctx context.Context, now time.Time) error {
 	passphrase, err := m.Secrets.Open(scheduleContext, encrypted)
 	defer clear(passphrase)
 	if err != nil || len(passphrase) == 0 {
-		b.Status, b.Error, b.Finished = "failed", "无法读取定时备份口令", &now
-		return errors.Join(m.saveResult(ctx, &b), errors.New(b.Error))
+		b.Status, b.Error, b.Finished = "failed", failureCode(errScheduleKey), &now
+		return errors.Join(m.saveResult(ctx, &b), errScheduleKey)
 	}
 	if err := m.finish(ctx, &b, passphrase, nil); err != nil {
 		return err
 	}
-	rows, err := m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE trigger='scheduled' AND status='succeeded' ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?`, s.KeepCount)
+	return m.pruneScheduled(ctx, b.ID, s.KeepCount)
+}
+
+func (m *Module) pruneScheduled(ctx context.Context, fresh string, keep int) error {
+	rows, err := m.DB.QueryContext(ctx, `SELECT `+columns+` FROM backups WHERE trigger='scheduled' AND status='succeeded' AND id<>? ORDER BY created_at DESC,id DESC`, fresh)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	var expired []Backup
+	remaining := keep - 1
 	for rows.Next() {
 		b, err := readBackup(rows)
 		if err != nil {
 			return err
 		}
+		if !validID(b.ID) || !validArchiveName(b.FileName) {
+			continue
+		}
+		st, err := os.Lstat(filepath.Join(m.Dir, b.FileName))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() || st.Size() != b.Size {
+			continue
+		}
+		if remaining > 0 {
+			remaining--
+			continue
+		}
 		expired = append(expired, b)
 	}
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 	for _, b := range expired {
@@ -184,63 +208,7 @@ func (m *Module) tick(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (m *Module) cleanup(ctx context.Context) error {
-	if err := m.ensureDir(); err != nil {
-		return err
-	}
-	files, err := os.ReadDir(m.Dir)
-	if err != nil {
-		return err
-	}
-	for _, file := range files {
-		name := file.Name()
-		if strings.HasPrefix(name, ".backup-stage-") {
-			if err := os.RemoveAll(filepath.Join(m.Dir, name)); err != nil {
-				return err
-			}
-			continue
-		}
-		id, matched := strings.CutSuffix(name, ".zfrpbak")
-		if !matched || !validID(id) {
-			continue
-		}
-		var status string
-		err := m.DB.QueryRowContext(ctx, `SELECT status FROM backups WHERE id=? AND file_name=?`, id, name).Scan(&status)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if status != "succeeded" {
-			if err := removeIfPresent(filepath.Join(m.Dir, name)); err != nil {
-				return err
-			}
-		}
-	}
-	if err := syncDir(m.Dir); err != nil {
-		return err
-	}
-	var interrupted []string
-	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `UPDATE backups SET status='failed',error_message='面板重启中断备份',finished_at=? WHERE status='running' RETURNING id`, store.Millis(time.Now()))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			interrupted = append(interrupted, id)
-		}
-		return rows.Err()
-	}); err != nil {
-		return err
-	}
-	for _, id := range interrupted {
-		m.finished(id, "failed")
-	}
-	return nil
-}
+func (m *Module) cleanup(ctx context.Context) error { return m.reconcileArchives(ctx) }
 
 // Run is started by app.Runner. This worker owns queued passphrase bytes and
 // releases the operation gate even when shutdown interrupts a manual backup.
@@ -261,11 +229,11 @@ func (m *Module) Run(ctx context.Context) error {
 			clear(j.passphrase)
 			m.gate.Unlock()
 			if err != nil && m.Log != nil {
-				m.Log.Warn("手动备份未完成", "id", j.record.ID)
+				m.Log.Warn("手动备份未完成", "id", j.record.ID, "reason", failureCode(err))
 			}
 		case now := <-ticker.C:
 			if err := m.tick(ctx, now); err != nil && m.Log != nil {
-				m.Log.Warn("定时备份未完成")
+				m.Log.Warn("定时备份未完成", "reason", failureCode(err))
 			}
 		}
 	}
