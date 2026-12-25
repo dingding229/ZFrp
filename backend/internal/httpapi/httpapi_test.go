@@ -182,3 +182,31 @@ func TestParsePage(t *testing.T) {
 		t.Fatal("应拒绝过大的分页")
 	}
 }
+
+func TestProxyMismatchLogsOnlyPeerAndIsGloballyRateLimited(t *testing.T) {
+	var out strings.Builder
+	h, err := New(Options{Log: slog.New(slog.NewTextHandler(&out, nil)), AdminAuth: deny{}, AgentAuth: deny{}, Ready: func(context.Context) error { return nil },
+		PublicURL: &url.URL{Scheme: "https", Host: "panel.example"}, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(peer, xff string) {
+		r := httptest.NewRequest("GET", "/healthz", nil)
+		r.RemoteAddr = peer
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	request("192.0.2.10:1234", "203.0.113.1")
+	request("192.0.2.11:1234", "")
+	if out.Len() != 0 {
+		t.Fatalf("trusted or unforwarded requests warned: %s", out.String())
+	}
+	request("192.0.2.11:1234", "forged-header-content")
+	request("192.0.2.12:1234", "other-forged-header-content")
+	got := out.String()
+	if strings.Count(got, "ZFRP_TRUSTED_PROXIES") != 1 || !strings.Contains(got, "peer_ip=192.0.2.11") || strings.Contains(got, "forged-header-content") || strings.Contains(got, "192.0.2.12") {
+		t.Fatal(got)
+	}
+}

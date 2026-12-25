@@ -16,6 +16,7 @@ services:
       ZFRP_LOG_LEVEL: ${ZFRP_LOG_LEVEL:-info}
       ZFRP_PUBLIC_URL: ${ZFRP_PUBLIC_URL:-}
       ZFRP_SETUP_TOKEN: ${ZFRP_SETUP_TOKEN:-}
+      # 若设置 HTTPS 公开地址，必须在 .env 中只列出面板实际看到的代理地址或专用网段。
       ZFRP_TRUSTED_PROXIES: ${ZFRP_TRUSTED_PROXIES:-}
     volumes:
       - data:/data
