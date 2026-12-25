@@ -143,6 +143,8 @@ head -n -6 "$E2E_RUNTIME/frpc1.toml" > "$E2E_RUNTIME/frpc1.tmp" && mv "$E2E_RUNT
 dc exec -T frpc1 frpc reload -c /config/frpc1.toml
 assert_closed frps1 10004; wait_probe tcp frps1 10001; wait_probe tcp frps1 10003
 echo 'PASS hot delete'
+wait_probe other target 9004
+
 cat >> "$E2E_RUNTIME/frpc3.toml" <<CFG
 [[proxies]]
 name = "conflict"
