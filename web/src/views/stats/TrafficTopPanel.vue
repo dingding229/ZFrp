@@ -76,6 +76,7 @@ async function fetchTop() {
   } catch (err) {
     if (seq !== fetchSeq) return
     if (err instanceof Error && err.name === 'AbortError') return
+    items.value = []
     error.value = err
   } finally {
     if (seq === fetchSeq) {
@@ -132,6 +133,10 @@ const columns: DataTableColumns<TopItem> = [
       ]),
   },
 ]
+
+watch(by, () => {
+  items.value = []
+})
 
 watch(
   [() => props.fromIso, () => props.toIso, () => props.refreshTick, by, limit],

@@ -68,12 +68,23 @@ export function startOfUtcHourMs(ms: number): number {
   return Math.floor(ms / 3_600_000) * 3_600_000
 }
 
-/** 计算给定时间戳在指定 IANA 时区所属自然日零点（00:00:00）的 UTC 毫秒数。 */
-export function startOfDayInZoneMs(ms: number, timeZone: string): number {
-  const target = getDatePartsInZone(ms, timeZone)
-  const targetUtc = Date.UTC(target.year, target.month - 1, target.day, 0, 0, 0)
+/**
+ * 直接根据目标公历年月日计算指定 IANA 时区该日 00:00:00 的 UTC 毫秒数，
+ * 不依赖 UTC 正午探测，在 UTC+12 及以东时区（如 Pacific/Auckland）也完全准确。
+ */
+export function startOfCalendarDayInZoneMs(
+  year: number,
+  month: number,
+  day: number,
+  timeZone: string,
+): number {
+  const norm = new Date(Date.UTC(year, month - 1, day, 0, 0, 0))
+  const y = norm.getUTCFullYear()
+  const m = norm.getUTCMonth() + 1
+  const d = norm.getUTCDate()
+  const targetUtc = Date.UTC(y, m - 1, d, 0, 0, 0)
   let guess = targetUtc
-  for (let i = 0; i < 2; i += 1) {
+  for (let i = 0; i < 3; i += 1) {
     const p = getDatePartsInZone(guess, timeZone)
     const shownUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
     const diff = shownUtc - targetUtc
@@ -83,17 +94,25 @@ export function startOfDayInZoneMs(ms: number, timeZone: string): number {
   return guess
 }
 
-/** 在指定 IANA 时区下增减自然日并返回该日零点 UTC 毫秒数。 */
+export function startOfDayInZoneMs(ms: number, timeZone: string): number {
+  const p = getDatePartsInZone(ms, timeZone)
+  return startOfCalendarDayInZoneMs(p.year, p.month, p.day, timeZone)
+}
+
 export function addDaysInZoneMs(dayStartMs: number, deltaDays: number, timeZone: string): number {
   const p = getDatePartsInZone(dayStartMs, timeZone)
-  const noonProbe = Date.UTC(p.year, p.month - 1, p.day + deltaDays, 12, 0, 0)
-  return startOfDayInZoneMs(noonProbe, timeZone)
+  return startOfCalendarDayInZoneMs(p.year, p.month, p.day + deltaDays, timeZone)
+}
+
+function formatDayKey(year: number, month: number, day: number): string {
+  const norm = new Date(Date.UTC(year, month - 1, day))
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${norm.getUTCFullYear()}-${pad(norm.getUTCMonth() + 1)}-${pad(norm.getUTCDate())}`
 }
 
 function formatDayKeyInZone(ms: number, timeZone: string): string {
   const p = getDatePartsInZone(ms, timeZone)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${p.year}-${pad(p.month)}-${pad(p.day)}`
+  return formatDayKey(p.year, p.month, p.day)
 }
 
 function formatHourShortInZone(ms: number, timeZone: string): string {
@@ -137,18 +156,22 @@ export function alignTrafficBounds(
   const lastDayStart = startOfDayInZoneMs(Math.max(fromMs, rawToMs - 1), timeZone)
   const toMs = addDaysInZoneMs(lastDayStart, 1, timeZone)
 
-  // 统计自然日数量并在超过上限时向前截断
-  const keys: string[] = []
-  const seen = new Set<string>()
-  for (let ms = fromMs; ms <= lastDayStart && keys.length <= MAX_TRAFFIC_BUCKETS + 10; ms += 43_200_000) {
-    const key = formatDayKeyInZone(ms, timeZone)
-    if (!seen.has(key)) {
-      seen.add(key)
-      keys.push(key)
-    }
-  }
-  if (keys.length > MAX_TRAFFIC_BUCKETS) {
-    fromMs = addDaysInZoneMs(lastDayStart, -(MAX_TRAFFIC_BUCKETS - 1), timeZone)
+  const fromParts = getDatePartsInZone(fromMs, timeZone)
+  const lastParts = getDatePartsInZone(lastDayStart, timeZone)
+  const daySpan =
+    Math.round(
+      (Date.UTC(lastParts.year, lastParts.month - 1, lastParts.day) -
+        Date.UTC(fromParts.year, fromParts.month - 1, fromParts.day)) /
+        86_400_000,
+    ) + 1
+
+  if (daySpan > MAX_TRAFFIC_BUCKETS) {
+    fromMs = startOfCalendarDayInZoneMs(
+      lastParts.year,
+      lastParts.month,
+      lastParts.day - (MAX_TRAFFIC_BUCKETS - 1),
+      timeZone,
+    )
     return { fromMs, toMs, truncated: true }
   }
   return { fromMs, toMs, truncated: false }
@@ -200,7 +223,7 @@ export function buildTrafficBuckets(
     return buckets
   }
 
-  // 按天统计：按目标时区的自然日键（YYYY-MM-DD）对齐，跨越夏令时不重不漏
+  // 按天统计：直接按目标时区日历天步进，跨过夏令时与 UTC+12/+13/+14 不错位
   const pointMap = new Map<string, RawTrafficPoint>()
   for (const pt of points) {
     const ms = Date.parse(pt.at)
@@ -209,34 +232,29 @@ export function buildTrafficBuckets(
     pointMap.set(dayKey, pt)
   }
 
-  const seenKeys = new Set<string>()
-  const dayKeys: string[] = []
-  const endProbe = Math.max(fromMs, toMs - 1)
-  for (let ms = fromMs; ms <= endProbe && dayKeys.length < MAX_TRAFFIC_BUCKETS; ms += 43_200_000) {
-    const key = formatDayKeyInZone(ms, timeZone)
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key)
-      dayKeys.push(key)
-    }
-  }
-  const lastKey = formatDayKeyInZone(endProbe, timeZone)
-  if (!seenKeys.has(lastKey) && dayKeys.length < MAX_TRAFFIC_BUCKETS) {
-    seenKeys.add(lastKey)
-    dayKeys.push(lastKey)
-  }
-  dayKeys.sort()
-
-  return dayKeys.map((key) => {
+  const startParts = getDatePartsInZone(fromMs, timeZone)
+  const buckets: TrafficBucket[] = []
+  for (let offset = 0; offset < MAX_TRAFFIC_BUCKETS; offset += 1) {
+    const dayStartMs = startOfCalendarDayInZoneMs(
+      startParts.year,
+      startParts.month,
+      startParts.day + offset,
+      timeZone,
+    )
+    if (dayStartMs >= toMs) break
+    const key = formatDayKey(startParts.year, startParts.month, startParts.day + offset)
     const pt = pointMap.get(key)
-    return {
+    buckets.push({
       key,
-      at: pt?.at ?? `${key}T00:00:00Z`,
+      at: pt?.at ?? new Date(dayStartMs).toISOString(),
       label: key.slice(5),
       fullLabel: `${key} (${timeZone})`,
       bytesIn: pt ? pt.bytes_in : null,
       bytesOut: pt ? pt.bytes_out : null,
       maxConns: pt ? pt.max_conns : null,
       missing: !pt,
-    }
-  })
+    })
+  }
+
+  return buckets
 }

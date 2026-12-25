@@ -51,7 +51,7 @@ const SCOPE_KIND_OPTIONS: SelectOption[] = [
 ]
 
 const loading = ref(false)
-const metadataReady = ref(false)
+const settingsReady = ref(false)
 const settingsLoadFailed = ref(false)
 const error = ref<unknown>(null)
 const refreshTick = ref(0)
@@ -117,7 +117,6 @@ const effectiveBounds = computed(() => {
 const fromIso = computed(() => new Date(effectiveBounds.value.fromMs).toISOString())
 const toIso = computed(() => new Date(effectiveBounds.value.toMs).toISOString())
 
-// 使用响应自身附带的查询粒度、边界与时区绘制时间桶，避免切换请求未完成时用新粒度混算旧数据
 const buckets = computed(() => {
   const snap = loadedSeries.value
   if (!snap) return []
@@ -134,7 +133,7 @@ const hasAnyPoint = computed(() => buckets.value.some((b) => !b.missing))
 
 const statsDisplay = computed(() => {
   const snap = loadedSeries.value
-  if (!snap || error.value || needScopeSelection.value) {
+  if (!snap || error.value || needScopeSelection.value || !hasAnyPoint.value) {
     return {
       inbound: '—',
       outbound: '—',
@@ -144,19 +143,15 @@ const statsDisplay = computed(() => {
   }
   const bytesIn = snap.data.total.bytes_in
   const bytesOut = snap.data.total.bytes_out
-  let peak: string | number = '—'
-  if (hasAnyPoint.value) {
-    let max = 0
-    for (const b of buckets.value) {
-      if (b.maxConns !== null && b.maxConns > max) max = b.maxConns
-    }
-    peak = max
+  let max = 0
+  for (const b of buckets.value) {
+    if (b.maxConns !== null && b.maxConns > max) max = b.maxConns
   }
   return {
     inbound: formatBytes(bytesIn),
     outbound: formatBytes(bytesOut),
     total: formatBytes(bytesIn + bytesOut),
-    peakConns: peak,
+    peakConns: max,
   }
 })
 
@@ -184,23 +179,27 @@ async function fetchAllTunnels(): Promise<Schemas['Tunnel'][]> {
   return all
 }
 
-async function fetchMetadata() {
-  const [settingsRes, frpsRes, nodesRes, tunnelsRes] = await Promise.all([
-    unwrap(api.GET('/settings')).catch(() => null),
+async function fetchSettingsOnly() {
+  try {
+    const res = await unwrap(api.GET('/settings'))
+    panelTimezone.value = res.timezone
+    settingsLoadFailed.value = false
+  } catch {
+    settingsLoadFailed.value = true
+  } finally {
+    settingsReady.value = true
+  }
+}
+
+async function fetchScopeTargets() {
+  const [frpsRes, nodesRes, tunnelsRes] = await Promise.all([
     unwrap(api.GET('/frps')).catch(() => null),
     fetchAllNodes().catch(() => null),
     fetchAllTunnels().catch(() => null),
   ])
-  if (settingsRes) {
-    panelTimezone.value = settingsRes.timezone
-    settingsLoadFailed.value = false
-  } else {
-    settingsLoadFailed.value = true
-  }
   if (frpsRes) frpsList.value = frpsRes.items
   if (nodesRes) nodeList.value = nodesRes
   if (tunnelsRes) tunnelList.value = tunnelsRes
-  metadataReady.value = true
 }
 
 async function fetchSeries() {
@@ -291,14 +290,14 @@ function refreshAll() {
     nowAnchorMs.value = Date.now()
   }
   refreshTick.value += 1
-  if (metadataReady.value) {
+  if (settingsReady.value) {
     void fetchSeries()
   }
 }
 
 const queryKey = computed(() =>
   JSON.stringify({
-    ready: metadataReady.value,
+    ready: settingsReady.value,
     fromIso: fromIso.value,
     toIso: toIso.value,
     granularity: granularity.value,
@@ -309,7 +308,7 @@ const queryKey = computed(() =>
 )
 
 watch(queryKey, () => {
-  if (!metadataReady.value) return
+  if (!settingsReady.value) return
   void fetchSeries()
 })
 
@@ -327,7 +326,9 @@ useRealtimeSubscription(['traffic.updated'], {
 })
 
 onMounted(() => {
-  void fetchMetadata()
+  // 先读取时区设置即可立即请求首张流量图，节点/隧道分页列表后台异步加载不阻塞首图
+  void fetchSettingsOnly()
+  void fetchScopeTargets()
 })
 
 onUnmounted(() => {
