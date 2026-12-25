@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import {
+  NAlert,
   NButton,
   NForm,
   NFormItem,
@@ -430,14 +431,50 @@ const columns: DataTableColumns<AlertRule> = [
   {
     title: '状态',
     key: 'enabled',
-    width: 100,
-    render: (row) =>
-      h(NSwitch, {
+    width: 190,
+    render: (row) => {
+      const switchNode = h(NSwitch, {
         value: row.enabled,
         size: 'small',
         loading: togglingId.value === row.id,
         'onUpdate:value': (val: boolean) => void toggleEnabled(row, val),
-      }),
+      })
+      if (row.source_status === 'ok') {
+        return switchNode
+      }
+      const isUnavailable = row.source_status === 'unavailable'
+      const tagLabel = row.enabled
+        ? isUnavailable
+          ? '当前不会触发'
+          : '部分可用'
+        : isUnavailable
+          ? '来源不可用'
+          : '来源部分可用'
+      return h('div', { class: 'rule-status-cell' }, [
+        h('div', { class: 'rule-status-top' }, [
+          switchNode,
+          h(
+            NTag,
+            { size: 'small', type: row.enabled ? (isUnavailable ? 'error' : 'warning') : 'default' },
+            { default: () => tagLabel },
+          ),
+        ]),
+        row.source_message
+          ? h(
+              'span',
+              {
+                class:
+                  row.enabled && isUnavailable
+                    ? 'rule-source-msg-err'
+                    : row.enabled
+                      ? 'rule-source-msg-warn'
+                      : 'rule-source-msg-muted',
+              },
+              row.source_message,
+            )
+          : null,
+      ])
+    },
   },
   {
     title: '规则参数',
@@ -521,7 +558,7 @@ defineExpose({
       :data="rules"
       :row-key="(row) => row.id"
       :loading="loading"
-      :scroll-x="960"
+      :scroll-x="1060"
       empty-title="暂无告警规则"
       empty-description="先创建至少一个通知渠道，再配置节点离线、隧道错误或流量超限规则。"
     >
@@ -550,8 +587,40 @@ defineExpose({
             <NSpace size="small">
               <NTag size="small">{{ RULE_TYPE_LABELS[item.type] }}</NTag>
               <StatusBadge kind="enabled" :value="item.enabled" />
+              <NTag
+                v-if="item.enabled && item.source_status === 'unavailable'"
+                type="error"
+                size="small"
+              >
+                当前不会触发
+              </NTag>
+              <NTag
+                v-else-if="item.enabled && item.source_status === 'partial'"
+                type="warning"
+                size="small"
+              >
+                部分可用
+              </NTag>
             </NSpace>
           </div>
+          <NAlert
+            v-if="item.source_status !== 'ok'"
+            :type="item.enabled ? (item.source_status === 'unavailable' ? 'error' : 'warning') : 'info'"
+            class="rule-card-source-alert"
+          >
+            <strong>
+              {{
+                item.enabled
+                  ? item.source_status === 'unavailable'
+                    ? '当前不会触发'
+                    : '来源部分可用'
+                  : item.source_status === 'unavailable'
+                    ? '来源不可用'
+                    : '来源部分可用'
+              }}：
+            </strong>
+            <span>{{ item.source_message || '依赖的数据来源状态异常' }}</span>
+          </NAlert>
           <div class="rule-card-cond">{{ formatRuleCondition(item) }}</div>
           <div class="rule-card-channels">
             <span v-if="!item.channel_ids?.length">未绑定通知渠道</span>
@@ -593,6 +662,34 @@ defineExpose({
       @update:show="(val) => !val && !saving && (modalOpen = false)"
     >
       <ErrorAlert :error="modalError" />
+
+      <NAlert
+        v-if="editingRule && editingRule.source_status !== 'ok'"
+        :type="
+          editingRule.enabled
+            ? editingRule.source_status === 'unavailable'
+              ? 'error'
+              : 'warning'
+            : 'info'
+        "
+        :title="
+          editingRule.enabled
+            ? editingRule.source_status === 'unavailable'
+              ? '规则已启用，但当前不会触发'
+              : '规则已启用，数据来源部分可用'
+            : editingRule.source_status === 'unavailable'
+              ? '数据来源当前不可用'
+              : '数据来源部分可用'
+        "
+        class="rule-modal-source-alert"
+      >
+        {{
+          editingRule.source_message ||
+          (editingRule.source_status === 'unavailable'
+            ? '规则依赖的数据来源当前不可用，暂不会触发告警。'
+            : '规则依赖的部分数据来源不可用，仅可用部分可触发告警。')
+        }}
+      </NAlert>
 
       <NForm label-placement="top" @submit.prevent="handleSave">
         <NFormItem
@@ -731,6 +828,48 @@ defineExpose({
 .rules-count {
   font-size: 13px;
   color: var(--zfrp-text-muted);
+}
+
+:deep(.rule-status-cell) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+:deep(.rule-status-top) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:deep(.rule-source-msg-err) {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--zfrp-danger);
+  overflow-wrap: anywhere;
+}
+
+:deep(.rule-source-msg-warn) {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--zfrp-warning);
+  overflow-wrap: anywhere;
+}
+
+:deep(.rule-source-msg-muted) {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--zfrp-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.rule-card-source-alert {
+  margin: 2px 0;
+}
+
+.rule-modal-source-alert {
+  margin-bottom: 12px;
 }
 
 .rule-card {

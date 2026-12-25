@@ -88,6 +88,29 @@ const form = reactive({
 
 const isEdit = computed(() => editingChannel.value !== null)
 
+const emailConnChanged = computed(() => {
+  const orig = editingChannel.value?.email
+  if (!isEdit.value || !orig) return false
+  return (
+    form.emailHost.trim() !== orig.host ||
+    form.emailPort !== orig.port ||
+    form.emailSecurity !== orig.security ||
+    form.emailUsername.trim() !== (orig.username ?? '')
+  )
+})
+
+const emailMustReenterPassword = computed(
+  () => emailConnChanged.value && Boolean(editingChannel.value?.email?.has_password),
+)
+
+const webhookUrlChanged = computed(
+  () => isEdit.value && form.webhookUrl.trim().length > 0,
+)
+
+const webhookMustReenterSecret = computed(
+  () => webhookUrlChanged.value && Boolean(editingChannel.value?.webhook?.has_signing_secret),
+)
+
 function resetForm() {
   form.name = ''
   form.type = 'telegram'
@@ -209,6 +232,12 @@ function buildPayload(): Record<string, unknown> | null {
     if (form.emailUsername.trim() || isEdit.value) {
       email.username = form.emailUsername.trim()
     }
+    if (emailMustReenterPassword.value && !form.emailClearPassword && !form.emailPassword) {
+      modalError.value = new Error(
+        '已修改邮件主机、端口、加密方式或用户名，出于安全考虑必须重新输入 SMTP 密码或勾选清除已保存的密码',
+      )
+      return null
+    }
     if (isEdit.value && form.emailClearPassword) {
       email.password = ''
     } else if (form.emailPassword) {
@@ -228,6 +257,13 @@ function buildPayload(): Record<string, unknown> | null {
     webhook.url = form.webhookUrl.trim()
   } else if (form.webhookUrl.trim()) {
     webhook.url = form.webhookUrl.trim()
+  }
+
+  if (webhookMustReenterSecret.value && !form.webhookClearSecret && !form.webhookSecret.trim()) {
+    modalError.value = new Error(
+      '已修改 Webhook 地址，出于安全考虑必须重新输入签名密钥或勾选清除签名密钥',
+    )
+    return null
   }
 
   if (isEdit.value && form.webhookClearSecret) {
@@ -622,7 +658,25 @@ onMounted(() => {
             <NInput v-model:value="form.emailUsername" placeholder="可选，留空表示无需认证" />
           </NFormItem>
 
-          <NFormItem label="SMTP 密码（只写不读）">
+          <NFormItem
+            label="SMTP 密码（只写不读）"
+            :required="emailMustReenterPassword && !form.emailClearPassword"
+            :validation-status="
+              fieldErrors['email.password']
+                ? 'error'
+                : emailMustReenterPassword
+                  ? 'warning'
+                  : undefined
+            "
+            :feedback="
+              fieldErrors['email.password'] ||
+              (emailMustReenterPassword
+                ? '已修改邮件主机、端口、加密方式或用户名，必须重新输入密码（或勾选清除密码）'
+                : emailConnChanged
+                  ? '已修改邮件连接参数；如需认证请重新输入密码'
+                  : undefined)
+            "
+          >
             <div class="secret-field">
               <div v-if="isEdit" class="secret-status-row">
                 <NTag
@@ -643,7 +697,15 @@ onMounted(() => {
                 type="password"
                 show-password-on="click"
                 :disabled="form.emailClearPassword"
-                :placeholder="isEdit ? '留空表示保持原有密码不变' : '输入 SMTP 密码或授权码'"
+                :placeholder="
+                  emailMustReenterPassword
+                    ? '已修改邮件配置，请重新输入 SMTP 密码（或勾选清除）'
+                    : emailConnChanged
+                      ? '输入 SMTP 密码（可选）'
+                      : isEdit
+                        ? '留空表示保持原有密码不变'
+                        : '输入 SMTP 密码或授权码'
+                "
               />
             </div>
           </NFormItem>
@@ -694,7 +756,25 @@ onMounted(() => {
             </div>
           </NFormItem>
 
-          <NFormItem label="HMAC 签名密钥（只写不读，可选）">
+          <NFormItem
+            label="HMAC 签名密钥（只写不读，可选）"
+            :required="webhookMustReenterSecret && !form.webhookClearSecret"
+            :validation-status="
+              fieldErrors['webhook.signing_secret']
+                ? 'error'
+                : webhookMustReenterSecret
+                  ? 'warning'
+                  : undefined
+            "
+            :feedback="
+              fieldErrors['webhook.signing_secret'] ||
+              (webhookMustReenterSecret
+                ? '已修改 Webhook 地址，必须重新输入签名密钥（或勾选清除签名密钥）'
+                : webhookUrlChanged
+                  ? '已修改 Webhook 地址；如需签名校验请输入签名密钥'
+                  : undefined)
+            "
+          >
             <div class="secret-field">
               <div v-if="isEdit" class="secret-status-row">
                 <NTag
@@ -715,7 +795,15 @@ onMounted(() => {
                 type="password"
                 show-password-on="click"
                 :disabled="form.webhookClearSecret"
-                :placeholder="isEdit ? '留空表示保持原有签名密钥不变' : '设置后请求将附带 X-ZFrp-Signature 头'"
+                :placeholder="
+                  webhookMustReenterSecret
+                    ? '已修改 Webhook 地址，请重新输入签名密钥（或勾选清除）'
+                    : webhookUrlChanged
+                      ? '设置后请求将附带 X-ZFrp-Signature 头（可选）'
+                      : isEdit
+                        ? '留空表示保持原有签名密钥不变'
+                        : '设置后请求将附带 X-ZFrp-Signature 头'
+                "
               />
             </div>
           </NFormItem>
