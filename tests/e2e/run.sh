@@ -112,7 +112,8 @@ assert_closed() {
   done
   echo "FAIL: still reachable $*" >&2; return 1
 }
-dc up -d --build
+timeout --kill-after=5s 120s docker buildx build --resource cpu-quota=50000 --resource memory=128m --tag zfrp-e2e-frp:0.72.1 --load .
+dc up -d --no-build
 wait_probe tcp frps1 10001; wait_probe udp frps1 10002; wait_probe http frps1 8080; wait_probe tcp frps2 10001; wait_probe tcp frps1 10003
 echo 'PASS baseline TCP UDP HTTP and all five nodes'
 # Docker PID and container identity must remain unchanged over the interruption.
