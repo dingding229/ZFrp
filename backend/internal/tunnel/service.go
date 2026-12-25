@@ -124,7 +124,7 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				// Preview the complete resulting group, not a sequence of intermediate
 				// states. In particular a requested null TCP port allocates once for all.
 				if t.Type == "tcp" && t.RemotePort == nil {
-					if err := m.assignAndCheck(ctx, tx, s, &t, nongroup, true); err != nil {
+					if err := m.assignAndCheck(ctx, tx, s, &t, nongroup, previous.LBGroup); err != nil {
 						return err
 					}
 				}
@@ -136,7 +136,7 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 					}
 				}
 			}
-			if err := m.assignAndCheck(ctx, tx, s, &t, others, !create); err != nil {
+			if err := m.assignAndCheck(ctx, tx, s, &t, others, previous.LBGroup); err != nil {
 				return err
 			}
 			for i, old := range peers {
@@ -236,12 +236,12 @@ func copySharedFields(dst *tunnelRow, src tunnelRow) {
 	dst.Secrets.ResponseHeaders = maps.Clone(f.Response)
 }
 
-func (m *Module) assignAndCheck(ctx context.Context, q store.Querier, s frps.Server, t *tunnelRow, others []tunnelRow, update bool) error {
-	blocked, err := m.localVisitorPorts(ctx, q, s, t.Type)
+func (m *Module) assignAndCheck(ctx context.Context, q store.Querier, s frps.Server, t *tunnelRow, others []tunnelRow, originalGroup string) error {
+	blocked, err := m.blockedProxyPorts(ctx, q, s, t.Type)
 	if err != nil {
 		return err
 	}
-	cs, port, err := m.analyze(s, *t, others, blocked, true, update)
+	cs, port, err := m.analyze(s, *t, others, blocked, true, originalGroup)
 	if err != nil {
 		return err
 	}
@@ -257,6 +257,13 @@ func (m *Module) assignAndCheck(ctx context.Context, q store.Querier, s frps.Ser
 func (m *Module) persistMutation(ctx context.Context, q store.Querier, previous tunnelRow, t *tunnelRow, create bool, toDeploy, changedIDs map[string]bool) error {
 	renderChanged := proxyChanged(previous, *t)
 	if renderChanged {
+		if t.Enabled {
+			inst, err := m.lookupInstance(ctx, q, t.FrpcID)
+			if err != nil {
+				return err
+			}
+			t.RevisionFloor = inst.Sync.LatestRevision
+		}
 		toDeploy[t.FrpcID] = true
 		t.Status = "waiting"
 		t.StatusError = ""

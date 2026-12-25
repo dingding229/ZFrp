@@ -88,7 +88,70 @@ func (m *Module) localVisitorSockets(ctx context.Context, q store.Querier, nodeI
 	}
 	return out, nil
 }
-func (m *Module) localVisitorPorts(ctx context.Context, q store.Querier, s frps.Server, typ string) (map[int]string, error) {
+
+type peerSocket struct {
+	visitorSocket
+	reserved bool
+}
+
+func (m *Module) serversOnNode(ctx context.Context, q store.Querier, nodeID string) ([]frps.Server, error) {
+	if nodeID == "" {
+		return nil, nil
+	}
+	provider, ok := m.Servers.(nodeServers)
+	if !ok {
+		return nil, apierr.NotImplemented("frps.list_by_node_in_transaction")
+	}
+	return provider.ListByNode(ctx, q, nodeID)
+}
+func (m *Module) peerServerSockets(ctx context.Context, q store.Querier, s frps.Server) ([]peerSocket, error) {
+	peers, err := m.serversOnNode(ctx, q, s.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	var out []peerSocket
+	for _, peer := range peers {
+		if peer.ID == s.ID {
+			continue
+		}
+		for _, r := range peer.ReservedPorts() {
+			out = append(out, peerSocket{visitorSocket{"", r.Protocol, r.Port, serverOwnSocket(peer, r)}, true})
+		}
+		_, ip := listenerIPs(peer)
+		ports, err := readRows(ctx, q, func(row scanner) (visitorSocket, error) {
+			v := visitorSocket{ip: ip}
+			err := row.Scan(&v.id, &v.protocol, &v.port)
+			return v, err
+		}, `SELECT id,type,remote_port FROM tunnels WHERE frps_id=? AND remote_port IS NOT NULL ORDER BY id`, peer.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range ports {
+			out = append(out, peerSocket{v, false})
+		}
+	}
+	return out, nil
+}
+func blockedFromSockets(s frps.Server, typ string, vs []visitorSocket, peers []peerSocket) map[int]conflict {
+	_, proxy := listenerIPs(s)
+	out := map[int]conflict{}
+	for _, v := range vs {
+		if v.protocol == typ && bindOverlap(v.ip, proxy) {
+			out[v.port] = issue("remote_port", "port_conflict", "frps 所在节点的监听端口已被访问端使用", "")
+		}
+	}
+	for _, v := range peers {
+		if v.protocol == typ && bindOverlap(v.ip, proxy) {
+			if v.reserved {
+				out[v.port] = issue("remote_port", "port_reserved", "端口已被同节点的另一台 frps 自身使用", "")
+			} else {
+				out[v.port] = issue("remote_port", "port_conflict", "端口已被同节点的另一台 frps 上的隧道使用", v.id)
+			}
+		}
+	}
+	return out
+}
+func (m *Module) blockedProxyPorts(ctx context.Context, q store.Querier, s frps.Server, typ string) (map[int]conflict, error) {
 	if !isPort(typ) {
 		return nil, nil
 	}
@@ -96,21 +159,15 @@ func (m *Module) localVisitorPorts(ctx context.Context, q store.Querier, s frps.
 	if err != nil {
 		return nil, err
 	}
-	_, proxy := listenerIPs(s)
-	out := map[int]string{}
-	for _, v := range vs {
-		if v.protocol == typ && bindOverlap(v.ip, proxy) {
-			out[v.port] = v.id
-		}
+	peers, err := m.peerServerSockets(ctx, q, s)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return blockedFromSockets(s, typ, vs, peers), nil
 }
+
 func (m *Module) checkVisitorServerSockets(ctx context.Context, q store.Querier, v visitorRow, nodeID string, ip netip.Addr) error {
-	provider, ok := m.Servers.(nodeServers)
-	if !ok {
-		return apierr.NotImplemented("frps.list_by_node_in_transaction")
-	}
-	servers, err := provider.ListByNode(ctx, q, nodeID)
+	servers, err := m.serversOnNode(ctx, q, nodeID)
 	if err != nil {
 		return err
 	}

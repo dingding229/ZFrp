@@ -1,14 +1,18 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/frpc"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -291,4 +295,152 @@ func TestVisitorAndFRPSOnSameNode(t *testing.T) {
 	in := request("a", "tcp", "不能反向占用访问端口", ptr(9101))
 	_, err = f.tunnelMutation(f.ctx, "tunnel.create", "", &in, nil)
 	expectCode(t, err, "port_conflict")
+}
+
+func addPeerServer(t *testing.T, f fixture, nodeID string) frps.Server {
+	t.Helper()
+	_, err := f.DB.ExecContext(f.ctx, `INSERT INTO instances (id,node_id,kind,name,desired_version,created_at,updated_at) VALUES ('peer',?,'frps','peer','0.72.1',0,0),('c','nb','frpc','client c','0.72.1',0,0)`, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.DB.ExecContext(f.ctx, `INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('peer','peer.example.test',9200,x'00',0,0);
+ INSERT INTO frpc_clients (id,node_id,frps_id,created_at,updated_at) VALUES ('c','nb','peer',0,0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := frps.Server{ID: "peer", NodeID: nodeID, BindPort: 9200}
+	f.Servers = fakeServers{server: f.server, peers: []frps.Server{server}}
+	f.Clients.(fakeClients).clients["c"] = frpc.Client{ID: "c", NodeID: "nb", FrpsID: "peer"}
+	return server
+}
+
+func TestGroupPreflightAndMismatchScope(t *testing.T) {
+	f := newFixture(t)
+	a := request("a", "tcp", "A", ptr(9100))
+	a.LBGroup = "original"
+	ta := create(t, f, a)
+	a.FrpcID = "b"
+	a.Name = "B"
+	tb := create(t, f, a)
+	a.FrpcID = "a"
+	a.Name = "different"
+	a.LBGroup = "other"
+	a.RemotePort = ptr(9102)
+	create(t, f, a)
+	h := request("a", "http", "different type", nil)
+	h.LBGroup = "httpgroup"
+	create(t, f, h)
+	check := func(group string, port int, apply bool) (bool, []conflict) {
+		t.Helper()
+		b, _ := json.Marshal(checkRequest{FrpcID: ta.FrpcID, Type: ta.Type, Exclude: ta.ID, LBGroup: group, RemotePort: ptr(port), ApplyToGroup: apply})
+		w := httptest.NewRecorder()
+		if err := f.checkTunnel(w, httptest.NewRequest(http.MethodPost, "/tunnels/check", bytes.NewReader(b))); err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			OK        bool
+			Conflicts []conflict
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.OK, out.Conflicts
+	}
+	ok, cs := check("original", 9101, false)
+	if ok || len(cs) != 1 || cs[0].Code != "lb_group_mismatch" || cs[0].TunnelID == nil || *cs[0].TunnelID != tb.ID {
+		t.Fatalf("expected original peer mismatch: %+v", cs)
+	}
+	if ok, cs = check("original", 9101, true); !ok {
+		t.Fatalf("group preflight wrongly rejected peers: %+v", cs)
+	}
+	if ok, cs = check("original", 9102, true); ok || len(cs) != 1 || cs[0].Code != "port_conflict" {
+		t.Fatalf("group preflight must check external conflict: %+v", cs)
+	}
+	for _, group := range []string{"other", "httpgroup"} {
+		if ok, cs = check(group, 9101, false); ok || len(cs) != 1 || cs[0].Code != "port_conflict" {
+			t.Fatalf("other group/type preflight: %+v", cs)
+		}
+		_, err := f.tunnelMutation(f.ctx, "tunnel.update", ta.ID, nil, &tunnelPatch{LBGroup: set(group), RemotePort: set(ptr(9101))})
+		expectCode(t, err, "port_conflict")
+	}
+}
+
+func TestGroupTCPRollbackAllocateAndIsolation(t *testing.T) {
+	f := newFixture(t)
+	addPeerServer(t, f, "na")
+	a := request("a", "tcp", "A", ptr(9100))
+	a.LBGroup = "same-name"
+	ta := create(t, f, a)
+	a.FrpcID = "b"
+	a.Name = "paused"
+	a.Enabled = false
+	tb := create(t, f, a)
+	a.FrpcID = "c"
+	a.Name = "other server"
+	a.Enabled = true
+	tc := create(t, f, a)
+	check := func(id string, port int) {
+		t.Helper()
+		r, err := getTunnel(f.ctx, f.DB, id)
+		if err != nil || r.RemotePort == nil || *r.RemotePort != port {
+			t.Fatalf("tunnel %s port != %d (%+v, %v)", id, port, r.RemotePort, err)
+		}
+	}
+	p := tunnelPatch{ApplyToGroup: set(true), RemotePort: set(ptr(9101))}
+	f.Audit = fakeAudit{fail: true}
+	if _, err := f.tunnelMutation(f.ctx, "tunnel.update", ta.ID, nil, &p); err == nil {
+		t.Fatal("expected audit failure")
+	}
+	check(ta.ID, 9100)
+	check(tb.ID, 9100)
+	f.Audit = fakeAudit{}
+	_, err := f.DB.ExecContext(f.ctx, `CREATE TRIGGER reject_deploy BEFORE INSERT ON test_deploys WHEN NEW.reason='tunnel.update' BEGIN SELECT RAISE(ABORT,'test deploy failure'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.tunnelMutation(f.ctx, "tunnel.update", ta.ID, nil, &p); err == nil {
+		t.Fatal("expected deployment registration failure")
+	}
+	check(ta.ID, 9100)
+	check(tb.ID, 9100)
+	if _, err = f.DB.ExecContext(f.ctx, `DROP TRIGGER reject_deploy`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.tunnelMutation(f.ctx, "tunnel.update", ta.ID, nil, &p); err != nil {
+		t.Fatal(err)
+	}
+	check(ta.ID, 9101)
+	check(tb.ID, 9101)
+	check(tc.ID, 9100)
+	p.RemotePort = set[*int](nil)
+	r, err := f.tunnelMutation(f.ctx, "tunnel.update", ta.ID, nil, &p)
+	if err != nil || r.RemotePort == nil || *r.RemotePort == 9101 {
+		t.Fatalf("expected one new port: %v %v", r.RemotePort, err)
+	}
+	check(tb.ID, *r.RemotePort)
+	check(tc.ID, 9100)
+	var active, other int
+	if err = f.DB.QueryRowContext(f.ctx, `SELECT count(CASE WHEN instance_id='a' THEN 1 END),count(CASE WHEN instance_id<>'a' THEN 1 END) FROM test_deploys WHERE reason='tunnel.update'`).Scan(&active, &other); err != nil || active != 2 || other != 0 {
+		t.Fatalf("deployment for disabled/other group or rollback leaked: %d %d %v", active, other, err)
+	}
+}
+
+func TestSiblingFRPSSocketConflicts(t *testing.T) {
+	f := newFixture(t)
+	peer := addPeerServer(t, f, f.server.NodeID)
+	newTunnel := func(typ string, port int) error {
+		p := request("a", typ, typ, ptr(port))
+		_, err := f.tunnelMutation(f.ctx, "tunnel.create", "", &p, nil)
+		return err
+	}
+	expectCode(t, newTunnel("tcp", peer.BindPort), "port_reserved")
+	create(t, f, request("c", "tcp", "peer claim", ptr(9201)))
+	expectCode(t, newTunnel("tcp", 9201), "port_conflict")
+	if err := newTunnel("udp", 9201); err != nil {
+		t.Fatalf("different protocol should not conflict: %v", err)
+	}
+	proposed := f.server
+	proposed.BindPort = 9201
+	err := f.DB.Tx(f.ctx, func(tx *sql.Tx) error { return f.CheckServerChange(f.ctx, tx, proposed) })
+	expectCode(t, err, "tunnels_affected")
 }

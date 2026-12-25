@@ -346,10 +346,10 @@ func intersect(a, b map[routeKey]bool) bool {
 
 // analyze runs on the same immediate write transaction as the eventual mutation.
 // The partial unique index is a second guard for ungrouped remote ports.
-func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blockedPorts map[int]string, checkKeys, groupUpdate bool) ([]conflict, *int, error) {
+func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blockedPorts map[int]conflict, checkKeys bool, originalGroup string) ([]conflict, *int, error) {
 	out := append([]conflict{}, serverIssues(s, t)...)
 	groupIssue := func(code, msg, id string) conflict {
-		if groupUpdate {
+		if originalGroup != "" && originalGroup == t.LBGroup {
 			code = "lb_group_mismatch"
 		}
 		return issue("lb_group", code, msg, id)
@@ -363,8 +363,10 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blocked
 	for port := range blockedPorts {
 		taken[port] = true
 	}
-	if t.RemotePort != nil && taken[*t.RemotePort] {
-		out = append(out, issue("remote_port", "port_conflict", "frps 所在节点的监听端口已被访问端使用", ""))
+	if t.RemotePort != nil {
+		if c, ok := blockedPorts[*t.RemotePort]; ok {
+			out = append(out, c)
+		}
 	}
 
 	var groupPort *int
@@ -382,7 +384,7 @@ func (m *Module) analyze(s frps.Server, t tunnelRow, others []tunnelRow, blocked
 				if isPort(t.Type) {
 					code = "port_conflict"
 				}
-				out = append(out, groupIssue(code, "同一负载均衡组的隧道类型必须一致", other.ID))
+				out = append(out, issue("lb_group", code, "同一负载均衡组的隧道类型必须一致", other.ID))
 			}
 			continue
 		}
@@ -470,29 +472,35 @@ func (m *Module) CheckServerChange(ctx context.Context, q store.Querier, propose
 	if err != nil {
 		return err
 	}
-	_, proxy := listenerIPs(proposed)
-	for _, v := range visitors {
-		for _, r := range proposed.ReservedPorts() {
-			if r.Protocol == v.protocol && r.Port == v.port && bindOverlap(v.ip, serverOwnSocket(proposed, r)) {
+	peers, err := m.peerServerSockets(ctx, q, proposed)
+	if err != nil {
+		return err
+	}
+	for _, r := range proposed.ReservedPorts() {
+		ip := serverOwnSocket(proposed, r)
+		for _, v := range visitors {
+			if r.Protocol == v.protocol && r.Port == v.port && bindOverlap(v.ip, ip) {
 				e.Fields = append(e.Fields, apierr.FieldError{Field: v.id, Code: "port_reserved", Message: "修改后 frps 自身端口与本机访问端冲突"})
-				break
 			}
 		}
-		if bindOverlap(v.ip, proxy) {
-			for _, t := range ts {
-				if t.Type == v.protocol && t.RemotePort != nil && *t.RemotePort == v.port {
-					e.Fields = append(e.Fields, apierr.FieldError{Field: t.ID, Code: "port_conflict", Message: "修改后隧道的监听地址与本机访问端冲突"})
-					break
-				}
+		for _, v := range peers {
+			if !v.reserved && r.Protocol == v.protocol && r.Port == v.port && bindOverlap(v.ip, ip) {
+				e.Fields = append(e.Fields, apierr.FieldError{Field: v.id, Code: "port_reserved", Message: "修改后 frps 自身端口与同节点另一台 frps 上的隧道冲突"})
 			}
 		}
 	}
-
+	blocked := map[string]map[int]conflict{"tcp": blockedFromSockets(proposed, "tcp", visitors, peers), "udp": blockedFromSockets(proposed, "udp", visitors, peers)}
 	for _, t := range ts {
 		for _, c := range serverIssues(proposed, t) {
 			e.Fields = append(e.Fields, apierr.FieldError{Field: t.ID, Code: c.Code, Message: c.Message})
 		}
+		if t.RemotePort != nil {
+			if c, ok := blocked[t.Type][*t.RemotePort]; ok {
+				e.Fields = append(e.Fields, apierr.FieldError{Field: t.ID, Code: c.Code, Message: c.Message})
+			}
+		}
 	}
+
 	for i, t := range ts {
 		if !isDomain(t.Type) {
 			continue

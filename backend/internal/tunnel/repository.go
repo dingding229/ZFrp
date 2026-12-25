@@ -12,7 +12,7 @@ import (
 )
 
 const tunnelSelect = `SELECT id,frpc_id,frps_id,type,name,enabled,local_ip,local_port,remote_port,subdomain,lb_group,
- options,remark,runtime_status,runtime_error,created_at,updated_at,secrets_enc,
+ options,remark,runtime_status,runtime_error,runtime_revision_floor,created_at,updated_at,secrets_enc,
  (SELECT json_group_array(domain ORDER BY domain) FROM tunnel_domains WHERE tunnel_id=tunnels.id)
  FROM tunnels`
 
@@ -24,7 +24,7 @@ type scanner interface{ Scan(...any) error }
 
 func scanTunnel(s scanner) (t tunnelRow, err error) {
 	var opt, domains []byte
-	err = s.Scan(&t.ID, &t.FrpcID, &t.FrpsID, &t.Type, &t.Name, &t.Enabled, &t.LocalIP, &t.LocalPort, &t.RemotePort, &t.Subdomain, &t.LBGroup, &opt, &t.Remark, &t.Status, &t.StatusError, &t.CreatedAt, &t.UpdatedAt, &t.sealed, &domains)
+	err = s.Scan(&t.ID, &t.FrpcID, &t.FrpsID, &t.Type, &t.Name, &t.Enabled, &t.LocalIP, &t.LocalPort, &t.RemotePort, &t.Subdomain, &t.LBGroup, &opt, &t.Remark, &t.Status, &t.StatusError, &t.RevisionFloor, &t.CreatedAt, &t.UpdatedAt, &t.sealed, &domains)
 	if err != nil {
 		return t, err
 	}
@@ -109,9 +109,9 @@ func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t *tunnelRow,
 	}
 
 	if create {
-		_, err = q.ExecContext(ctx, `INSERT INTO tunnels (id,frpc_id,frps_id,type,name,enabled,local_ip,local_port,remote_port,subdomain,lb_group,secrets_enc,options,remark,runtime_status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, t.ID, t.FrpcID, t.FrpsID, t.Type, t.Name, t.Enabled, t.LocalIP, t.LocalPort, t.RemotePort, t.Subdomain, t.LBGroup, sealed, string(opt), t.Remark, t.Status, t.CreatedAt, t.UpdatedAt)
+		_, err = q.ExecContext(ctx, `INSERT INTO tunnels (id,frpc_id,frps_id,type,name,enabled,local_ip,local_port,remote_port,subdomain,lb_group,secrets_enc,options,remark,runtime_status,runtime_revision_floor,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, t.ID, t.FrpcID, t.FrpsID, t.Type, t.Name, t.Enabled, t.LocalIP, t.LocalPort, t.RemotePort, t.Subdomain, t.LBGroup, sealed, string(opt), t.Remark, t.Status, t.RevisionFloor, t.CreatedAt, t.UpdatedAt)
 	} else {
-		_, err = q.ExecContext(ctx, `UPDATE tunnels SET name=?,enabled=?,local_ip=?,local_port=?,remote_port=?,subdomain=?,lb_group=?,secrets_enc=?,options=?,remark=?,runtime_status=?,runtime_error=?,updated_at=? WHERE id=?`, t.Name, t.Enabled, t.LocalIP, t.LocalPort, t.RemotePort, t.Subdomain, t.LBGroup, sealed, string(opt), t.Remark, t.Status, t.StatusError, t.UpdatedAt, t.ID)
+		_, err = q.ExecContext(ctx, `UPDATE tunnels SET name=?,enabled=?,local_ip=?,local_port=?,remote_port=?,subdomain=?,lb_group=?,secrets_enc=?,options=?,remark=?,runtime_status=?,runtime_error=?,runtime_revision_floor=?,updated_at=? WHERE id=?`, t.Name, t.Enabled, t.LocalIP, t.LocalPort, t.RemotePort, t.Subdomain, t.LBGroup, sealed, string(opt), t.Remark, t.Status, t.StatusError, t.RevisionFloor, t.UpdatedAt, t.ID)
 		if err == nil {
 			_, err = q.ExecContext(ctx, `DELETE FROM tunnel_domains WHERE tunnel_id=?`, t.ID)
 		}

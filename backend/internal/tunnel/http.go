@@ -199,6 +199,7 @@ func (m *Module) deleteTunnel(w http.ResponseWriter, r *http.Request) error {
 }
 
 type checkRequest struct {
+	ApplyToGroup    bool     `json:"apply_to_group"`
 	FrpcID          string   `json:"frpc_id"`
 	Type            string   `json:"type"`
 	Exclude         string   `json:"exclude_tunnel_id"`
@@ -228,6 +229,7 @@ func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	originalGroup := ""
 	if in.Exclude != "" {
 		old, err := getTunnel(ctx, m.DB, in.Exclude)
 		if err != nil {
@@ -236,6 +238,7 @@ func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
 		if old.FrpcID != c.ID || old.Type != in.Type {
 			return invalid("exclude_tunnel_id", "只能排除正在编辑的同类型隧道")
 		}
+		originalGroup = old.LBGroup
 	}
 	s, err := m.Servers.Get(ctx, m.DB, c.FrpsID)
 	if err != nil {
@@ -245,11 +248,21 @@ func (m *Module) checkTunnel(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	blocked, err := m.localVisitorPorts(ctx, m.DB, s, t.Type)
+	if in.ApplyToGroup {
+		if originalGroup == "" || originalGroup != t.LBGroup {
+			return invalid("apply_to_group", "仅可就地修改已有组的共享字段；不能同时改变组成员资格")
+		}
+		for i := range others {
+			if others[i].LBGroup == originalGroup && others[i].Type == t.Type {
+				copySharedFields(&others[i], t)
+			}
+		}
+	}
+	blocked, err := m.blockedProxyPorts(ctx, m.DB, s, t.Type)
 	if err != nil {
 		return err
 	}
-	cs, p, err := m.analyze(s, t, others, blocked, false, false)
+	cs, p, err := m.analyze(s, t, others, blocked, false, originalGroup)
 	if err != nil {
 		return err
 	}

@@ -28,24 +28,33 @@ import (
 type fakeServers struct {
 	frps.Service
 	server frps.Server
+	peers  []frps.Server
 }
 
 func (s fakeServers) Get(_ context.Context, _ store.Querier, id string) (frps.Server, error) {
-	if id != s.server.ID {
-		return frps.Server{}, apierr.NotFound("frps")
+	if id == s.server.ID {
+		return s.server, nil
 	}
-	return s.server, nil
+	for _, p := range s.peers {
+		if p.ID == id {
+			return p, nil
+		}
+	}
+	return frps.Server{}, apierr.NotFound("frps")
 }
-func (s fakeServers) ListByNode(ctx context.Context, q store.Querier, id string) ([]frps.Server, error) {
-	if id != s.server.NodeID {
-		return nil, nil
+func (s fakeServers) ListByNode(_ context.Context, _ store.Querier, id string) ([]frps.Server, error) {
+	var out []frps.Server
+	if s.server.NodeID == id {
+		out = append(out, s.server)
 	}
-	server, err := s.Get(ctx, q, s.server.ID)
-	if err != nil {
-		return nil, err
+	for _, p := range s.peers {
+		if p.NodeID == id {
+			out = append(out, p)
+		}
 	}
-	return []frps.Server{server}, nil
+	return out, nil
 }
+
 func (fakeServers) RegisterTunnelChecker(frps.TunnelChecker) {}
 
 type fakeClients struct {
@@ -451,7 +460,8 @@ func TestHTTPHeadersWriteOnlyAndCheckDoesNotReserve(t *testing.T) {
 func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 	f := newFixture(t)
 	row := create(t, f, request("a", "tcp", "代理", ptr(9070)))
-	report := protocol.InstanceReport{InstanceID: "a", Kind: protocol.KindFRPC, State: protocol.StateRunning, AppliedRevision: 1, Proxies: []protocol.ProxyStatus{{Name: row.ID, Type: "tcp", Status: "running"}}}
+	unchanged := create(t, f, request("a", "tcp", "未修改", ptr(9080)))
+	report := protocol.InstanceReport{InstanceID: "a", Kind: protocol.KindFRPC, State: protocol.StateRunning, AppliedRevision: 1, Proxies: []protocol.ProxyStatus{{Name: row.ID, Type: "tcp", Status: "running"}, {Name: unchanged.ID, Type: "tcp", Status: "running"}}}
 	setSync := func(status string, latest, applied int) {
 		t.Helper()
 		_, err := f.DB.ExecContext(f.ctx, `INSERT INTO test_sync VALUES ('a',?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,latest=excluded.latest,applied=excluded.applied`, status, latest, applied)
@@ -469,6 +479,14 @@ func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 			t.Fatal("raw diagnostic leaked")
 		}
 	}
+	readUnchanged := func(want string) {
+		t.Helper()
+		r, err := getTunnel(f.ctx, f.DB, unchanged.ID)
+		if err != nil || r.Status != want {
+			t.Fatalf("unmodified tunnel status=%s err=%v want=%s", r.Status, err, want)
+		}
+	}
+
 	send := func(node string, at time.Time, r protocol.InstanceReport) {
 		t.Helper()
 		e, err := protocol.NewEnvelope("status", protocol.TypeInstanceStatus, "", protocol.InstanceStatus{Instances: []protocol.InstanceReport{r}})
@@ -492,11 +510,21 @@ func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 	}
 	read("waiting")
 	setSync("pending", 1, 1)
+	report.Proxies[1].Status = "check failed"
 	send("na", later.Add(time.Minute), report)
 	read("waiting") // queued but not assigned
+	readUnchanged("error")
 	setSync("failed", 2, 1)
-	send("na", later.Add(time.Hour), report)
-	read("waiting") // rollback retains old proxy
+	report.State = protocol.StateStopped
+	send("na", later, report)
+	read("offline")
+	readUnchanged("offline")
+	report.State = protocol.StateRunning
+	report.Proxies[1].Status = "running"
+	send("na", later.Add(-time.Hour), report)
+	read("offline")
+	readUnchanged("running") // rollback retains old proxy; only B recovers
+
 	setSync("synced", 2, 2)
 	report.AppliedRevision = 2
 	send("na", later.Add(-24*time.Hour), report)
@@ -525,6 +553,20 @@ func TestReportsUseAppliedRevisionNotDeviceClock(t *testing.T) {
 	report.Proxies[0].Status = "check failed"
 	send("na", later.Add(-26*time.Hour), report)
 	read("error")
+	if _, err := f.tunnelMutation(f.ctx, "tunnel.update", row.ID, nil, &tunnelPatch{RemotePort: set(ptr(9072))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.tunnelMutation(f.ctx, "tunnel.update", row.ID, nil, &port); err != nil {
+		t.Fatal(err)
+	}
+	report.Proxies[0].Status = "running"
+	send("na", later, report)
+	read("running") // edit reverted before dispatch; revision 2 is confirmed by synced
+	setSync("pending", 2, 2)
+	report.Proxies[0].Status = "check failed"
+	send("na", later, report)
+	read("error") // confirmed fallback remains usable for later pending edits elsewhere
+
 }
 
 func TestBatchPartialAndVisitorBindClaims(t *testing.T) {

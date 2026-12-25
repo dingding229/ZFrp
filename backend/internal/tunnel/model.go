@@ -185,6 +185,7 @@ type tunnelRow struct {
 	Secrets              secrets
 	sealed               []byte
 	secretsLoaded        bool
+	RevisionFloor        int64
 	Status, StatusError  string
 	CreatedAt, UpdatedAt int64
 }

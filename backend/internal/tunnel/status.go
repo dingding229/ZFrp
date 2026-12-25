@@ -66,6 +66,14 @@ type instanceSnapshot interface {
 	Lookup(context.Context, store.Querier, string) (instance.Instance, error)
 }
 
+func (m *Module) lookupInstance(ctx context.Context, q store.Querier, id string) (instance.Instance, error) {
+	source, ok := m.Instances.(instanceSnapshot)
+	if !ok {
+		return instance.Instance{}, apierr.NotImplemented("instance.lookup_in_transaction")
+	}
+	return source.Lookup(ctx, q, id)
+}
+
 func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.InstanceStatus) error {
 	reports := map[string]protocol.InstanceReport{}
 	for _, r := range s.Instances {
@@ -102,22 +110,16 @@ func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.Inst
 			if client.NodeID != nodeID {
 				continue
 			}
-			// The gateway serializes each node's handlers, with instance reconciliation
-			// ahead of the tunnel handler. Never compare agent wall-clock timestamps.
-			// A running old proxy (same stable ID) isn't proof that the saved config
-			// was applied. Pending, applying and rolled-back/failed deploys all fail
-			// this gate, including a pending request without an assigned revision.
+			// Gateway orders reports and reconciles the instance first. Use panel
+			// time only for observation, not to compare agent reports.
+			var current instance.Sync
 			if report.State == protocol.StateRunning {
-				source, ok := m.Instances.(instanceSnapshot)
-				if !ok {
-					return apierr.NotImplemented("instance.lookup_in_transaction")
-				}
-				inst, err := source.Lookup(ctx, tx, clientID)
+				inst, err := m.lookupInstance(ctx, tx, clientID)
 				if err != nil {
 					return err
 				}
-				sync := inst.Sync
-				if report.AppliedRevision <= 0 || sync.Status != "synced" || sync.AppliedRevision != report.AppliedRevision || sync.LatestRevision != report.AppliedRevision {
+				current = inst.Sync
+				if report.AppliedRevision <= 0 || current.AppliedRevision != report.AppliedRevision {
 					continue
 				}
 			}
@@ -131,12 +133,22 @@ func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.Inst
 				return err
 			}
 			for _, t := range ts {
+				if report.State == protocol.StateRunning && report.AppliedRevision <= t.RevisionFloor {
+					// A queued edit can render the already-applied config (no new revision).
+					// Once O2 confirms that, this proven revision remains usable even during
+					// a later unrelated deployment failure on the same instance.
+					if current.Status != "synced" || current.LatestRevision != report.AppliedRevision || t.RevisionFloor != report.AppliedRevision {
+						continue
+					}
+					t.RevisionFloor = report.AppliedRevision - 1
+				}
+
 				var proxy *protocol.ProxyStatus
 				if p, ok := proxies[t.ID]; ok && p.Type == t.Type {
 					proxy = &p
 				}
 				st, msg := reportedStatus(report, proxy)
-				res, err := tx.ExecContext(ctx, `UPDATE tunnels SET runtime_status=?,runtime_error=?,runtime_at=? WHERE id=?`, st, msg, nowMillis(), t.ID)
+				res, err := tx.ExecContext(ctx, `UPDATE tunnels SET runtime_status=?,runtime_error=?,runtime_at=?,runtime_revision_floor=? WHERE id=?`, st, msg, nowMillis(), t.RevisionFloor, t.ID)
 
 				if err != nil {
 					return err
