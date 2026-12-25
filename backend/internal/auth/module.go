@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/url"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/events"
@@ -34,6 +35,7 @@ type Deps struct {
 	Secrets    *secret.Box
 	Bus        *events.Bus
 	SetupToken string
+	PublicURL  *url.URL // 为 nil 时按直接连接判断；规则见 docs/architecture.md 的“对外地址”
 }
 
 type Module struct{ Deps }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,14 +31,18 @@ type routes func(Router)
 
 func (f routes) Routes(r Router) { f(r) }
 
-func newTestServer(t *testing.T, f routes) http.Handler {
+func newTestServer(t *testing.T, f routes, public ...string) http.Handler {
 	t.Helper()
+	var publicURL *url.URL
+	if len(public) > 0 {
+		publicURL, _ = url.Parse(public[0])
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>home"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h, err := New(Options{Log: slog.New(slog.DiscardHandler), AdminAuth: deny{}, AgentAuth: deny{},
-		Ready: func(context.Context) error { return errors.New("db down") }, WebDir: dir, Modules: []Module{f}})
+		Ready: func(context.Context) error { return errors.New("db down") }, WebDir: dir, PublicURL: publicURL, Modules: []Module{f}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +109,51 @@ func TestCrossOriginDenied(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "cross_origin_denied") {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestOriginCheck(t *testing.T) {
+	const public = "https://panel.example.com"
+	for _, tc := range []struct {
+		name, public, method, host, origin, site string
+		allowed                                  bool
+	}{
+		{"代理改写 Host，无 Sec-Fetch-Site", public, "POST", "panel:8080", public, "", true},
+		{"正常浏览器请求", public, "POST", "panel.example.com", public, "same-origin", true},
+		{"非浏览器客户端", public, "POST", "panel:8080", "", "", true},
+		{"跨站读取不拦截", public, "GET", "panel:8080", "https://evil.example", "cross-site", true},
+		{"其他站点", public, "POST", "panel.example.com", "https://evil.example", "", false},
+		{"Origin 与伪造的 Host 相同", public, "POST", "evil.example", "https://evil.example", "", false},
+		{"Origin 不符但声称同源", public, "POST", "panel.example.com", "https://evil.example", "same-origin", false},
+		{"协议不同", public, "POST", "panel.example.com", "http://panel.example.com", "", false},
+		{"端口不同", public, "POST", "panel.example.com", public + ":8443", "", false},
+		{"子域名", public, "POST", "panel.example.com", "https://x.panel.example.com", "same-site", false},
+		{"不透明来源", public, "POST", "panel.example.com", "null", "", false},
+		{"无 Origin 的跨站请求", public, "POST", "panel.example.com", "", "cross-site", false},
+		{"直接连接，同源", "", "POST", "127.0.0.1:8080", "http://127.0.0.1:8080", "", true},
+		{"直接连接，跨站", "", "POST", "127.0.0.1:8080", "http://evil.example", "", false},
+	} {
+		var args []string
+		if tc.public != "" {
+			args = []string{tc.public}
+		}
+		h := newTestServer(t, func(r Router) {
+			r.Handle("GET /x", Public, Todo("x"))
+			r.Handle("POST /x", Public, Todo("x"))
+		}, args...)
+		r := httptest.NewRequest(tc.method, "/api/v1/x", nil)
+		r.Host = tc.host
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if allowed := w.Code == http.StatusNotImplemented; allowed != tc.allowed {
+			t.Errorf("%s: 状态码 %d", tc.name, w.Code)
+		}
 	}
 }
 
