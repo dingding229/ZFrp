@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Clock, RefreshCw } from 'lucide-vue-next'
+import { ChevronDown, ChevronUp, Clock, Info, RefreshCw } from 'lucide-vue-next'
 import {
   NAlert,
   NButton,
@@ -53,6 +53,7 @@ const SCOPE_KIND_OPTIONS: SelectOption[] = [
 const loading = ref(false)
 const settingsReady = ref(false)
 const settingsLoadFailed = ref(false)
+const showTrafficMethodNote = ref(false)
 const error = ref<unknown>(null)
 const refreshTick = ref(0)
 
@@ -378,6 +379,34 @@ onUnmounted(() => {
       </span>
     </NAlert>
 
+    <NAlert type="default" class="tz-banner">
+      <template #icon>
+        <NIcon :component="Info" />
+      </template>
+      <div class="method-note">
+        <div class="method-note-head">
+          <span>计量口径：frp 仅在连接关闭后才计入流量，且 XTCP 点对点直连不经过 frps，不计入统计。</span>
+          <NButton
+            size="small"
+            quaternary
+            type="primary"
+            :aria-expanded="showTrafficMethodNote"
+            @click="showTrafficMethodNote = !showTrafficMethodNote"
+          >
+            {{ showTrafficMethodNote ? '收起说明' : '查看详情' }}
+            <template #icon>
+              <NIcon :component="showTrafficMethodNote ? ChevronUp : ChevronDown" />
+            </template>
+          </NButton>
+        </div>
+        <ul v-if="showTrafficMethodNote" class="method-note-details">
+          <li>TCP、HTTP 隧道仅在连接关闭时才由 frps 计入字节数，因此长时间不断开的长连接，流量会在断开时一次性计入对应时段。</li>
+          <li>frps 进程重启会丢失尚未关闭连接的内存累计流量。</li>
+          <li>XTCP 隧道在两端之间直接打洞传输，不经过 frps 服务端转发，因此面板不计流量。</li>
+        </ul>
+      </div>
+    </NAlert>
+
     <NAlert v-if="effectiveBounds.truncated" type="warning" class="tz-banner">
       所选时间跨度超过按小时展示上限（1000 小时），已自动从结束时间向前截取最近 1000 小时展示；如需更长跨度请切换为「按天」粒度。
     </NAlert>
@@ -483,6 +512,28 @@ onUnmounted(() => {
 
 .tz-banner {
   margin-bottom: 0;
+}
+
+.method-note {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.method-note-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.method-note-details {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--zfrp-text-muted);
 }
 
 .stats-filters {
