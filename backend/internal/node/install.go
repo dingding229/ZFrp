@@ -81,6 +81,7 @@ func composeExample(panel string, allowInsecure bool) string {
 		insecure = "\n      ZFRP_ALLOW_INSECURE: \"true\""
 	}
 	return `# 首次启动前，在同目录的 .env 中写入 ZFRP_ENROLL_CODE=<注册码>；接入成功后即可删除该行。
+# 注册码会留在容器配置中，但只能使用一次、短时有效，接入后即失效。需要更严格时，改用安装脚本的 --code-file。
 name: zfrp-agent
 services:
   agent:

@@ -126,6 +126,15 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '503':
+          description: '登录服务繁忙（`auth_busy`），在 `Retry-After` 指定的秒数后重试。'
+          headers:
+            Retry-After:
+              description: 建议等待的秒数
+              schema: {type: integer, minimum: 1}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         default: {$ref: '#/components/responses/Error'}
   /auth/logout:
     post:

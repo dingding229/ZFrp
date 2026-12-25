@@ -239,8 +239,13 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 	sum := sha256.Sum256([]byte(program))
 	good := hex.EncodeToString(sum[:])
 	var mode atomic.Value
+	var requests, followed atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m := mode.Load().(string)
+		requests.Add(1)
+		if strings.HasPrefix(r.URL.Path, "/other") {
+			followed.Add(1)
+		}
 		switch {
 		case m == "redirect" && !strings.HasPrefix(r.URL.Path, "/other"):
 			w.Header().Set("X-Checksum-Sha256", good) // 只靠校验值拦不住
@@ -260,7 +265,7 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 	defer srv.Close()
 
 	tools := t.TempDir()
-	for _, name := range []string{"sh", "id", "uname", "mkdir", "dirname", "mktemp", "rm", "cat", "tr", "awk", "tail", "sha256sum", "chmod", "mv", "touch"} {
+	for _, name := range []string{"sh", "id", "uname", "mkdir", "dirname", "mktemp", "rm", "cat", "tr", "awk", "tail", "sha256sum", "chmod", "mv", "touch", "grep"} {
 		path, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatal(err)
@@ -279,6 +284,19 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 		if err := os.Symlink(path, link); err != nil {
 			t.Fatal(err)
 		}
+		if client == "wget" {
+			if help, _ := exec.Command(path, "--help").CombinedOutput(); !strings.Contains(string(help), "--max-redirect") {
+				// BusyBox 的 wget 总会跟随跳转，因此不能用它下载。
+				before := requests.Load()
+				cmd := exec.Command(filepath.Join(tools, "sh"), "install.sh", "--panel", srv.URL, "--allow-insecure")
+				cmd.Env = []string{"ZFRP_ENROLL_CODE=abc", "DESTDIR=" + t.TempDir(), "PATH=" + tools}
+				if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "GNU wget") || requests.Load() != before {
+					t.Errorf("应拒绝使用不能禁止跳转的 wget: %v\n%s", err, out)
+				}
+				t.Log("没有 GNU wget，只检查了拒绝使用")
+				continue
+			}
+		}
 		for _, tc := range []struct{ mode, want string }{{"redirect", "跳转"}, {"missing", "没有返回校验值"}, {"wrong", "校验值不符"}, {"error", "下载失败"}, {"good", ""}} {
 			root := t.TempDir()
 			bin := filepath.Join(root, "usr/local/bin/zfrp")
@@ -290,8 +308,8 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 			}
 			os.Remove(marker)
 			mode.Store(tc.mode)
-			cmd := exec.Command(filepath.Join(tools, "sh"), "install.sh", "--panel", srv.URL, "--allow-insecure", "--code", "abc")
-			cmd.Env = []string{"DESTDIR=" + root, "PATH=" + tools}
+			cmd := exec.Command(filepath.Join(tools, "sh"), "install.sh", "--panel", srv.URL, "--allow-insecure")
+			cmd.Env = []string{"ZFRP_ENROLL_CODE=abc", "DESTDIR=" + root, "PATH=" + tools}
 			out, err := cmd.CombinedOutput()
 			got, _ := os.ReadFile(bin)
 			_, executed := os.Stat(marker)
@@ -309,6 +327,9 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if n := followed.Load(); n != 0 {
+		t.Errorf("访问了 %d 次跳转后的地址", n)
+	}
 }
 
 // 在临时目录中实际运行安装脚本。下载到的是本测试程序，见 TestMain。
@@ -325,22 +346,28 @@ func TestInstallScript(t *testing.T) {
 	script, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	root := t.TempDir()
+	code := "ZFRP_ENROLL_CODE=abc"
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command("sh", append([]string{"-s", "--"}, args...)...)
-		cmd.Env = append(os.Environ(), "DESTDIR="+root, "ZFRP_TEST_AS_VERSION=1")
+		cmd.Env = append(os.Environ(), "DESTDIR="+root, "ZFRP_TEST_AS_VERSION=1", code)
 		cmd.Stdin = strings.NewReader(string(script))
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 	for why, args := range map[string][]string{
-		"缺少地址":      {"--code", "abc"},
-		"明文地址":      {"--panel", p.URL, "--code", "abc"},
-		"注册码注入":     {"--panel", p.URL, "--allow-insecure", "--code", "a\nZFRP_X=1"},
-		"地址注入":      {"--panel", p.URL + "/$(id)", "--allow-insecure", "--code", "abc"},
+		"缺少地址":      {},
+		"明文地址":      {"--panel", p.URL},
+		"注册码注入":     {"--panel", p.URL, "--allow-insecure"},
+		"地址注入":      {"--panel", p.URL + "/$(id)", "--allow-insecure"},
 		"首次安装没有注册码": {"--panel", p.URL, "--allow-insecure"},
 		"未知参数":      {"--nope"},
-		"面板上没有该地址":  {"--panel", p.URL + "/none", "--allow-insecure", "--code", "abc"},
+		"注册码作为参数":   {"--panel", p.URL, "--allow-insecure", "--code", "abc"},
+		"面板上没有该地址":  {"--panel", p.URL + "/none", "--allow-insecure"},
 	} {
+		code = map[string]string{"注册码注入": "ZFRP_ENROLL_CODE=a\nZFRP_X=1", "首次安装没有注册码": "ZFRP_ENROLL_CODE="}[why]
+		if code == "" {
+			code = "ZFRP_ENROLL_CODE=abc"
+		}
 		if out, err := run(args...); err == nil {
 			t.Errorf("%s: 应失败\n%s", why, out)
 		}
@@ -348,6 +375,7 @@ func TestInstallScript(t *testing.T) {
 			t.Fatalf("%s: 不应安装程序", why)
 		}
 	}
+	code = "ZFRP_ENROLL_CODE="
 	file := filepath.Join(t.TempDir(), "code")
 	if err := os.WriteFile(file, []byte("abc\n"), 0o600); err != nil {
 		t.Fatal(err)

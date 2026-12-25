@@ -1009,8 +1009,9 @@ func TestRevokeNode(t *testing.T) {
 	}); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	if !p.Node.Online(c.nodeID) || status(p, sent) != "sent" {
-		t.Fatal("回滚后不应有变化")
+	conn = connect(t, p, c) // 连接会中断一次，凭证与命令不变
+	if e := conn.recv(); e.ID != sent {
+		t.Fatalf("回滚后应重发原命令: %+v", e)
 	}
 
 	var queued string
@@ -1024,17 +1025,13 @@ func TestRevokeNode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// 提交后、断开之前到达的结果也不得交付。
-	conn.send(protocol.TypeResult, sent, protocol.InstanceReport{InstanceID: "i1"})
-	sync := conn.send(protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "sync"})
-	if e := conn.recv(); e.ReplyTo != sync {
-		t.Fatalf("不应再发送命令: %+v", e)
-	}
 	after()
 	if p.Node.Online(c.nodeID) {
 		t.Fatal("after 返回后仍在线")
 	}
-	conn.closed(protocol.CloseCredentialRevoked)
+	if e, err := conn.read(5 * time.Second); err == nil {
+		t.Fatalf("不应再发送命令: %+v", e)
+	}
 	if _, code := dial(t, p, "Bearer "+c.String()); code != 401 {
 		t.Fatalf("凭证仍有效: %d", code)
 	}

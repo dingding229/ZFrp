@@ -11,7 +11,7 @@ usage() {
   install.sh --uninstall [--purge]                 卸载；--purge 同时删除凭证与 frp 配置
 
 自动化安装时，可用 --code-file <文件> 或环境变量 ZFRP_ENROLL_CODE 提供注册码。
-也支持 --code <注册码>，但它会出现在进程列表与命令历史中。
+注册码不能作为参数传入，否则会出现在进程列表与命令历史中。
 面板地址为 http:// 时须加 --allow-insecure，凭证与程序会明文传输。
 
 环境变量 DESTDIR：只把文件安装到该目录下，不注册服务。
@@ -26,7 +26,6 @@ panel='' enroll=false code=${ZFRP_ENROLL_CODE:-} insecure=false uninstall=false 
 while [ $# -gt 0 ]; do
   case $1 in
     --panel) [ $# -ge 2 ] || die "--panel 缺少参数"; panel=${2%/}; shift 2 ;;
-    --code) [ $# -ge 2 ] || die "--code 缺少参数"; code=$2; shift 2 ;;
     --code-file)
       [ $# -ge 2 ] || die "--code-file 缺少参数"
       code=$(cat "$2") || die "无法读取 $2"
@@ -104,14 +103,13 @@ echo "正在下载 $url"
 # 不接受任何跳转：程序会以 root 运行，只能来自面板本身。
 if command -v curl >/dev/null 2>&1; then
   status=$(curl -fsS --proto "$proto" --retry 3 -D "$tmp/headers" -o "$tmp/zfrp" -w '%{http_code}' "$url") || die "下载失败"
-elif command -v wget >/dev/null 2>&1; then
+elif wget --help 2>&1 | grep -q -- --max-redirect; then # BusyBox 的 wget 不能禁止跳转，不使用
   failed=false
-  wget -S -O "$tmp/zfrp" "$url" 2>"$tmp/headers" || failed=true
-  # 不同版本的 wget 不都能禁止跳转，因此检查收到的每个状态行。
+  wget --max-redirect=0 -S -O "$tmp/zfrp" "$url" 2>"$tmp/headers" || failed=true
   status=$(awk '$1 ~ /^HTTP\// { if (s == "" || $2 != 200) s = $2 } END { print s }' "$tmp/headers")
   case $status in 3??) ;; *) if $failed; then cat "$tmp/headers" >&2; die "下载失败"; fi ;; esac
 else
-  die "需要 curl 或 wget"
+  die "需要 curl 或 GNU wget"
 fi
 case $status in
   200) ;;

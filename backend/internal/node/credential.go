@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,7 +47,19 @@ func (m *Module) AuthenticateAgent(r *http.Request) (httpapi.Principal, error) {
 
 // admit 在握手完成时确认凭证仍有效，登记节点信息；待启用的凭证在此刻生效，旧凭证同时失效。
 func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hello, version int, caps, ip string) error {
+	var status string
+	if err := m.DB.QueryRowContext(ctx, `SELECT status FROM node_credentials WHERE id = ?`, p.CredentialID).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if status == "pending" { // 启用它会作废旧凭证，须先等旧连接的消息处理完；其他状态不会再变回 pending
+		unlock, err := m.fence(ctx, p.NodeID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	now, orphaned := store.Millis(time.Now()), false
+	var replaced []string
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var status string
 		var rotation sql.NullString
@@ -74,7 +87,7 @@ func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hell
 				_, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE id = ?`, now, p.CredentialID)
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status = 'active'`, now, p.NodeID); err != nil {
+			if replaced, err = revokeWhere(ctx, tx, now, `node_id = ? AND status = 'active'`, p.NodeID); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'active', activated_at = ? WHERE id = ?`, now, p.CredentialID); err != nil {
@@ -89,10 +102,14 @@ func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hell
 			clip(h.Hostname, 255), clip(h.OS, 32), clip(h.Arch, 32), clip(h.AgentVersion, 64), version, caps, ip, now, now, p.NodeID)
 		return err
 	})
-	if err == nil && orphaned {
+	if err != nil {
+		return err
+	}
+	if orphaned {
 		return errCredentialRevoked
 	}
-	return err
+	m.disconnect(p.NodeID, replaced, protocol.CloseCredentialRevoked, "credential replaced")
+	return nil
 }
 
 func credentialActive(ctx context.Context, q store.Querier, credentialID string) (bool, error) {
@@ -101,24 +118,47 @@ func credentialActive(ctx context.Context, q store.Querier, credentialID string)
 	return n > 0, err
 }
 
-// revokeCredentials 吊销节点的全部凭证，并结束针对旧凭证的更换命令。
-func revokeCredentials(ctx context.Context, tx store.Querier, nodeID string) (int64, error) {
-	now := store.Millis(time.Now())
-	res, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status IN ('active', 'pending')`, now, nodeID)
+// revokeWhere 吊销符合条件的凭证，返回它们的 ID。
+func revokeWhere(ctx context.Context, q store.Querier, now int64, where string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE `+where+` RETURNING id`, append([]any{now}, args...)...)
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var credentialID string
+		if err := rows.Scan(&credentialID); err != nil {
+			return nil, err
+		}
+		ids = append(ids, credentialID)
+	}
+	return ids, rows.Err()
+}
+
+// revokeCredentials 吊销节点的全部凭证，并结束针对旧凭证的更换命令。返回本次实际吊销的凭证 ID，提交后只断开使用它们的连接。
+func revokeCredentials(ctx context.Context, tx store.Querier, nodeID string) ([]string, error) {
+	now := store.Millis(time.Now())
+	ids, err := revokeWhere(ctx, tx, now, `node_id = ? AND status IN ('active', 'pending')`, nodeID)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = '节点凭证已被吊销', finished_at = ?
 		WHERE node_id = ? AND type = ? AND status IN ('pending', 'sent')`, protocol.ErrExpired, now, nodeID, protocol.TypeCredentialRotate); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.RowsAffected()
+	return ids, nil
 }
 
 func (m *Module) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 	ctx, nodeID := r.Context(), r.PathValue("id")
-	var revoked int64
-	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	unlock, err := m.fence(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	var revoked []string
+	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := m.node(ctx, tx, nodeID); err != nil {
 			return err
 		}
@@ -137,9 +177,9 @@ func (m *Module) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (m *Module) afterRevoke(ctx context.Context, nodeID string, revoked int64) {
-	m.disconnect(nodeID, "", protocol.CloseCredentialRevoked, "credential revoked")
-	if revoked > 0 {
+func (m *Module) afterRevoke(ctx context.Context, nodeID string, revoked []string) {
+	m.disconnect(nodeID, revoked, protocol.CloseCredentialRevoked, "credential revoked")
+	if len(revoked) > 0 {
 		m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.credential_revoked", "节点凭证已被吊销")
 	}
 	m.publishNode(nodeID)
@@ -148,7 +188,9 @@ func (m *Module) afterRevoke(ctx context.Context, nodeID string, revoked int64) 
 // RevokeNode 在调用方的事务中吊销节点的全部凭证，并把未结束的命令全部标为 expired：不再发送，也不交付结果。
 // 提交成功后必须调用 after，断开现有连接并发布变化；回滚时不得调用。审计由调用方记录。
 //
-// 提交时已经在处理中的那一条结果仍会交给处理函数，处理函数应以自己事务中读到的状态为准。
+// q 必须是写事务。与其他吊销操作一样，先让连接失效并取消其 ctx；但此时已持有写锁，不能再等节点锁（见 fence），
+// 改由写锁保证先后：正在处理的消息要么在本事务开始前已提交，要么要等本事务结束，那时 ctx 已取消，无法提交。
+// 本事务若回滚，在线的 agent 只会重连一次。
 func (m *Module) RevokeNode(ctx context.Context, q store.Querier, nodeID string) (after func(), err error) {
 	if _, err := m.node(ctx, q, nodeID); err != nil {
 		return nil, err
@@ -156,6 +198,9 @@ func (m *Module) RevokeNode(ctx context.Context, q store.Querier, nodeID string)
 	revoked, err := revokeCredentials(ctx, q, nodeID)
 	if err != nil {
 		return nil, err
+	}
+	if c := m.current(nodeID); c != nil && slices.Contains(revoked, c.principal.CredentialID) {
+		c.abort()
 	}
 	if _, err := q.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = '节点已解除管理', finished_at = ?
 		WHERE node_id = ? AND status IN ('pending', 'sent')`, protocol.ErrExpired, store.Millis(time.Now()), nodeID); err != nil {

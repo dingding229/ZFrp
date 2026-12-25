@@ -106,13 +106,16 @@ func TestRevokeBeforeRegister(t *testing.T) {
 	}
 }
 
-// 吊销恰好发生在登记前的核对之后：那次断开看不到本连接，须由登记后的复查拦住。
+// 吊销恰好发生在登记前的核对之后：须等登记完成，再断开本连接。
 func TestRevokeDuringRegister(t *testing.T) {
 	t.Parallel()
 	var p *nodetest.Panel
 	var c credential
 	p = newPanel(t, func(m *node.Module) {
-		m.BeforeReplace(func() { p.Do("POST", "/nodes/"+c.nodeID+"/credential/revoke", nil, nil) })
+		m.BeforeReplace(func() {
+			go p.Do("POST", "/nodes/"+c.nodeID+"/credential/revoke", nil, nil)
+			time.Sleep(50 * time.Millisecond)
+		})
 	})
 	c = newNode(t, p, "a")
 	conn := open(t, p, c)

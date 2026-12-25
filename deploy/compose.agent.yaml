@@ -1,5 +1,9 @@
 # 节点程序。首次使用：在面板创建注册码，填入 .env 的 ZFRP_PANEL_URL 与 ZFRP_ENROLL_CODE，
 # 然后运行 docker compose -f compose.agent.yaml up -d。接入成功后可删除 .env 中的注册码。
+#
+# 注册码通过环境变量传入，会留在容器配置中，docker inspect 可以看到。它只能使用一次、短时有效，接入后即失效，
+# 而且能查看容器配置的人本来就能管理这台机器，因此可以接受。需要更严格时，不用 Compose，
+# 改用面板提供的安装脚本，以 --code-file <文件> 提供注册码：它不进入进程参数，接入后从本机配置中清除。
 name: zfrp-agent
 
 services:

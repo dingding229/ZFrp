@@ -221,9 +221,18 @@ func (m *Module) handleUpdate(w http.ResponseWriter, r *http.Request) error {
 
 func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) error {
 	ctx, nodeID := r.Context(), r.PathValue("id")
-	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	unlock, err := m.fence(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	var revoked []string
+	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		v, err := m.node(ctx, tx, nodeID)
 		if err != nil {
+			return err
+		}
+		if revoked, err = revokeCredentials(ctx, tx, nodeID); err != nil {
 			return err
 		}
 		// 是否仍有实例由外键判断，不直接查询其他模块的表。
@@ -238,7 +247,7 @@ func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.disconnect(nodeID, "", protocol.CloseCredentialRevoked, "node deleted")
+	m.disconnect(nodeID, revoked, protocol.CloseCredentialRevoked, "node deleted")
 	m.publishNode(nodeID)
 	w.WriteHeader(http.StatusNoContent)
 	return nil

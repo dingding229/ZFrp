@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,11 +75,53 @@ func (m *Module) onlineIDs() []string {
 func (m *Module) Handle(t protocol.Type, h MessageHandler) { m.handlers[t] = append(m.handlers[t], h) }
 func (m *Module) OnConnect(h ConnectHandler)               { m.onConnect = append(m.onConnect, h) }
 
+func (m *Module) nodeLock(nodeID string) chan struct{} {
+	v, _ := m.locks.LoadOrStore(nodeID, make(chan struct{}, 1))
+	return v.(chan struct{})
+}
+
 func (m *Module) lockNode(nodeID string) (unlock func()) {
-	v, _ := m.locks.LoadOrStore(nodeID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	lock := m.nodeLock(nodeID)
+	lock <- struct{}{}
+	return func() { <-lock }
+}
+
+// fence 在提交会让凭证失效的变更之前调用，提交并断开旧连接之后再 unlock。
+// 旧连接的消息因此要么在变更前处理完，要么不会落地。
+//
+// 节点锁空闲说明没有消息在处理，直接取得即可。否则先让当前连接失效并取消其 ctx，中断正在执行的事务，再等处理函数退出。
+// 等待有上限：处理函数不理会取消时，超时后仍继续执行变更，不能让它挡住吊销。此时它的 ctx 已取消，之后的事务都无法提交。
+//
+// 不能在写事务中调用：处理函数可能正持有节点锁等待写锁。
+func (m *Module) fence(ctx context.Context, nodeID string) (unlock func(), err error) {
+	lock := m.nodeLock(nodeID)
+	unlock = func() { <-lock }
+	select {
+	case lock <- struct{}{}:
+		return unlock, nil
+	default:
+	}
+	if c := m.current(nodeID); c != nil {
+		c.abort()
+	}
+	t := time.NewTimer(m.timing.fence)
+	defer t.Stop()
+	select {
+	case lock <- struct{}{}:
+		return unlock, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.C:
+		m.Log.Error("处理函数没有及时退出，不再等待", "node_id", nodeID)
+		return func() {}, nil
+	}
+}
+
+// abort 立即中止连接及其正在处理的消息，不发送关闭码。agent 会重连，由鉴权得知凭证是否仍有效，
+// 因此即使随后的变更没有提交，也只是多一次重连。
+func (c *conn) abort() {
+	c.retired.Store(true)
+	c.cancel()
 }
 
 func (m *Module) handleConnect(w http.ResponseWriter, r *http.Request) error {
@@ -117,6 +160,7 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 	if m.beforeRegister != nil {
 		m.beforeRegister()
 	}
+	defer m.unregister(c)
 	switch err := m.publish(c); {
 	case errors.Is(err, errStopping):
 		c.close(websocket.StatusGoingAway, "panel shutting down")
@@ -128,13 +172,6 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 	case err != nil:
 		log.Error("核对凭证失败", "error", err)
 		c.close(websocket.StatusInternalError, "internal error")
-		return
-	}
-	defer m.unregister(c)
-	// 吊销先提交再断开现有连接。若它恰好发生在 publish 的检查与登记之间，那次断开会漏掉本连接，因此再查一次。
-	if ok, err := credentialActive(ctx, m.DB, p.CredentialID); err != nil || !ok {
-		log.Warn("登记连接时凭证已失效", "error", err)
-		c.close(protocol.CloseCredentialRevoked, "credential revoked")
 		return
 	}
 	log.Info("节点已连接", "agent_version", c.hello.AgentVersion, "boot_id", c.hello.BootID)
@@ -204,21 +241,25 @@ var errStopping = errors.New("面板正在停止")
 //
 // 持锁使旧连接正在处理的那条消息先完成，之后的都被忽略；也使两个握手依次登记：
 // 凭证已失效的握手在取代别人之前就被拒绝。
+//
+// 核对与登记在同一个写事务中，与 RevokeNode 的调用方事务互斥：要么它看得到本连接，要么这里看得到凭证已失效。
 func (m *Module) publish(c *conn) error {
 	unlock := m.lockNode(c.principal.NodeID)
 	defer unlock()
-	if ok, err := credentialActive(c.ctx, m.DB, c.principal.CredentialID); err != nil {
-		return err
-	} else if !ok {
-		return errCredentialRevoked
-	}
-	if m.beforeReplace != nil {
-		m.beforeReplace()
-	}
-	if !m.register(c) {
-		return errStopping
-	}
-	return nil
+	return m.DB.Tx(c.ctx, func(tx *sql.Tx) error {
+		if ok, err := credentialActive(c.ctx, tx, c.principal.CredentialID); err != nil {
+			return err
+		} else if !ok {
+			return errCredentialRevoked
+		}
+		if m.beforeReplace != nil {
+			m.beforeReplace()
+		}
+		if !m.register(c) {
+			return errStopping
+		}
+		return nil
+	})
 }
 
 // register 让 c 成为节点的有效连接，并断开旧连接。
@@ -282,12 +323,12 @@ func (m *Module) recordOffline(ctx context.Context, nodeID string) {
 	m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.offline", "节点已断开")
 }
 
-// disconnect 断开节点当前的连接，除非它使用 keepCredential。返回时该连接已不再处理任何消息。
-func (m *Module) disconnect(nodeID, keepCredential string, code websocket.StatusCode, reason string) {
+// disconnect 断开节点当前的连接，仅当它使用的凭证在 credentials 中：调用可能晚于节点重新接入，不得影响新的连接。
+func (m *Module) disconnect(nodeID string, credentials []string, code websocket.StatusCode, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.conns[nodeID]
-	if c == nil || keepCredential != "" && c.principal.CredentialID == keepCredential {
+	if c == nil || !slices.Contains(credentials, c.principal.CredentialID) {
 		return
 	}
 	delete(m.conns, nodeID)
@@ -467,7 +508,10 @@ func (c *conn) handleEvent(e protocol.Envelope) (ack bool, err error) {
 		c.m.Log.Warn("丢弃格式无效的事件", "node_id", c.principal.NodeID, "id", e.ID)
 		return true, nil // 重发也不会变好
 	}
-	if err := c.m.saveEvent(c.ctx, c.principal.NodeID, e.ID, v); err != nil {
+	if c.m.beforeAccept != nil {
+		c.m.beforeAccept()
+	}
+	if err := c.m.saveEvent(c.ctx, c.principal.NodeID, c.principal.CredentialID, e.ID, v); err != nil {
 		return false, err
 	}
 	_, err = c.invoke(e)
@@ -565,8 +609,8 @@ var errNotCurrent = errors.New("消息不是来自节点当前的连接")
 // 只能在 Handle、OnConnect 注册的处理函数中同步调用，并使用它收到的 ctx。此时网关已持有节点锁，这里不再加锁，
 // 所以可以嵌套。fn 返回之前，新的连接不会登记，也不会有同一节点的其他处理函数运行。
 //
-// 锁不可重入，处理函数与 fn 中不得等待同一节点的其他消息或新连接。吊销不等待节点锁：它可能在 fn 执行期间提交，
-// 但之后的新连接仍要等 fn 结束。
+// 锁不可重入，处理函数与 fn 中不得等待同一节点的其他消息或新连接，也不得调用吊销、重新接入等操作。
+// 这些操作会取消 ctx 并等待 fn 退出，等待有上限；fn 须在使用 ctx 的事务中写库，才能保证失效后不会落地。
 func (m *Module) WithCurrentConnection(ctx context.Context, nodeID string, fn func() error) error {
 	s, _ := ctx.Value(scopeKey{}).(*scope)
 	if s == nil || s.done.Load() || s.c.retired.Load() || m.current(nodeID) != s.c {
@@ -767,6 +811,12 @@ func (m *Module) Call(ctx context.Context, nodeID string, t protocol.Type, paylo
 	}
 	select {
 	case r := <-reply:
+		// 读循环只认连接，凭证可能已失效而连接还没有断开；在这里核对，不让读循环等待。
+		if ok, err := credentialActive(ctx, m.DB, c.principal.CredentialID); err != nil {
+			return none, err
+		} else if !ok {
+			return none, errOffline
+		}
 		if r.Error != nil {
 			return r, r.Error
 		}

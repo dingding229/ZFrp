@@ -39,7 +39,9 @@ type (
 	// 同一节点的消息依次处理，不同节点并行。消息可能重复送达，处理函数必须幂等。返回错误表示暂时无法处理：
 	// 事件、样本与命令结果稍后会再次送达；内容无效、重试也没用的消息应自行记录日志并返回 nil。
 	// 消息内容来自 agent，使用其中的 instance_id 前须核对该实例属于 nodeID。
-	// 调用期间网关持有该节点的锁，见 Module.WithCurrentConnection。
+	//
+	// 写库须使用收到的 ctx，并放在 DB.Tx 中：凭证失效时网关会取消 ctx，未提交的事务随之作废，失效连接的消息就不会落地。
+	// 不要用 context.WithoutCancel 等方式绕开取消。调用期间网关持有该节点的锁，见 Module.WithCurrentConnection。
 	MessageHandler func(ctx context.Context, nodeID string, e protocol.Envelope) error
 	// ConnectHandler 在握手完成后调用，用于按上报的实际状态对账。返回后才开始发送排队的命令；
 	// 返回错误会断开连接，agent 退避后重连再次对账。非核心模块应以 Optional 包装后注册。
@@ -95,11 +97,12 @@ type timing struct {
 	retry      time.Duration // 处理函数暂时失败后，重新向 agent 索取结果的间隔
 	call       time.Duration
 	sweep      time.Duration
+	fence      time.Duration // 让凭证失效之前，等待在途处理函数退出的上限
 }
 
 var defaultTiming = timing{
 	hello: protocol.HelloTimeout, heartbeat: 15 * time.Second, write: 30 * time.Second, probe: 3 * time.Second,
-	closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute,
+	closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute, fence: 5 * time.Second,
 }
 
 type Module struct {
@@ -113,7 +116,7 @@ type Module struct {
 	conns        map[string]*conn // 每个节点当前有效的连接
 	closing      bool
 	wg           sync.WaitGroup // 所有连接的处理协程
-	locks        sync.Map       // 节点 ID → *sync.Mutex，保证同一节点的处理函数依次执行
+	locks        sync.Map       // 节点 ID → chan struct{}，保证同一节点的处理函数依次执行
 	inboundBytes int64
 	flushes      chan struct{} // 限制同时等待写锁的协程，给其他请求留出数据库连接
 
@@ -122,8 +125,8 @@ type Module struct {
 
 	// 仅供测试：在关键步骤之间插入操作，使竞争确定性地发生。
 	beforeRegister func() // 握手通过之后、登记连接之前
-	beforeReplace  func() // 登记前核对凭证之后、取代旧连接之前
-	beforeAccept   func() // 结果通过初步检查之后、写库之前
+	beforeReplace  func() // 登记事务中核对凭证之后、取代旧连接之前
+	beforeAccept   func() // 结果或事件通过初步检查之后、写库之前
 	beforeSend     func() // 取出命令之后、发送之前
 }
 

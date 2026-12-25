@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -105,7 +106,7 @@ func (m *Module) RecordEvent(ctx context.Context, nodeID string, e protocol.Even
 	if !validLevel(e.Level) || e.Type == "" {
 		return fmt.Errorf("事件无效：level=%q type=%q", e.Level, e.Type)
 	}
-	return m.saveEvent(ctx, nodeID, id.New(id.Event), e)
+	return m.saveEvent(ctx, nodeID, "", id.New(id.Event), e)
 }
 
 // recordEvent 记录面板自己产生的节点事件。失败只写日志，不影响主流程。
@@ -115,8 +116,8 @@ func (m *Module) recordEvent(ctx context.Context, nodeID string, level protocol.
 	}
 }
 
-// saveEvent 写入事件并通知订阅者；相同 ID 只写入、通知一次。
-func (m *Module) saveEvent(ctx context.Context, nodeID, eventID string, e protocol.Event) error {
+// saveEvent 写入事件并通知订阅者；相同 ID 只写入、通知一次。来自 agent 的事件须给出 credentialID，在同一事务中核对它仍有效。
+func (m *Module) saveEvent(ctx context.Context, nodeID, credentialID, eventID string, e protocol.Event) error {
 	detail := map[string]string{}
 	for k, v := range e.Detail {
 		if logging.IsSensitive(k) {
@@ -137,13 +138,25 @@ func (m *Module) saveEvent(ctx context.Context, nodeID, eventID string, e protoc
 		v := clip(e.InstanceID, 64)
 		instanceID = &v
 	}
-	res, err := m.DB.ExecContext(ctx, `INSERT INTO node_events (id, node_id, instance_id, level, type, message, detail, occurred_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
-		eventID, nodeID, instanceID, e.Level, clip(e.Type, 64), clip(e.Message, 2000), string(raw), store.Millis(e.OccurredAt), store.Millis(now))
-	if err != nil {
+	var added int64
+	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if credentialID != "" {
+			if ok, err := credentialActive(ctx, tx, credentialID); err != nil {
+				return err
+			} else if !ok {
+				return errNotCurrent
+			}
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO node_events (id, node_id, instance_id, level, type, message, detail, occurred_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+			eventID, nodeID, instanceID, e.Level, clip(e.Type, 64), clip(e.Message, 2000), string(raw), store.Millis(e.OccurredAt), store.Millis(now))
+		if err != nil {
+			return err
+		}
+		added, err = res.RowsAffected()
 		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
+	})
+	if err != nil || added == 0 {
 		return err
 	}
 	if list, err := m.queryEvents(ctx, `WHERE e.id = ?`, eventID); err == nil && len(list) == 1 {
