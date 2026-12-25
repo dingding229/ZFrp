@@ -66,6 +66,7 @@ func (s *server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := id.New("req")
+		s.warnUntrustedProxy(r, start)
 		ip := clientIP(r, s.TrustedProxies)
 		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
 		r = r.WithContext(context.WithValue(ctx, clientIPKey, ip))
@@ -122,19 +123,43 @@ func (s *server) originAllowed(direct *http.CrossOriginProtection, r *http.Reque
 	return false
 }
 
+// 只记录经过解析的 TCP 对端，永远不记录 X-Forwarded-For 的内容。
+// 所有对端共用频率上限，外部请求伪造该头也无法刷屏。
+func (s *server) warnUntrustedProxy(r *http.Request, now time.Time) {
+	if s.PublicURL == nil || r.Header.Get("X-Forwarded-For") == "" {
+		return
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return
+	}
+	addr := peer.Addr().Unmap()
+	if trustedPeer(addr, s.TrustedProxies) {
+		return
+	}
+	last, stamp := s.proxyWarningAt.Load(), now.UnixMilli()
+	if last != 0 && stamp-last < (10*time.Minute).Milliseconds() {
+		return
+	}
+	if s.proxyWarningAt.CompareAndSwap(last, stamp) {
+		s.Log.WarnContext(r.Context(), "忽略了来自不可信直接来源的 X-Forwarded-For，请核对 ZFRP_TRUSTED_PROXIES（Compose 中可能是网桥网关）", "peer_ip", addr.String())
+	}
+}
+
+func trustedPeer(addr netip.Addr, trusted []netip.Prefix) bool {
+	return slices.ContainsFunc(trusted, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
 // clientIP 仅当直接来源是可信代理时才采用 X-Forwarded-For，并从右向左取第一个不可信地址。
 func clientIP(r *http.Request, trusted []netip.Prefix) string {
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
-	isTrusted := func(a netip.Addr) bool {
-		return slices.ContainsFunc(trusted, func(p netip.Prefix) bool { return p.Contains(a) })
-	}
 	cur := peer.Addr().Unmap()
 	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for _, hop := range slices.Backward(hops) {
-		if !isTrusted(cur) {
+		if !trustedPeer(cur, trusted) {
 			break
 		}
 		a, err := netip.ParseAddr(strings.TrimSpace(hop))

@@ -91,7 +91,7 @@ func (m *Module) AuthenticateAdmin(r *http.Request) (httpapi.Principal, error) {
 	now := time.Now()
 	var sid string
 	var seen int64
-	err := m.DB.QueryRowContext(ctx, `SELECT id, last_seen_at FROM sessions WHERE token_hash = ? AND expires_at > ?`, hash[:], store.Millis(now)).Scan(&sid, &seen)
+	err := m.DB.QueryRowContext(ctx, `SELECT id, last_seen_at FROM sessions WHERE token_hash = ? AND expires_at > ? AND EXISTS (SELECT 1 FROM admin WHERE id = 1)`, hash[:], store.Millis(now)).Scan(&sid, &seen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, apierr.Unauthorized()
 	}
@@ -101,7 +101,12 @@ func (m *Module) AuthenticateAdmin(r *http.Request) (httpapi.Principal, error) {
 	cut := store.Millis(now.Add(-time.Minute))
 	if seen <= cut {
 		// 最后活动时间仅作展示。写入失败（如磁盘满）不应阻止已认证的读取。
-		_, _ = m.DB.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at <= ?`, store.Millis(now), sid, cut)
+		if _, err := m.DB.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at <= ?`, store.Millis(now), sid, cut); err != nil && ctx.Err() == nil && m.Log != nil {
+			prev := m.lastSeenWarning.Load()
+			if (prev <= cut || prev > store.Millis(now)) && m.lastSeenWarning.CompareAndSwap(prev, store.Millis(now)) {
+				m.Log.WarnContext(ctx, "无法更新会话最后活动时间")
+			}
+		}
 	}
 	return httpapi.Principal{SessionID: sid}, nil
 }
@@ -157,10 +162,20 @@ func (m *Module) listSessions(w http.ResponseWriter, r *http.Request) error {
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func sessionActive(ctx context.Context, q store.Querier) error {
+// SessionValid 供已认证的长连接按会话 ID 复查，不认证新请求，也不更新最后活动时间。
+func (m *Module) SessionValid(ctx context.Context, sessionID string) (bool, error) {
+	return sessionStillValid(ctx, m.DB, sessionID)
+}
+
+func sessionStillValid(ctx context.Context, q store.Querier, sid string) (bool, error) {
 	var exists bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND expires_at > ?)`,
-		httpapi.PrincipalFrom(ctx).SessionID, store.Millis(time.Now())).Scan(&exists)
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND expires_at > ?
+		AND EXISTS (SELECT 1 FROM admin WHERE id = 1))`, sid, store.Millis(time.Now())).Scan(&exists)
+	return exists, err
+}
+
+func sessionActive(ctx context.Context, q store.Querier) error {
+	exists, err := sessionStillValid(ctx, q, httpapi.PrincipalFrom(ctx).SessionID)
 	if err != nil {
 		return err
 	}
