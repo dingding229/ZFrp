@@ -1,7 +1,1189 @@
 <script setup lang="ts">
-import PagePlaceholder from '@/components/PagePlaceholder.vue'
+import {
+  ArrowRight,
+  Edit3,
+  Eye,
+  KeyRound,
+  Link2,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+} from 'lucide-vue-next'
+import {
+  NAlert,
+  NButton,
+  NIcon,
+  NInput,
+  NSelect,
+  NSpace,
+  NTabPane,
+  NTabs,
+  NTag,
+  useMessage,
+  type DataTableColumns,
+  type SelectOption,
+} from 'naive-ui'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api, unwrap, type Schemas } from '@/api/client'
+import { useRealtimeSubscription } from '@/api/realtime'
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorAlert,
+  PageHeader,
+  ResponsiveTable,
+  StatusBadge,
+} from '@/components'
+import { formatDateTime, formatRelativeTime } from '@/utils/format'
+import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
+import EnrollmentModal from './devices/EnrollmentModal.vue'
+import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
+import FrpcFormModal from './devices/FrpcFormModal.vue'
+
+type NodeItem = Schemas['Node']
+type NodeRole = Schemas['NodeRole']
+type Frpc = Schemas['Frpc']
+type Frps = Schemas['Frps']
+type Enrollment = Schemas['Enrollment']
+
+const route = useRoute()
+const router = useRouter()
+const message = useMessage()
+
+const activeTab = ref<'nodes' | 'frpc' | 'enrollments'>('nodes')
+
+// 节点列表状态
+const nodesLoading = ref(false)
+const nodesError = ref<unknown>(null)
+const nodes = ref<NodeItem[]>([])
+const nodesPagination = reactive({
+  page: 1,
+  pageSize: 20,
+  total: 0,
+})
+const nodeFilters = reactive({
+  q: '',
+  role: '' as '' | NodeRole,
+  online: '' as '' | 'true' | 'false',
+})
+
+// frpc 与 frps 状态
+const frpcLoading = ref(false)
+const frpcError = ref<unknown>(null)
+const frpcList = ref<Frpc[]>([])
+const frpsList = ref<Frps[]>([])
+
+// 注册码状态
+const enrollmentsLoading = ref(false)
+const enrollmentsError = ref<unknown>(null)
+const enrollments = ref<Enrollment[]>([])
+
+// 弹窗与抽屉状态
+const enrollOpen = ref(false)
+const enrollTargetNode = ref<NodeItem | null>(null)
+const enrollDefaultRole = ref<NodeRole>('frpc')
+
+const frpcFormOpen = ref(false)
+const editingFrpc = ref<Frpc | null>(null)
+const defaultFrpcNodeId = ref('')
+const defaultFrpcFrpsId = ref('')
+
+const nodeDetailOpen = ref(false)
+const selectedNodeId = ref<string | null>(null)
+
+const frpcDetailOpen = ref(false)
+const selectedFrpcId = ref<string | null>(null)
+
+// 删除确认
+const deleteNodeTarget = ref<NodeItem | null>(null)
+const deletingNode = ref(false)
+const deleteNodeError = ref<unknown>(null)
+
+const deleteFrpcTarget = ref<Frpc | null>(null)
+const deletingFrpc = ref(false)
+const deleteFrpcError = ref<unknown>(null)
+
+const deleteEnrollTarget = ref<Enrollment | null>(null)
+const deletingEnroll = ref(false)
+const deleteEnrollError = ref<unknown>(null)
+
+// 下一步引导提示
+const createdFrpcBanner = ref<Frpc | null>(null)
+
+const nodeMap = computed(() => {
+  const m = new Map<string, NodeItem>()
+  for (const n of nodes.value) m.set(n.id, n)
+  return m
+})
+
+const selectedNode = computed(
+  () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null,
+)
+const selectedFrpc = computed(
+  () => frpcList.value.find((c) => c.id === selectedFrpcId.value) ?? null,
+)
+
+const roleFilterOptions: SelectOption[] = [
+  { label: '全部用途', value: '' },
+  { label: 'frpc（内网设备）', value: 'frpc' },
+  { label: 'frps（服务端）', value: 'frps' },
+  { label: 'hybrid（混合）', value: 'hybrid' },
+]
+
+const onlineFilterOptions: SelectOption[] = [
+  { label: '全部状态', value: '' },
+  { label: '仅在线', value: 'true' },
+  { label: '仅离线', value: 'false' },
+]
+
+function getNodeInfo(nodeId: string) {
+  const n = nodeMap.value.get(nodeId)
+  return { name: n?.name ?? nodeId, online: n?.online ?? null }
+}
+
+function nodeFrpcCount(nodeId: string): number {
+  return frpcList.value.filter((c) => c.node_id === nodeId).length
+}
+
+async function loadNodes() {
+  nodesLoading.value = true
+  nodesError.value = null
+  try {
+    const query: {
+      page: number
+      page_size: number
+      role?: NodeRole
+      online?: boolean
+      q?: string
+    } = {
+      page: nodesPagination.page,
+      page_size: nodesPagination.pageSize,
+    }
+    if (nodeFilters.role) query.role = nodeFilters.role
+    if (nodeFilters.online === 'true') query.online = true
+    if (nodeFilters.online === 'false') query.online = false
+    if (nodeFilters.q.trim()) query.q = nodeFilters.q.trim()
+
+    const res = await unwrap(api.GET('/nodes', { params: { query } }))
+    nodes.value = res.items
+    nodesPagination.total = res.total
+  } catch (err) {
+    nodesError.value = err
+  } finally {
+    nodesLoading.value = false
+  }
+}
+
+async function loadFrpcAndFrps() {
+  frpcLoading.value = true
+  frpcError.value = null
+  try {
+    const [frpcRes, frpsRes] = await Promise.all([
+      unwrap(api.GET('/frpc')),
+      unwrap(api.GET('/frps')).catch(() => ({ items: [] as Frps[] })),
+    ])
+    frpcList.value = frpcRes.items
+    frpsList.value = frpsRes.items
+  } catch (err) {
+    frpcError.value = err
+  } finally {
+    frpcLoading.value = false
+  }
+}
+
+async function loadEnrollments() {
+  enrollmentsLoading.value = true
+  enrollmentsError.value = null
+  try {
+    const res = await unwrap(api.GET('/enrollments'))
+    enrollments.value = res.items
+  } catch (err) {
+    enrollmentsError.value = err
+  } finally {
+    enrollmentsLoading.value = false
+  }
+}
+
+async function loadAll() {
+  await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
+}
+
+function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
+  enrollTargetNode.value = targetNode
+  enrollDefaultRole.value = role
+  enrollOpen.value = true
+}
+
+function openConnectFrps(node?: NodeItem, frpsId?: string) {
+  editingFrpc.value = null
+  defaultFrpcNodeId.value = node?.id ?? ''
+  defaultFrpcFrpsId.value = frpsId ?? ''
+  frpcFormOpen.value = true
+}
+
+function openEditFrpc(frpc: Frpc) {
+  editingFrpc.value = frpc
+  frpcFormOpen.value = true
+}
+
+function openNodeDetail(node: NodeItem) {
+  selectedNodeId.value = node.id
+  nodeDetailOpen.value = true
+}
+
+function openFrpcDetail(frpc: Frpc) {
+  selectedFrpcId.value = frpc.id
+  frpcDetailOpen.value = true
+}
+
+async function handleRedeployFrpc(frpc: Frpc) {
+  try {
+    await unwrap(
+      api.POST('/instances/{id}/redeploy', {
+        params: { path: { id: frpc.instance.id } },
+      }),
+    )
+    message.success(`已重新下发「${frpc.name}」配置`)
+    await loadFrpcAndFrps()
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '重新下发失败')
+  }
+}
+
+async function confirmDeleteNode() {
+  if (!deleteNodeTarget.value) return
+  deletingNode.value = true
+  deleteNodeError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/nodes/{id}', {
+        params: { path: { id: deleteNodeTarget.value.id } },
+      }),
+    )
+    message.success(`已删除节点「${deleteNodeTarget.value.name}」`)
+    if (selectedNodeId.value === deleteNodeTarget.value.id) {
+      nodeDetailOpen.value = false
+      selectedNodeId.value = null
+    }
+    deleteNodeTarget.value = null
+    await loadAll()
+  } catch (err) {
+    deleteNodeError.value = err
+  } finally {
+    deletingNode.value = false
+  }
+}
+
+async function confirmDeleteFrpc() {
+  if (!deleteFrpcTarget.value) return
+  deletingFrpc.value = true
+  deleteFrpcError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/frpc/{id}', {
+        params: { path: { id: deleteFrpcTarget.value.id } },
+      }),
+    )
+    message.success(`已受理移除连接「${deleteFrpcTarget.value.name}」`)
+    if (selectedFrpcId.value === deleteFrpcTarget.value.id) {
+      frpcDetailOpen.value = false
+      selectedFrpcId.value = null
+    }
+    deleteFrpcTarget.value = null
+    await loadAll()
+  } catch (err) {
+    deleteFrpcError.value = err
+  } finally {
+    deletingFrpc.value = false
+  }
+}
+
+async function confirmDeleteEnrollment() {
+  if (!deleteEnrollTarget.value) return
+  deletingEnroll.value = true
+  deleteEnrollError.value = null
+  try {
+    await unwrap(
+      api.DELETE('/enrollments/{id}', {
+        params: { path: { id: deleteEnrollTarget.value.id } },
+      }),
+    )
+    message.success('已作废该注册码')
+    deleteEnrollTarget.value = null
+    await loadEnrollments()
+  } catch (err) {
+    deleteEnrollError.value = err
+  } finally {
+    deletingEnroll.value = false
+  }
+}
+
+function handleFrpcSaved(saved: Frpc, created: boolean) {
+  message.success(created ? `已建立连接「${saved.name}」并排队下发` : `已更新「${saved.name}」，正在重启生效`)
+  if (created) {
+    createdFrpcBanner.value = saved
+  }
+  void loadAll()
+}
+
+function goCreateTunnel(frpc: Frpc) {
+  void router.push({ name: 'tunnels', query: { action: 'create', frpc_id: frpc.id } })
+}
+
+function applyNodeFilters() {
+  nodesPagination.page = 1
+  void loadNodes()
+}
+
+const nodeColumns = computed<DataTableColumns<NodeItem>>(() => [
+  {
+    title: '设备名称',
+    key: 'name',
+    minWidth: 180,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'cell-primary' }, row.name),
+        h('span', { class: 'cell-sub mono' }, row.hostname || row.id),
+      ]),
+  },
+  {
+    title: '用途',
+    key: 'role',
+    width: 96,
+    render: (row) => h(NTag, { size: 'small', bordered: false }, () => row.role),
+  },
+  {
+    title: '状态 / 凭证',
+    key: 'online',
+    minWidth: 160,
+    render: (row) =>
+      h('div', { class: 'cell-badges' }, [
+        h(StatusBadge, { kind: 'online', value: row.online }),
+        h(StatusBadge, { kind: 'credential', value: row.credential_status }),
+      ]),
+  },
+  {
+    title: '系统与版本',
+    key: 'platform',
+    minWidth: 160,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'mono' }, `${row.os || '—'}/${row.arch || '—'}`),
+        h('span', { class: 'cell-sub mono' }, `Agent ${row.agent_version || '—'}`),
+      ]),
+  },
+  {
+    title: 'frpc 连接',
+    key: 'frpc_count',
+    width: 100,
+    render: (row) =>
+      row.role === 'frps'
+        ? h('span', { class: 'cell-sub' }, '仅服务端')
+        : h('span', { class: 'mono' }, `${nodeFrpcCount(row.id)} 个`),
+  },
+  {
+    title: '最近通信',
+    key: 'last_seen_at',
+    minWidth: 130,
+    render: (row) =>
+      h(
+        'span',
+        { class: 'cell-sub', title: formatDateTime(row.last_seen_at) },
+        formatRelativeTime(row.last_seen_at),
+      ),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 240,
+    render: (row) =>
+      h(NSpace, { size: 6, wrap: true }, () => [
+        h(
+          NButton,
+          {
+            size: 'small',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openNodeDetail(row)
+            },
+          },
+          { default: () => '详情' },
+        ),
+        row.role === 'frpc' || row.role === 'hybrid'
+          ? h(
+              NButton,
+              {
+                size: 'small',
+                type: 'primary',
+                secondary: true,
+                onClick: (e: MouseEvent) => {
+                  e.stopPropagation()
+                  openConnectFrps(row)
+                },
+              },
+              { default: () => '连接 frps' },
+            )
+          : null,
+        h(
+          NButton,
+          {
+            size: 'small',
+            type: 'error',
+            quaternary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              deleteNodeError.value = null
+              deleteNodeTarget.value = row
+            },
+          },
+          { default: () => '删除' },
+        ),
+      ]),
+  },
+])
+
+const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
+  {
+    title: '连接名称 / 设备',
+    key: 'name',
+    minWidth: 180,
+    render: (row) => {
+      const node = getNodeInfo(row.node_id)
+      return h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'cell-primary' }, row.name),
+        h('div', { class: 'cell-badges' }, [
+          h('span', { class: 'cell-sub' }, node.name),
+          node.online !== null
+            ? h(StatusBadge, { kind: 'online', value: node.online, size: 'small' })
+            : null,
+        ]),
+      ])
+    },
+  },
+  {
+    title: '目标 frps / 协议',
+    key: 'frps_name',
+    minWidth: 170,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', {}, row.frps_name),
+        h('span', { class: 'cell-sub mono' }, `协议：${row.transport_protocol}`),
+      ]),
+  },
+  {
+    title: '隧道数',
+    key: 'tunnel_count',
+    width: 90,
+    render: (row) => h('span', { class: 'mono' }, `${row.tunnel_count} 条`),
+  },
+  {
+    title: '进程与下发状态',
+    key: 'status',
+    minWidth: 210,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('div', { class: 'cell-badges' }, [
+          h(StatusBadge, { kind: 'instance', value: row.instance.state }),
+          h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+        ]),
+        row.instance.sync.status === 'failed' && row.instance.sync.error
+          ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
+          : h(
+              'span',
+              { class: 'cell-sub mono' },
+              `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+            ),
+      ]),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 270,
+    render: (row) =>
+      h(NSpace, { size: 6, wrap: true }, () => [
+        h(
+          NButton,
+          {
+            size: 'small',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openFrpcDetail(row)
+            },
+          },
+          { default: () => '详情' },
+        ),
+        h(
+          NButton,
+          {
+            size: 'small',
+            type: 'primary',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              goCreateTunnel(row)
+            },
+          },
+          { default: () => '建隧道' },
+        ),
+        h(
+          NButton,
+          {
+            size: 'small',
+            secondary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              openEditFrpc(row)
+            },
+          },
+          { default: () => '编辑' },
+        ),
+        row.instance.sync.status === 'failed'
+          ? h(
+              NButton,
+              {
+                size: 'small',
+                type: 'warning',
+                secondary: true,
+                onClick: (e: MouseEvent) => {
+                  e.stopPropagation()
+                  void handleRedeployFrpc(row)
+                },
+              },
+              { default: () => '重试' },
+            )
+          : null,
+        h(
+          NButton,
+          {
+            size: 'small',
+            type: 'error',
+            quaternary: true,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              deleteFrpcError.value = null
+              deleteFrpcTarget.value = row
+            },
+          },
+          { default: () => '删除' },
+        ),
+      ]),
+  },
+])
+
+const enrollmentColumns = computed<DataTableColumns<Enrollment>>(() => [
+  {
+    title: '目标节点',
+    key: 'node_name',
+    minWidth: 160,
+    render: (row) =>
+      h('div', { class: 'cell-stack' }, [
+        h('span', { class: 'cell-primary' }, row.node_name),
+        row.node_id ? h('span', { class: 'cell-sub' }, '重新接入') : null,
+      ]),
+  },
+  {
+    title: '用途',
+    key: 'role',
+    width: 96,
+    render: (row) => h(NTag, { size: 'small', bordered: false }, () => row.role),
+  },
+  {
+    title: '状态',
+    key: 'status',
+    width: 110,
+    render: (row) => h(StatusBadge, { kind: 'enrollment', value: row.status }),
+  },
+  {
+    title: '过期时间',
+    key: 'expires_at',
+    minWidth: 160,
+    render: (row) => h('span', { class: 'cell-sub' }, formatDateTime(row.expires_at)),
+  },
+  {
+    title: '创建时间',
+    key: 'created_at',
+    minWidth: 160,
+    render: (row) => h('span', { class: 'cell-sub' }, formatDateTime(row.created_at)),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 110,
+    render: (row) =>
+      row.status === 'pending'
+        ? h(
+            NButton,
+            {
+              size: 'small',
+              type: 'error',
+              quaternary: true,
+              onClick: (e: MouseEvent) => {
+                e.stopPropagation()
+                deleteEnrollError.value = null
+                deleteEnrollTarget.value = row
+              },
+            },
+            { default: () => '作废' },
+          )
+        : h('span', { class: 'cell-sub' }, '—'),
+  },
+])
+
+watch(
+  () => ({ ...route.query }),
+  (q) => {
+    if (q.tab === 'frpc' || q.tab === 'enrollments' || q.tab === 'nodes') {
+      activeTab.value = q.tab
+    }
+    if (q.action === 'enroll') {
+      const role =
+        q.role === 'frps' || q.role === 'frpc' || q.role === 'hybrid' ? q.role : 'frpc'
+      openEnrollModal(null, role)
+    } else if (q.action === 'connect') {
+      activeTab.value = 'frpc'
+      const frpsId = typeof q.frps_id === 'string' ? q.frps_id : ''
+      openConnectFrps(undefined, frpsId)
+    }
+  },
+  { immediate: true },
+)
+
+useRealtimeSubscription(['node.changed', 'instance.changed', 'revision.changed', 'node.event'], {
+  onEvent: () => {
+    void loadAll()
+  },
+  onResync: () => {
+    void loadAll()
+  },
+})
+
+onMounted(() => {
+  void loadAll()
+})
 </script>
 
 <template>
-  <PagePlaceholder />
+  <div class="devices-page">
+    <PageHeader
+      title="设备与连接"
+      subtitle="创建注册码接入节点，并将内网设备连接到 frps 服务端"
+    >
+      <template #actions>
+        <NButton secondary @click="loadAll">
+          <template #icon>
+            <NIcon :component="RefreshCw" aria-hidden="true" />
+          </template>
+          刷新
+        </NButton>
+        <NButton secondary @click="openConnectFrps()">
+          <template #icon>
+            <NIcon :component="Link2" aria-hidden="true" />
+          </template>
+          连接 frps
+        </NButton>
+        <NButton type="primary" @click="openEnrollModal(null, 'frpc')">
+          <template #icon>
+            <NIcon :component="Plus" aria-hidden="true" />
+          </template>
+          创建注册码
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <NAlert
+      v-if="createdFrpcBanner"
+      type="success"
+      title="设备连接已创建，下一步：新建隧道"
+      closable
+      @close="createdFrpcBanner = null"
+    >
+      <div class="next-banner">
+        <span>
+          连接「{{ createdFrpcBanner.name }}」已保存并排队下发，现在即可为这台设备创建穿透隧道。
+        </span>
+        <NButton size="small" type="primary" @click="goCreateTunnel(createdFrpcBanner)">
+          去新建隧道
+          <template #icon>
+            <NIcon :component="ArrowRight" />
+          </template>
+        </NButton>
+      </div>
+    </NAlert>
+
+    <NTabs v-model:value="activeTab" type="line" animated>
+      <NTabPane name="nodes" :tab="`设备列表 (${nodesPagination.total})`">
+        <div class="filter-bar">
+          <NInput
+            v-model:value="nodeFilters.q"
+            clearable
+            placeholder="搜索名称、备注或主机名"
+            class="filter-search"
+            @keydown.enter="applyNodeFilters"
+            @clear="applyNodeFilters"
+          >
+            <template #prefix>
+              <NIcon :component="Search" aria-hidden="true" />
+            </template>
+          </NInput>
+          <NSelect
+            v-model:value="nodeFilters.role"
+            :options="roleFilterOptions"
+            class="filter-select"
+            @update:value="applyNodeFilters"
+          />
+          <NSelect
+            v-model:value="nodeFilters.online"
+            :options="onlineFilterOptions"
+            class="filter-select"
+            @update:value="applyNodeFilters"
+          />
+          <NButton secondary @click="applyNodeFilters">筛选</NButton>
+        </div>
+
+        <ErrorAlert :error="nodesError" retryable @retry="loadNodes" />
+
+        <ResponsiveTable
+          :columns="nodeColumns"
+          :data="nodes"
+          :row-key="(r) => r.id"
+          :loading="nodesLoading"
+          :pagination="nodesPagination"
+          :scroll-x="1000"
+          @row-click="openNodeDetail"
+          @update:page="(p) => ((nodesPagination.page = p), loadNodes())"
+          @update:page-size="
+            (s) => {
+              nodesPagination.pageSize = s
+              nodesPagination.page = 1
+              loadNodes()
+            }
+          "
+        >
+          <template #empty>
+            <EmptyState
+              title="暂无接入设备"
+              description="先点击「创建注册码」获取安装命令，在公网或内网服务器上安装并启动 agent。"
+            >
+              <template #actions>
+                <NButton type="primary" @click="openEnrollModal(null, 'frpc')">创建注册码</NButton>
+              </template>
+            </EmptyState>
+          </template>
+
+          <template #card="{ item }">
+            <div class="mobile-card-body">
+              <div class="mobile-card-head">
+                <div>
+                  <strong class="mobile-card-title">{{ item.name }}</strong>
+                  <div class="cell-sub mono">{{ item.hostname || item.id }}</div>
+                </div>
+                <div class="cell-badges">
+                  <StatusBadge kind="online" :value="item.online" />
+                  <NTag size="small" :bordered="false">{{ item.role }}</NTag>
+                </div>
+              </div>
+              <dl class="mobile-dl">
+                <div class="mobile-dl-row">
+                  <dt>凭证</dt>
+                  <dd><StatusBadge kind="credential" :value="item.credential_status" /></dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>平台</dt>
+                  <dd class="mono">{{ item.os }}/{{ item.arch }} · {{ item.agent_version }}</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>最近通信</dt>
+                  <dd>{{ formatRelativeTime(item.last_seen_at) }}</dd>
+                </div>
+              </dl>
+            </div>
+          </template>
+
+          <template #card-actions="{ item }">
+            <NButton size="small" secondary @click="openNodeDetail(item)">
+              <template #icon>
+                <NIcon :component="Eye" />
+              </template>
+              详情
+            </NButton>
+            <NButton
+              v-if="item.role === 'frpc' || item.role === 'hybrid'"
+              size="small"
+              type="primary"
+              secondary
+              @click="openConnectFrps(item)"
+            >
+              <template #icon>
+                <NIcon :component="Link2" />
+              </template>
+              连接 frps
+            </NButton>
+            <NButton
+              size="small"
+              type="error"
+              quaternary
+              @click="(deleteNodeError = null), (deleteNodeTarget = item)"
+            >
+              <template #icon>
+                <NIcon :component="Trash2" />
+              </template>
+              删除
+            </NButton>
+          </template>
+        </ResponsiveTable>
+      </NTabPane>
+
+      <NTabPane name="frpc" :tab="`frpc 连接 (${frpcList.length})`">
+        <ErrorAlert :error="frpcError" retryable @retry="loadFrpcAndFrps" />
+
+        <ResponsiveTable
+          :columns="frpcColumns"
+          :data="frpcList"
+          :row-key="(r) => r.id"
+          :loading="frpcLoading"
+          :scroll-x="960"
+          @row-click="openFrpcDetail"
+        >
+          <template #empty>
+            <EmptyState
+              title="暂无 frpc 连接"
+              description="让一台 frpc 或 hybrid 设备连接到 frps 服务端后，即可为它创建隧道。"
+            >
+              <template #actions>
+                <NButton type="primary" @click="openConnectFrps()">连接 frps</NButton>
+              </template>
+            </EmptyState>
+          </template>
+
+          <template #card="{ item }">
+            <div class="mobile-card-body">
+              <div class="mobile-card-head">
+                <div>
+                  <strong class="mobile-card-title">{{ item.name }}</strong>
+                  <div class="cell-sub">{{ getNodeInfo(item.node_id).name }} → {{ item.frps_name }}</div>
+                </div>
+                <div class="cell-badges">
+                  <StatusBadge kind="instance" :value="item.instance.state" />
+                  <StatusBadge kind="sync" :value="item.instance.sync.status" />
+                </div>
+              </div>
+              <dl class="mobile-dl">
+                <div class="mobile-dl-row">
+                  <dt>协议</dt>
+                  <dd class="mono">{{ item.transport_protocol }}</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>隧道数</dt>
+                  <dd class="mono">{{ item.tunnel_count }} 条</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>修订</dt>
+                  <dd class="mono">
+                    #{{ item.instance.sync.applied_revision }}/{{ item.instance.sync.latest_revision }}
+                  </dd>
+                </div>
+              </dl>
+              <NAlert
+                v-if="item.instance.sync.status === 'failed'"
+                type="error"
+                :title="item.instance.sync.error || '配置下发失败'"
+              >
+                可点击详情查看处理办法，或重试下发。
+              </NAlert>
+            </div>
+          </template>
+
+          <template #card-actions="{ item }">
+            <NButton size="small" secondary @click="openFrpcDetail(item)">
+              <template #icon>
+                <NIcon :component="Eye" />
+              </template>
+              详情
+            </NButton>
+            <NButton size="small" type="primary" secondary @click="goCreateTunnel(item)">
+              建隧道
+            </NButton>
+            <NButton size="small" secondary @click="openEditFrpc(item)">
+              <template #icon>
+                <NIcon :component="Edit3" />
+              </template>
+              编辑
+            </NButton>
+            <NButton
+              v-if="item.instance.sync.status === 'failed'"
+              size="small"
+              type="warning"
+              secondary
+              @click="handleRedeployFrpc(item)"
+            >
+              重试
+            </NButton>
+            <NButton
+              size="small"
+              type="error"
+              quaternary
+              @click="(deleteFrpcError = null), (deleteFrpcTarget = item)"
+            >
+              <template #icon>
+                <NIcon :component="Trash2" />
+              </template>
+              删除
+            </NButton>
+          </template>
+        </ResponsiveTable>
+      </NTabPane>
+
+      <NTabPane name="enrollments" :tab="`注册码 (${enrollments.length})`">
+        <ErrorAlert :error="enrollmentsError" retryable @retry="loadEnrollments" />
+
+        <ResponsiveTable
+          :columns="enrollmentColumns"
+          :data="enrollments"
+          :row-key="(r) => r.id"
+          :loading="enrollmentsLoading"
+          :scroll-x="780"
+        >
+          <template #empty>
+            <EmptyState
+              title="暂无注册码记录"
+              description="注册码原文只在创建时显示一次；需要新增或重连设备时请重新创建。"
+            >
+              <template #actions>
+                <NButton type="primary" @click="openEnrollModal(null, 'frpc')">
+                  <template #icon>
+                    <NIcon :component="KeyRound" />
+                  </template>
+                  创建注册码
+                </NButton>
+              </template>
+            </EmptyState>
+          </template>
+
+          <template #card="{ item }">
+            <div class="mobile-card-body">
+              <div class="mobile-card-head">
+                <div>
+                  <strong class="mobile-card-title">{{ item.node_name }}</strong>
+                  <div class="cell-sub">{{ item.node_id ? '重新接入' : '新节点' }} · {{ item.role }}</div>
+                </div>
+                <StatusBadge kind="enrollment" :value="item.status" />
+              </div>
+              <dl class="mobile-dl">
+                <div class="mobile-dl-row">
+                  <dt>过期时间</dt>
+                  <dd>{{ formatDateTime(item.expires_at) }}</dd>
+                </div>
+                <div class="mobile-dl-row">
+                  <dt>创建时间</dt>
+                  <dd>{{ formatDateTime(item.created_at) }}</dd>
+                </div>
+              </dl>
+            </div>
+          </template>
+
+          <template #card-actions="{ item }">
+            <NButton
+              v-if="item.status === 'pending'"
+              size="small"
+              type="error"
+              quaternary
+              @click="(deleteEnrollError = null), (deleteEnrollTarget = item)"
+            >
+              作废注册码
+            </NButton>
+          </template>
+        </ResponsiveTable>
+      </NTabPane>
+    </NTabs>
+
+    <EnrollmentModal
+      v-model:show="enrollOpen"
+      :target-node="enrollTargetNode"
+      :default-role="enrollDefaultRole"
+      @created="loadEnrollments"
+    />
+
+    <FrpcFormModal
+      v-model:show="frpcFormOpen"
+      :editing="editingFrpc"
+      :nodes="nodes"
+      :frps-list="frpsList"
+      :default-node-id="defaultFrpcNodeId"
+      :default-frps-id="defaultFrpcFrpsId"
+      @saved="handleFrpcSaved"
+    />
+
+    <DeviceDetailDrawer
+      v-model:show="nodeDetailOpen"
+      :node="selectedNode"
+      :frpc-list="frpcList"
+      @refresh="loadAll"
+      @re-enroll="(n) => openEnrollModal(n)"
+      @connect-frps="(n) => openConnectFrps(n)"
+      @inspect-frpc="(c) => openFrpcDetail(c)"
+    />
+
+    <FrpcDetailDrawer
+      v-model:show="frpcDetailOpen"
+      :frpc="selectedFrpc"
+      :node-name="selectedFrpc ? getNodeInfo(selectedFrpc.node_id).name : ''"
+      :node-online="selectedFrpc ? getNodeInfo(selectedFrpc.node_id).online : null"
+      @refresh="loadAll"
+    />
+
+    <ConfirmDialog
+      :show="deleteNodeTarget !== null"
+      :title="`确认删除节点「${deleteNodeTarget?.name ?? ''}」？`"
+      description="删除节点会同时吊销其凭证。若该节点上仍存在 frps 或 frpc 实例，删除会被拒绝。"
+      confirm-text="确认删除"
+      danger
+      :loading="deletingNode"
+      :error="deleteNodeError"
+      @update:show="(v) => !v && (deleteNodeTarget = null)"
+      @confirm="confirmDeleteNode"
+    />
+
+    <ConfirmDialog
+      :show="deleteFrpcTarget !== null"
+      :title="`确认断开并删除 frpc「${deleteFrpcTarget?.name ?? ''}」？`"
+      description="将通知设备停止并移除该 frpc 实例。若其下仍有隧道或访问端，删除会被拒绝。"
+      confirm-text="确认删除"
+      danger
+      :loading="deletingFrpc"
+      :error="deleteFrpcError"
+      @update:show="(v) => !v && (deleteFrpcTarget = null)"
+      @confirm="confirmDeleteFrpc"
+    />
+
+    <ConfirmDialog
+      :show="deleteEnrollTarget !== null"
+      :title="`作废注册码「${deleteEnrollTarget?.node_name ?? ''}」？`"
+      description="作废后该注册码将立即失效，无法再用于 agent 接入。"
+      confirm-text="确认作废"
+      danger
+      :loading="deletingEnroll"
+      :error="deleteEnrollError"
+      @update:show="(v) => !v && (deleteEnrollTarget = null)"
+      @confirm="confirmDeleteEnrollment"
+    />
+  </div>
 </template>
+
+<style scoped>
+.devices-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.next-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.filter-search {
+  flex: 1 1 220px;
+  max-width: 320px;
+}
+
+.filter-select {
+  width: 170px;
+}
+
+@media (max-width: 640px) {
+  .filter-search,
+  .filter-select {
+    width: 100%;
+    max-width: 100%;
+    flex: 1 1 100%;
+  }
+}
+
+:deep(.cell-stack) {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+:deep(.cell-primary) {
+  font-weight: 600;
+  color: var(--zfrp-text);
+}
+
+:deep(.cell-badges) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:deep(.cell-sub) {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+}
+
+:deep(.cell-error-text) {
+  font-size: 12px;
+  color: var(--zfrp-danger);
+  overflow-wrap: anywhere;
+}
+
+.mobile-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mobile-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mobile-card-title {
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.mobile-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-dl-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.mobile-dl-row dt {
+  color: var(--zfrp-text-muted);
+  flex-shrink: 0;
+}
+
+.mobile-dl-row dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+</style>
