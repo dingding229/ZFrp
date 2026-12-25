@@ -2,12 +2,14 @@
 package backup
 
 import (
-	"errors"
-	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -21,41 +23,57 @@ const (
 	maxBackupLen = 1 << 30
 )
 
-type Deps struct {
-	Log      *slog.Logger
-	DB       *store.DB
-	Secrets  *secret.Box
-	Bus      *events.Bus
-	Audit    auth.Auditor
-	Settings settings.Service
-	DataDir  string
-	KeyPath  string
-	Dir      string
-	Restart  func() // 请求面板优雅重启，使待恢复的数据生效
+type PasswordConfirmer interface {
+	ConfirmPassword(http.ResponseWriter, *http.Request, string) error
 }
 
-type Module struct{ Deps }
+type Deps struct {
+	Log               *slog.Logger
+	DB                *store.DB
+	Secrets           *secret.Box
+	Bus               *events.Bus
+	Audit             auth.Auditor
+	Settings          settings.Service
+	DataDir           string
+	KeyPath           string
+	Dir               string
+	Restart           func() // 请求面板优雅重启，使待恢复的数据生效
+	PasswordConfirmer PasswordConfirmer
+}
 
-func New(d Deps) *Module { return &Module{d} }
+type Module struct {
+	Deps
+	gate  sync.Mutex // one expensive KDF/snapshot/restore operation at a time
+	jobs  chan backupJob
+	ready atomic.Bool
+}
 
-// ApplyPending 在打开数据库之前调用：若存在已校验的待恢复数据，就用它替换当前数据。
-func ApplyPending(dataDir string) error {
-	_, err := os.Stat(filepath.Join(dataDir, pendingDir))
-	if errors.Is(err, fs.ErrNotExist) {
+type backupJob struct {
+	record     Backup
+	passphrase []byte
+}
+
+func New(d Deps) *Module { return &Module{Deps: d, jobs: make(chan backupJob, 1)} }
+
+func (m *Module) tryLock() bool { return m.ready.Load() && m.gate.TryLock() }
+func busy() error               { return apierr.Conflict("backup_busy", "已有备份或恢复正在执行") }
+func (m *Module) requireNoPending() error {
+	_, err := os.Lstat(filepath.Join(m.DataDir, pendingDir))
+	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return errors.New("发现待恢复的数据，但恢复功能尚未实现；请移走 " + pendingDir + " 目录后重试")
+	return busy()
 }
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /backups", httpapi.Admin, httpapi.Todo("backup.list"))
-	r.Handle("POST /backups", httpapi.Admin, httpapi.Todo("backup.create"))
-	r.Handle("DELETE /backups/{id}", httpapi.Admin, httpapi.Todo("backup.delete"))
-	r.Handle("GET /backups/{id}/download", httpapi.Admin, httpapi.Todo("backup.download"))
-	r.Handle("POST /backups/restore", httpapi.Admin, httpapi.Todo("backup.restore"), httpapi.WithMaxBody(maxBackupLen))
-	r.Handle("GET /backup-schedule", httpapi.Admin, httpapi.Todo("backup.get_schedule"))
-	r.Handle("PUT /backup-schedule", httpapi.Admin, httpapi.Todo("backup.update_schedule"))
+	r.Handle("GET /backups", httpapi.Admin, m.list)
+	r.Handle("POST /backups", httpapi.Admin, m.create)
+	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.delete)
+	r.Handle("GET /backups/{id}/download", httpapi.Admin, m.download)
+	r.Handle("POST /backups/restore", httpapi.Admin, m.restore, httpapi.WithMaxBody(maxBackupLen))
+	r.Handle("GET /backup-schedule", httpapi.Admin, m.getSchedule)
+	r.Handle("PUT /backup-schedule", httpapi.Admin, m.putSchedule)
 }
