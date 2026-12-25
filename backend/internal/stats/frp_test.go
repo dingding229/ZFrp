@@ -74,12 +74,6 @@ func TestOfficialFRPTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := collector.Collector{Source: fixedTargets{{InstanceID: "s1", Epoch: "official-run", Address: fmt.Sprintf("127.0.0.1:%d", wp), User: user, Password: password, Location: time.UTC}}, Queue: q}
-	m.Streams = gateFunc(func(_ context.Context, n, i, s string, f func() error) error {
-		if n != "server" || i != "s1" || q.Streams()[i].ID != s {
-			return fmt.Errorf("unbound test stream")
-		}
-		return f()
-	})
 	poll := func() error {
 		if err := c.Poll(t.Context()); err != nil {
 			return err

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 	"github.com/dingding229/ZFrp/backend/internal/tunnel"
@@ -35,10 +37,34 @@ func (ts testTunnels) List(context.Context) ([]tunnel.Ref, error) {
 	return nil, errors.New("lookup expected")
 }
 
-type gateFunc func(context.Context, string, string, string, func() error) error
+type gateFunc func(context.Context, string, func() error) error
 
-func (g gateFunc) WithStream(ctx context.Context, n, i, s string, f func() error) error {
-	return g(ctx, n, i, s, f)
+func (g gateFunc) WithCurrentConnection(ctx context.Context, nodeID string, f func() error) error {
+	return g(ctx, nodeID, f)
+}
+
+type testServers struct {
+	frps.Service
+	owners map[string]string
+}
+
+func (s testServers) Get(_ context.Context, _ store.Querier, id string) (frps.Server, error) {
+	owner, ok := s.owners[id]
+	if !ok {
+		return frps.Server{}, apierr.NotFound("frps")
+	}
+	return frps.Server{ID: id, NodeID: owner}, nil
+}
+
+type warningFunc func(string, protocol.Event)
+
+func (f warningFunc) RecordEvent(_ context.Context, nodeID string, e protocol.Event) error {
+	f(nodeID, e)
+	return nil
+}
+
+func report(id, stream string) protocol.InstanceReport {
+	return protocol.InstanceReport{InstanceID: id, Kind: protocol.KindFRPS, StreamID: stream}
 }
 
 func testModule(t *testing.T, tz string) (*Module, testTunnels) {
@@ -52,7 +78,10 @@ func testModule(t *testing.T, tz string) (*Module, testTunnels) {
 		t.Fatal(err)
 	}
 	ts := testTunnels{"t1": {ID: "t1", FrpsID: "s1", NodeID: "client", Name: "tunnel 1"}, "t2": {ID: "t2", FrpsID: "s2", NodeID: "other", Name: "tunnel 2"}}
-	m := New(Deps{DB: db, Bus: events.NewBus(), Tunnels: ts, Settings: testSettings{Timezone: tz, HourlyStatsDays: 7, DailyStatsDays: 30}})
+	m := New(Deps{DB: db, Bus: events.NewBus(), Tunnels: ts, Settings: testSettings{Timezone: tz, HourlyStatsDays: 7, DailyStatsDays: 30},
+		Servers:     testServers{owners: map[string]string{"s1": "server"}},
+		Connections: gateFunc(func(_ context.Context, _ string, f func() error) error { return f() }),
+	})
 	sqlOK(t, m, `INSERT INTO nodes(id,name,role,created_at,updated_at) VALUES ('server','server','frps',0,0),('client','client','frpc',0,0)`)
 	sqlOK(t, m, `INSERT INTO instances(id,node_id,kind,name,desired_version,created_at,updated_at) VALUES ('s1','server','frps','s1','0.72.1',0,0)`)
 	sqlOK(t, m, `INSERT INTO frps_servers(id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('s1','host',7000,x'00',0,0)`)
@@ -82,7 +111,7 @@ func TestCumulativeSequenceResetsAndHistory(t *testing.T) {
 		if present {
 			b.Proxies = []protocol.ProxySample{{Name: "t1", TodayIn: in, TodayOut: out, CurrentConns: 3}, {Name: "t2", TodayIn: 999}}
 		}
-		return m.ingest(t.Context(), b, now)
+		return m.ingest(t.Context(), "server", b, now)
 	}
 	must := func(err error) {
 		t.Helper()
@@ -99,10 +128,10 @@ func TestCumulativeSequenceResetsAndHistory(t *testing.T) {
 	must(put("a", "p1", "2026-11-02", "2026-11-02T00:01:00Z", 5, 20, 10, true))
 	must(put("a", "p2", "2026-11-02", "2026-11-02T00:31:00Z", 6, 7, 5, true))
 	// Agent state lost, but frps kept running. The stream changes, not the counter baseline.
+	must(m.handleConnect(t.Context(), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "b")}}))
 	must(put("b", "p2", "2026-11-02", "2026-11-02T01:00:00Z", 1, 12, 8, true))
-	if err := put("a", "p1", "2026-11-01", "2026-11-01T20:10:00Z", 7, 999, 999, true); !errors.Is(err, errRetiredStream) {
-		t.Fatalf("retired stream error = %v", err)
-	}
+	must(put("a", "p1", "2026-11-01", "2026-11-01T20:10:00Z", 7, 999, 999, true)) // discard and ACK on current connection
+
 	must(put("b", "p2", "2026-11-02", "2026-11-02T01:30:00Z", 2, 0, 0, false))
 	must(put("b", "p2", "2026-11-02", "2026-11-02T02:00:00Z", 3, 50, 40, true))
 	// Late final data for a deleted tunnel retains the historical node mapping.
@@ -126,9 +155,9 @@ func TestCommitBeforeAckAndNotification(t *testing.T) {
 	m, _ := testModule(t, "UTC")
 	sub := m.Bus.Subscribe(2)
 	defer sub.Close()
-	m.Streams = gateFunc(func(_ context.Context, n, i, s string, f func() error) error {
-		if n != "server" || i != "s1" || s != "active" {
-			return errRetiredStream
+	m.Connections = gateFunc(func(_ context.Context, n string, f func() error) error {
+		if n != "server" {
+			return errStaleConnection
 		}
 		return f()
 	})
@@ -138,7 +167,7 @@ func TestCommitBeforeAckAndNotification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.handleBatch(t.Context(), "stale", e); !errors.Is(err, errRetiredStream) {
+	if err := m.handleBatch(t.Context(), "stale", e); !errors.Is(err, errStaleConnection) {
 		t.Fatalf("stale source was accepted: %v", err)
 	}
 	sqlOK(t, m, `CREATE TRIGGER reject_daily BEFORE INSERT ON traffic_daily BEGIN SELECT RAISE(ABORT,'forced'); END`)
@@ -174,7 +203,7 @@ func TestLocalDaysZeroVsMissingAndRetention(t *testing.T) {
 	for i, s := range []string{"2026-03-08T04:59:00Z", "2026-03-08T05:00:00Z", "2026-03-09T03:59:00Z", "2026-03-09T04:00:00Z"} {
 		tm := at(s)
 		b := protocol.StatsBatch{InstanceID: "s1", StreamID: "a", Sequence: int64(i + 1), Epoch: "p", ServerDay: "2026-03-08", SampledAt: tm, Proxies: []protocol.ProxySample{{Name: "t1", TodayIn: int64(i / 2)}}}
-		if err := m.ingest(t.Context(), b, now); err != nil {
+		if err := m.ingest(t.Context(), "server", b, now); err != nil {
 			t.Fatal(err)
 		}
 	}

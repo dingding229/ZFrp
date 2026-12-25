@@ -16,25 +16,20 @@ import (
 
 const maxProxies = 4096
 
-var errRetiredStream = errors.New("stats: retired stream")
-
 func validID(s string) bool { return len(s) > 0 && len(s) <= 128 }
 
 func (m *Module) handleBatch(ctx context.Context, nodeID string, envelope protocol.Envelope) error {
-	b, err := protocol.Decode[protocol.StatsBatch](envelope)
-	if err != nil {
-		return apierr.BadRequest("无效的流量样本")
-	}
-	if m.Streams == nil {
-		return apierr.NotImplemented("stats.stream_binding")
-	}
-	return m.Streams.WithStream(ctx, nodeID, b.InstanceID, b.StreamID, func() error {
-		return m.ingest(ctx, b, time.Now())
+	return m.withConnection(ctx, nodeID, func() error {
+		b, err := protocol.Decode[protocol.StatsBatch](envelope)
+		if err != nil {
+			return apierr.BadRequest("无效的流量样本")
+		}
+		return m.ingest(ctx, nodeID, b, time.Now())
 	})
 }
 
-// ingest requires an authenticated, current stream binding, held through commit.
-func (m *Module) ingest(ctx context.Context, b protocol.StatsBatch, received time.Time) error {
+// ingest must run under the authenticated connection guard through commit.
+func (m *Module) ingest(ctx context.Context, nodeID string, b protocol.StatsBatch, received time.Time) error {
 	if !validID(b.InstanceID) || !validID(b.StreamID) || !validID(b.Epoch) || b.Sequence <= 0 || b.SampledAt.IsZero() || len(b.Proxies) > maxProxies {
 		return apierr.BadRequest("无效的流量样本")
 	}
@@ -54,45 +49,54 @@ func (m *Module) ingest(ctx context.Context, b protocol.StatsBatch, received tim
 	if at.After(received.Add(10 * time.Minute)) {
 		at = received
 	}
-	loc, cfg, err := m.policy(ctx)
-	if err != nil {
-		return err
-	}
-	refs, err := m.Tunnels.Lookup(ctx, ids)
-	if err != nil {
-		return err
-	}
 	presentJSON, err := json.Marshal(ids)
 	if err != nil {
 		return err
 	}
-	h := hour(at)
-	d := at.In(loc).Format(time.DateOnly)
-	var changed bool
+	// These two module interfaces read through their own connections. Do
+	// not wait for a second connection while holding SQLite's writer lock.
+	// Metadata errors do not prevent deduplication or discarding a wrong stream.
+	loc, cfg, policyErr := m.policy(ctx)
+	refs, lookupErr := m.Tunnels.Lookup(ctx, ids)
+	var changed, wrongStream bool
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		var stream string
-		var seq int64
-		err := tx.QueryRowContext(ctx, `SELECT stream_id,last_sequence FROM traffic_streams WHERE frps_id=?`, b.InstanceID).Scan(&stream, &seq)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		owned, err := m.ownsServer(ctx, tx, nodeID, b.InstanceID)
+		if err != nil {
 			return err
 		}
-		if stream == b.StreamID && b.Sequence <= seq {
-			return nil
+		if !owned {
+			return apierr.NotFound("frps 实例")
 		}
-		if stream != b.StreamID {
-			var retired bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM traffic_retired_streams WHERE frps_id=? AND stream_id=?)`, b.InstanceID, b.StreamID).Scan(&retired); err != nil {
+		var stream string
+		var seq int64
+		err = tx.QueryRowContext(ctx, `SELECT stream_id,last_sequence FROM traffic_streams WHERE frps_id=? AND retired_at IS NULL`, b.InstanceID).Scan(&stream, &seq)
+		if errors.Is(err, sql.ErrNoRows) {
+			// A frps created on an already connected node has never announced a
+			// stream. A sample can initialize it, but can never replace any stream.
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM traffic_streams WHERE frps_id=?)`, b.InstanceID).Scan(&exists); err != nil {
 				return err
 			}
-			if retired {
-				return errRetiredStream
+			if exists {
+				wrongStream = true
+				return nil
 			}
-			if stream != "" {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_retired_streams(frps_id,stream_id) VALUES (?,?)`, b.InstanceID, stream); err != nil {
-					return err
-				}
+			if err := insertStream(ctx, tx, b.InstanceID, b.StreamID, received); err != nil {
+				return err
 			}
+		} else if err != nil {
+			return err
+		} else if stream != b.StreamID {
+			wrongStream = true
+			return nil
+		} else if b.Sequence <= seq {
+			return nil
 		}
+
+		if err := errors.Join(policyErr, lookupErr); err != nil {
+			return err
+		}
+		h, d := hour(at), at.In(loc).Format(time.DateOnly)
 		for _, p := range b.Proxies {
 			var old cursor
 			err := tx.QueryRowContext(ctx, `SELECT epoch,server_day,last_in,last_out,node_id,present FROM traffic_cursors WHERE frps_id=? AND proxy_name=?`, b.InstanceID, p.Name).Scan(&old.epoch, &old.day, &old.in, &old.out, &old.node, &old.present)
@@ -140,12 +144,18 @@ func (m *Module) ingest(ctx context.Context, b protocol.StatsBatch, received tim
    AND proxy_name NOT IN (SELECT value FROM json_each(?))`, b.InstanceID, string(presentJSON)); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO traffic_streams(frps_id,stream_id,last_sequence,updated_at) VALUES (?,?,?,?)
-   ON CONFLICT(frps_id) DO UPDATE SET stream_id=excluded.stream_id,last_sequence=excluded.last_sequence,updated_at=excluded.updated_at`, b.InstanceID, b.StreamID, b.Sequence, store.Millis(received))
+		_, err = tx.ExecContext(ctx, `UPDATE traffic_streams SET last_sequence=?,updated_at=? WHERE frps_id=? AND stream_id=? AND retired_at IS NULL`,
+			b.Sequence, store.Millis(received), b.InstanceID, b.StreamID)
 		return err
 	})
-	if err == nil && changed && m.Bus != nil {
-		m.Bus.Publish(events.TrafficUpdated, b.InstanceID, nil)
+	if err == nil {
+		if wrongStream {
+			// Current connection: ACK the discarded batch so the agent can drop
+			// it. Messages from stale connections cannot reach this code.
+			m.warnStream(ctx, nodeID, b.InstanceID, "stats.stream_mismatch", "已忽略非当前流的流量样本")
+		} else if changed && m.Bus != nil {
+			m.Bus.Publish(events.TrafficUpdated, b.InstanceID, nil)
+		}
 	}
 	return err
 }

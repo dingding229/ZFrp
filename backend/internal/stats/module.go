@@ -28,12 +28,18 @@ type Service interface {
 	Total(ctx context.Context, s Scope, from, to time.Time) (Traffic, error)
 }
 
-// StreamGate holds the authenticated connection and handshake's stream binding
-// current for fn's entire lifetime (including commit). It must also check that
-// the reporting node owns the specified frps instance. A stale connection or
-// unexpected stream must return an error without calling fn.
-type StreamGate interface {
-	WithStream(ctx context.Context, nodeID, instanceID, streamID string, fn func() error) error
+// ConnectionGate is supplied by the node gateway. It verifies that ctx
+// identifies the current authenticated connection for nodeID, and prevents a
+// replacement or revocation during fn (including its database commit). A stale
+// connection must return an error, without invoking fn or sending an ACK.
+// The gateway can reuse a lock already held around the callback.
+type ConnectionGate interface {
+	WithCurrentConnection(ctx context.Context, nodeID string, fn func() error) error
+}
+
+// EventRecorder is supplied by node for warnings visible on the panel.
+type EventRecorder interface {
+	RecordEvent(ctx context.Context, nodeID string, e protocol.Event) error
 }
 
 // MeasuredService is optional for consumers that need a nullable total.
@@ -42,15 +48,16 @@ type MeasuredService interface {
 }
 
 type Deps struct {
-	Log      *slog.Logger
-	DB       *store.DB
-	Bus      *events.Bus
-	Settings settings.Service
-	Tunnels  tunnel.Service
-	Gateway  node.Gateway
-	Streams  StreamGate
-	Nodes    node.Service
-	Servers  frps.Service
+	Log         *slog.Logger
+	DB          *store.DB
+	Bus         *events.Bus
+	Settings    settings.Service
+	Tunnels     tunnel.Service
+	Gateway     node.Gateway
+	Connections ConnectionGate
+	Warnings    EventRecorder
+	Nodes       node.Service
+	Servers     frps.Service
 }
 
 type Module struct{ Deps }
@@ -61,14 +68,18 @@ var (
 )
 
 func New(d Deps) *Module {
-	if d.Streams == nil {
-		d.Streams, _ = d.Gateway.(StreamGate)
+	if d.Connections == nil {
+		d.Connections, _ = d.Gateway.(ConnectionGate)
+	}
+	if d.Warnings == nil {
+		d.Warnings, _ = d.Gateway.(EventRecorder)
 	}
 	if d.Nodes == nil {
 		d.Nodes, _ = d.Gateway.(node.Service)
 	}
 	m := &Module{d}
 	if d.Gateway != nil {
+		d.Gateway.OnConnect(m.handleConnect)
 		d.Gateway.Handle(protocol.TypeStatsBatch, m.handleBatch)
 	}
 	return m

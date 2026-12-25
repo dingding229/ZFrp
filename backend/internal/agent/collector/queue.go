@@ -74,7 +74,7 @@ func Open(dir string) (*Queue, error) {
 			}
 		}
 	}
-	q := &Queue{path: filepath.Join(dir, "traffic.json"), state: queueState{Streams: map[string]Stream{}}}
+	q := &Queue{path: filepath.Join(dir, "streams.json"), state: queueState{Streams: map[string]Stream{}}}
 	f, err := os.Open(q.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return q, nil
@@ -137,8 +137,8 @@ func validBatch(b protocol.StatsBatch) bool {
 	return true
 }
 
-// Streams is a snapshot for the link adapter's handshake. A new stream must
-// be bound to the current connection before its first envelope is offered.
+// Streams is a snapshot for the link adapter's handshake. A replacement
+// stream must be announced in hello before its first envelope is offered.
 func (q *Queue) Streams() map[string]Stream {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -237,7 +237,7 @@ func (p pending) envelope() (protocol.Envelope, error) {
 	return e, err
 }
 
-// Ready returns at most one envelope per bound instance. Its durable Offered
+// Ready returns at most one envelope per approved instance. Its durable Offered
 // bit must be committed before handing it to the transport. Calling it again
 // before Confirm returns the same message, so retries should be paced by link.
 func (q *Queue) Ready(bound map[string]string) ([]protocol.Envelope, error) {
