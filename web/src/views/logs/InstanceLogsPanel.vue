@@ -11,27 +11,26 @@ import {
   NTag,
   type SelectOption,
 } from 'naive-ui'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeStore, useRealtimeSubscription, type UseRealtimeOptions } from '@/api/realtime'
 import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { formatDateTime } from '@/utils/format'
 import {
-  buildDisplayLines,
-  matchesLogFilter,
-  mergeHistoryAndRealtime,
-  reconcileGapFill,
+  createLogSession,
+  dispatchLogSessionEvent,
   type LogDisplayItem,
-} from './logHelpers'
+  type LogSessionEffect,
+  type LogSessionEvent,
+  type LogSessionState,
+  type SessionLogChunk,
+} from './logSession'
 import VirtualLogViewer, { type LogDisplayLine } from './VirtualLogViewer.vue'
 
 type InstanceItem = Schemas['Instance']
 type NodeItem = Schemas['Node']
 type LogChunk = Schemas['LogChunk']
-type LogLine = Schemas['LogLine']
-
-type SubState = 'idle' | 'waiting_confirm' | 'subscribed' | 'timed_out' | 'sub_error'
 
 const LEVEL_OPTIONS: SelectOption[] = [
   { label: '全部级别', value: 'all' },
@@ -56,13 +55,9 @@ const realtime = useRealtimeStore()
 const viewerRef = ref<InstanceType<typeof VirtualLogViewer> | null>(null)
 
 const loadingMeta = ref(false)
-const subState = ref<SubState>('idle')
-const subErrorDetail = ref('')
-const subSuspended = ref(false)
-const loadingLogs = ref(false)
-const loadingMore = ref(false)
 const metaError = ref<unknown>(null)
-const logsError = ref<unknown>(null)
+const logsRawError = ref<unknown>(null)
+const subSuspended = ref(false)
 
 const instances = ref<InstanceItem[]>([])
 const nodesMap = ref<Record<string, NodeItem>>({})
@@ -72,45 +67,33 @@ const levelFilter = ref<string>('all')
 const keywordInput = ref('')
 const activeKeyword = ref('')
 const maxLines = ref<number>(3000)
-const paused = ref(false)
-const historyMode = ref(false)
 const autoScroll = ref(true)
 const resetTick = ref(0)
-
-const displayItems = ref<LogDisplayItem[]>([])
-const nextCursor = ref<string | null>(null)
-const truncatedAtTop = ref(false)
-const droppedTotal = ref(0)
-const pausedBufferedCount = ref(0)
-const pausedNeedsResync = ref(false)
-const historyHeldCount = ref(0)
 const inspectedLine = ref<LogDisplayLine | null>(null)
 
-let nextSeqId = 1
-const allocSeq = () => {
-  const id = nextSeqId
-  nextSeqId += 1
-  return id
-}
-
-// 竞态控制
-let activeQuerySeq = 0
-let activeAbortController: AbortController | null = null
+let sessionSeq = 1
 let metaFetchSeq = 0
 let metaRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let subConfirmTimer: ReturnType<typeof setTimeout> | null = null
-let gapFillRunning = false
-let queuedGapReason: string | null = null
-let hasLoadedInitialForSub = false
-let loadedForInstanceId: string | null = null
 let initialQueryHandled = false
+let unmounted = false
 
-// 非响应式缓冲队列
-let pendingRealtimeBuffer: LogLine[] = []
-let duringFetchBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
-let duringGapFillBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
-let pausedHoldBuffer: Array<Extract<LogDisplayItem, { kind: 'line' }>> = []
+// 100ms 高频实时块批处理缓冲（按 sessionId 隔离）
+let pendingRawChunks: Array<{ sessionId: number; chunk: SessionLogChunk }> = []
+let overflowDroppedCount = 0
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+const activeControllers = new Map<number, AbortController>()
+
+const sessionState = shallowRef<LogSessionState>(
+  createLogSession({
+    sessionId: sessionSeq,
+    instanceId: null,
+    nodeOnline: false,
+    levelFilter: levelFilter.value,
+    keyword: activeKeyword.value,
+    maxLines: maxLines.value,
+  }).session,
+)
 
 const selectedInstance = computed(
   () => instances.value.find((item) => item.id === selectedInstanceId.value) ?? null,
@@ -129,7 +112,9 @@ const isNodeOffline = computed(() => {
 })
 
 const isLogsOfflineError = computed(
-  () => logsError.value instanceof ApiError && logsError.value.code === 'node_offline',
+  () =>
+    sessionState.value.logsErrorOffline ||
+    (logsRawError.value instanceof ApiError && logsRawError.value.code === 'node_offline'),
 )
 
 const expectedLogTopic = computed(() => {
@@ -155,6 +140,24 @@ const activeTopics = computed(() => {
   }
   return topics
 })
+
+const subState = computed(() => sessionState.value.subState)
+const subErrorDetail = computed(() => sessionState.value.subErrorDetail)
+const paused = computed(() => sessionState.value.paused)
+const historyMode = computed(() => sessionState.value.historyMode)
+const pausedNewCount = computed(() => sessionState.value.pausedNewCount)
+const pausedNeedsResync = computed(() => sessionState.value.gapFillPendingReason !== null)
+const historyHeldCount = computed(() => sessionState.value.historyHeldCount)
+const droppedTotal = computed(() => sessionState.value.droppedTotal)
+const truncatedAtTop = computed(() => sessionState.value.truncatedAtTop)
+const nextCursor = computed(() => sessionState.value.nextCursor)
+const loadingLogs = computed(() => sessionState.value.loadingLogs)
+const loadingMore = computed(() => sessionState.value.loadingMore)
+const displayItems = computed<LogDisplayItem[]>(() => sessionState.value.displayItems)
+
+const lineCount = computed(
+  () => displayItems.value.filter((item) => item.kind === 'line').length,
+)
 
 const subscriptionBadge = computed(() => {
   if (!selectedInstanceId.value || isNodeOffline.value) {
@@ -184,10 +187,6 @@ const subscriptionBadge = computed(() => {
   return { type: 'success' as const, text: '实时流已订阅' }
 })
 
-const lineCount = computed(
-  () => displayItems.value.filter((item) => item.kind === 'line').length,
-)
-
 function clearSubConfirmTimer() {
   if (subConfirmTimer !== null) {
     clearTimeout(subConfirmTimer)
@@ -195,198 +194,298 @@ function clearSubConfirmTimer() {
   }
 }
 
-function armSubConfirmTimer() {
+function armSubConfirmTimer(sid: number) {
   clearSubConfirmTimer()
-  const seq = activeQuerySeq
-  const topic = expectedLogTopic.value
-  if (!topic) return
+  if (!expectedLogTopic.value) return
   subConfirmTimer = setTimeout(() => {
     subConfirmTimer = null
-    if (seq !== activeQuerySeq || topic !== expectedLogTopic.value) return
-    if (subState.value === 'waiting_confirm') {
-      subState.value = 'timed_out'
-    }
+    if (unmounted) return
+    dispatchEvent({ type: 'confirm_timeout', sessionId: sid })
   }, SUB_CONFIRM_TIMEOUT_MS)
 }
 
-function clearPendingBuffers() {
-  pendingRealtimeBuffer = []
-  duringFetchBuffer = []
-  duringGapFillBuffer = []
-  pausedHoldBuffer = []
-  pausedBufferedCount.value = 0
-  pausedNeedsResync.value = false
-  historyHeldCount.value = 0
-  queuedGapReason = null
+function abortAllRequests() {
+  for (const controller of activeControllers.values()) {
+    controller.abort()
+  }
+  activeControllers.clear()
+}
+
+function clearPendingRawChunks() {
+  pendingRawChunks = []
+  overflowDroppedCount = 0
   if (flushTimer !== null) {
     clearTimeout(flushTimer)
     flushTimer = null
   }
 }
 
-function appendGapMarker(reason: string) {
-  const last = displayItems.value[displayItems.value.length - 1]
-  if (last?.kind === 'gap') return
-  const next: LogDisplayItem[] = [
-    ...displayItems.value,
-    {
-      kind: 'gap',
-      key: `gap:${allocSeq()}`,
-      text: `此处有日志未显示（${reason}）`,
-    },
-  ]
-  displayItems.value = next.length > maxLines.value ? next.slice(-maxLines.value) : next
+function flushPendingChunksForSession(targetSessionId: number) {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  if (pendingRawChunks.length === 0 && overflowDroppedCount === 0) return
+
+  const items = pendingRawChunks.filter((item) => item.sessionId === targetSessionId)
+  const carryDropped = overflowDroppedCount
+  pendingRawChunks = []
+  overflowDroppedCount = 0
+
+  if (items.length === 0 || sessionState.value.sessionId !== targetSessionId) return
+
+  const coalesced: SessionLogChunk[] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!.chunk
+    const extraDropped = i === 0 ? carryDropped : 0
+    const dropped = (item.dropped > 0 ? item.dropped : 0) + extraDropped
+    const last = coalesced[coalesced.length - 1]
+    if (last && dropped === 0) {
+      last.lines.push(...item.lines)
+    } else {
+      coalesced.push({
+        lines: [...item.lines],
+        dropped,
+      })
+    }
+  }
+
+  for (const chunk of coalesced) {
+    if (sessionState.value.sessionId !== targetSessionId) break
+    dispatchEvent({ type: 'realtime_chunk', sessionId: targetSessionId, chunk })
+  }
 }
 
-function appendFilteredWithCap(incoming: Array<Extract<LogDisplayItem, { kind: 'line' }>>) {
-  if (incoming.length === 0) return
-  const existingIds = new Set<string>()
-  for (const item of displayItems.value) {
-    if (item.kind === 'line') existingIds.add(item.lineId)
-  }
-  const deduped = incoming.filter((item) => !existingIds.has(item.lineId))
-  if (deduped.length === 0) return
-
-  let combined: LogDisplayItem[] = [...displayItems.value, ...deduped]
-  if (combined.length > maxLines.value) {
-    combined = combined.slice(-maxLines.value)
-    if (nextCursor.value !== null) {
-      nextCursor.value = null
-      truncatedAtTop.value = true
+function applyEffects(effects: LogSessionEffect[]) {
+  for (const effect of effects) {
+    switch (effect.type) {
+      case 'abort_requests':
+        abortAllRequests()
+        break
+      case 'clear_confirm_timeout':
+        clearSubConfirmTimer()
+        break
+      case 'arm_confirm_timeout':
+        armSubConfirmTimer(effect.sessionId)
+        break
+      case 'fetch_history':
+        void executeHistoryFetch(effect)
+        break
     }
   }
-  displayItems.value = combined
 }
 
-function flushRealtimeBuffer() {
-  flushTimer = null
-  if (pendingRealtimeBuffer.length === 0) return
-  const rawBatch = pendingRealtimeBuffer
-  pendingRealtimeBuffer = []
+function dispatchEvent(event: LogSessionEvent) {
+  if (unmounted) return
+  if (
+    event.type === 'pause' ||
+    event.type === 'resume' ||
+    event.type === 'load_earlier' ||
+    event.type === 'clear_display'
+  ) {
+    flushPendingChunksForSession(event.sessionId)
+  }
+  const prevLen = sessionState.value.displayItems.length
+  const transition = dispatchLogSessionEvent(sessionState.value, event)
+  sessionState.value = transition.session
+  if (
+    event.type === 'history_success' &&
+    event.kind === 'initial' &&
+    sessionState.value.sessionId === event.sessionId
+  ) {
+    autoScroll.value = true
+    resetTick.value += 1
+  }
+  if (transition.prependedDisplayCount > 0) {
+    viewerRef.value?.preservePrependOffset(transition.prependedDisplayCount)
+  } else if (
+    event.type === 'history_success' &&
+    event.kind === 'earlier' &&
+    sessionState.value.displayItems.length > prevLen
+  ) {
+    viewerRef.value?.preservePrependOffset(sessionState.value.displayItems.length - prevLen)
+  }
+  applyEffects(transition.effects)
+}
 
-  const annotated = buildDisplayLines(rawBatch)
-  const matched = annotated.filter((item) =>
-    matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
-  )
-  if (matched.length === 0) return
+function startNewSession(opts?: { alreadySubscribed?: boolean }) {
+  clearSubConfirmTimer()
+  abortAllRequests()
+  clearPendingRawChunks()
+  logsRawError.value = null
+  autoScroll.value = true
 
-  // 首次尚未加载历史或正在加载初始历史时，先放入 duringFetchBuffer 待 fetchLatestLogs 按 id 合并
-  if (!hasLoadedInitialForSub || loadingLogs.value) {
-    duringFetchBuffer.push(...matched)
-    if (duringFetchBuffer.length > maxLines.value) {
-      duringFetchBuffer = duringFetchBuffer.slice(-maxLines.value)
-      queuedGapReason = queuedGapReason ?? '实时缓冲超出上限'
+  sessionSeq += 1
+  const transition = createLogSession({
+    sessionId: sessionSeq,
+    instanceId: selectedInstanceId.value,
+    nodeOnline: !isNodeOffline.value,
+    levelFilter: levelFilter.value,
+    keyword: activeKeyword.value,
+    maxLines: maxLines.value,
+    alreadySubscribed: opts?.alreadySubscribed ?? false,
+  })
+  sessionState.value = transition.session
+  applyEffects(transition.effects)
+}
+
+async function executeHistoryFetch(
+  effect: Extract<LogSessionEffect, { type: 'fetch_history' }>,
+) {
+  const { sessionId, requestId, kind, cursor } = effect
+  const session = sessionState.value
+  const targetId = session.instanceId
+  if (session.sessionId !== sessionId || !targetId || !session.nodeOnline) return
+
+  const controller = new AbortController()
+  activeControllers.set(requestId, controller)
+
+  try {
+    const res = await unwrap(
+      api.GET('/instances/{id}/logs', {
+        params: {
+          path: { id: targetId },
+          query: {
+            limit: 200,
+            cursor,
+            level:
+              session.levelFilter === 'all'
+                ? undefined
+                : (session.levelFilter as 'trace' | 'debug' | 'info' | 'warn' | 'error'),
+            q: session.keyword.trim() || undefined,
+          },
+        },
+        signal: controller.signal,
+      }),
+    )
+    activeControllers.delete(requestId)
+    if (unmounted || controller.signal.aborted || sessionState.value.sessionId !== sessionId) {
+      return
     }
-    return
-  }
-
-  // 已加载过历史、正在等待重连/再订阅确认或正在执行补齐时，放入 duringGapFillBuffer 待 fetchGapFillLogs 合并
-  if (subState.value !== 'subscribed' || gapFillRunning) {
-    duringGapFillBuffer.push(...matched)
-    if (duringGapFillBuffer.length > maxLines.value) {
-      duringGapFillBuffer = duringGapFillBuffer.slice(-maxLines.value)
-      queuedGapReason = queuedGapReason ?? '补齐期间实时缓冲超出上限'
+    flushPendingChunksForSession(sessionId)
+    if (kind === 'initial' || kind === 'earlier') {
+      logsRawError.value = null
     }
-    return
-  }
-
-  if (paused.value) {
-    pausedHoldBuffer.push(...matched)
-    if (pausedHoldBuffer.length > maxLines.value) {
-      pausedHoldBuffer = pausedHoldBuffer.slice(-maxLines.value)
-      pausedNeedsResync.value = true
+    dispatchEvent({
+      type: 'history_success',
+      sessionId,
+      requestId,
+      kind,
+      lines: res.lines,
+      nextCursor: res.next_cursor,
+    })
+  } catch (err) {
+    activeControllers.delete(requestId)
+    // unwrap 会将 AbortError 包装为 ApiError(request_timeout)，须优先核对 controller.signal.aborted 与会话编号
+    if (unmounted || controller.signal.aborted || sessionState.value.sessionId !== sessionId) {
+      return
     }
-    pausedBufferedCount.value = pausedHoldBuffer.length
-    return
+    if (kind === 'initial' || kind === 'earlier') {
+      logsRawError.value = err
+    }
+    const isOffline = err instanceof ApiError && err.code === 'node_offline'
+    const message = err instanceof Error ? err.message : '加载日志失败'
+    dispatchEvent({
+      type: 'history_failure',
+      sessionId,
+      requestId,
+      kind,
+      message,
+      isNodeOffline: isOffline,
+    })
   }
-
-  if (historyMode.value) {
-    historyHeldCount.value += matched.length
-    return
-  }
-
-  appendFilteredWithCap(matched)
 }
 
 function enqueueRealtimeChunk(chunk: LogChunk) {
-  let dropped = false
-  if (typeof chunk.dropped === 'number' && chunk.dropped > 0) {
-    droppedTotal.value += chunk.dropped
-    dropped = true
-  }
+  const sid = sessionState.value.sessionId
+  if (!sessionState.value.instanceId || !sessionState.value.nodeOnline) return
 
-  if (Array.isArray(chunk.lines) && chunk.lines.length > 0) {
-    pendingRealtimeBuffer.push(...chunk.lines)
-    if (pendingRealtimeBuffer.length > maxLines.value * 2) {
-      pendingRealtimeBuffer = pendingRealtimeBuffer.slice(-maxLines.value)
-      if (paused.value) {
-        pausedNeedsResync.value = true
-      } else if (!historyMode.value && hasLoadedInitialForSub) {
-        requestGapFill('高吞吐缓冲截断')
-      }
-    }
-    if (flushTimer === null) {
-      flushTimer = setTimeout(flushRealtimeBuffer, 100)
-    }
-  }
+  pendingRawChunks.push({
+    sessionId: sid,
+    chunk: {
+      lines: Array.isArray(chunk.lines) ? chunk.lines : [],
+      dropped: typeof chunk.dropped === 'number' && chunk.dropped > 0 ? chunk.dropped : 0,
+    },
+  })
 
-  if (dropped) {
-    if (paused.value) {
-      pausedNeedsResync.value = true
-    } else if (!historyMode.value && hasLoadedInitialForSub) {
-      requestGapFill('实时日志触发限速丢行')
+  let queuedLineCount = 0
+  for (const item of pendingRawChunks) {
+    queuedLineCount += item.chunk.lines.length
+  }
+  const cap = sessionState.value.maxLines
+  if (queuedLineCount > cap * 2) {
+    while (queuedLineCount > cap && pendingRawChunks.length > 1) {
+      const removed = pendingRawChunks.shift()!
+      queuedLineCount -= removed.chunk.lines.length
+      overflowDroppedCount += removed.chunk.lines.length + removed.chunk.dropped
     }
   }
-}
 
-function requestGapFill(reason: string) {
-  if (subState.value !== 'subscribed' || loadingLogs.value || gapFillRunning) {
-    queuedGapReason = queuedGapReason ?? reason
-    return
+  if (flushTimer === null) {
+    flushTimer = setTimeout(() => {
+      flushPendingChunksForSession(sessionState.value.sessionId)
+    }, 100)
   }
-  void fetchGapFillLogs(reason)
 }
 
 function togglePause() {
-  paused.value = !paused.value
-  if (!paused.value) {
-    if (pendingRealtimeBuffer.length > 0) {
-      flushRealtimeBuffer()
-    }
-    const held = pausedHoldBuffer
-    const needResync = pausedNeedsResync.value
-    pausedHoldBuffer = []
-    pausedBufferedCount.value = 0
-    pausedNeedsResync.value = false
-
-    if (held.length > 0) {
-      appendFilteredWithCap(held)
-    }
-    if (needResync) {
-      requestGapFill('暂停期间发生重连或缓冲截断')
-    }
+  const sid = sessionState.value.sessionId
+  if (sessionState.value.paused) {
+    dispatchEvent({ type: 'resume', sessionId: sid })
+  } else {
+    dispatchEvent({ type: 'pause', sessionId: sid })
   }
 }
 
 function clearDisplay() {
-  displayItems.value = []
-  nextCursor.value = null
-  truncatedAtTop.value = false
-  pausedHoldBuffer = []
-  pausedBufferedCount.value = 0
-  pausedNeedsResync.value = false
-  historyHeldCount.value = 0
-  droppedTotal.value = 0
+  dispatchEvent({ type: 'clear_display', sessionId: sessionState.value.sessionId })
 }
 
-function returnToLatest() {
-  historyMode.value = false
-  historyHeldCount.value = 0
-  if (subState.value === 'subscribed') {
-    void fetchLatestLogs()
-  } else {
+function loadEarlierLogs() {
+  dispatchEvent({ type: 'load_earlier', sessionId: sessionState.value.sessionId })
+}
+
+async function retrySubscription() {
+  if (!selectedInstanceId.value || isNodeOffline.value) return
+  subSuspended.value = true
+  await nextTick()
+  subSuspended.value = false
+  startNewSession({ alreadySubscribed: false })
+}
+
+function handleFilterOrRefresh() {
+  if (!selectedInstanceId.value || isNodeOffline.value) return
+  if (sessionState.value.subState === 'subscribed') {
+    startNewSession({ alreadySubscribed: true })
+  } else if (
+    sessionState.value.subState === 'timed_out' ||
+    sessionState.value.subState === 'sub_error'
+  ) {
     void retrySubscription()
+  } else {
+    startNewSession({ alreadySubscribed: false })
   }
+}
+
+function applySearch() {
+  activeKeyword.value = keywordInput.value
+  handleFilterOrRefresh()
+}
+
+function handleClearKeyword() {
+  keywordInput.value = ''
+  activeKeyword.value = ''
+  handleFilterOrRefresh()
+}
+
+function handleSelectInstance(nextId: string | null) {
+  selectedInstanceId.value = nextId
+  void router.replace({
+    query: {
+      ...route.query,
+      instance_id: nextId || undefined,
+    },
+  })
 }
 
 async function fetchAllNodes(): Promise<NodeItem[]> {
@@ -413,7 +512,7 @@ async function fetchMetadata() {
         throw err
       }),
     ])
-    if (seq !== metaFetchSeq) return
+    if (seq !== metaFetchSeq || unmounted) return
     instances.value = insRes.items
     const map: Record<string, NodeItem> = {}
     for (const node of allNodes) {
@@ -434,10 +533,10 @@ async function fetchMetadata() {
       selectedInstanceId.value = onlineFirst?.id ?? instances.value[0]?.id ?? null
     }
   } catch (err) {
-    if (seq !== metaFetchSeq) return
+    if (seq !== metaFetchSeq || unmounted) return
     metaError.value = err
   } finally {
-    if (seq === metaFetchSeq) {
+    if (seq === metaFetchSeq && !unmounted) {
       loadingMeta.value = false
     }
   }
@@ -451,316 +550,30 @@ function scheduleMetadataRefresh() {
   }, 800)
 }
 
-function startSubscriptionWait(preserveExistingForReconnect = false) {
-  clearSubConfirmTimer()
-  activeQuerySeq += 1
-  activeAbortController?.abort()
-  activeAbortController = null
-
-  const id = selectedInstanceId.value
-  loadingMore.value = false
-  loadingLogs.value = false
-  historyMode.value = false
-  historyHeldCount.value = 0
-  subErrorDetail.value = ''
-  logsError.value = null
-
-  if (!preserveExistingForReconnect) {
-    hasLoadedInitialForSub = false
-    loadedForInstanceId = id
-    displayItems.value = []
-    nextCursor.value = null
-    truncatedAtTop.value = false
-    clearPendingBuffers()
-    droppedTotal.value = 0
-  }
-
-  if (!id || isNodeOffline.value) {
-    subState.value = 'idle'
-    return
-  }
-
-  subState.value = 'waiting_confirm'
-  armSubConfirmTimer()
-}
-
-async function retrySubscription() {
-  if (!selectedInstanceId.value || isNodeOffline.value) return
-  subSuspended.value = true
-  await nextTick()
-  subSuspended.value = false
-  startSubscriptionWait(loadedForInstanceId === selectedInstanceId.value && displayItems.value.length > 0)
-}
-
-async function fetchLatestLogs() {
-  const seq = activeQuerySeq
-  activeAbortController?.abort()
-  activeAbortController = null
-
-  const id = selectedInstanceId.value
-  if (!id || isNodeOffline.value) return
-
-  const controller = new AbortController()
-  activeAbortController = controller
-  loadingLogs.value = true
-  logsError.value = null
-
-  try {
-    const res = await unwrap(
-      api.GET('/instances/{id}/logs', {
-        params: {
-          path: { id },
-          query: {
-            limit: 200,
-            level:
-              levelFilter.value === 'all'
-                ? undefined
-                : (levelFilter.value as 'trace' | 'debug' | 'info' | 'warn' | 'error'),
-            q: activeKeyword.value.trim() || undefined,
-          },
-        },
-        signal: controller.signal,
-      }),
-    )
-    if (seq !== activeQuerySeq) return
-
-    if (pendingRealtimeBuffer.length > 0) {
-      flushRealtimeBuffer()
-    }
-
-    const historyLines = buildDisplayLines(res.lines)
-    const filteredHistory = historyLines.filter((item) =>
-      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
-    )
-
-    const merged = mergeHistoryAndRealtime(filteredHistory, duringFetchBuffer)
-    duringFetchBuffer = []
-    loadedForInstanceId = id
-
-    const capped = merged.length > maxLines.value ? merged.slice(-maxLines.value) : merged
-    displayItems.value = capped
-    nextCursor.value = merged.length > maxLines.value ? null : res.next_cursor
-    truncatedAtTop.value = merged.length > maxLines.value
-    autoScroll.value = true
-    resetTick.value += 1
-  } catch (err) {
-    if (seq !== activeQuerySeq) return
-    if (err instanceof Error && err.name === 'AbortError') return
-    logsError.value = err
-    displayItems.value = []
-    nextCursor.value = null
-  } finally {
-    if (seq === activeQuerySeq) {
-      loadingLogs.value = false
-      if (activeAbortController === controller) {
-        activeAbortController = null
-      }
-      if (queuedGapReason) {
-        const pendingReason = queuedGapReason
-        queuedGapReason = null
-        void fetchGapFillLogs(pendingReason)
-      }
-    }
-  }
-}
-
-async function fetchGapFillLogs(reason: string) {
-  const seq = activeQuerySeq
-  const id = selectedInstanceId.value
-  if (!id || isNodeOffline.value || loadingLogs.value || gapFillRunning) {
-    queuedGapReason = queuedGapReason ?? reason
-    return
-  }
-
-  gapFillRunning = true
-  duringGapFillBuffer = []
-  try {
-    const res = await unwrap(
-      api.GET('/instances/{id}/logs', {
-        params: {
-          path: { id },
-          query: {
-            limit: 200,
-            level:
-              levelFilter.value === 'all'
-                ? undefined
-                : (levelFilter.value as 'trace' | 'debug' | 'info' | 'warn' | 'error'),
-            q: activeKeyword.value.trim() || undefined,
-          },
-        },
-      }),
-    )
-    if (seq !== activeQuerySeq) return
-
-    if (pendingRealtimeBuffer.length > 0) {
-      flushRealtimeBuffer()
-    }
-
-    const latestLines = buildDisplayLines(res.lines)
-    const filteredLatest = latestLines.filter((item) =>
-      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
-    )
-
-    let reconciled = reconcileGapFill(displayItems.value, filteredLatest, reason, allocSeq)
-    if (duringGapFillBuffer.length > 0) {
-      const seen = new Set<string>()
-      for (const item of reconciled) {
-        if (item.kind === 'line') seen.add(item.lineId)
-      }
-      const extra = duringGapFillBuffer.filter((item) => !seen.has(item.lineId))
-      reconciled = [...reconciled, ...extra]
-    }
-    duringGapFillBuffer = []
-
-    if (reconciled.length > maxLines.value) {
-      displayItems.value = reconciled.slice(-maxLines.value)
-      if (nextCursor.value !== null) {
-        nextCursor.value = null
-        truncatedAtTop.value = true
-      }
-    } else {
-      displayItems.value = reconciled
-    }
-  } catch {
-    if (seq !== activeQuerySeq) return
-    appendGapMarker(`${reason}，且补齐失败`)
-  } finally {
-    gapFillRunning = false
-    if (seq === activeQuerySeq && queuedGapReason && !paused.value && !historyMode.value) {
-      const nextReason = queuedGapReason
-      queuedGapReason = null
-      void fetchGapFillLogs(nextReason)
-    }
-  }
-}
-
-async function loadEarlierLogs() {
-  const seq = activeQuerySeq
-  const id = selectedInstanceId.value
-  const cursor = nextCursor.value
-  if (!id || !cursor || loadingMore.value || loadingLogs.value) return
-
-  historyMode.value = true
-  autoScroll.value = false
-  loadingMore.value = true
-  logsError.value = null
-
-  try {
-    const res = await unwrap(
-      api.GET('/instances/{id}/logs', {
-        params: {
-          path: { id },
-          query: {
-            cursor,
-            limit: 200,
-            level:
-              levelFilter.value === 'all'
-                ? undefined
-                : (levelFilter.value as 'trace' | 'debug' | 'info' | 'warn' | 'error'),
-            q: activeKeyword.value.trim() || undefined,
-          },
-        },
-      }),
-    )
-    if (seq !== activeQuerySeq) return
-
-    const olderRaw = buildDisplayLines(res.lines)
-    const older = olderRaw.filter((item) =>
-      matchesLogFilter(item.normalizedLevel, item.text, levelFilter.value, activeKeyword.value),
-    )
-
-    const existingIds = new Set<string>()
-    for (const item of displayItems.value) {
-      if (item.kind === 'line') existingIds.add(item.lineId)
-    }
-    const dedupedOlder = older.filter((item) => !existingIds.has(item.lineId))
-
-    if (dedupedOlder.length === 0) {
-      nextCursor.value = res.next_cursor
-      return
-    }
-
-    const combined: LogDisplayItem[] = [...dedupedOlder, ...displayItems.value]
-    if (combined.length > maxLines.value) {
-      displayItems.value = combined.slice(0, maxLines.value)
-      if (paused.value) {
-        pausedNeedsResync.value = true
-      }
-    } else {
-      displayItems.value = combined
-    }
-    nextCursor.value = res.next_cursor
-    viewerRef.value?.preservePrependOffset(dedupedOlder.length)
-  } catch (err) {
-    if (seq !== activeQuerySeq) return
-    logsError.value = err
-  } finally {
-    if (seq === activeQuerySeq) {
-      loadingMore.value = false
-    }
-  }
-}
-
-function handleFilterOrRefresh() {
-  if (subState.value === 'subscribed') {
-    historyMode.value = false
-    historyHeldCount.value = 0
-    void fetchLatestLogs()
-  } else {
-    void retrySubscription()
-  }
-}
-
-function applySearch() {
-  activeKeyword.value = keywordInput.value
-  handleFilterOrRefresh()
-}
-
-function handleClearKeyword() {
-  keywordInput.value = ''
-  activeKeyword.value = ''
-  handleFilterOrRefresh()
-}
-
-function handleSelectInstance(nextId: string | null) {
-  selectedInstanceId.value = nextId
-  void router.replace({
-    query: {
-      ...route.query,
-      instance_id: nextId || undefined,
-    },
-  })
-}
-
 watch(maxLines, (limit) => {
-  if (displayItems.value.length > limit) {
-    displayItems.value = displayItems.value.slice(-limit)
-    if (nextCursor.value !== null) {
-      nextCursor.value = null
-      truncatedAtTop.value = true
+  dispatchEvent({
+    type: 'set_max_lines',
+    sessionId: sessionState.value.sessionId,
+    maxLines: limit,
+  })
+})
+
+watch(
+  [selectedInstanceId, isNodeOffline],
+  () => {
+    startNewSession({ alreadySubscribed: false })
+  },
+)
+
+watch(
+  () => realtime.isConnected,
+  (connected, prevConnected) => {
+    if (prevConnected && !connected) {
+      dispatchEvent({ type: 'disconnected', sessionId: sessionState.value.sessionId })
     }
-  }
-})
-
-watch(selectedInstanceId, () => {
-  startSubscriptionWait(false)
-})
-
-watch(isNodeOffline, (offline, prevOffline) => {
-  if (prevOffline && !offline && selectedInstanceId.value) {
-    const keepHistory =
-      loadedForInstanceId === selectedInstanceId.value && displayItems.value.length > 0
-    startSubscriptionWait(keepHistory)
-  } else if (!prevOffline && offline) {
-    clearSubConfirmTimer()
-    subState.value = 'idle'
-    activeQuerySeq += 1
-    activeAbortController?.abort()
-    activeAbortController = null
-    loadingLogs.value = false
-    loadingMore.value = false
-  }
-})
+  },
+  { flush: 'sync' },
+)
 
 const realtimeOptions: UseRealtimeOptions = {
   onEvent(event) {
@@ -775,33 +588,20 @@ const realtimeOptions: UseRealtimeOptions = {
   },
   onSubscribed(topic) {
     if (!expectedLogTopic.value || topic !== expectedLogTopic.value) return
-    clearSubConfirmTimer()
-    subState.value = 'subscribed'
-    subErrorDetail.value = ''
-    if (!hasLoadedInitialForSub) {
-      hasLoadedInitialForSub = true
-      void fetchLatestLogs()
-      return
-    }
-    // 设备断线重连后再次确认订阅，或 WS 重连重新确认：按 LogLine.id 补齐期间漏行
-    if (paused.value) {
-      pausedNeedsResync.value = true
-    } else if (!historyMode.value) {
-      requestGapFill('设备或实时连接重新确认订阅')
-    }
+    dispatchEvent({ type: 'subscribed', sessionId: sessionState.value.sessionId })
   },
   onSubscribeError(topic, err) {
     if (!expectedLogTopic.value || topic !== expectedLogTopic.value) return
-    clearSubConfirmTimer()
-    subState.value = 'sub_error'
-    subErrorDetail.value = err.message || err.code || '日志订阅失败'
+    dispatchEvent({
+      type: 'subscribe_error',
+      sessionId: sessionState.value.sessionId,
+      message: err.message || err.code || '日志订阅失败',
+    })
   },
   onResync() {
     scheduleMetadataRefresh()
     if (!selectedInstanceId.value || isNodeOffline.value) return
-    // 断线重连后等待新的 subscribed 确认，再执行补齐（未确认前先缓存实时行）
-    subState.value = 'waiting_confirm'
-    armSubConfirmTimer()
+    dispatchEvent({ type: 'resync', sessionId: sessionState.value.sessionId })
   },
 }
 
@@ -812,14 +612,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
   clearSubConfirmTimer()
-  activeAbortController?.abort()
-  activeAbortController = null
+  abortAllRequests()
+  clearPendingRawChunks()
   if (metaRefreshTimer !== null) {
     clearTimeout(metaRefreshTimer)
     metaRefreshTimer = null
   }
-  clearPendingBuffers()
 })
 </script>
 
@@ -890,7 +690,7 @@ onUnmounted(() => {
           size="small"
           type="primary"
           secondary
-          @click="returnToLatest"
+          @click="handleFilterOrRefresh"
         >
           回到最新
         </NButton>
@@ -909,7 +709,7 @@ onUnmounted(() => {
             paused
               ? pausedNeedsResync
                 ? '继续并重同步'
-                : `继续（+${pausedBufferedCount}）`
+                : `继续（+${pausedNewCount}）`
               : '暂停实时'
           }}
         </NButton>
@@ -948,6 +748,7 @@ onUnmounted(() => {
           当前显示 {{ lineCount }} 行（上限 {{ maxLines }} 行，点击任意行可查看详情）
         </span>
       </div>
+
       <NTag v-if="droppedTotal > 0" type="warning" size="small">
         因限速丢弃 {{ droppedTotal }} 行
       </NTag>
@@ -988,8 +789,8 @@ onUnmounted(() => {
     </NAlert>
 
     <ErrorAlert
-      v-else-if="logsError"
-      :error="logsError"
+      v-else-if="logsRawError"
+      :error="logsRawError"
       retryable
       @retry="handleFilterOrRefresh"
     />

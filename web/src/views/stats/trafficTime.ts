@@ -84,14 +84,23 @@ export function startOfCalendarDayInZoneMs(
   const d = norm.getUTCDate()
   const targetUtc = Date.UTC(y, m - 1, d, 0, 0, 0)
   let guess = targetUtc
-  for (let i = 0; i < 3; i += 1) {
+  let prevGuess = guess
+  for (let i = 0; i < 4; i += 1) {
     const p = getDatePartsInZone(guess, timeZone)
     const shownUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
     const diff = shownUtc - targetUtc
-    if (diff === 0) break
-    guess -= diff
+    if (diff === 0) return guess
+    const nextGuess = guess - diff
+    // 在午夜切换夏令时的时区（如 Africa/Cairo），00:00 不存在时迭代会在前后两小时震荡，不收敛时取较晚候选值
+    if (i > 0 && nextGuess === prevGuess) {
+      return Math.max(guess, nextGuess)
+    }
+    prevGuess = guess
+    guess = nextGuess
   }
-  return guess
+  const finalParts = getDatePartsInZone(guess, timeZone)
+  const sameDay = finalParts.year === y && finalParts.month === m && finalParts.day === d
+  return sameDay ? guess : Math.max(guess, prevGuess)
 }
 
 export function startOfDayInZoneMs(ms: number, timeZone: string): number {

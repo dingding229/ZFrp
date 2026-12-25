@@ -38,12 +38,17 @@ const total = ref(0)
 const consecutivePollFailures = ref(0)
 const lastUpdatedAt = ref<string | null>(null)
 
+const LIST_REQUEST_TIMEOUT_MS = 15_000
+
 let listFetchSeq = 0
 let listAbortCtrl: AbortController | null = null
 let inFlightList = false
 let queuedEventRefresh = false
 let listEpoch = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let isUnmounted = false
+const inFlightSingle = new Set<string>()
+const queuedSingle = new Set<string>()
 
 const activeJobs = computed(() =>
   jobs.value.filter((j) => j.status === 'pending' || j.status === 'running'),
@@ -82,6 +87,11 @@ async function fetchJobs(silent = false, fromEvent = false) {
   const controller = new AbortController()
   listAbortCtrl = controller
   inFlightList = true
+  let timedOut = false
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, LIST_REQUEST_TIMEOUT_MS)
 
   if (!silent) {
     loading.value = true
@@ -99,7 +109,7 @@ async function fetchJobs(silent = false, fromEvent = false) {
         signal: controller.signal,
       }),
     )
-    if (seq !== listFetchSeq) return
+    if (seq !== listFetchSeq || isUnmounted) return
     jobs.value = res.items
     total.value = res.total
     listEpoch += 1
@@ -107,15 +117,16 @@ async function fetchJobs(silent = false, fromEvent = false) {
     lastUpdatedAt.value = new Date().toISOString()
     if (silent) error.value = null
   } catch (err) {
-    if (seq !== listFetchSeq) return
-    if (err instanceof Error && err.name === 'AbortError') return
+    if (seq !== listFetchSeq || isUnmounted) return
+    if (controller.signal.aborted && !timedOut) return
     if (!silent) {
       error.value = err
     } else {
       consecutivePollFailures.value += 1
     }
   } finally {
-    if (seq === listFetchSeq) {
+    clearTimeout(timeoutTimer)
+    if (seq === listFetchSeq && !isUnmounted) {
       loading.value = false
       inFlightList = false
       if (listAbortCtrl === controller) listAbortCtrl = null
@@ -128,6 +139,11 @@ async function fetchJobs(silent = false, fromEvent = false) {
 }
 
 async function refreshSingleJob(jobId: string) {
+  if (inFlightSingle.has(jobId)) {
+    queuedSingle.add(jobId)
+    return
+  }
+  inFlightSingle.add(jobId)
   const startEpoch = listEpoch
   refreshingId.value = jobId
   try {
@@ -136,7 +152,7 @@ async function refreshSingleJob(jobId: string) {
         params: { path: { id: jobId } },
       }),
     )
-    if (listEpoch !== startEpoch) return
+    if (listEpoch !== startEpoch || isUnmounted) return
     const idx = jobs.value.findIndex((j) => j.id === jobId)
     if (idx >= 0) {
       jobs.value[idx] = updated
@@ -146,10 +162,14 @@ async function refreshSingleJob(jobId: string) {
     consecutivePollFailures.value = 0
     lastUpdatedAt.value = new Date().toISOString()
   } catch (err) {
-    error.value = err
+    if (!isUnmounted) error.value = err
   } finally {
+    inFlightSingle.delete(jobId)
     if (refreshingId.value === jobId) {
       refreshingId.value = null
+    }
+    if (!isUnmounted && queuedSingle.delete(jobId) && listEpoch === startEpoch) {
+      void refreshSingleJob(jobId)
     }
   }
 }
@@ -196,6 +216,9 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
+  queuedSingle.clear()
+  inFlightSingle.clear()
   listAbortCtrl?.abort()
   listAbortCtrl = null
   inFlightList = false

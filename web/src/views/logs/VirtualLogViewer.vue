@@ -2,7 +2,7 @@
 import { ArrowDown } from 'lucide-vue-next'
 import { NButton, NIcon } from 'naive-ui'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { LogDisplayItem } from './logHelpers'
+import type { LogDisplayItem } from './logSession'
 
 export type LogDisplayLine = Extract<LogDisplayItem, { kind: 'line' }>
 
