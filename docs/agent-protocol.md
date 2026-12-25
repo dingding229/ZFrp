@@ -212,7 +212,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 ├── outbox/                       待确认的事件与样本
 ├── streams.json                  各 frps 实例的 stream_id 与最后序号
 ├── tombstones.json               正在移除和已移除实例的墓碑
-├── versions/<版本>/{frps,frpc}
+├── versions/<版本>-<安装包 SHA256>/{frps,frpc}
 └── instances/<实例 ID>/
     ├── state.json                期望状态、当前修订与版本、最大修订号与序号、执行中的命令、切换标记、最近结果
     ├── current/{source.json,config.json,token}
