@@ -3,12 +3,12 @@ set -Eeuo pipefail
 # A fresh process group deadline protects the entire run, including lock waits.
 if [[ ${E2E_DEADLINE_ACTIVE:-} != 1 ]]; then
   export E2E_DEADLINE_ACTIVE=1
-  exec timeout --signal=TERM --kill-after=30s "${E2E_TIMEOUT:-600}" "$0" "$@"
+  exec timeout --signal=TERM --kill-after=120s "${E2E_TIMEOUT:-600}" "$0" "$@"
 fi
 cd "$(dirname "$0")"
 umask 077
 mkdir -p artifacts
-E2E_RUNTIME=$(mktemp -d "${TMPDIR:-/tmp}/zfrp-e2e-runtime.XXXXXXXX")
+E2E_RUNTIME=$(mktemp -d "$(pwd)/runtime.XXXXXXXX")
 export E2E_RUNTIME
 export COMPOSE_PROJECT_NAME="zfrp-e2e-$(basename "$E2E_RUNTIME" | tr '[:upper:].' '[:lower:]-')"
 ARTIFACTS="$(pwd)/artifacts/$COMPOSE_PROJECT_NAME"
