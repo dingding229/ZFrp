@@ -32,3 +32,7 @@ docker compose up -d --build
 
 默认监听 `127.0.0.1:8080`，请在前面放置提供 HTTPS 的反向代理。
 数据卷包含数据库和主密钥 `secret.key`，两者缺一不可。
+
+## 许可证
+
+[MIT](LICENSE)
