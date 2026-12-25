@@ -3,11 +3,13 @@ package release
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,25 +114,82 @@ func downloadURL(v, name string) string { return githubReleases + "/download/v" 
 
 func archiveName(v, arch string) string { return fmt.Sprintf("frp_%s_linux_%s.tar.gz", v, arch) }
 
-func findAsset(ctx context.Context, q store.Querier, v, os, arch string) (protocol.Asset, error) {
-	var a protocol.Asset
-	var pre bool
-	err := q.QueryRowContext(ctx, `SELECT a.file_name, a.sha256, r.prerelease
-		FROM frp_release_assets a JOIN frp_releases r USING(version)
-		WHERE r.version=? AND a.os=? AND a.arch=?`, v, os, arch).Scan(&a.FileName, &a.SHA256, &pre)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && support(v, pre) == "blocked") {
-		return protocol.Asset{}, apierr.Conflict("asset_unavailable", "找不到此版本和平台可安装的官方文件及校验值")
+func validSum(sum string) bool {
+	raw, err := hex.DecodeString(sum)
+	return err == nil && len(raw) == 32 && strings.ToLower(sum) == sum
+}
+
+func assetUnavailable() error {
+	return apierr.Conflict("asset_unavailable", "找不到此版本和平台可安装的官方文件及校验值")
+}
+
+func (m *Module) baselineAsset(os, arch string) (protocol.Asset, bool) {
+	if m.Baseline == nil || os != "linux" || !slices.Contains(linuxArches, arch) {
+		return protocol.Asset{}, false
+	}
+	a, ok := m.Baseline(version.BaselineFRP, os, arch)
+	return a, ok && a.Version == version.BaselineFRP && a.FileName == archiveName(a.Version, arch) &&
+		a.URL == downloadURL(a.Version, a.FileName) && validSum(a.SHA256)
+}
+
+func catalogPolicy(ctx context.Context, q store.Querier, v string) (string, string, error) {
+	var prerelease bool
+	var issue string
+	err := q.QueryRowContext(ctx, `SELECT r.prerelease,COALESCE(i.reason,'') FROM frp_releases r LEFT JOIN frp_release_issues i USING(version) WHERE r.version=?`, v).Scan(&prerelease, &issue)
+	if errors.Is(err, sql.ErrNoRows) {
+		if v == version.BaselineFRP {
+			return "baseline", "", nil
+		}
+		return "blocked", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if issue == "checksum_changed" || (issue != "" && v != version.BaselineFRP) {
+		return "blocked", issue, nil
+	}
+	return support(v, prerelease), issue, nil
+}
+
+// ResolveAsset 读取事务快照里的官方资产，不访问上游，也不改写为镜像 URL。
+func (m *Module) ResolveAsset(ctx context.Context, q store.Querier, v, os, arch string) (protocol.Asset, error) {
+	if !validVersion(v) || os != "linux" || !slices.Contains(linuxArches, arch) {
+		return protocol.Asset{}, assetUnavailable()
+	}
+	policy, issue, err := catalogPolicy(ctx, q, v)
+	if err != nil {
+		return protocol.Asset{}, err
+	}
+	if issue == "checksum_changed" {
+		return protocol.Asset{}, apierr.Conflict("release_checksum_changed", "此版本的官方校验值发生变化，已禁止安装")
+	}
+	if policy == "blocked" {
+		return protocol.Asset{}, assetUnavailable()
+	}
+	if v == version.BaselineFRP {
+		if m.Baseline == nil {
+			return protocol.Asset{}, apierr.NotImplemented("release.baseline_assets")
+		}
+		if a, ok := m.baselineAsset(os, arch); ok {
+			return a, nil
+		}
+		return protocol.Asset{}, assetUnavailable()
+	}
+	a := protocol.Asset{Version: v}
+	err = q.QueryRowContext(ctx, `SELECT file_name,sha256 FROM frp_release_assets WHERE version=? AND os=? AND arch=?`, v, os, arch).Scan(&a.FileName, &a.SHA256)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (a.FileName != archiveName(v, arch) || !validSum(a.SHA256))) {
+		return protocol.Asset{}, assetUnavailable()
 	}
 	if err != nil {
 		return protocol.Asset{}, err
 	}
-	a.Version, a.URL = v, downloadURL(v, a.FileName)
+	a.URL = downloadURL(v, a.FileName)
 	return a, nil
 }
 
-// Resolve 只从缓存读取；不会在部署或数据库写事务中访问上游。
+// Resolve 只读官方缓存或内置基准值，不在部署或数据库写事务中访问上游。
 func (m *Module) Resolve(ctx context.Context, v, os, arch string) (protocol.Asset, error) {
-	a, err := findAsset(ctx, m.DB, v, os, arch)
+	a, err := m.ResolveAsset(ctx, m.DB, v, os, arch)
 	if err != nil {
 		return a, err
 	}
@@ -152,8 +211,8 @@ func (m *Module) Resolve(ctx context.Context, v, os, arch string) (protocol.Asse
 }
 
 func (m *Module) catalog(ctx context.Context) ([]releaseEntry, error) {
-	rows, err := m.DB.QueryContext(ctx, `SELECT r.version, r.published_at, r.prerelease, r.notes_url, a.os, a.arch
-		FROM frp_releases r LEFT JOIN frp_release_assets a USING(version)
+	rows, err := m.DB.QueryContext(ctx, `SELECT r.version, r.published_at, r.prerelease, r.notes_url, a.os, a.arch, COALESCE(i.reason,'')
+		FROM frp_releases r LEFT JOIN frp_release_assets a USING(version) LEFT JOIN frp_release_issues i USING(version)
 		ORDER BY r.version, a.os, a.arch`)
 	if err != nil {
 		return nil, err
@@ -164,25 +223,42 @@ func (m *Module) catalog(ctx context.Context) ([]releaseEntry, error) {
 		var e releaseEntry
 		var published sql.NullInt64
 		var os, arch sql.NullString
-		if err := rows.Scan(&e.Version, &published, &e.Prerelease, &e.NotesURL, &os, &arch); err != nil {
+		var issue string
+		if err := rows.Scan(&e.Version, &published, &e.Prerelease, &e.NotesURL, &os, &arch, &issue); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		if !seen[e.Version] {
 			e.Support = support(e.Version, e.Prerelease)
+			if issue == "checksum_changed" || (issue != "" && e.Version != version.BaselineFRP) {
+				e.Support = "blocked"
+			}
 			e.PublishedAt = nullableTime(published)
 			e.Platforms = []string{}
 			seen[e.Version] = true
 			items = append(items, e)
 		}
-		if os.Valid && support(e.Version, e.Prerelease) != "blocked" {
-			i := len(items) - 1
+		if i := len(items) - 1; os.Valid && e.Version != version.BaselineFRP && items[i].Support != "blocked" {
 			items[i].Platforms = append(items[i].Platforms, os.String+"/"+arch.String)
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if !seen[version.BaselineFRP] {
+		items = append(items, releaseEntry{Version: version.BaselineFRP, Support: "baseline", NotesURL: githubReleases + "/tag/v" + version.BaselineFRP, Platforms: []string{}})
+		seen[version.BaselineFRP] = true
+	}
+	for i := range items {
+		if items[i].Version != version.BaselineFRP || items[i].Support == "blocked" {
+			continue
+		}
+		for _, arch := range linuxArches {
+			if _, ok := m.baselineAsset("linux", arch); ok {
+				items[i].Platforms = append(items[i].Platforms, "linux/"+arch)
+			}
+		}
 	}
 	// 旧版本可能已不在 GitHub 当前窗口，但设备上仍在运行。
 	running, err := m.DB.QueryContext(ctx, `SELECT DISTINCT actual_version FROM instances WHERE actual_version<>''`)
@@ -196,7 +272,7 @@ func (m *Module) catalog(ctx context.Context) ([]releaseEntry, error) {
 			return nil, err
 		}
 		if !seen[v] && validVersion(v) {
-			items = append(items, releaseEntry{Version: v, Support: "blocked", Prerelease: strings.Contains(v, "-"), Platforms: []string{}})
+			items = append(items, releaseEntry{Version: v, Support: support(v, strings.Contains(v, "-")), Prerelease: strings.Contains(v, "-"), Platforms: []string{}})
 		}
 	}
 	if err := running.Err(); err != nil {
@@ -232,6 +308,31 @@ func (m *Module) listReleases(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	state.headers(w)
-	return httpapi.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	var quarantined bool
+	if err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM frp_release_issues WHERE reason='checksum_changed')`).Scan(&quarantined); err != nil {
+		return err
+	}
+	reason := state.errorReason()
+	if reason == "" && quarantined {
+		reason = "checksum_changed"
+	}
+	status := "stale"
+	if !state.hasCatalog {
+		status = "empty"
+	} else if reason == "" && state.succeeded.Valid && store.Millis(m.now())-state.succeeded.Int64 < refreshInterval.Milliseconds() {
+		status = "fresh"
+	}
+	var failure *string
+	if reason != "" {
+		failure = &reason
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return httpapi.WriteJSON(w, http.StatusOK, releaseResponse{items, status, nullableTime(state.succeeded), failure})
+}
+
+type releaseResponse struct {
+	Items         []releaseEntry `json:"items"`
+	CacheStatus   string         `json:"cache_status"`
+	LastSuccessAt *time.Time     `json:"last_success_at"`
+	ErrorReason   *string        `json:"error_reason"`
 }

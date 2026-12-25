@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/auth"
+	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 	"github.com/dingding229/ZFrp/backend/internal/version"
 )
@@ -30,16 +32,20 @@ const (
 	refreshInterval = 6 * time.Hour
 )
 
+const ReleaseChecksumChanged events.Topic = "release.checksum_changed"
+
 type refreshState struct {
 	etag, modified, status string
 	succeeded              sql.NullInt64
 	retryAt                int64
+	failures               int
+	hasCatalog             bool
 }
 
 func (m *Module) refreshState(ctx context.Context) (refreshState, error) {
 	s := refreshState{status: "empty"}
-	err := m.DB.QueryRowContext(ctx, `SELECT etag,last_modified,status,succeeded_at,retry_at FROM frp_release_refresh WHERE id=1`).
-		Scan(&s.etag, &s.modified, &s.status, &s.succeeded, &s.retryAt)
+	err := m.DB.QueryRowContext(ctx, `SELECT etag,last_modified,status,succeeded_at,retry_at,failures,has_catalog FROM frp_release_refresh WHERE id=1`).
+		Scan(&s.etag, &s.modified, &s.status, &s.succeeded, &s.retryAt, &s.failures, &s.hasCatalog)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, nil
 	}
@@ -47,21 +53,27 @@ func (m *Module) refreshState(ctx context.Context) (refreshState, error) {
 }
 
 func (s refreshState) save(ctx context.Context, q store.Querier) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO frp_release_refresh(id,etag,last_modified,status,succeeded_at,retry_at) VALUES(1,?,?,?,?,?)
+	_, err := q.ExecContext(ctx, `INSERT INTO frp_release_refresh(id,etag,last_modified,status,succeeded_at,retry_at,failures,has_catalog) VALUES(1,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET etag=excluded.etag,last_modified=excluded.last_modified,status=excluded.status,
-		succeeded_at=excluded.succeeded_at,retry_at=excluded.retry_at`, s.etag, s.modified, s.status, s.succeeded, s.retryAt)
+		succeeded_at=excluded.succeeded_at,retry_at=excluded.retry_at,failures=excluded.failures,has_catalog=excluded.has_catalog`,
+		s.etag, s.modified, s.status, s.succeeded, s.retryAt, s.failures, s.hasCatalog)
 	return err
 }
 
-func (s refreshState) headers(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Frp-Release-Status", s.status)
-	if t := nullableTime(s.succeeded); t != nil {
-		w.Header().Set("X-Frp-Release-Last-Success", t.Format(time.RFC3339))
+func (s refreshState) errorReason() string {
+	switch s.status {
+	case "empty", "fresh":
+		return ""
+	default:
+		return s.status
 	}
-	if s.status != "fresh" && s.retryAt > store.Millis(time.Now()) {
-		w.Header().Set("Retry-After", strconv.FormatInt((s.retryAt-store.Millis(time.Now())+999)/1000, 10))
-	}
+}
+
+func (s refreshState) backoff(now time.Time, reason string, retryAt int64) refreshState {
+	s.status = reason
+	s.failures = min(s.failures+1, 7)
+	s.retryAt = max(retryAt, store.Millis(now.Add(min(time.Minute<<uint(s.failures-1), time.Hour))))
+	return s
 }
 
 func (s refreshState) upstreamError() error {
@@ -79,6 +91,7 @@ func upstreamClient() *http.Client {
 	return &http.Client{
 		Timeout: 12 * time.Second,
 		Transport: &http.Transport{
+			Proxy:                  http.ProxyFromEnvironment,
 			DialContext:            (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			ForceAttemptHTTP2:      true,
 			TLSHandshakeTimeout:    5 * time.Second,
@@ -179,13 +192,13 @@ func (m *Module) getOfficial(ctx context.Context, endpoint string, maxBytes int6
 		}
 		return nil, nil, 0, invalidUpstream()
 	case http.StatusTooManyRequests:
-		return nil, nil, 0, &upstreamFailure{status: "rate_limited", retryAt: limitRetry(res.Header, time.Now())}
+		return nil, nil, 0, &upstreamFailure{status: "rate_limited", retryAt: limitRetry(res.Header, m.now())}
 	case http.StatusForbidden:
 		if res.Header.Get("X-RateLimit-Remaining") == "0" || res.Header.Get("Retry-After") != "" {
-			return nil, nil, 0, &upstreamFailure{status: "rate_limited", retryAt: limitRetry(res.Header, time.Now())}
+			return nil, nil, 0, &upstreamFailure{status: "rate_limited", retryAt: limitRetry(res.Header, m.now())}
 		}
 		// GitHub 也会以 403 报告次级限制，未必附带 Retry-After。
-		return nil, nil, 0, &upstreamFailure{status: "unavailable", retryAt: limitRetry(res.Header, time.Now())}
+		return nil, nil, 0, &upstreamFailure{status: "unavailable", retryAt: limitRetry(res.Header, m.now())}
 	case http.StatusOK:
 	default:
 		return nil, nil, 0, &upstreamFailure{status: "unavailable"}
@@ -209,13 +222,26 @@ type githubRelease struct {
 	Prerelease  bool      `json:"prerelease"`
 	PublishedAt time.Time `json:"published_at"`
 	Assets      []struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		Digest string `json:"digest"`
 	} `json:"assets"`
 }
 
 type fetchedRelease struct {
-	entry  releaseEntry
-	assets map[string]string // arch -> SHA256
+	entry   releaseEntry
+	assets  map[string]string // arch -> SHA256 from the official manifest
+	digests map[string]string // arch -> SHA256 from GitHub metadata, if supplied
+	failure *upstreamFailure
+}
+
+func releaseMetadata(r githubRelease) releaseEntry {
+	v := strings.TrimPrefix(r.Tag, "v")
+	pre := r.Prerelease || strings.Contains(v, "-")
+	e := releaseEntry{Version: v, Support: support(v, pre), Prerelease: pre, NotesURL: githubReleases + "/tag/" + r.Tag}
+	if !r.PublishedAt.IsZero() {
+		e.PublishedAt = &r.PublishedAt
+	}
+	return e
 }
 
 func (m *Module) fetchCatalog(ctx context.Context, s refreshState) ([]fetchedRelease, http.Header, int, error) {
@@ -228,82 +254,123 @@ func (m *Module) fetchCatalog(ctx context.Context, s refreshState) ([]fetchedRel
 		return nil, nil, 0, invalidUpstream()
 	}
 	seen := map[string]bool{}
-	result := []fetchedRelease{}
+	valid := []githubRelease{}
+	var baseline *githubRelease
 	for _, r := range page {
 		if r.Draft || !strings.HasPrefix(r.Tag, "v") || !validVersion(r.Tag[1:]) {
 			continue
 		}
-		if seen[r.Tag[1:]] {
+		if seen[r.Tag] {
 			return nil, nil, 0, invalidUpstream()
 		}
-		item, err := m.fetchRelease(ctx, r)
-		if err != nil {
-			return nil, nil, 0, err
+		seen[r.Tag] = true
+		if r.Tag == "v"+version.BaselineFRP {
+			r := r
+			baseline = &r
+		} else {
+			valid = append(valid, r)
 		}
-		seen[item.entry.Version] = true
-		result = append(result, item)
 	}
-	if len(result) == 0 {
+	if len(seen) == 0 {
 		return nil, nil, 0, invalidUpstream()
 	}
-	if !seen[version.BaselineFRP] {
-		// 首次启动时即使基准版已移出最新窗口也能正常部署；已有基准缓存不重复查询。
-		var hasBaseline bool
-		err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM frp_release_assets WHERE version=?)`, version.BaselineFRP).Scan(&hasBaseline)
-		if err != nil {
-			return nil, nil, 0, err
+	items := []fetchedRelease{}
+	if baseline == nil {
+		raw, _, _, err := m.getOfficial(ctx, releaseAPI+"/tags/v"+version.BaselineFRP, maxReleaseBody, refreshState{})
+		var b githubRelease
+		if err == nil && (json.Unmarshal(raw, &b) != nil || b.Tag != "v"+version.BaselineFRP || b.Draft || b.Prerelease) {
+			err = invalidUpstream()
 		}
-		if !hasBaseline {
-			raw, _, _, err := m.getOfficial(ctx, releaseAPI+"/tags/v"+version.BaselineFRP, maxReleaseBody, refreshState{})
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			var baseline githubRelease
-			if json.Unmarshal(raw, &baseline) != nil || baseline.Tag != "v"+version.BaselineFRP || baseline.Draft || baseline.Prerelease {
-				return nil, nil, 0, invalidUpstream()
-			}
-			item, err := m.fetchRelease(ctx, baseline)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			result = append(result, item)
+		if err != nil {
+			items = append(items, fetchedRelease{entry: releaseMetadata(githubRelease{Tag: "v" + version.BaselineFRP}), failure: failureOf(err)})
+		} else {
+			baseline = &b
 		}
 	}
-	return result, headers, code, nil
+	if baseline != nil {
+		items = append(items, m.fetchRelease(ctx, *baseline))
+	}
+	var rate *upstreamFailure
+	if len(items) > 0 && items[0].failure != nil && items[0].failure.status == "rate_limited" {
+		rate = items[0].failure
+	}
+	for _, r := range valid {
+		var f fetchedRelease
+		if rate != nil || ctx.Err() != nil {
+			f = fetchedRelease{entry: releaseMetadata(r), failure: rate}
+			if f.failure == nil {
+				f.failure = &upstreamFailure{status: "unavailable"}
+			}
+		} else {
+			f = m.fetchRelease(ctx, r)
+		}
+		if f.failure != nil && f.failure.status == "rate_limited" {
+			rate = f.failure
+		}
+		items = append(items, f)
+	}
+	return items, headers, code, nil
 }
 
-func (m *Module) fetchRelease(ctx context.Context, r githubRelease) (fetchedRelease, error) {
-	v := r.Tag[1:]
-	pre := r.Prerelease || strings.Contains(v, "-")
-	if r.PublishedAt.IsZero() {
-		return fetchedRelease{}, invalidUpstream()
+func failureOf(err error) *upstreamFailure {
+	var f *upstreamFailure
+	if errors.As(err, &f) {
+		return f
 	}
-	f := fetchedRelease{entry: releaseEntry{Version: v, Support: support(v, pre), Prerelease: pre, NotesURL: githubReleases + "/tag/" + r.Tag, PublishedAt: &r.PublishedAt}}
+	return &upstreamFailure{status: "unavailable"}
+}
+
+func (m *Module) fetchRelease(ctx context.Context, r githubRelease) fetchedRelease {
+	f := fetchedRelease{entry: releaseMetadata(r), digests: map[string]string{}}
+	if f.entry.PublishedAt == nil || (f.entry.Version == version.BaselineFRP && r.Prerelease) {
+		f.failure = failureOf(invalidUpstream())
+		return f
+	}
 	if f.entry.Support == "blocked" {
-		return f, nil
+		return f
 	}
-	names := map[string]bool{}
+	names := map[string]string{}
 	for _, a := range r.Assets {
-		if a.Name == "" || names[a.Name] {
-			return fetchedRelease{}, invalidUpstream()
+		if _, exists := names[a.Name]; a.Name == "" || exists {
+			f.failure = failureOf(invalidUpstream())
+			return f
 		}
-		names[a.Name] = true
+		names[a.Name] = a.Digest
 	}
 	wanted := map[string]string{}
 	for _, arch := range linuxArches {
-		if name := archiveName(v, arch); names[name] {
+		name := archiveName(f.entry.Version, arch)
+		if digest, ok := names[name]; ok {
 			wanted[name] = arch
+			if digest != "" {
+				sum, ok := strings.CutPrefix(digest, "sha256:")
+				if !ok || !validSum(sum) {
+					f.failure = failureOf(invalidUpstream())
+					return f
+				}
+				f.digests[arch] = sum
+			}
 		}
 	}
-	if len(wanted) == 0 || !names[checksumName] {
-		return fetchedRelease{}, invalidUpstream()
+	if _, ok := names[checksumName]; len(wanted) == 0 || !ok {
+		f.failure = failureOf(invalidUpstream())
+		return f
 	}
-	body, _, _, err := m.getOfficial(ctx, downloadURL(v, checksumName), maxChecksumBody, refreshState{})
+	body, _, _, err := m.getOfficial(ctx, downloadURL(f.entry.Version, checksumName), maxChecksumBody, refreshState{})
+	if err == nil {
+		f.assets, err = parseChecksums(body, wanted)
+	}
 	if err != nil {
-		return fetchedRelease{}, err
+		f.failure = failureOf(err)
+		return f
 	}
-	f.assets, err = parseChecksums(body, wanted)
-	return f, err
+	for arch, digest := range f.digests {
+		if digest != f.assets[arch] {
+			f.failure = failureOf(invalidUpstream())
+			break
+		}
+	}
+	return f
 }
 
 func parseChecksums(body []byte, wanted map[string]string) (map[string]string, error) {
@@ -335,7 +402,6 @@ func parseChecksums(body []byte, wanted map[string]string) (map[string]string, e
 }
 
 func (m *Module) refresh(ctx context.Context, manual bool) (refreshState, error) {
-	// 定时刷新与多个手动请求共享一次上游调用。忙时直接显示缓存当前状态。
 	if !m.refreshMu.TryLock() {
 		s, err := m.refreshState(ctx)
 		if err == nil && manual {
@@ -348,69 +414,165 @@ func (m *Module) refresh(ctx context.Context, manual bool) (refreshState, error)
 	if err != nil {
 		return s, err
 	}
-	now := store.Millis(time.Now())
-	if now < s.retryAt || (!manual && s.status == "fresh" && now-s.succeeded.Int64 < refreshInterval.Milliseconds()) {
-		if s.status != "fresh" {
+	now := m.now()
+	if store.Millis(now) < s.retryAt || (!manual && s.status == "fresh" && store.Millis(now)-s.succeeded.Int64 < refreshInterval.Milliseconds()) {
+		switch s.status {
+		case "rate_limited", "unavailable", "invalid_response":
 			return s, s.upstreamError()
+		default:
+			return s, nil
 		}
-		return s, nil
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	// 先登记冷却，再访问上游。客户端取消或进程中断都不能绕过限速。
+	s.retryAt = store.Millis(now.Add(time.Minute))
+	if err := s.save(ctx, m.DB); err != nil {
+		return s, err
+	}
+	workParent := ctx
+	if manual {
+		workParent = context.WithoutCancel(ctx)
+	}
+	workCtx, stop := context.WithTimeout(workParent, 50*time.Second)
+	defer stop()
+	requestCtx, cancel := context.WithTimeout(workCtx, 45*time.Second)
 	items, headers, code, err := m.fetchCatalog(requestCtx, s)
+	cancel()
 	if err != nil {
-		if ctx.Err() != nil {
-			return s, ctx.Err()
-		}
-		var upstream *upstreamFailure
-		if !errors.As(err, &upstream) {
-			return s, err
-		}
-		s.status, s.retryAt = upstream.status, upstream.retryAt
-		if s.retryAt == 0 {
-			s.retryAt = store.Millis(time.Now().Add(time.Minute))
-		}
-		if err := s.save(ctx, m.DB); err != nil {
+		f := failureOf(err)
+		s = s.backoff(m.now(), f.status, f.retryAt)
+		if err := s.save(workCtx, m.DB); err != nil {
 			return s, err
 		}
 		return s, s.upstreamError()
 	}
 	before := s
-	if code != http.StatusNotModified {
-		s.etag, s.modified = "", ""
-		if etag := headers.Get("ETag"); len(etag) <= 256 && strings.HasSuffix(etag, `"`) {
-			s.etag = etag
-		}
-		if date, err := http.ParseTime(headers.Get("Last-Modified")); err == nil {
-			s.modified = date.UTC().Format(http.TimeFormat)
-		}
-	}
-	s.status, s.succeeded, s.retryAt = "fresh", sql.NullInt64{Valid: true, Int64: store.Millis(time.Now())}, store.Millis(time.Now().Add(15*time.Second))
-	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	var changed []string
+	err = m.DB.Tx(workCtx, func(tx *sql.Tx) error {
+		var partial bool
+		var retryAt int64
 		for _, f := range items {
-			e := f.entry
-			_, err := tx.ExecContext(ctx, `INSERT INTO frp_releases(version,published_at,prerelease,support,notes_url,fetched_at) VALUES(?,?,?,?,?,?)
-				ON CONFLICT(version) DO UPDATE SET published_at=excluded.published_at,prerelease=excluded.prerelease,
-				support=excluded.support,notes_url=excluded.notes_url,fetched_at=excluded.fetched_at`,
-				e.Version, store.Millis(*e.PublishedAt), e.Prerelease, e.Support, e.NotesURL, s.succeeded.Int64)
+			if f.failure != nil {
+				partial = true
+				retryAt = max(retryAt, f.failure.retryAt)
+			}
+			quarantined, err := m.saveRelease(workCtx, tx, f)
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM frp_release_assets WHERE version=?`, e.Version); err != nil {
-				return err
-			}
-			for arch, sum := range f.assets {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO frp_release_assets(version,os,arch,file_name,sha256) VALUES(?,'linux',?,?,?)`, e.Version, arch, archiveName(e.Version, arch), sum); err != nil {
-					return err
-				}
+			if quarantined {
+				changed = append(changed, f.entry.Version)
 			}
 		}
-		return s.save(ctx, tx)
+		s.hasCatalog = true
+		if partial {
+			// 下一次不可 304：补齐当前窗口的坏版本，不影响本次已通过验证的版本。
+			s.etag, s.modified = "", ""
+			s = s.backoff(m.now(), "partial_refresh", retryAt)
+		} else {
+			if code != http.StatusNotModified {
+				s.etag, s.modified = "", ""
+				if etag := headers.Get("ETag"); len(etag) <= 256 && strings.HasSuffix(etag, `"`) {
+					s.etag = etag
+				}
+				if date, err := http.ParseTime(headers.Get("Last-Modified")); err == nil {
+					s.modified = date.UTC().Format(http.TimeFormat)
+				}
+			}
+			now := m.now()
+			s.status, s.failures, s.succeeded, s.retryAt = "fresh", 0, sql.NullInt64{Valid: true, Int64: store.Millis(now)}, store.Millis(now.Add(time.Minute))
+		}
+		return s.save(workCtx, tx)
 	})
 	if err != nil {
 		return before, err
 	}
+	for _, v := range changed {
+		m.Log.Warn("frp 官方校验值变化，已禁止安装", "version", v)
+		if m.Bus != nil {
+			m.Bus.Publish(ReleaseChecksumChanged, v, map[string]string{"version": v, "support": "blocked", "reason": "checksum_changed"})
+		}
+	}
 	return s, nil
+}
+
+func (m *Module) saveRelease(ctx context.Context, tx *sql.Tx, f fetchedRelease) (bool, error) {
+	e := f.entry
+	var published any
+	if e.PublishedAt != nil {
+		published = store.Millis(*e.PublishedAt)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO frp_releases(version,published_at,prerelease,support,notes_url,fetched_at) VALUES(?,?,?,?,?,?)
+		ON CONFLICT(version) DO UPDATE SET published_at=COALESCE(excluded.published_at,frp_releases.published_at),
+		prerelease=excluded.prerelease,support=CASE WHEN EXISTS(SELECT 1 FROM frp_release_issues i WHERE i.version=excluded.version AND i.reason='checksum_changed')
+			THEN 'blocked' ELSE excluded.support END, notes_url=excluded.notes_url, fetched_at=excluded.fetched_at`,
+		e.Version, published, e.Prerelease, e.Support, e.NotesURL, store.Millis(m.now()))
+	if err != nil {
+		return false, err
+	}
+	var oldIssue string
+	err = tx.QueryRowContext(ctx, `SELECT reason FROM frp_release_issues WHERE version=?`, e.Version).Scan(&oldIssue)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if oldIssue == "checksum_changed" {
+		return false, nil
+	} // 永久隔离；上游恢复旧值也不会自动解除。
+	mismatch := false
+	for _, arch := range linuxArches {
+		sum, digest := f.assets[arch], f.digests[arch]
+		if sum == "" && digest == "" {
+			continue
+		}
+		var old string
+		err := tx.QueryRowContext(ctx, `SELECT sha256 FROM frp_release_assets WHERE version=? AND os='linux' AND arch=?`, e.Version, arch).Scan(&old)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if old != "" && ((sum != "" && sum != old) || (digest != "" && digest != old)) {
+			mismatch = true
+		}
+		if e.Version == version.BaselineFRP {
+			if pinned, ok := m.baselineAsset("linux", arch); ok && ((sum != "" && sum != pinned.SHA256) || (digest != "" && digest != pinned.SHA256)) {
+				mismatch = true
+			}
+		}
+	}
+	if mismatch {
+		if _, err := tx.ExecContext(ctx, `UPDATE frp_releases SET support='blocked' WHERE version=?`, e.Version); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO frp_release_issues(version,reason) VALUES(?,'checksum_changed') ON CONFLICT(version) DO UPDATE SET reason=excluded.reason`, e.Version); err != nil {
+			return false, err
+		}
+		if m.Audit != nil {
+			if err := m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "system", Action: "release.checksum_changed", TargetType: "release", TargetID: e.Version, Detail: map[string]any{"version": e.Version}}); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if f.failure != nil {
+		if f.failure.status == "invalid_response" {
+			_, err := tx.ExecContext(ctx, `INSERT INTO frp_release_issues(version,reason) VALUES(?,'invalid_release') ON CONFLICT(version) DO UPDATE SET reason=excluded.reason`, e.Version)
+			return false, err
+		}
+		// 对临时传输问题保留可用缓存；未曾验证的版本没有可安装资产。
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM frp_release_issues WHERE version=?`, e.Version); err != nil {
+		return false, err
+	}
+	for arch, sum := range f.assets {
+		if e.Version == version.BaselineFRP {
+			if pinned, ok := m.baselineAsset("linux", arch); !ok || pinned.SHA256 != sum {
+				continue
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO frp_release_assets(version,os,arch,file_name,sha256) VALUES(?,'linux',?,?,?) ON CONFLICT(version,os,arch) DO NOTHING`, e.Version, arch, archiveName(e.Version, arch), sum); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func (m *Module) refreshLoop(ctx context.Context) {
@@ -431,7 +593,10 @@ func (m *Module) refreshLoop(ctx context.Context) {
 func (m *Module) refreshReleases(w http.ResponseWriter, r *http.Request) error {
 	state, err := m.refresh(r.Context(), true)
 	if err != nil {
-		state.headers(w)
+		w.Header().Set("Cache-Control", "no-store")
+		if wait := state.retryAt - store.Millis(m.now()); wait > 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt((wait+999)/1000, 10))
+		}
 		return err
 	}
 	return m.listReleases(w, r)

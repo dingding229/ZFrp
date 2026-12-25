@@ -2,7 +2,6 @@ package release
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,7 +53,8 @@ func seedAsset(t *testing.T, db *store.DB, v string) {
 
 func seedInstance(t *testing.T, db *store.DB, nid, iid, platform, actual string) {
 	t.Helper()
-	execSQL(t, db, `INSERT INTO nodes(id,name,role,os,arch,created_at,updated_at) VALUES(?,?,'frps','linux',?,0,0) ON CONFLICT(id) DO NOTHING`, nid, nid, platform)
+	execSQL(t, db, `INSERT INTO nodes(id,name,role,os,arch,capabilities,created_at,updated_at) VALUES(?,?,'frps','linux',?,'["upgrade"]',0,0) ON CONFLICT(id) DO NOTHING`, nid, nid, platform)
+	execSQL(t, db, `INSERT INTO node_credentials(id,node_id,secret_hash,status,created_at) VALUES(?,?,?,'active',0) ON CONFLICT(id) DO NOTHING`, nid+"-cred", nid, []byte(nid))
 	execSQL(t, db, `INSERT INTO instances(id,node_id,kind,name,desired_version,actual_version,created_at,updated_at) VALUES(?,?,'frps',?,?,?,0,0)`, iid, nid, iid, minimumFRP, actual)
 }
 
@@ -140,39 +140,30 @@ func TestCatalogRefreshHTTPAndRestart(t *testing.T) {
 		return mock.Client().Transport.RoundTrip(copy)
 	})
 	newModule := func(db *store.DB) *Module {
-		m := New(Deps{DB: db})
+		m := New(Deps{DB: db, Baseline: fixtureBaseline})
 		m.upstream.Transport = transport
 		return m
 	}
 	m := newModule(db)
-	list := func(wantStatus string) []releaseEntry {
+	list := func(wantStatus, reason string) []releaseEntry {
 		t.Helper()
-		w := httptest.NewRecorder()
-		if err := m.listReleases(w, httptest.NewRequest("GET", "/frp-releases", nil)); err != nil {
-			t.Fatal(err)
+		out := readCatalog(t, m)
+		if out.CacheStatus != wantStatus || reasonOf(out) != reason {
+			t.Fatalf("status=%+v want %q %q", out, wantStatus, reason)
 		}
-		if got := w.Header().Get("X-Frp-Release-Status"); got != wantStatus {
-			t.Fatalf("status=%q want %q", got, wantStatus)
-		}
-		var data struct {
-			Items []releaseEntry `json:"items"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
-			t.Fatal(err)
-		}
-		return data.Items
+		return out.Items
 	}
-	if got := list("empty"); len(got) != 1 || got[0].Version != "0.45.0" || got[0].Support != "blocked" {
+	if got := list("empty", ""); len(got) != 2 || got[0].Support != "baseline" || got[1].Version != "0.45.0" || got[1].Support != "blocked" {
 		t.Fatal(got)
 	}
 	w := httptest.NewRecorder()
 	if err := m.refreshReleases(w, httptest.NewRequest("POST", "/frp-releases/refresh", nil)); err != nil {
 		t.Fatal(err)
 	}
-	if w.Code != 200 || w.Header().Get("X-Frp-Release-Last-Success") == "" {
+	if w.Code != 200 || readCatalog(t, m).LastSuccessAt == nil || w.Header().Get("X-Frp-Release-Last-Success") != "" {
 		t.Fatal(w.Result())
 	}
-	items := list("fresh")
+	items := list("fresh", "")
 	if len(items) != 5 || items[0].Version != "0.73.0" || items[0].Support != "untested" || items[1].Support != "baseline" || !items[4].Prerelease || items[2].Support != "blocked" {
 		t.Fatal(items)
 	}
@@ -200,7 +191,7 @@ func TestCatalogRefreshHTTPAndRestart(t *testing.T) {
 		mode, status string
 		wantError    bool
 	}{
-		{"cached", "fresh", false}, {"rate_limited", "rate_limited", true}, {"unavailable", "unavailable", true}, {"malformed", "invalid_response", true}, {"bad_sum", "invalid_response", true},
+		{"cached", "", false}, {"rate_limited", "rate_limited", true}, {"unavailable", "unavailable", true}, {"malformed", "invalid_response", true}, {"bad_sum", "partial_refresh", false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			mode.Store(tc.mode)
@@ -210,13 +201,17 @@ func TestCatalogRefreshHTTPAndRestart(t *testing.T) {
 			if (err != nil) != tc.wantError || (err != nil && apierr.From(err).Status != http.StatusBadGateway) {
 				t.Fatal(err)
 			}
-			if got := list(tc.status); len(got) != len(items) {
+			cacheStatus := "fresh"
+			if tc.status != "" {
+				cacheStatus = "stale"
+			}
+			if got := list(cacheStatus, tc.status); len(got) != len(items) {
 				t.Fatal(got)
 			}
 			if tc.mode == "cached" && checksums.Load() != 3 {
 				t.Fatal("304 fetched checksums")
 			}
-			if w.Header().Get("X-Frp-Release-Last-Success") == "" {
+			if readCatalog(t, m).LastSuccessAt == nil {
 				t.Fatal("successful cache timestamp lost")
 			}
 			if tc.mode == "rate_limited" {
@@ -294,7 +289,14 @@ func (g *fakeGateway) Call(context.Context, string, protocol.Type, any) (protoco
 func (g *fakeGateway) Handle(typ protocol.Type, h node.MessageHandler) { g.handlers[typ] = h }
 func (g *fakeGateway) OnConnect(node.ConnectHandler)                   {}
 
-type fakeEnqueuer struct{ calls map[string]int }
+type fakeEnqueuer struct {
+	calls    map[string]int
+	readyErr error
+	fail     map[string]error
+	now      func() time.Time
+}
+
+func (f *fakeEnqueuer) CheckUpgrade(context.Context) error { return f.readyErr }
 
 func (f *fakeEnqueuer) Upgrade(ctx context.Context, q store.Querier, job, iid, v string) (string, error) {
 	f.calls[iid]++
@@ -303,8 +305,15 @@ func (f *fakeEnqueuer) Upgrade(ctx context.Context, q store.Querier, job, iid, v
 		return "", err
 	}
 	cid := job + "-" + iid
-	_, err := q.ExecContext(ctx, `INSERT INTO node_commands(id,node_id,type,payload_enc,status,created_at,expires_at) VALUES(?,?,?,?,'pending',0,?)`,
-		cid, nid, protocol.TypeInstanceUpgrade, []byte(v), store.Millis(time.Now().Add(time.Hour)))
+	now := time.Now()
+	if f.now != nil {
+		now = f.now()
+	}
+	_, err := q.ExecContext(ctx, `INSERT INTO node_commands(id,node_id,type,payload_enc,status,created_at,expires_at) VALUES(?,?,?,?,'pending',?,?)`,
+		cid, nid, protocol.TypeInstanceUpgrade, []byte(v), store.Millis(now), store.Millis(now.Add(time.Hour)))
+	if f.fail[iid] != nil && err == nil {
+		return "", f.fail[iid]
+	}
 	if err == nil && iid == "i-reject" {
 		return "", apierr.Conflict("agent_unsupported", "not safe to expose detail")
 	}
@@ -419,8 +428,13 @@ func TestUpgradeBatchPersistsAndDoesNotReenqueue(t *testing.T) {
 		}
 	}
 	outcomes, err := m.UpgradeOutcomes(ctx)
-	if err != nil || len(outcomes) != 1 || outcomes[0].ID != job.ID || outcomes[0].Status != "failed" {
+	if err != nil || len(outcomes) != len(want) {
 		t.Fatal(outcomes, err)
+	}
+	for _, o := range outcomes {
+		if o.ID != job.ID || o.FinishedAt.IsZero() || o.Status != want[o.InstanceID] || o.Name == "" {
+			t.Fatal(o)
+		}
 	}
 	terminals := map[string]int{}
 	for len(sub.C) > 0 {
