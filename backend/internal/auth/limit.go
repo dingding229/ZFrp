@@ -59,6 +59,10 @@ func (a *attemptReservation) release(ctx context.Context) {
 
 // 不读取转发头；未登录使用入口核验过的源地址，二次确认使用独立的会话桶。
 func (m *Module) reserveAttempt(w http.ResponseWriter, r *http.Request, scope string) (*attemptReservation, error) {
+	return m.reserveWithFactor(w, r, scope, "")
+}
+
+func (m *Module) reserveWithFactor(w http.ResponseWriter, r *http.Request, scope, code string) (*attemptReservation, error) {
 	ctx := r.Context()
 	ip := sourceKey(httpapi.ClientIP(ctx))
 	key := ip
@@ -67,17 +71,34 @@ func (m *Module) reserveAttempt(w http.ResponseWriter, r *http.Request, scope st
 	} else if scope != "" {
 		key = scope + ":" + ip
 	}
-	window, err := attemptBlock(ctx, m.DB, key, time.Now())
+	var factorBlocked bool
+	blocked := func(q store.Querier, now time.Time) (time.Duration, error) {
+		if shortFactor(code) {
+			wait, err := attemptBlock(ctx, q, factorWaitKey(ctx), now)
+			if err != nil || wait > 0 {
+				factorBlocked = wait > 0
+				return wait, err
+			}
+		}
+		return attemptBlock(ctx, q, key, now)
+	}
+	deny := func(wait time.Duration) error {
+		if factorBlocked {
+			return m.rateLimitReply(w, ip, wait, factorWaitMessage)
+		}
+		return m.denyAttempt(w, ip, wait)
+	}
+	window, err := blocked(m.DB, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	if window > 0 {
-		return nil, m.denyAttempt(w, ip, window)
+		return nil, deny(window)
 	}
 	a := &attemptReservation{m: m}
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		now := time.Now()
-		window, err = attemptBlock(ctx, tx, key, now)
+		window, err = blocked(tx, now)
 		if err != nil || window > 0 {
 			return err
 		}
@@ -85,7 +106,7 @@ func (m *Module) reserveAttempt(w http.ResponseWriter, r *http.Request, scope st
 			key, store.Millis(now), store.Millis(now.Add(pendingAttemptTTL))).Scan(&a.id)
 	})
 	if err == nil && window > 0 {
-		return nil, m.denyAttempt(w, ip, window)
+		return nil, deny(window)
 	}
 	return a, err
 }
@@ -105,9 +126,45 @@ func attemptBlock(ctx context.Context, q store.Querier, key string, now time.Tim
 }
 
 func (m *Module) denyAttempt(w http.ResponseWriter, ip string, wait time.Duration) error {
+	return m.rateLimitReply(w, ip, wait, "尝试过多，请稍后再试")
+}
+
+func (m *Module) rateLimitReply(w http.ResponseWriter, ip string, wait time.Duration, message string) error {
 	m.throttle.note(ip, true)
 	w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
-	return apierr.New(http.StatusTooManyRequests, "rate_limited", "尝试过多，请稍后再试")
+	return apierr.New(http.StatusTooManyRequests, "rate_limited", message)
+}
+
+const factorWaitMessage = "两步验证码尝试过多，请稍后重试，或使用一次性恢复码"
+
+func shortFactor(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for i := range len(code) {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func factorWaitKey(ctx context.Context) string {
+	if sid := httpapi.PrincipalFrom(ctx).SessionID; sid != "" {
+		return "factor_wait:session:" + sid
+	}
+	return "factor_wait:" + sourceKey(httpapi.ClientIP(ctx))
+}
+
+func (m *Module) chargeFactorWait(w http.ResponseWriter, r *http.Request, a *attemptReservation, wait time.Duration) error {
+	a.kept = true
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if _, err := m.DB.ExecContext(ctx, `UPDATE login_attempts SET ip=?,reserved_until=NULL WHERE id=?`, factorWaitKey(ctx), a.id); err != nil {
+		return err
+	}
+	a.settled = true
+	return m.rateLimitReply(w, sourceKey(httpapi.ClientIP(ctx)), wait, factorWaitMessage)
 }
 
 const factorBurst = 8
@@ -155,7 +212,7 @@ func resetFactorBackoff(ctx context.Context, q store.Querier) error {
 }
 
 func (m *Module) purge(ctx context.Context, now time.Time) error {
-	for range 16 {
+	for {
 		var n1, n2 int64
 		err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 			a, err := tx.ExecContext(ctx, `DELETE FROM login_attempts WHERE id IN (SELECT id FROM login_attempts WHERE created_at<=? ORDER BY created_at LIMIT 1000)`, store.Millis(now.Add(-attemptRetention)))
@@ -180,6 +237,13 @@ func (m *Module) purge(ctx context.Context, now time.Time) error {
 		if err != nil || (n1 < 1000 && n2 < 1000) {
 			return err
 		}
+		// 有积压继续清理；批间让出写锁并允许服务退出。
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return nil
 }

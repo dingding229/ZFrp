@@ -115,6 +115,8 @@ func (m *Module) PruneAuditBefore(ctx context.Context, q store.Querier, cutoff t
 // 记录已经完成但被拒绝的验证；绝不带凭证内容。
 func (m *Module) auditedRejection(ctx context.Context, attempt *attemptReservation, action string, rejected error) error {
 	attempt.kept = true
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
 	var omitted bool
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := attempt.retain(ctx, tx); err != nil {

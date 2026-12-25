@@ -196,7 +196,7 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 			return m.denyAttempt(w, source, window)
 		}
 	}
-	attempt, err := m.reserveAttempt(w, r, "")
+	attempt, err := m.reserveWithFactor(w, r, "", body.TOTPCode)
 	if err != nil {
 		return err
 	}
@@ -209,12 +209,22 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	claimed, actual := sha256.Sum256([]byte(body.Username)), sha256.Sum256([]byte(a.username))
-	matched := subtle.ConstantTimeCompare(claimed[:], actual[:]) & checkPassword(a.hash, body.Password)
+	matched := subtle.ConstantTimeCompare(claimed[:], actual[:]) & m.passwordCheck(a.hash, body.Password)
 	m.releasePassword()
+	if matched != 1 {
+		if m.Bus != nil {
+			m.Bus.Publish(events.LoginFailed, "", nil)
+		}
+		return m.auditedRejection(ctx, attempt, "auth.login", invalidCredentials())
+	}
+	if err := ctx.Err(); err != nil {
+		return m.auditedRejection(ctx, attempt, "auth.login_abandoned", err)
+	}
 	var session issuedSession
 	var rejected error
 	var omitted bool
 	var wait time.Duration
+	var factorWait bool
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		current, err := readAdmin(ctx, tx)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -230,9 +240,6 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 			var err error
 			omitted, err = m.recordAuthFailure(ctx, tx, action)
 			return err
-		}
-		if matched != 1 {
-			return fail("auth.login", invalidCredentials(), true)
 		}
 		if current != a {
 			rejected = invalidCredentials()
@@ -252,7 +259,7 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 				return fail("auth.login_challenge", apierr.New(http.StatusUnauthorized, "totp_required", "需要两步验证码"), false)
 			}
 			factor, delay, err := m.verifyFactor(ctx, tx, body.TOTPCode)
-			wait = delay
+			wait, factorWait = delay, delay > 0
 			if err != nil || wait > 0 {
 				return err
 			}
@@ -268,7 +275,13 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) error {
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.login", TargetType: "session", TargetID: session.id, Detail: detail})
 	})
 	if err != nil {
+		if ctx.Err() != nil && !attempt.kept {
+			return m.auditedRejection(ctx, attempt, "auth.login_abandoned", ctx.Err())
+		}
 		return err
+	}
+	if factorWait {
+		return m.chargeFactorWait(w, r, attempt, wait)
 	}
 	if wait > 0 {
 		return m.denyAttempt(w, source, wait)

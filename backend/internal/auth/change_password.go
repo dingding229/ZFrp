@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
-	"github.com/dingding229/ZFrp/backend/internal/httpapi"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -77,7 +76,10 @@ func (m *Module) confirmOperation(w http.ResponseWriter, r *http.Request, passwo
 	if err := sessionActive(ctx, m.DB); err != nil {
 		return err
 	}
-	a, err := m.reserveAttempt(w, r, "")
+	if !sensitive {
+		code = ""
+	}
+	a, err := m.reserveWithFactor(w, r, "", code)
 	if err != nil {
 		return err
 	}
@@ -109,7 +111,7 @@ func (m *Module) confirmOperation(w http.ResponseWriter, r *http.Request, passwo
 		return err
 	}
 	if wait > 0 {
-		return m.denyAttempt(w, sourceKey(httpapi.ClientIP(ctx)), wait)
+		return m.chargeFactorWait(w, r, a, wait)
 	}
 	if rejected != nil {
 		return m.auditedRejection(ctx, a, action, rejected)

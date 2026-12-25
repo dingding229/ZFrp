@@ -45,6 +45,7 @@ type Module struct {
 	passwordSlots      chan struct{}
 	passwordAdmission  chan struct{}
 	totpClock          func() time.Time
+	passwordCheck      func(hash, password string) int
 	throttle           throttleState
 	lastSeenWarning    atomic.Int64
 }
@@ -61,7 +62,7 @@ func New(d Deps) *Module {
 	if code == "" {
 		code = randomToken(24)
 	}
-	return &Module{Deps: d, setupCode: code, generatedSetupCode: generated, passwordSlots: make(chan struct{}, 2), passwordAdmission: make(chan struct{}, 10)}
+	return &Module{Deps: d, setupCode: code, generatedSetupCode: generated, passwordSlots: make(chan struct{}, 2), passwordAdmission: make(chan struct{}, 10), passwordCheck: checkPassword}
 }
 
 func (m *Module) Routes(r httpapi.Router) {

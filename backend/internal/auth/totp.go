@@ -103,7 +103,7 @@ func (m *Module) consumeFactor(ctx context.Context, tx *sql.Tx, code string, now
 // 全局退避仅覆盖可猜测的短验证码；高熵一次性恢复码可用于恢复访问。
 func (m *Module) verifyFactor(ctx context.Context, tx *sql.Tx, code string) (string, time.Duration, error) {
 	method := "totp"
-	short := len(code) == 6 && strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) == -1
+	short := shortFactor(code)
 	if len(code) == tokenEncoding.EncodedLen(16) {
 		method = "recovery_code"
 	}
@@ -277,7 +277,7 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 	if err := readAuthJSON(r, &body); err != nil {
 		return err
 	}
-	attempt, err := m.reserveAttempt(w, r, "")
+	attempt, err := m.reserveWithFactor(w, r, "", body.Code)
 	if err != nil {
 		return err
 	}
@@ -322,7 +322,7 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if wait > 0 {
-		return m.denyAttempt(w, sourceKey(httpapi.ClientIP(ctx)), wait)
+		return m.chargeFactorWait(w, r, attempt, wait)
 	}
 	if factorInvalid {
 		return m.auditedRejection(ctx, attempt, "auth.totp_disable", credentialField("code", "invalid_totp", "验证码或恢复码无效"))
@@ -340,10 +340,13 @@ func (m *Module) confirmPassword(w http.ResponseWriter, r *http.Request, attempt
 	if err := m.acquireForRequest(w, r); err != nil {
 		return a, err
 	}
-	ok := checkPassword(a.hash, password)
+	ok := m.passwordCheck(a.hash, password)
 	m.releasePassword()
 	if ok != 1 {
 		return a, m.auditedRejection(ctx, attempt, action, credentialField(field, "invalid_credentials", "当前密码错误"))
+	}
+	if err := ctx.Err(); err != nil {
+		return a, m.auditedRejection(ctx, attempt, action, err)
 	}
 	return a, nil
 }
