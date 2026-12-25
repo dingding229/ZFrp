@@ -634,6 +634,9 @@ export interface paths {
         /**
          * 读取 frp 日志
          * @description 日志保存在设备上，需要节点在线。
+         *
+         *     与实时推送衔接：先订阅 `logs:<实例 ID>`，再取最新一页，按 `LogLine.id` 去重合并。重连后，或 `LogChunk.dropped` 大于 0 时，
+         *     重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
          */
         get: operations["getInstanceLogs"];
         put?: never;
@@ -780,6 +783,7 @@ export interface paths {
         /**
          * 保存前检查冲突
          * @description 只检查，不保留端口；保存时仍会再次检查。
+         *     只覆盖请求中的字段；认证、Host 改写、头和组密钥在组内是否一致，由保存时检查。
          */
         post: operations["checkTunnel"];
         delete?: never;
@@ -883,6 +887,9 @@ export interface paths {
         /**
          * 流量曲线
          * @description 缺少数据的时间段不返回对应点，前端不要当作 0。
+         *
+         *     `from` 向下对齐到所在时间段的起点，`to` 为不含的上界。`hour` 按整点，`day` 按面板时区的自然日；“近 7 天”是含今天在内的 7 个自然日。
+         *     后端负责对齐，前端也应传对齐后的值，避免把首尾时间段误当成缺失。
          */
         get: operations["getTraffic"];
         put?: never;
@@ -1079,7 +1086,7 @@ export interface paths {
         put?: never;
         /**
          * 从备份恢复
-         * @description 先完整校验，再自动备份当前数据，最后重启面板使其生效。会话 Cookie 随之失效，需要重新登录。
+         * @description 先完整校验，再自动备份当前数据，最后重启面板使其生效。恢复成功后所有会话失效，需要重新登录。
          *     最大 1 GiB。
          */
         post: operations["restoreBackup"];
@@ -1659,7 +1666,7 @@ export interface components {
             response_headers: string[];
             plugin_request_headers: string[];
         };
-        /** @description frpc 客户端插件；使用后不填 local_ip 与 local_port */
+        /** @description frpc 客户端插件；使用后不填 local_ip 与 local_port。udp、sudp 不能使用插件，也不能与 `health_check` 同时设置 */
         TunnelPlugin: {
             /** @enum {string} */
             type: "http_proxy" | "socks5" | "static_file" | "unix_domain_socket" | "http2https" | "https2http" | "https2https" | "http2http" | "tls2raw";
@@ -1671,9 +1678,9 @@ export interface components {
             username?: string;
             host_header_rewrite?: string;
             enable_http2?: boolean;
-            /** @description 设备上的证书路径 */
+            /** @description 设备上的证书路径；与 key_path 同时填写，或同时留空使用 frp 自签名证书 */
             crt_path?: string;
-            /** @description 设备上的私钥路径 */
+            /** @description 设备上的私钥路径；要求同 crt_path */
             key_path?: string;
         };
         TunnelOptions: {
@@ -1685,6 +1692,7 @@ export interface components {
             bandwidth_limit_mode?: "client" | "server";
             /** @enum {string} */
             proxy_protocol_version?: "v1" | "v2";
+            /** @description 使用插件时不能设置 */
             health_check?: {
                 /** @enum {string} */
                 type: "tcp" | "http";
@@ -1709,6 +1717,7 @@ export interface components {
             secret_key?: string;
             http_password?: string;
             lb_group_key?: string;
+            /** @description 设置时 options.plugin.username 必填 */
             plugin_password?: string;
             /** @description 仅 http，转发给内网服务时设置 */
             request_headers?: components["schemas"]["HeaderValues"];
@@ -1730,9 +1739,13 @@ export interface components {
             custom_domains?: string[];
             /** @description http、https、tcpmux；不含点和星号 */
             subdomain?: string | null;
-            /** @description 负载均衡组，同组隧道可共用端口或域名 */
+            /** @description 负载均衡组，同组隧道可共用端口或域名。仅 tcp、http、https、tcpmux；frp 会忽略其他类型的分组，因此直接拒绝 */
             lb_group?: string;
             remark?: string;
+            /**
+             * @description 修改时整体替换，不与原值合并，需提交全部要保留的选项；不提交 `options` 则保持不变。
+             *     提交的 `options` 中省略 `http_user` 即关闭网站认证，并清除已保存的 `http_password`
+             */
             options?: components["schemas"]["TunnelOptions"];
         };
         Tunnel: components["schemas"]["TunnelFields"] & {
@@ -1766,6 +1779,17 @@ export interface components {
         };
         TunnelPatch: components["schemas"]["TunnelFields"] & {
             secrets?: components["schemas"]["TunnelSecrets"];
+            /**
+             * @description 省略时为 false。为 true 时，把本次修改涉及的组共享字段同步到同一负载均衡组的全部隧道：端口、域名、路径、组密钥、
+             *     http 与 tcpmux 的认证、Host 改写、请求头与响应头。全部成功或全部不改。
+             *     隧道必须原本就在组内；不能同时加入、退出或更换 `lb_group`，否则返回 422 `validation_failed`。
+             */
+            apply_to_group?: boolean;
+            /**
+             * Format: date-time
+             * @description 编辑前读到的 updated_at，原样传回；与当前值不同则拒绝，避免覆盖他处的修改
+             */
+            expected_updated_at?: string;
         };
         TunnelCheckRequest: {
             frpc_id: string;
@@ -1779,6 +1803,11 @@ export interface components {
             lb_group?: string;
             locations?: string[];
             route_by_http_user?: string;
+            /**
+             * @description 省略时为 false。为 true 时，按 `exclude_tunnel_id` 所在组整组修改后的最终状态检查，与保存时的 `apply_to_group` 对应。
+             *     为 false 且只与原组组员不一致时，结果为 `lb_group_mismatch`，并逐条列出受影响的隧道
+             */
+            apply_to_group?: boolean;
         };
         TunnelCheckResult: {
             ok: boolean;
@@ -1787,8 +1816,9 @@ export interface components {
             conflicts: {
                 field: string;
                 /** @enum {string} */
-                code: "port_conflict" | "port_not_allowed" | "port_reserved" | "domain_conflict" | "domain_not_allowed" | "name_conflict" | "feature_disabled";
+                code: "port_conflict" | "port_not_allowed" | "port_reserved" | "domain_conflict" | "domain_not_allowed" | "name_conflict" | "feature_disabled" | "lb_group_mismatch";
                 message: string;
+                /** @description 与之冲突的隧道；lb_group_mismatch 时为受影响的同组隧道，只在组名和类型都未变时出现 */
                 tunnel_id?: string | null;
             }[];
         };
@@ -1850,8 +1880,11 @@ export interface components {
         };
         VisitorPatch: components["schemas"]["VisitorFields"] & Record<string, never>;
         LogLine: {
+            /** @description 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小 */
+            id: string;
             /** Format: date-time */
             time?: string | null;
+            /** @description 该行没有级别时为空 */
             level?: string;
             /** @description 已脱敏的原始文本，必须按纯文本显示 */
             text: string;
@@ -3066,7 +3099,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description 节点离线（`node_offline`） */
+            /** @description 节点离线（`node_offline`）、还没有生效的配置（`not_deployed`）或正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3157,8 +3190,9 @@ export interface operations {
                 /** @description 上一页返回的 next_cursor；为空则取最新日志 */
                 cursor?: string;
                 limit?: number;
+                /** @description 该级别及以上，如 warn 包含 error；省略则全部。没有级别的行（如堆栈续行）沿用上一条有级别的行 */
                 level?: "trace" | "debug" | "info" | "warn" | "error";
-                /** @description 包含的文字 */
+                /** @description 包含的文字，不区分大小写，按纯文本匹配，不支持正则 */
                 q?: string;
             };
             header?: never;
@@ -3235,7 +3269,10 @@ export interface operations {
                     "application/json": components["schemas"]["Frps"];
                 };
             };
-            /** @description 名称或监听端口冲突（`name_conflict`、`port_conflict`） */
+            /**
+             * @description - `name_conflict`、`port_conflict`：名称重复，或监听端口与自身、同一节点其他 frps 冲突
+             *     - `tunnels_affected`：监听端口已被同一节点上的访问端占用，`error.fields` 的 `field` 为访问端 ID
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3324,7 +3361,13 @@ export interface operations {
                     "application/json": components["schemas"]["Frps"];
                 };
             };
-            /** @description 与现有隧道冲突（`tunnels_affected`），`error.fields` 列出受影响的隧道 */
+            /**
+             * @description - `tunnels_affected`：与现有隧道或同一节点上的访问端冲突。`error.fields` 的 `field` 是隧道 ID 或访问端 ID，
+             *       两类 ID 不会重复，按 ID 在 `/tunnels` 与 `/visitors` 中查找即可区分；不能当作请求中的字段名
+             *     - `clients_affected`：正在使用的连接方式会不可用，`error.fields` 列出受影响的 frpc
+             *     - `port_conflict`：与自身或同一节点其他 frps 的端口冲突
+             *     - `name_conflict`、`deleting`
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3687,7 +3730,11 @@ export interface operations {
                     "application/json": components["schemas"]["Tunnel"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`） */
+            /**
+             * @description - `port_conflict`、`domain_conflict`、`name_conflict`：与其他隧道冲突，包括改入另一个组而与其组员不一致、组名已被其他类型占用
+             *     - `lb_group_mismatch`：组名未变，但会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试
+             *     - `stale_object`：隧道在读取之后已被修改，需重新加载
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4259,6 +4306,8 @@ export interface operations {
                     passphrase: string;
                     /** @description 当前管理员密码 */
                     admin_password: string;
+                    /** @description 6 位验证码或一次性恢复码；当前管理员已启用两步验证时必填 */
+                    totp_code?: string;
                     /** Format: binary */
                     file: string;
                 };
@@ -4272,7 +4321,10 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description 口令错误、文件损坏或来自更新版本（`invalid_backup`） */
+            /**
+             * @description - `invalid_backup`：口令错误、文件损坏或来自更新版本
+             *     - `validation_failed`：字段缺少或错误，`error.fields` 标明字段；两步验证缺少或错误时为 `totp_code`
+             */
             422: {
                 headers: {
                     [name: string]: unknown;
