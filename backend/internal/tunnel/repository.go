@@ -81,9 +81,14 @@ func (m *Module) open(t *tunnelRow) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(p, &t.Secrets)
+	var decoded secrets
+	if err := json.Unmarshal(p, &decoded); err != nil {
+		return err
+	}
+	t.Secrets = decoded
+	return nil
 }
-func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t tunnelRow, create bool) error {
+func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t *tunnelRow, create bool) error {
 	opt, err := json.Marshal(t.Options)
 	if err != nil {
 		return err
@@ -114,6 +119,7 @@ func (m *Module) writeTunnel(ctx context.Context, q store.Querier, t tunnelRow, 
 			return err
 		}
 	}
+	t.sealed = sealed
 	return nil
 }
 func writeVisitor(ctx context.Context, q store.Querier, v visitorRow, create bool) error {

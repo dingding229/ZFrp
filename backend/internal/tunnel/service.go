@@ -122,7 +122,7 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				}
 			}
 			t.UpdatedAt = nowMillis()
-			if err := m.writeTunnel(ctx, tx, t, create); err != nil {
+			if err := m.writeTunnel(ctx, tx, &t, create); err != nil {
 				return err
 			}
 		}
