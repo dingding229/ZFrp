@@ -21,7 +21,7 @@ import { UPGRADE_ITEM_DESC, UPGRADE_ITEM_STEP_PERCENT } from './releaseMeta'
 type UpgradeJob = Schemas['UpgradeJob']
 type UpgradeJobItem = UpgradeJob['items'][number]
 
-const props = defineProps<{
+defineProps<{
   focusJobId: string | null
 }>()
 
@@ -35,6 +35,12 @@ const page = ref(1)
 const pageSize = ref(10)
 const total = ref(0)
 
+const consecutivePollFailures = ref(0)
+const lastUpdatedAt = ref<string | null>(null)
+
+let listFetchSeq = 0
+let listAbortCtrl: AbortController | null = null
+let listEpoch = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const activeJobs = computed(() =>
@@ -63,8 +69,15 @@ function progressStatus(item: UpgradeJobItem): 'default' | 'success' | 'warning'
 }
 
 async function fetchJobs(silent = false) {
-  if (!silent) loading.value = true
-  error.value = null
+  const seq = ++listFetchSeq
+  listAbortCtrl?.abort()
+  const controller = new AbortController()
+  listAbortCtrl = controller
+
+  if (!silent) {
+    loading.value = true
+    error.value = null
+  }
   try {
     const res = await unwrap(
       api.GET('/upgrades', {
@@ -74,18 +87,34 @@ async function fetchJobs(silent = false) {
             page_size: pageSize.value,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== listFetchSeq) return
     jobs.value = res.items
     total.value = res.total
+    listEpoch += 1
+    consecutivePollFailures.value = 0
+    lastUpdatedAt.value = new Date().toISOString()
+    if (silent) error.value = null
   } catch (err) {
-    if (!silent) error.value = err
+    if (seq !== listFetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (!silent) {
+      error.value = err
+    } else {
+      consecutivePollFailures.value += 1
+    }
   } finally {
-    if (!silent) loading.value = false
+    if (seq === listFetchSeq) {
+      if (!silent) loading.value = false
+      if (listAbortCtrl === controller) listAbortCtrl = null
+    }
   }
 }
 
 async function refreshSingleJob(jobId: string) {
+  const startEpoch = listEpoch
   refreshingId.value = jobId
   try {
     const updated = await unwrap(
@@ -93,17 +122,32 @@ async function refreshSingleJob(jobId: string) {
         params: { path: { id: jobId } },
       }),
     )
+    // 若在途期间全量列表刚完成刷新，放弃陈旧单任务响应避免进度倒退
+    if (listEpoch !== startEpoch) return
     const idx = jobs.value.findIndex((j) => j.id === jobId)
     if (idx >= 0) {
       jobs.value[idx] = updated
     } else if (page.value === 1) {
       jobs.value = [updated, ...jobs.value]
     }
+    consecutivePollFailures.value = 0
+    lastUpdatedAt.value = new Date().toISOString()
   } catch (err) {
     error.value = err
   } finally {
-    refreshingId.value = null
+    if (refreshingId.value === jobId) {
+      refreshingId.value = null
+    }
   }
+}
+
+function insertOrRefreshJob(job: UpgradeJob) {
+  page.value = 1
+  if (!jobs.value.some((j) => j.id === job.id)) {
+    jobs.value = [job, ...jobs.value].slice(0, pageSize.value)
+    total.value += 1
+  }
+  void fetchJobs()
 }
 
 function ensurePolling() {
@@ -120,15 +164,6 @@ function ensurePolling() {
 watch(activeJobs, () => {
   ensurePolling()
 })
-
-watch(
-  () => props.focusJobId,
-  (id) => {
-    if (!id) return
-    page.value = 1
-    void fetchJobs()
-  },
-)
 
 useRealtimeSubscription(['upgrade.changed'], {
   onEvent(event) {
@@ -148,13 +183,18 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  listAbortCtrl?.abort()
+  listAbortCtrl = null
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
   }
 })
 
-defineExpose({ refresh: () => fetchJobs() })
+defineExpose({
+  refresh: () => fetchJobs(),
+  insertOrRefreshJob,
+})
 </script>
 
 <template>
@@ -171,6 +211,12 @@ defineExpose({ refresh: () => fetchJobs() })
         刷新
       </NButton>
     </div>
+
+    <NAlert v-if="consecutivePollFailures >= 2" type="warning" class="stale-poll-alert">
+      进度自动刷新连续失败（{{ consecutivePollFailures }} 次），当前显示状态可能已过期
+      <template v-if="lastUpdatedAt">（上次更新：{{ formatDateTime(lastUpdatedAt) }}）</template>
+      ，请检查网络后点击右上角“刷新”。
+    </NAlert>
 
     <ErrorAlert :error="error" retryable @retry="fetchJobs()" />
 
@@ -279,7 +325,7 @@ defineExpose({ refresh: () => fetchJobs() })
                 </template>
                 <div>
                   <strong>已自动回退至 {{ item.from_version || '原版本' }}：</strong>
-                  <span>{{ item.error_message || '新版本校验或健康检查未通过，旧配置与隧道已恢复。' }}</span>
+                  <span>{{ item.error_message || '新版本校验或健康检查未通过，已自动回退到原版本。' }}</span>
                   <span v-if="item.error_code" class="mono err-code">（{{ item.error_code }}）</span>
                 </div>
               </NAlert>
@@ -330,6 +376,10 @@ defineExpose({ refresh: () => fetchJobs() })
 .jobs-summary {
   font-size: 13px;
   color: var(--zfrp-text-muted);
+}
+
+.stale-poll-alert {
+  margin-bottom: 0;
 }
 
 .jobs-list {

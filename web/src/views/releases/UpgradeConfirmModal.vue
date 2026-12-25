@@ -7,6 +7,7 @@ import {
   NIcon,
   NModal,
   NSpace,
+  NSpin,
   NTag,
   useMessage,
 } from 'naive-ui'
@@ -19,16 +20,21 @@ type FrpRelease = Schemas['FrpRelease']
 type InstanceItem = Schemas['Instance']
 type NodeItem = Schemas['Node']
 
+const MAX_UPGRADE_BATCH = 100
+
 const props = defineProps<{
   show: boolean
   release: FrpRelease | null
   instances: InstanceItem[]
   nodesMap: Record<string, NodeItem>
+  instancesLoading?: boolean
+  instancesError?: unknown
 }>()
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
   created: [job: Schemas['UpgradeJob']]
+  retryInstances: []
 }>()
 
 const message = useMessage()
@@ -44,16 +50,16 @@ function isInstanceOnline(ins: InstanceItem): boolean {
   return ins.state !== 'unknown'
 }
 
-function platformSupported(ins: InstanceItem): boolean {
-  if (!props.release || props.release.platforms.length === 0) return true
+function platformState(ins: InstanceItem): 'ok' | 'unknown' | 'unsupported' {
+  if (!props.release || props.release.platforms.length === 0) return 'ok'
   const node = props.nodesMap[ins.node_id]
-  if (!node) return true
+  if (!node || !node.os || !node.arch) return 'unknown'
   const platform = `${node.os}/${node.arch}`
-  return props.release.platforms.includes(platform)
+  return props.release.platforms.includes(platform) ? 'ok' : 'unsupported'
 }
 
 function isSelectable(ins: InstanceItem): boolean {
-  return isInstanceOnline(ins) && !ins.deleting && platformSupported(ins)
+  return isInstanceOnline(ins) && !ins.deleting && platformState(ins) !== 'unsupported'
 }
 
 const selectableInstances = computed(() => props.instances.filter(isSelectable))
@@ -61,14 +67,21 @@ const selectedInstances = computed(() =>
   props.instances.filter((ins) => selectedIds.value.includes(ins.id)),
 )
 const hasFrpsSelected = computed(() => selectedInstances.value.some((ins) => ins.kind === 'frps'))
+const hasUnknownPlatformSelected = computed(() =>
+  selectedInstances.value.some((ins) => platformState(ins) === 'unknown'),
+)
 const needsUntestedConfirm = computed(
   () => props.release?.support === 'untested' || Boolean(props.release?.prerelease),
 )
 
-const canProceedToConfirm = computed(() => selectedIds.value.length > 0)
+const overLimit = computed(() => selectedIds.value.length > MAX_UPGRADE_BATCH)
+const canProceedToConfirm = computed(
+  () => selectedIds.value.length > 0 && !overLimit.value && !props.instancesError,
+)
 const canSubmit = computed(
   () =>
     selectedIds.value.length > 0 &&
+    !overLimit.value &&
     (!needsUntestedConfirm.value || allowUntestedChecked.value),
 )
 
@@ -79,15 +92,17 @@ watch(
     step.value = 'select'
     error.value = null
     allowUntestedChecked.value = false
-    // 默认勾选在线且当前版本不同于目标版本的实例，方便批量切换
-    selectedIds.value = props.instances
-      .filter((ins) => isSelectable(ins) && ins.desired_version !== rel.version)
-      .map((ins) => ins.id)
+    // 默认不勾选，避免误全选导致大范围重启
+    selectedIds.value = []
   },
 )
 
 function toggleInstance(id: string, checked: boolean) {
   if (checked) {
+    if (selectedIds.value.length >= MAX_UPGRADE_BATCH) {
+      message.warning(`单次最多选择 ${MAX_UPGRADE_BATCH} 个实例，超出请分批切换`)
+      return
+    }
     if (!selectedIds.value.includes(id)) {
       selectedIds.value = [...selectedIds.value, id]
     }
@@ -97,7 +112,14 @@ function toggleInstance(id: string, checked: boolean) {
 }
 
 function selectAllOnline() {
-  selectedIds.value = selectableInstances.value.map((ins) => ins.id)
+  const candidates = selectableInstances.value.filter(
+    (ins) => ins.desired_version !== props.release?.version,
+  )
+  const pool = candidates.length > 0 ? candidates : selectableInstances.value
+  selectedIds.value = pool.slice(0, MAX_UPGRADE_BATCH).map((ins) => ins.id)
+  if (pool.length > MAX_UPGRADE_BATCH) {
+    message.info(`已按单次上限选中前 ${MAX_UPGRADE_BATCH} 个实例，其余请分批切换`)
+  }
 }
 
 function clearSelection() {
@@ -157,61 +179,81 @@ async function submitUpgrade() {
       </div>
 
       <template v-if="step === 'select'">
-        <div class="select-toolbar">
-          <span class="select-hint">
-            已选 {{ selectedIds.length }} / {{ instances.length }} 个实例（离线或不兼容平台不可选）
-          </span>
-          <NSpace size="small">
-            <NButton size="small" secondary :disabled="selectableInstances.length === 0" @click="selectAllOnline">
-              全选可用
-            </NButton>
-            <NButton size="small" quaternary :disabled="selectedIds.length === 0" @click="clearSelection">
-              清空
-            </NButton>
-          </NSpace>
-        </div>
+        <ErrorAlert
+          v-if="instancesError"
+          :error="instancesError"
+          title="加载实例列表失败"
+          retryable
+          @retry="emit('retryInstances')"
+        />
 
-        <div v-if="instances.length === 0" class="empty-instances">
-          当前暂无任何 frps / frpc 实例，请先创建实例后再进行版本管理。
-        </div>
-
-        <div v-else class="instance-pick-list">
-          <label
-            v-for="ins in instances"
-            :key="ins.id"
-            class="instance-pick-row"
-            :class="{ 'instance-pick-disabled': !isSelectable(ins) }"
-          >
-            <NCheckbox
-              :checked="selectedIds.includes(ins.id)"
-              :disabled="!isSelectable(ins)"
-              @update:checked="(checked) => toggleInstance(ins.id, checked)"
-            />
-            <div class="instance-pick-main">
-              <div class="instance-pick-title">
-                <NTag size="small" :bordered="false">{{ ins.kind }}</NTag>
-                <strong>{{ ins.name }}</strong>
-                <span class="instance-node-name">· {{ ins.node_name }}</span>
-                <span v-if="nodesMap[ins.node_id]" class="mono instance-platform">
-                  ({{ nodesMap[ins.node_id]?.os }}/{{ nodesMap[ins.node_id]?.arch }})
-                </span>
-              </div>
-              <div class="instance-pick-meta">
-                <span class="mono">
-                  当前：{{ ins.version || ins.desired_version || '未知' }}
-                  <template v-if="ins.desired_version === release.version">（已是目标版本）</template>
-                </span>
-                <StatusBadge kind="instance" :value="ins.state" />
-                <NTag v-if="!isInstanceOnline(ins)" size="small" type="warning">
-                  节点离线，不可选
-                </NTag>
-                <NTag v-else-if="!platformSupported(ins)" size="small" type="error">
-                  目标版本不支持该平台
-                </NTag>
-              </div>
+        <NSpin :show="Boolean(instancesLoading)">
+          <template v-if="!instancesError">
+            <div class="select-toolbar">
+              <span class="select-hint">
+                已选 {{ selectedIds.length }} / {{ instances.length }} 个实例（单次最多 {{ MAX_UPGRADE_BATCH }} 个；离线或不兼容平台不可选）
+              </span>
+              <NSpace size="small">
+                <NButton
+                  size="small"
+                  secondary
+                  :disabled="selectableInstances.length === 0"
+                  @click="selectAllOnline"
+                >
+                  一键选择待切换
+                </NButton>
+                <NButton size="small" quaternary :disabled="selectedIds.length === 0" @click="clearSelection">
+                  清空
+                </NButton>
+              </NSpace>
             </div>
-          </label>
-        </div>
+
+            <div v-if="!instancesLoading && instances.length === 0" class="empty-instances">
+              当前暂无任何 frps / frpc 实例，请先创建实例后再进行版本管理。
+            </div>
+
+            <div v-else class="instance-pick-list">
+              <label
+                v-for="ins in instances"
+                :key="ins.id"
+                class="instance-pick-row"
+                :class="{ 'instance-pick-disabled': !isSelectable(ins) }"
+              >
+                <NCheckbox
+                  :checked="selectedIds.includes(ins.id)"
+                  :disabled="!isSelectable(ins) || (!selectedIds.includes(ins.id) && selectedIds.length >= MAX_UPGRADE_BATCH)"
+                  @update:checked="(checked) => toggleInstance(ins.id, checked)"
+                />
+                <div class="instance-pick-main">
+                  <div class="instance-pick-title">
+                    <NTag size="small" :bordered="false">{{ ins.kind }}</NTag>
+                    <strong>{{ ins.name }}</strong>
+                    <span class="instance-node-name">· {{ ins.node_name }}</span>
+                    <span v-if="nodesMap[ins.node_id]" class="mono instance-platform">
+                      ({{ nodesMap[ins.node_id]?.os }}/{{ nodesMap[ins.node_id]?.arch }})
+                    </span>
+                  </div>
+                  <div class="instance-pick-meta">
+                    <span class="mono">
+                      当前：{{ ins.version || ins.desired_version || '未知' }}
+                      <template v-if="ins.desired_version === release.version">（已是目标版本）</template>
+                    </span>
+                    <StatusBadge kind="instance" :value="ins.state" />
+                    <NTag v-if="!isInstanceOnline(ins)" size="small" type="warning">
+                      节点离线，不可选
+                    </NTag>
+                    <NTag v-else-if="platformState(ins) === 'unsupported'" size="small" type="error">
+                      目标版本不支持该平台
+                    </NTag>
+                    <NTag v-else-if="platformState(ins) === 'unknown'" size="small" type="warning">
+                      节点架构未知
+                    </NTag>
+                  </div>
+                </div>
+              </label>
+            </div>
+          </template>
+        </NSpin>
       </template>
 
       <template v-else>
@@ -223,6 +265,9 @@ async function submitUpgrade() {
             <li>以下每个实例在切换时都会重启对应 frp 进程，所承载的隧道将短暂断开。</li>
             <li v-if="hasFrpsSelected">
               您选择了 <strong>frps 服务端</strong> 实例，切换期间所有连接到该 frps 的客户端隧道均会短暂重连。
+            </li>
+            <li v-if="hasUnknownPlatformSelected">
+              部分所选实例的节点架构信息未知，提交后将由服务端校验目标平台是否可用。
             </li>
             <li>切换采用逐个实例校验与健康检查；若新版本启动失败，agent 将自动回退到原版本与旧配置。</li>
           </ul>
@@ -304,6 +349,7 @@ async function submitUpgrade() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 8px;
 }
 
 .select-hint {

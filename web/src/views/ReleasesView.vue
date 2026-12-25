@@ -2,8 +2,8 @@
 import { NTabPane, NTabs } from 'naive-ui'
 import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
-import { PageHeader, ErrorAlert } from '@/components'
+import { api, unwrap, type Schemas } from '@/api/client'
+import { ErrorAlert, PageHeader } from '@/components'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
 import UpgradeConfirmModal from './releases/UpgradeConfirmModal.vue'
 import UpgradeJobsPanel from './releases/UpgradeJobsPanel.vue'
@@ -21,6 +21,7 @@ function parseTab(raw: unknown): ReleaseTab {
 const activeTab = ref<ReleaseTab>(parseTab(route.query.tab))
 const loadingReleases = ref(false)
 const releasesError = ref<unknown>(null)
+const loadingInstances = ref(false)
 const instancesError = ref<unknown>(null)
 const releases = ref<Schemas['FrpRelease'][]>([])
 const instances = ref<Schemas['Instance'][]>([])
@@ -62,35 +63,49 @@ async function fetchReleases() {
   }
 }
 
+async function fetchAllNodes(): Promise<Schemas['Node'][]> {
+  const all: Schemas['Node'][] = []
+  let page = 1
+  while (page <= 50) {
+    const res = await unwrap(api.GET('/nodes', { params: { query: { page, page_size: 100 } } }))
+    all.push(...res.items)
+    if (all.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return all
+}
+
 async function fetchInstancesAndNodes() {
+  loadingInstances.value = true
   instancesError.value = null
   const [insRes, nodesRes] = await Promise.all([
     unwrap(api.GET('/instances')).catch((err) => {
-      if (!isNotImplemented(err)) instancesError.value = err
+      instancesError.value = err
       return null
     }),
-    unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
+    fetchAllNodes().catch(() => null),
   ])
   if (insRes) instances.value = insRes.items
   if (nodesRes) {
     const map: Record<string, Schemas['Node']> = {}
-    for (const node of nodesRes.items) {
+    for (const node of nodesRes) {
       map[node.id] = node
     }
     nodesMap.value = map
   }
+  loadingInstances.value = false
 }
 
-async function openUpgradeModal(release: Schemas['FrpRelease']) {
+function openUpgradeModal(release: Schemas['FrpRelease']) {
   selectedRelease.value = release
-  await fetchInstancesAndNodes()
   confirmOpen.value = true
+  void fetchInstancesAndNodes()
 }
 
 function handleJobCreated(job: Schemas['UpgradeJob']) {
   focusJobId.value = job.id
   handleTabChange('jobs')
-  void jobsPanelRef.value?.refresh()
+  jobsPanelRef.value?.insertOrRefreshJob(job)
 }
 
 onMounted(() => {
@@ -136,6 +151,9 @@ onMounted(() => {
       :release="selectedRelease"
       :instances="instances"
       :nodes-map="nodesMap"
+      :instances-loading="loadingInstances"
+      :instances-error="instancesError"
+      @retry-instances="fetchInstancesAndNodes"
       @created="handleJobCreated"
     />
   </section>
