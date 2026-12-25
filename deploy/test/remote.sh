@@ -59,6 +59,7 @@ owner_file=$(git rev-parse --absolute-git-dir)/zfrp-test-owner
 if [ ! -s "$owner_file" ]; then od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$owner_file"; fi
 owner=$(cat "$owner_file")
 [[ $owner =~ ^[0-9a-f]{32}$ ]] || { echo "$owner_file 内容无效" >&2; exit 1; }
+locks=/run/lock/zfrp-test # 与 steps.sh 一致
 run=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 dir=$root/$task
 
@@ -72,6 +73,7 @@ on_server() { # 始终执行本机这一份脚本，不依赖服务器上的副�
 }
 
 # 同一任务互斥：用一条保持打开的连接持有锁，直到本脚本退出，覆盖同步、执行、拷回与清理。
+# 该连接意外中断后其他调用可以接管，但要等正在执行的步骤结束（步骤锁，见 steps.sh）才更换调用标识。
 holder= tmp=
 release() {
   { exec 8>&-; } 2>/dev/null || true
@@ -82,14 +84,17 @@ trap release EXIT
 acquire() {
   tmp=$(mktemp -d)
   mkfifo "$tmp/hold"
-  remote "exec 9>>'$root/.locks/$task.lock'; flock -n 9 || { echo busy; exit 1; }
-    printf %s '$run' >'$root/.locks/$task.run'; echo locked; cat >/dev/null" <"$tmp/hold" >"$tmp/state" &
+  remote "exec 9>>'$locks/$task.lock' 8>>'$locks/$task.step'; flock -n 9 || { echo busy; exit 1; }
+    flock -n 8 || { echo waiting; flock 8; }
+    printf %s '$run' >'$locks/$task.run'; exec 8>&-; echo locked; cat >/dev/null" <"$tmp/hold" >"$tmp/state" &
   holder=$!
   exec 8>"$tmp/hold"
-  for _ in $(seq 200); do
-    case $(cat "$tmp/state") in
+  local waiting=
+  while :; do
+    case $(tail -n 1 "$tmp/state") in
       locked) return ;;
       busy) echo "任务 $task 正在被另一次调用使用" >&2; exit 1 ;;
+      waiting) [ -n "$waiting" ] || { waiting=1; echo "等待上一次中断的调用结束当前步骤……"; } ;;
     esac
     kill -0 "$holder" 2>/dev/null || break
     sleep 0.1
@@ -107,7 +112,7 @@ sync_up() {
   git ls-files -co --exclude-standard -z |
     while IFS= read -r -d '' f; do if [ -f "$f" ]; then printf '%s\0' "$f"; fi; done |
     tar ${tar_flags[@]+"${tar_flags[@]}"} --null -T - -czf - |
-    remote "tar --no-same-owner -xzf - -C '$dir/src.new'"
+    remote "tar --no-same-owner -xzf - -C '$dir/stage.$run'"
   on_server sync-commit
 }
 
@@ -127,8 +132,8 @@ for step in "$@"; do
   echo "== $step ($task)"
   on_server "$step"
   case $step in
-    gen) remote "tar -C '$dir/src' -czf - backend/go.mod backend/go.sum web/pnpm-lock.yaml web/src/api/schema.d.ts" | tar -xzf - ;;
-    fmt) remote "tar -C '$dir/src' -czf - -T '$dir/fmt.list'" | tar -xzf - ;; # 列表为空时得到空归档
+    gen) remote "tar -C '$dir/src.$run' -czf - backend/go.mod backend/go.sum web/pnpm-lock.yaml web/src/api/schema.d.ts" | tar -xzf - ;;
+    fmt) remote "tar -C '$dir/src.$run' -czf - -T '$dir/src.$run/.fmt.list'" | tar -xzf - ;; # 列表为空时得到空归档
     clean)
       synced=
       break
