@@ -17,6 +17,7 @@ services:
     command: [python, -u, auth.py]
     environment:
       E2E_SETUP_TOKEN: ${E2E_SETUP_TOKEN}
+      E2E_INVERT: ${E2E_INVERT:-0}
     volumes:
       - .:/tests:ro
       - data:/data:ro
