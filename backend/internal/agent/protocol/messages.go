@@ -90,6 +90,7 @@ type InstanceReport struct {
 	HighestSeq      int64         `json:"highest_seq"`      // 见过的最大命令序号，含失败的
 	Epoch           string        `json:"epoch"`            // frp 进程每次启动的标识
 	StartedAt       *time.Time    `json:"started_at,omitempty"`
+	StreamID        string        `json:"stream_id,omitempty"` // 仅 frps；hello 中的值决定面板接受哪个流量流
 	LastError       string        `json:"last_error,omitempty"`
 	Proxies         []ProxyStatus `json:"proxies,omitempty"` // 仅 frpc
 }
@@ -206,10 +207,10 @@ type Progress struct {
 
 type LogsQuery struct {
 	InstanceID string `json:"instance_id"`
-	Cursor     string `json:"cursor,omitempty"` // 空表示从最新开始向前
-	Limit      int    `json:"limit"`            // 1 至 1000
-	Level      string `json:"level,omitempty"`
-	Contains   string `json:"contains,omitempty"`
+	Cursor     string `json:"cursor,omitempty"`   // 空表示从最新开始向前
+	Limit      int    `json:"limit"`              // 1 至 1000
+	Level      string `json:"level,omitempty"`    // 该级别及以上；空表示全部
+	Contains   string `json:"contains,omitempty"` // 纯文本包含，不区分大小写
 }
 
 type LogsResult struct {
@@ -218,9 +219,10 @@ type LogsResult struct {
 }
 
 type LogLine struct {
-	Time  *time.Time `json:"time,omitempty"` // 无法解析时为空
-	Level string     `json:"level,omitempty"`
-	Text  string     `json:"text"` // 已脱敏
+	ID    string     `json:"id"`              // 不透明；同一实例内唯一且稳定，查询与订阅相同
+	Time  *time.Time `json:"time,omitempty"`  // 无法解析时为空
+	Level string     `json:"level,omitempty"` // 续行沿用上一条有级别的行
+	Text  string     `json:"text"`            // 已脱敏
 }
 
 type LogsSubscribe struct {

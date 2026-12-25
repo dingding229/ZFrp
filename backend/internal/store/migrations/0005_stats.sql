@@ -1,12 +1,16 @@
 -- 流量统计。frps 的计数在内存中、按天归零，面板按差值累加。
 
 -- 样本按 agent 分配的序号去重，不依赖设备时钟。与游标、汇总在同一事务更新，提交后才回复 ack。
+-- 已退役的流保留记录，不能再成为当前流。
 CREATE TABLE traffic_streams (
-    frps_id        TEXT PRIMARY KEY REFERENCES frps_servers (id) ON DELETE CASCADE,
+    frps_id        TEXT NOT NULL REFERENCES frps_servers (id) ON DELETE CASCADE,
     stream_id      TEXT NOT NULL,                       -- agent 本地状态重建后变化，序号重新开始
     last_sequence  INTEGER NOT NULL,
-    updated_at     INTEGER NOT NULL
-) STRICT;
+    retired_at     INTEGER,                             -- 空表示当前流
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (frps_id, stream_id)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX uq_traffic_streams_current ON traffic_streams (frps_id) WHERE retired_at IS NULL;
 
 CREATE TABLE traffic_cursors (
     frps_id      TEXT NOT NULL REFERENCES frps_servers (id) ON DELETE CASCADE,
