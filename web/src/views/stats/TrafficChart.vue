@@ -30,7 +30,9 @@ Chart.register(
 
 const props = defineProps<{
   buckets: TrafficBucket[]
+  hasLoaded: boolean
   loading?: boolean
+  needScopeSelection?: boolean
 }>()
 
 const theme = useThemeStore()
@@ -266,7 +268,7 @@ function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, st
 }
 
 function renderCharts() {
-  if (!hasAnyPoint.value) {
+  if (!props.hasLoaded || !hasAnyPoint.value) {
     trafficChart?.destroy()
     trafficChart = null
     connsChart?.destroy()
@@ -312,7 +314,7 @@ const tableColumns: DataTableColumns<TrafficBucket> = [
 ]
 
 watch(
-  [() => props.buckets, () => theme.isDark, isMobile],
+  [() => props.buckets, () => props.hasLoaded, () => theme.isDark, isMobile],
   () => {
     renderCharts()
   },
@@ -336,23 +338,42 @@ onUnmounted(() => {
     <NCard title="流量趋势" size="small">
       <template #header-extra>
         <div class="chart-header-extra">
-          <NTag v-if="missingCount > 0 && hasAnyPoint" size="small" type="info">
+          <NTag v-if="hasLoaded && missingCount > 0 && hasAnyPoint" size="small" type="info">
             缺失 {{ missingCount }} 个时段（已断开）
           </NTag>
-          <NButton size="small" secondary @click="showTable = !showTable">
+          <NButton
+            v-if="hasLoaded && buckets.length > 0"
+            size="small"
+            secondary
+            @click="showTable = !showTable"
+          >
             {{ showTable ? '隐藏数据明细' : '查看数据明细' }}
           </NButton>
         </div>
       </template>
 
       <EmptyState
-        v-if="!loading && !hasAnyPoint"
+        v-if="needScopeSelection"
+        title="请选择具体查询对象"
+        description="已在筛选栏选定统计维度，请在右侧下拉框中选择具体的服务端、节点或隧道。"
+        compact
+      />
+
+      <EmptyState
+        v-else-if="!hasLoaded && !loading"
+        title="暂无图表数据"
+        description="当前未能加载流量曲线数据。"
+        compact
+      />
+
+      <EmptyState
+        v-else-if="hasLoaded && !loading && !hasAnyPoint"
         title="所选时段暂无流量采样"
         description="缺失数据的时段不会按 0 填充；当设备上报采样数据后将自动绘制曲线。"
         compact
       />
 
-      <template v-else>
+      <template v-else-if="hasLoaded && hasAnyPoint">
         <p class="chart-a11y-hint">
           入站为实线圆点，出站为虚线三角，无数据时段保持断开（不计为 0）。支持点击或悬停查看数值。
         </p>
@@ -366,7 +387,7 @@ onUnmounted(() => {
       </template>
     </NCard>
 
-    <NCard v-if="hasAnyPoint" title="最大并发连接数" size="small">
+    <NCard v-if="hasLoaded && hasAnyPoint" title="最大并发连接数" size="small">
       <div class="chart-box-sm" :class="{ 'chart-box-sm-mobile': isMobile }">
         <canvas
           ref="connsCanvasRef"
@@ -376,7 +397,7 @@ onUnmounted(() => {
       </div>
     </NCard>
 
-    <NCard v-if="showTable && buckets.length > 0" title="时段数据明细" size="small">
+    <NCard v-if="showTable && hasLoaded && buckets.length > 0" title="时段数据明细" size="small">
       <ResponsiveTable
         :columns="tableColumns"
         :data="buckets"

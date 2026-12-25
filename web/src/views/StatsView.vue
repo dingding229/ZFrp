@@ -16,16 +16,32 @@ import {
   type SelectOption,
 } from 'naive-ui'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
+import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, PageHeader } from '@/components'
 import { formatBytes } from '@/utils/format'
 import TrafficChart from './stats/TrafficChart.vue'
 import TrafficTopPanel from './stats/TrafficTopPanel.vue'
-import { buildTrafficBuckets, resolveDisplayTimeZone, type TrafficGranularity } from './stats/trafficTime'
+import {
+  addDaysInZoneMs,
+  alignTrafficBounds,
+  buildTrafficBuckets,
+  resolveDisplayTimeZone,
+  startOfDayInZoneMs,
+  startOfUtcHourMs,
+  type TrafficGranularity,
+} from './stats/trafficTime'
 
 type RangePreset = '24h' | '7d' | '30d' | 'custom'
 type ScopeKind = 'all' | 'frps' | 'node' | 'tunnel'
+
+interface LoadedSeriesSnapshot {
+  data: Schemas['TrafficSeries']
+  fromMs: number
+  toMs: number
+  granularity: TrafficGranularity
+  timeZone: string
+}
 
 const SCOPE_KIND_OPTIONS: SelectOption[] = [
   { label: '全部范围', value: 'all' },
@@ -35,6 +51,8 @@ const SCOPE_KIND_OPTIONS: SelectOption[] = [
 ]
 
 const loading = ref(false)
+const metadataReady = ref(false)
+const settingsLoadFailed = ref(false)
 const error = ref<unknown>(null)
 const refreshTick = ref(0)
 
@@ -50,8 +68,10 @@ const panelTimezone = ref<string | null>(null)
 const frpsList = ref<Schemas['Frps'][]>([])
 const nodeList = ref<Schemas['Node'][]>([])
 const tunnelList = ref<Schemas['Tunnel'][]>([])
-const series = ref<Schemas['TrafficSeries'] | null>(null)
+const loadedSeries = ref<LoadedSeriesSnapshot | null>(null)
 
+let seriesFetchSeq = 0
+let seriesAbortCtrl: AbortController | null = null
 let realtimeThrottleTimer: ReturnType<typeof setTimeout> | null = null
 
 const tzInfo = computed(() => resolveDisplayTimeZone(panelTimezone.value))
@@ -69,84 +89,178 @@ const scopeTargetOptions = computed<SelectOption[]>(() => {
   return []
 })
 
+const needScopeSelection = computed(() => scopeKind.value !== 'all' && !scopeId.value)
+
 const effectiveBounds = computed(() => {
+  const tz = tzInfo.value.timeZone
+  const now = nowAnchorMs.value
+
   if (preset.value === 'custom' && customRange.value) {
-    const [start, end] = customRange.value
-    return { fromMs: start, toMs: Math.max(start + 60_000, end) }
+    return alignTrafficBounds(customRange.value[0], customRange.value[1], granularity.value, tz)
   }
-  const end = nowAnchorMs.value
-  const spanMs =
-    preset.value === '30d'
-      ? 30 * 86_400_000
-      : preset.value === '7d'
-        ? 7 * 86_400_000
-        : 24 * 3_600_000
-  return { fromMs: end - spanMs, toMs: end }
+
+  if (granularity.value === 'hour') {
+    const curHour = startOfUtcHourMs(now)
+    const hours = preset.value === '30d' ? 30 * 24 : preset.value === '7d' ? 7 * 24 : 24
+    const fromMs = curHour - (hours - 1) * 3_600_000
+    const toMs = curHour + 3_600_000
+    return { fromMs, toMs, truncated: false }
+  }
+
+  const todayStart = startOfDayInZoneMs(now, tz)
+  const days = preset.value === '30d' ? 30 : preset.value === '7d' ? 7 : 2
+  const fromMs = addDaysInZoneMs(todayStart, -(days - 1), tz)
+  const toMs = addDaysInZoneMs(todayStart, 1, tz)
+  return { fromMs, toMs, truncated: false }
 })
 
 const fromIso = computed(() => new Date(effectiveBounds.value.fromMs).toISOString())
 const toIso = computed(() => new Date(effectiveBounds.value.toMs).toISOString())
 
-const buckets = computed(() =>
-  buildTrafficBuckets(
-    series.value?.points ?? [],
-    granularity.value,
-    effectiveBounds.value.fromMs,
-    effectiveBounds.value.toMs,
-    tzInfo.value.timeZone,
-  ),
-)
-
-const peakConns = computed(() => {
-  let max = 0
-  for (const b of buckets.value) {
-    if (b.maxConns !== null && b.maxConns > max) max = b.maxConns
-  }
-  return max
+// 使用响应自身附带的查询粒度、边界与时区绘制时间桶，避免切换请求未完成时用新粒度混算旧数据
+const buckets = computed(() => {
+  const snap = loadedSeries.value
+  if (!snap) return []
+  return buildTrafficBuckets(
+    snap.data.points,
+    snap.granularity,
+    snap.fromMs,
+    snap.toMs,
+    snap.timeZone,
+  )
 })
 
-const totalBytesIn = computed(() => series.value?.total.bytes_in ?? 0)
-const totalBytesOut = computed(() => series.value?.total.bytes_out ?? 0)
+const hasAnyPoint = computed(() => buckets.value.some((b) => !b.missing))
+
+const statsDisplay = computed(() => {
+  const snap = loadedSeries.value
+  if (!snap || error.value || needScopeSelection.value) {
+    return {
+      inbound: '—',
+      outbound: '—',
+      total: '—',
+      peakConns: '—',
+    }
+  }
+  const bytesIn = snap.data.total.bytes_in
+  const bytesOut = snap.data.total.bytes_out
+  let peak: string | number = '—'
+  if (hasAnyPoint.value) {
+    let max = 0
+    for (const b of buckets.value) {
+      if (b.maxConns !== null && b.maxConns > max) max = b.maxConns
+    }
+    peak = max
+  }
+  return {
+    inbound: formatBytes(bytesIn),
+    outbound: formatBytes(bytesOut),
+    total: formatBytes(bytesIn + bytesOut),
+    peakConns: peak,
+  }
+})
+
+async function fetchAllNodes(): Promise<Schemas['Node'][]> {
+  const all: Schemas['Node'][] = []
+  let page = 1
+  while (page <= 50) {
+    const res = await unwrap(api.GET('/nodes', { params: { query: { page, page_size: 100 } } }))
+    all.push(...res.items)
+    if (all.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return all
+}
+
+async function fetchAllTunnels(): Promise<Schemas['Tunnel'][]> {
+  const all: Schemas['Tunnel'][] = []
+  let page = 1
+  while (page <= 50) {
+    const res = await unwrap(api.GET('/tunnels', { params: { query: { page, page_size: 100 } } }))
+    all.push(...res.items)
+    if (all.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return all
+}
 
 async function fetchMetadata() {
   const [settingsRes, frpsRes, nodesRes, tunnelsRes] = await Promise.all([
     unwrap(api.GET('/settings')).catch(() => null),
-    unwrap(api.GET('/frps')).catch((err) => (isNotImplemented(err) ? null : null)),
-    unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
-    unwrap(api.GET('/tunnels', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
+    unwrap(api.GET('/frps')).catch(() => null),
+    fetchAllNodes().catch(() => null),
+    fetchAllTunnels().catch(() => null),
   ])
-  if (settingsRes) panelTimezone.value = settingsRes.timezone
+  if (settingsRes) {
+    panelTimezone.value = settingsRes.timezone
+    settingsLoadFailed.value = false
+  } else {
+    settingsLoadFailed.value = true
+  }
   if (frpsRes) frpsList.value = frpsRes.items
-  if (nodesRes) nodeList.value = nodesRes.items
-  if (tunnelsRes) tunnelList.value = tunnelsRes.items
+  if (nodesRes) nodeList.value = nodesRes
+  if (tunnelsRes) tunnelList.value = tunnelsRes
+  metadataReady.value = true
 }
 
 async function fetchSeries() {
-  if (scopeKind.value !== 'all' && !scopeId.value) {
-    series.value = null
+  const seq = ++seriesFetchSeq
+  seriesAbortCtrl?.abort()
+  seriesAbortCtrl = null
+
+  if (needScopeSelection.value) {
+    loading.value = false
+    error.value = null
+    loadedSeries.value = null
     return
   }
+
+  const reqFromMs = effectiveBounds.value.fromMs
+  const reqToMs = effectiveBounds.value.toMs
+  const reqGranularity = granularity.value
+  const reqTimeZone = tzInfo.value.timeZone
+
+  const controller = new AbortController()
+  seriesAbortCtrl = controller
   loading.value = true
   error.value = null
+
   try {
-    series.value = await unwrap(
+    const res = await unwrap(
       api.GET('/stats/traffic', {
         params: {
           query: {
-            from: fromIso.value,
-            to: toIso.value,
-            granularity: granularity.value,
+            from: new Date(reqFromMs).toISOString(),
+            to: new Date(reqToMs).toISOString(),
+            granularity: reqGranularity,
             frps_id: scopeKind.value === 'frps' ? (scopeId.value ?? undefined) : undefined,
             node_id: scopeKind.value === 'node' ? (scopeId.value ?? undefined) : undefined,
             tunnel_id: scopeKind.value === 'tunnel' ? (scopeId.value ?? undefined) : undefined,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== seriesFetchSeq) return
+    loadedSeries.value = {
+      data: res,
+      fromMs: reqFromMs,
+      toMs: reqToMs,
+      granularity: res.granularity ?? reqGranularity,
+      timeZone: reqTimeZone,
+    }
   } catch (err) {
+    if (seq !== seriesFetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
     error.value = err
+    loadedSeries.value = null
   } finally {
-    loading.value = false
+    if (seq === seriesFetchSeq) {
+      loading.value = false
+      if (seriesAbortCtrl === controller) {
+        seriesAbortCtrl = null
+      }
+    }
   }
 }
 
@@ -164,22 +278,38 @@ function handlePresetChange(next: RangePreset) {
   }
 }
 
+function handleScopeKindChange(next: ScopeKind) {
+  scopeKind.value = next
+  scopeId.value = null
+  if (next !== 'all') {
+    loadedSeries.value = null
+  }
+}
+
 function refreshAll() {
   if (preset.value !== 'custom') {
     nowAnchorMs.value = Date.now()
   }
   refreshTick.value += 1
-  void fetchSeries()
-}
-
-watch(scopeKind, () => {
-  scopeId.value = null
-  if (scopeKind.value === 'all') {
+  if (metadataReady.value) {
     void fetchSeries()
   }
-})
+}
 
-watch([fromIso, toIso, granularity, scopeId], () => {
+const queryKey = computed(() =>
+  JSON.stringify({
+    ready: metadataReady.value,
+    fromIso: fromIso.value,
+    toIso: toIso.value,
+    granularity: granularity.value,
+    scopeKind: scopeKind.value,
+    scopeId: scopeId.value,
+    timeZone: tzInfo.value.timeZone,
+  }),
+)
+
+watch(queryKey, () => {
+  if (!metadataReady.value) return
   void fetchSeries()
 })
 
@@ -198,10 +328,11 @@ useRealtimeSubscription(['traffic.updated'], {
 
 onMounted(() => {
   void fetchMetadata()
-  void fetchSeries()
 })
 
 onUnmounted(() => {
+  seriesAbortCtrl?.abort()
+  seriesAbortCtrl = null
   if (realtimeThrottleTimer !== null) {
     clearTimeout(realtimeThrottleTimer)
     realtimeThrottleTimer = null
@@ -225,7 +356,16 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
-    <NAlert type="info" class="tz-banner">
+    <NAlert v-if="settingsLoadFailed && granularity === 'day'" type="warning" class="tz-banner">
+      <template #icon>
+        <NIcon :component="Clock" />
+      </template>
+      <span>
+        未能读取面板设置中的时区，按天统计暂按浏览器本地时区（<strong class="mono">{{ tzInfo.timeZone }}</strong>）对齐，可能与服务端按面板时区切分的自然日存在偏差。
+      </span>
+    </NAlert>
+
+    <NAlert v-else type="info" class="tz-banner">
       <template #icon>
         <NIcon :component="Clock" />
       </template>
@@ -233,8 +373,12 @@ onUnmounted(() => {
         统计时区说明：当前图表按
         <strong class="mono">{{ tzInfo.timeZone }}</strong>
         {{ tzInfo.isFallback ? '（浏览器本地时区）' : '（面板全局设置时区）' }}
-        展示；其中按小时数据按 UTC 整点汇总、按天数据按面板设置时区切分自然日。缺失采样的时段在曲线中直接断开，不会补画成 0。
+        展示；按小时统计对齐到整点，按天统计对齐到面板时区自然日（“近 7 天”含今天共 7 天）。缺失采样的时段在曲线中直接断开，不会补画成 0。
       </span>
+    </NAlert>
+
+    <NAlert v-if="effectiveBounds.truncated" type="warning" class="tz-banner">
+      所选时间跨度超过按小时展示上限（1000 小时），已自动从结束时间向前截取最近 1000 小时展示；如需更长跨度请切换为「按天」粒度。
     </NAlert>
 
     <NCard size="small" class="filter-card">
@@ -267,10 +411,11 @@ onUnmounted(() => {
           />
 
           <NSelect
-            v-model:value="scopeKind"
+            :value="scopeKind"
             :options="SCOPE_KIND_OPTIONS"
             aria-label="统计维度"
             class="scope-kind-select"
+            @update:value="(v) => handleScopeKindChange(v as ScopeKind)"
           />
 
           <NSelect
@@ -294,30 +439,33 @@ onUnmounted(() => {
         <NGrid cols="1 s:2 m:4" :x-gap="12" :y-gap="12" responsive="screen">
           <NGi>
             <NCard size="small">
-              <NStatistic label="入站总流量（访问者 → 内网）" :value="formatBytes(totalBytesIn)" />
+              <NStatistic label="入站总流量（访问者 → 内网）" :value="statsDisplay.inbound" />
             </NCard>
           </NGi>
           <NGi>
             <NCard size="small">
-              <NStatistic label="出站总流量（内网 → 访问者）" :value="formatBytes(totalBytesOut)" />
+              <NStatistic label="出站总流量（内网 → 访问者）" :value="statsDisplay.outbound" />
             </NCard>
           </NGi>
           <NGi>
             <NCard size="small">
-              <NStatistic
-                label="双向总流量"
-                :value="formatBytes(totalBytesIn + totalBytesOut)"
-              />
+              <NStatistic label="双向总流量" :value="statsDisplay.total" />
             </NCard>
           </NGi>
           <NGi>
             <NCard size="small">
-              <NStatistic label="区间峰值并发连接" :value="peakConns" />
+              <NStatistic label="区间峰值并发连接" :value="statsDisplay.peakConns" />
             </NCard>
           </NGi>
         </NGrid>
 
-        <TrafficChart :buckets="buckets" :loading="loading" />
+        <TrafficChart
+          v-if="!error"
+          :buckets="buckets"
+          :has-loaded="loadedSeries !== null"
+          :loading="loading"
+          :need-scope-selection="needScopeSelection"
+        />
 
         <TrafficTopPanel :from-iso="fromIso" :to-iso="toIso" :refresh-tick="refreshTick" />
       </div>

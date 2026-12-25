@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NCard, NProgress, NSelect, NTag, type DataTableColumns, type SelectOption } from 'naive-ui'
-import { computed, h, ref, watch } from 'vue'
+import { computed, h, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, ResponsiveTable } from '@/components'
 import { formatBytes } from '@/utils/format'
@@ -32,6 +32,9 @@ const loading = ref(false)
 const error = ref<unknown>(null)
 const items = ref<TopItem[]>([])
 
+let fetchSeq = 0
+let abortCtrl: AbortController | null = null
+
 const maxTotal = computed(() => {
   let max = 0
   for (const item of items.value) {
@@ -47,6 +50,11 @@ function totalPercent(item: TopItem): number {
 }
 
 async function fetchTop() {
+  const seq = ++fetchSeq
+  abortCtrl?.abort()
+  const controller = new AbortController()
+  abortCtrl = controller
+
   loading.value = true
   error.value = null
   try {
@@ -60,13 +68,20 @@ async function fetchTop() {
             limit: limit.value,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== fetchSeq) return
     items.value = res.items
   } catch (err) {
+    if (seq !== fetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
     error.value = err
   } finally {
-    loading.value = false
+    if (seq === fetchSeq) {
+      loading.value = false
+      if (abortCtrl === controller) abortCtrl = null
+    }
   }
 }
 
@@ -125,6 +140,11 @@ watch(
   },
   { immediate: true },
 )
+
+onUnmounted(() => {
+  abortCtrl?.abort()
+  abortCtrl = null
+})
 </script>
 
 <template>
