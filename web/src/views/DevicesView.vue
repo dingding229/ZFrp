@@ -37,6 +37,7 @@ import {
   StatusBadge,
 } from '@/components'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
 import EnrollmentModal from './devices/EnrollmentModal.vue'
 import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
@@ -56,7 +57,9 @@ const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 
-const activeTab = ref<'nodes' | 'frpc' | 'enrollments' | 'orphans'>('nodes')
+const DEVICE_TAB_NAMES = ['nodes', 'frpc', 'enrollments', 'orphans'] as const
+const activeTab = ref<string>('nodes')
+const { getTabProps } = useTabKeyboard(DEVICE_TAB_NAMES, activeTab)
 
 // 节点列表状态
 const nodesLoading = ref(false)
@@ -1040,7 +1043,7 @@ onUnmounted(() => {
     </NAlert>
 
     <NTabs v-model:value="activeTab" type="line" animated>
-      <NTabPane name="nodes" :tab="`设备列表 (${nodesPagination.total})`">
+      <NTabPane name="nodes" :tab="`设备列表 (${nodesPagination.total})`" :tab-props="getTabProps('nodes')">
         <div class="filter-bar">
           <NInput
             v-model:value="nodeFilters.q"
@@ -1162,7 +1165,7 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="frpc" :tab="`frpc 连接 (${frpcList.length})`">
+      <NTabPane name="frpc" :tab="`frpc 连接 (${frpcList.length})`" :tab-props="getTabProps('frpc')">
         <ErrorAlert :error="frpcError" retryable @retry="loadFrpcAndFrps" />
 
         <ResponsiveTable
@@ -1278,7 +1281,7 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="enrollments" :tab="`注册码 (${enrollments.length})`">
+      <NTabPane name="enrollments" :tab="`注册码 (${enrollments.length})`" :tab-props="getTabProps('enrollments')">
         <ErrorAlert :error="enrollmentsError" retryable @retry="loadEnrollments" />
 
         <ResponsiveTable
@@ -1343,6 +1346,7 @@ onUnmounted(() => {
       <NTabPane
         name="orphans"
         :tab="orphans.length > 0 ? `未记录的实例 (${orphans.length})` : '未记录的实例'"
+        :tab-props="getTabProps('orphans')"
       >
         <NAlert type="info" class="mb-alert">
           节点上存在但面板数据库没有记录的 frp 实例通常出现在恢复旧备份之后。它们会继续运行，需管理员确认后才会停止进程并删除本地文件。

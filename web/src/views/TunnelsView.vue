@@ -28,6 +28,7 @@ import {
   StatusBadge,
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import TunnelDetailDrawer from './tunnels/TunnelDetailDrawer.vue'
 import TunnelFormModal from './tunnels/TunnelFormModal.vue'
 import VisitorFormModal from './tunnels/VisitorFormModal.vue'
@@ -49,7 +50,9 @@ const router = useRouter()
 const message = useMessage()
 const confirm = useConfirm()
 
-const activeTab = ref<'tunnels' | 'visitors'>('tunnels')
+const TUNNEL_TAB_NAMES = ['tunnels', 'visitors'] as const
+const activeTab = ref<string>('tunnels')
+const { getTabProps } = useTabKeyboard(TUNNEL_TAB_NAMES, activeTab)
 
 const loading = ref(false)
 const loadError = ref<unknown>(null)
@@ -434,6 +437,17 @@ async function confirmDeleteVisitor() {
   }
 }
 
+function handleTunnelReloaded(fresh: Tunnel) {
+  editingTunnel.value = fresh
+  const idx = tunnels.value.findIndex((t) => t.id === fresh.id)
+  if (idx !== -1) {
+    tunnels.value[idx] = fresh
+  }
+  if (selectedTunnelId.value === fresh.id) {
+    cachedSelectedTunnel.value = fresh
+  }
+}
+
 function handleTunnelSaved(saved: Tunnel, created: boolean) {
   message.success(created ? `隧道「${saved.name}」已创建并排队下发` : `隧道「${saved.name}」已更新`)
   if (created) {
@@ -784,7 +798,7 @@ onUnmounted(() => {
     </NAlert>
 
     <NTabs v-model:value="activeTab" type="line" animated>
-      <NTabPane name="tunnels" :tab="`隧道列表 (${pagination.total})`">
+      <NTabPane name="tunnels" :tab="`隧道列表 (${pagination.total})`" :tab-props="getTabProps('tunnels')">
         <div class="filter-bar">
           <NInput
             v-model:value="filters.q"
@@ -975,7 +989,7 @@ onUnmounted(() => {
         </ResponsiveTable>
       </NTabPane>
 
-      <NTabPane name="visitors" :tab="`访问端 (${visitors.length})`">
+      <NTabPane name="visitors" :tab="`访问端 (${visitors.length})`" :tab-props="getTabProps('visitors')">
         <ErrorAlert :error="visitorsError" retryable @retry="loadVisitors" />
 
         <ResponsiveTable
@@ -1048,6 +1062,7 @@ onUnmounted(() => {
       :frpc-list="frpcList"
       :default-frpc-id="defaultTunnelFrpcId"
       @saved="handleTunnelSaved"
+      @reloaded="handleTunnelReloaded"
     />
 
     <TunnelDetailDrawer
