@@ -1,4 +1,4 @@
-// Package stats 累计并查询流量。数据表：traffic_cursors、traffic_hourly、traffic_daily。
+// Package stats 累计并查询流量。数据表：traffic_streams、traffic_cursors、traffic_hourly、traffic_daily。
 package stats
 
 import (

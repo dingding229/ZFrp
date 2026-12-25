@@ -4,6 +4,7 @@ package realtime
 import (
 	"context"
 	"log/slog"
+	"net/url"
 
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -18,6 +19,8 @@ type Deps struct {
 	Log  *slog.Logger
 	Bus  *events.Bus
 	Logs LogStreamer
+	// PublicURL 用于核对 WebSocket 的 Origin，规则见 docs/architecture.md 的“对外地址”。
+	PublicURL *url.URL
 }
 
 type Module struct{ Deps }

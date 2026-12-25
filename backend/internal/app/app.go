@@ -78,7 +78,7 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 
 	adminAuth, agentAuth, modules := build(cfg, log, db, box, func() { cancel(ErrRestart) })
 	handler, err := httpapi.New(httpapi.Options{
-		Log: log, AdminAuth: adminAuth, AgentAuth: agentAuth, TrustedProxies: cfg.TrustedProxies,
+		Log: log, AdminAuth: adminAuth, AgentAuth: agentAuth, TrustedProxies: cfg.TrustedProxies, PublicURL: cfg.PublicURL,
 		WebDir: cfg.WebDir, Ready: db.PingContext, Modules: modules,
 	})
 	if err != nil {
@@ -104,7 +104,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 	bus := events.NewBus()
 	l := func(name string) *slog.Logger { return log.With("module", name) }
 
-	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken})
+	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken, PublicURL: cfg.PublicURL})
 	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au})
 	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se})
 	in := instance.New(instance.Deps{Log: l("instance"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Gateway: no})
@@ -117,7 +117,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st})
 	ba := backup.New(backup.Deps{Log: l("backup"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se,
 		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart})
-	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo})
+	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, PublicURL: cfg.PublicURL})
 	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al})
 
 	in.RegisterRenderer(protocol.KindFRPS, fs)
@@ -133,9 +133,12 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	if err != nil {
 		return err
 	}
+	// 请求使用独立的 context：停止时先让进行中的请求完成，再取消 WebSocket 等长连接。
+	reqCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
 	// 不设 WriteTimeout：备份下载与 WebSocket 会长时间占用连接。
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		BaseContext: func(net.Listener) context.Context { return ctx }}
+		BaseContext: func(net.Listener) context.Context { return reqCtx }}
 
 	var wg sync.WaitGroup
 	for _, m := range modules {
@@ -162,6 +165,7 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	if shutdownErr != nil {
 		srv.Close()
 	}
+	cancelRequests()
 	wg.Wait()
 	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
 		return cause
