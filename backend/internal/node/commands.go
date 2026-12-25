@@ -96,6 +96,9 @@ type batch struct {
 //
 // 某实例的 upgrade 结束之前，其后的 apply 须等待；一旦某条命令在等待，同一实例更晚的命令也不得越过它，
 // 否则 agent 会先看到较大的 seq，等待的那条随后被判为过旧。其他实例不受影响。
+//
+// 尚未发送的 apply 可被同一实例更新的 apply 取代，但不能跨过两者之间的 control、remove、upgrade：
+// 它们针对的是排队时的配置。
 func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdID string) bool) (b batch, err error) {
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id, type, instance_id, expires_at FROM node_commands WHERE node_id = ? AND status IN ('pending', 'sent') ORDER BY rowid`, nodeID)
@@ -104,7 +107,9 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 		}
 		defer rows.Close()
 		var open []command
-		latest := map[string]string{} // 实例 → 最后一条 apply
+		now := time.Now()
+		replaceable := map[string]string{} // 实例 → 最近一条 apply，其后还没有其他命令
+		superseded := map[string]bool{}
 		for rows.Next() {
 			var c command
 			var expires int64
@@ -112,26 +117,33 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 				return err
 			}
 			c.expiresAt = store.FromMillis(expires)
+			if !now.Before(c.expiresAt) { // 不会再发送，也就不再是屏障
+				b.expired = append(b.expired, c.id)
+				continue
+			}
 			open = append(open, c)
-			if c.typ == protocol.TypeInstanceApply {
-				latest[c.instance] = c.id
+			switch {
+			case c.instance == "":
+			case c.typ == protocol.TypeInstanceApply:
+				if prev, ok := replaceable[c.instance]; ok {
+					superseded[prev] = true
+				}
+				replaceable[c.instance] = c.id
+			default:
+				delete(replaceable, c.instance)
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-		now := time.Now()
 		upgrading, blocked := map[string]bool{}, map[string]bool{}
 		for _, c := range open {
 			isApply := c.typ == protocol.TypeInstanceApply
 			switch {
-			case !now.Before(c.expiresAt):
-				b.expired = append(b.expired, c.id)
-				continue
 			case sent(c.id):
 				upgrading[c.instance] = upgrading[c.instance] || c.typ == protocol.TypeInstanceUpgrade
 				continue
-			case isApply && c.instance != "" && latest[c.instance] != c.id:
+			case superseded[c.id]:
 				b.superseded = append(b.superseded, c.id)
 				continue
 			case c.instance != "" && (blocked[c.instance] || isApply && upgrading[c.instance]):

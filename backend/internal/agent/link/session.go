@@ -129,10 +129,14 @@ func (l *Link) serve(agentCtx context.Context, conn *websocket.Conn, secret stri
 func (s *session) handshake() (protocol.Welcome, error) {
 	o := s.l.opts
 	var none protocol.Welcome
+	reports, err := s.l.instanceReports()
+	if err != nil {
+		return none, err
+	}
 	hello, err := protocol.NewEnvelope(id.New("msg"), protocol.TypeHello, "", protocol.Hello{
 		ProtocolMin: protocol.MinVersion, ProtocolMax: protocol.MaxVersion, AgentVersion: o.Version,
 		Hostname: o.Hostname, OS: o.OS, Arch: o.Arch, BootID: o.BootID,
-		Capabilities: s.l.capabilities(), Instances: append([]protocol.InstanceReport{}, s.l.reports()...)})
+		Capabilities: s.l.capabilities(), Instances: reports})
 	if err != nil {
 		return none, err
 	}
@@ -326,8 +330,12 @@ func (s *session) reportStatus() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			s.trySend(s.l.envelope(protocol.TypeInstanceStatus,
-				protocol.InstanceStatus{Instances: append([]protocol.InstanceReport{}, s.l.reports()...), Full: true}))
+			reports, err := s.l.instanceReports()
+			if err != nil {
+				s.l.log.Error("上报实例状态失败", "error", err)
+				continue
+			}
+			s.trySend(s.l.envelope(protocol.TypeInstanceStatus, protocol.InstanceStatus{Instances: reports, Full: true}))
 		}
 	}
 }

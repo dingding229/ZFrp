@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -45,10 +46,11 @@ func (m *Module) AuthenticateAgent(r *http.Request) (httpapi.Principal, error) {
 
 // admit 在握手完成时确认凭证仍有效，登记节点信息；待启用的凭证在此刻生效，旧凭证同时失效。
 func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hello, version int, caps, ip string) error {
-	now := store.Millis(time.Now())
-	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	now, orphaned := store.Millis(time.Now()), false
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var status string
-		err := tx.QueryRowContext(ctx, `SELECT status FROM node_credentials WHERE id = ? AND node_id = ?`, p.CredentialID, p.NodeID).Scan(&status)
+		var rotation sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT status, rotation_id FROM node_credentials WHERE id = ? AND node_id = ?`, p.CredentialID, p.NodeID).Scan(&status, &rotation)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && status == "revoked" {
 			return errCredentialRevoked
 		}
@@ -56,15 +58,26 @@ func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hell
 			return err
 		}
 		if status == "pending" {
+			// 直到新凭证真正可用，更换命令才算完成；此前每次重连都会重发，避免确认丢失后停在半途。
+			res, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'succeeded', finished_at = ?
+				WHERE id = ? AND node_id = ? AND type = ? AND status IN ('pending', 'sent') AND expires_at > ?`,
+				now, rotation, p.NodeID, protocol.TypeCredentialRotate, now)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 { // 更换已失败或过期：只作废这个待启用凭证并提交，旧凭证继续有效
+				orphaned = true
+				_, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE id = ?`, now, p.CredentialID)
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status = 'active'`, now, p.NodeID); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'active', activated_at = ? WHERE id = ?`, now, p.CredentialID); err != nil {
-				return err
-			}
-			// 直到新凭证真正可用，更换命令才算完成；此前每次重连都会重发，避免确认丢失后停在半途。
-			if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'succeeded', finished_at = ? WHERE node_id = ? AND type = ? AND status IN ('pending', 'sent')`,
-				now, p.NodeID, protocol.TypeCredentialRotate); err != nil {
 				return err
 			}
 		}
@@ -76,6 +89,10 @@ func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hell
 			clip(h.Hostname, 255), clip(h.OS, 32), clip(h.Arch, 32), clip(h.AgentVersion, 64), version, caps, ip, now, now, p.NodeID)
 		return err
 	})
+	if err == nil && orphaned {
+		return errCredentialRevoked
+	}
+	return err
 }
 
 func credentialActive(ctx context.Context, q store.Querier, credentialID string) (bool, error) {
@@ -153,7 +170,7 @@ func (m *Module) handleRotate(w http.ResponseWriter, r *http.Request) error {
 // storePending 保存 agent 生成的新密钥哈希。重复收到同一结果时不变。
 //
 // 在同一事务中确认：来源连接的凭证仍是当前凭证，且该更换命令尚未结束。处理期间节点可能已被吊销或重新接入，
-// 那时旧连接的结果不得再产生任何有效凭证。每个节点最多一条未结束的更换，因此待启用凭证与命令一一对应。
+// 那时旧连接的结果不得再产生任何有效凭证。
 func (m *Module) storePending(ctx context.Context, p httpapi.Principal, cmdID string, r protocol.CredentialRotateResult) error {
 	hash, err := decodeHash(r.SecretSHA256)
 	if err != nil {
@@ -166,31 +183,38 @@ func (m *Module) storePending(ctx context.Context, p httpapi.Principal, cmdID st
 		} else if !ok {
 			return errStaleResult
 		}
-		var open, others int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_commands WHERE id = ? AND node_id = ? AND status IN ('pending', 'sent')`, cmdID, nodeID).Scan(&open); err != nil {
+		var open int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_commands WHERE id = ? AND node_id = ? AND status IN ('pending', 'sent') AND expires_at > ?`, cmdID, nodeID, now).Scan(&open); err != nil {
 			return err
 		}
 		if open == 0 {
 			return errStaleResult
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_credentials WHERE node_id = ? AND status = 'pending' AND secret_hash <> ?`, nodeID, hash).Scan(&others); err != nil {
-			return err
-		}
-		if others > 0 {
-			return errHashChanged
-		}
-		var owner, status string
-		err := tx.QueryRowContext(ctx, `SELECT node_id, status FROM node_credentials WHERE secret_hash = ?`, hash).Scan(&owner, &status)
+		var pendingHash []byte
+		var rotation string
+		err := tx.QueryRowContext(ctx, `SELECT secret_hash, rotation_id FROM node_credentials WHERE node_id = ? AND status = 'pending'`, nodeID).Scan(&pendingHash, &rotation)
 		switch {
-		case err == nil && owner == nodeID && status != "revoked":
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		case rotation == cmdID && bytes.Equal(pendingHash, hash):
 			return nil
-		case err == nil:
-			return errInvalidHash
-		case !errors.Is(err, sql.ErrNoRows):
+		case rotation == cmdID:
+			return errHashChanged
+		default: // 以前的更换留下的，已经没有用处
+			if _, err := tx.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked', revoked_at = ? WHERE node_id = ? AND status = 'pending'`, now, nodeID); err != nil {
+				return err
+			}
+		}
+		var used int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_credentials WHERE secret_hash = ?`, hash).Scan(&used); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO node_credentials (id, node_id, secret_hash, status, created_at) VALUES (?, ?, ?, 'pending', ?)`,
-			id.New(id.Credential), nodeID, hash, now)
+		if used > 0 {
+			return errInvalidHash
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO node_credentials (id, node_id, secret_hash, status, created_at, rotation_id) VALUES (?, ?, ?, 'pending', ?, ?)`,
+			id.New(id.Credential), nodeID, hash, now, cmdID)
 		return err
 	})
 }

@@ -85,6 +85,15 @@ func openOutbox(root state.Dir, log *slog.Logger) (*outbox, error) {
 			os.Remove(path)
 			continue
 		}
+		if it.Instance != "" {
+			// 换流后面板只接受新的流；样本是当日累计值，下一份会补上。
+			b, err := protocol.Decode[protocol.StatsBatch](it.Envelope)
+			if err != nil || b.StreamID != o.last[it.Instance].ID {
+				log.Warn("丢弃旧流量流的样本", "instance_id", it.Instance)
+				os.Remove(path)
+				continue
+			}
+		}
 		o.items = append(o.items, &it)
 		o.seq = max(o.seq, it.Seq)
 	}
@@ -126,6 +135,22 @@ func (o *outbox) putEventLocked(e protocol.Event) error {
 		return true
 	})
 	return nil
+}
+
+// streamID 返回实例的流 ID，没有则建立并保存。
+func (o *outbox) streamID(instance string) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if st, ok := o.last[instance]; ok {
+		return st.ID, nil
+	}
+	streams := maps.Clone(o.last)
+	streams[instance] = stream{ID: id.New("str")}
+	if err := state.WriteJSON(o.streams, streams); err != nil {
+		return "", err
+	}
+	o.last = streams
+	return streams[instance].ID, nil
 }
 
 func (o *outbox) putStats(b protocol.StatsBatch) error {

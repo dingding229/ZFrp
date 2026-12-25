@@ -93,6 +93,48 @@ func TestOutboxStats(t *testing.T) {
 	}
 }
 
+// 本地流记录丢失后换用新的流：旧流的样本丢弃，事件保留；新流的 ID 在 hello 中上报且之后不变。
+func TestStreamReplaced(t *testing.T) {
+	t.Parallel()
+	d := newDevice(t, "", "", nil)
+	l := newLink(t, d.dir, "http://127.0.0.1:1", "")
+	reports := func(l *Link) (string, string) {
+		t.Helper()
+		l.Reports(func() []protocol.InstanceReport {
+			return []protocol.InstanceReport{{InstanceID: "s", Kind: protocol.KindFRPS}, {InstanceID: "c", Kind: protocol.KindFRPC}}
+		})
+		r, err := l.instanceReports()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r[0].StreamID, r[1].StreamID
+	}
+	old, frpc := reports(l) // 还没有样本时也要上报
+	if old == "" || frpc != "" {
+		t.Fatalf("frps %q，frpc %q", old, frpc)
+	}
+	l.ReportStats(protocol.StatsBatch{InstanceID: "s"})
+	l.Emit(protocol.Event{Type: "x"})
+	first, err := protocol.Decode[protocol.StatsBatch](l.outbox.items[0].Envelope)
+	if err != nil || first.StreamID != old || first.Sequence != 1 {
+		t.Fatalf("%+v %v", first, err)
+	}
+	l = newLink(t, d.dir, "http://127.0.0.1:1", "")
+	if again, _ := reports(l); again != old || len(l.outbox.items) != 2 {
+		t.Fatal("重启后流不应变化，待发消息应保留")
+	}
+	if err := os.Remove(d.dir.Path("streams.json")); err != nil {
+		t.Fatal(err)
+	}
+	l = newLink(t, d.dir, "http://127.0.0.1:1", "")
+	if len(l.outbox.items) != 1 || l.outbox.items[0].Envelope.Type != protocol.TypeEvent {
+		t.Fatalf("应只丢弃旧流的样本，剩余 %d 条", len(l.outbox.items))
+	}
+	if next, _ := reports(l); next == old || next == "" {
+		t.Fatal("应换用新的流")
+	}
+}
+
 func ids0(o *outbox) string { return o.items[0].Envelope.ID }
 
 func TestOutboxEventLimit(t *testing.T) {

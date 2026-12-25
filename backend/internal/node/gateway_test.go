@@ -810,3 +810,84 @@ func TestLastSeenNeverGoesBack(t *testing.T) {
 		t.Fatalf("%d", n)
 	}
 }
+
+// control、remove、upgrade 是合并屏障：前后的 apply 都要发送；没有屏障时才取代。
+func TestSupersedeStopsAtBarrier(t *testing.T) {
+	t.Parallel()
+	for name, barrier := range map[string]struct {
+		typ     protocol.Type
+		payload any
+	}{
+		"control": {protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionRestart}},
+		"remove":  {protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "i1"}},
+		"upgrade": {protocol.TypeInstanceUpgrade, protocol.InstanceUpgrade{Apply: apply("i1", 2)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPanel(t, nil)
+			c := newNode(t, p, "a")
+			before := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i1", 1))
+			middle := enqueue(t, p, c.nodeID, barrier.typ, barrier.payload)
+			replaced := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i1", 3))
+			after := enqueue(t, p, c.nodeID, protocol.TypeInstanceApply, apply("i1", 4))
+			conn := open(t, p, c)
+			h := hello()
+			h.Capabilities = append(h.Capabilities, protocol.CapUpgrade)
+			conn.send(protocol.TypeHello, "", h)
+			conn.recv() // welcome
+			for _, want := range []string{before, middle, after} {
+				e := conn.recv()
+				if e.ID != want {
+					t.Fatalf("顺序不符: %+v", e)
+				}
+				if e.Type == protocol.TypeInstanceUpgrade {
+					conn.send(protocol.TypeResult, e.ID, protocol.ApplyResult{})
+				}
+			}
+			eventually(t, "屏障之后的旧修订被取代", func() bool { return status(p, replaced) == "expired/superseded" })
+		})
+	}
+}
+
+// 更换命令已结束或过期时，待启用的凭证不得生效：只作废它自己，旧凭证和其他命令不受影响。
+func TestPendingNeedsOpenRotation(t *testing.T) {
+	t.Parallel()
+	for name, spoil := range map[string]string{
+		"命令已结束": `UPDATE node_commands SET status = 'failed', finished_at = 1 WHERE id = ?`,
+		"命令已过期": `UPDATE node_commands SET expires_at = 1 WHERE id = ?`,
+		"另一次更换": `UPDATE node_credentials SET rotation_id = 'cmd_other' WHERE status = 'pending' AND ? <> ''`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPanel(t, nil)
+			c := newNode(t, p, "a")
+			conn := connect(t, p, c)
+			cmdID := enqueue(t, p, c.nodeID, protocol.TypeCredentialRotate, protocol.CredentialRotate{})
+			conn.recv()
+			next := credential{c.nodeID, protocol.NewSecret()}
+			conn.send(protocol.TypeResult, cmdID, protocol.CredentialRotateResult{SecretSHA256: hashOf(t, next.secret)})
+			conn.recv() // ack
+			if n := p.Count(`SELECT COUNT(*) FROM node_credentials WHERE status = 'pending' AND rotation_id = ?`, cmdID); n != 1 {
+				t.Fatal("待启用凭证应记录命令 ID")
+			}
+			if _, err := p.DB.Exec(spoil, cmdID); err != nil {
+				t.Fatal(err)
+			}
+			before := status(p, cmdID)
+			bad := open(t, p, next)
+			bad.send(protocol.TypeHello, "", hello())
+			bad.closed(protocol.CloseCredentialRevoked)
+			if _, code := dial(t, p, "Bearer "+next.String()); code != 401 {
+				t.Fatalf("待启用凭证应已作废: %d", code)
+			}
+			if s := status(p, cmdID); s != before {
+				t.Fatalf("命令状态由 %s 变为 %s", before, s)
+			}
+			msgID := conn.send(protocol.TypeEvent, "", protocol.Event{Level: protocol.LevelInfo, Type: "x"})
+			if e := conn.recv(); e.ReplyTo != msgID {
+				t.Fatalf("旧连接应继续有效: %+v", e)
+			}
+			connect(t, p, c)
+		})
+	}
+}

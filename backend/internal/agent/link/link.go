@@ -118,7 +118,7 @@ func (l *Link) Handle(t protocol.Type, h CommandFunc) { l.handlers[t] = h }
 // Capability 声明 agent 具备的能力，随 hello 上报。
 func (l *Link) Capability(names ...string) { l.caps = append(l.caps, names...) }
 
-// Reports 设置全部实例状态的来源，用于 hello 和每分钟一次的全量上报。
+// Reports 设置全部实例状态的来源，用于 hello 和每分钟一次的全量上报。StreamID 由 link 填写。
 func (l *Link) Reports(f func() []protocol.InstanceReport) { l.reports = f }
 
 // Send 立即发送一条不需要确认的消息，例如状态变化和实时日志；离线时返回 ErrOffline。
@@ -324,6 +324,22 @@ func instanceOf(cmd protocol.Envelope) string {
 		return v.InstanceID
 	}
 	return v.Apply.InstanceID
+}
+
+// instanceReports 返回全部实例状态，并为 frps 补上流量流的 ID：面板只在 hello 中据此更换当前流。
+func (l *Link) instanceReports() ([]protocol.InstanceReport, error) {
+	reports := append([]protocol.InstanceReport{}, l.reports()...)
+	for i, r := range reports {
+		if r.Kind != protocol.KindFRPS {
+			continue
+		}
+		streamID, err := l.outbox.streamID(r.InstanceID)
+		if err != nil {
+			return nil, fmt.Errorf("保存流量流 ID: %w", err)
+		}
+		reports[i].StreamID = streamID
+	}
+	return reports, nil
 }
 
 func (l *Link) capabilities() []string {
