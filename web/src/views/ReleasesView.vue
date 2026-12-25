@@ -1,7 +1,159 @@
 <script setup lang="ts">
-import PagePlaceholder from '@/components/PagePlaceholder.vue'
+import { NTabPane, NTabs } from 'naive-ui'
+import { onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
+import { PageHeader, ErrorAlert } from '@/components'
+import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
+import UpgradeConfirmModal from './releases/UpgradeConfirmModal.vue'
+import UpgradeJobsPanel from './releases/UpgradeJobsPanel.vue'
+
+type ReleaseTab = 'catalog' | 'jobs'
+
+const route = useRoute()
+const router = useRouter()
+
+function parseTab(raw: unknown): ReleaseTab {
+  if (raw === 'jobs') return 'jobs'
+  return 'catalog'
+}
+
+const activeTab = ref<ReleaseTab>(parseTab(route.query.tab))
+const loadingReleases = ref(false)
+const releasesError = ref<unknown>(null)
+const instancesError = ref<unknown>(null)
+const releases = ref<Schemas['FrpRelease'][]>([])
+const instances = ref<Schemas['Instance'][]>([])
+const nodesMap = ref<Record<string, Schemas['Node']>>({})
+
+const confirmOpen = ref(false)
+const selectedRelease = ref<Schemas['FrpRelease'] | null>(null)
+const focusJobId = ref<string | null>(null)
+const jobsPanelRef = ref<InstanceType<typeof UpgradeJobsPanel> | null>(null)
+
+watch(
+  () => route.query.tab,
+  (val) => {
+    activeTab.value = parseTab(val)
+  },
+)
+
+function handleTabChange(next: string) {
+  const tab = parseTab(next)
+  activeTab.value = tab
+  void router.replace({
+    query: {
+      ...route.query,
+      tab: tab === 'catalog' ? undefined : tab,
+    },
+  })
+}
+
+async function fetchReleases() {
+  loadingReleases.value = true
+  releasesError.value = null
+  try {
+    const res = await unwrap(api.GET('/frp-releases'))
+    releases.value = res.items
+  } catch (err) {
+    releasesError.value = err
+  } finally {
+    loadingReleases.value = false
+  }
+}
+
+async function fetchInstancesAndNodes() {
+  instancesError.value = null
+  const [insRes, nodesRes] = await Promise.all([
+    unwrap(api.GET('/instances')).catch((err) => {
+      if (!isNotImplemented(err)) instancesError.value = err
+      return null
+    }),
+    unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
+  ])
+  if (insRes) instances.value = insRes.items
+  if (nodesRes) {
+    const map: Record<string, Schemas['Node']> = {}
+    for (const node of nodesRes.items) {
+      map[node.id] = node
+    }
+    nodesMap.value = map
+  }
+}
+
+async function openUpgradeModal(release: Schemas['FrpRelease']) {
+  selectedRelease.value = release
+  await fetchInstancesAndNodes()
+  confirmOpen.value = true
+}
+
+function handleJobCreated(job: Schemas['UpgradeJob']) {
+  focusJobId.value = job.id
+  handleTabChange('jobs')
+  void jobsPanelRef.value?.refresh()
+}
+
+onMounted(() => {
+  void fetchReleases()
+  void fetchInstancesAndNodes()
+})
 </script>
 
 <template>
-  <PagePlaceholder />
+  <section class="releases-page">
+    <PageHeader
+      title="frp 版本管理"
+      subtitle="查看官方 frp 版本与支持等级，批量升级或降级实例并追踪切换进度与自动回退状态。"
+    />
+
+    <ErrorAlert :error="instancesError" retryable @retry="fetchInstancesAndNodes" />
+
+    <NTabs
+      :value="activeTab"
+      type="line"
+      animated
+      class="releases-tabs"
+      @update:value="handleTabChange"
+    >
+      <NTabPane name="catalog" tab="可用版本" display-directive="show:lazy">
+        <ReleaseCatalogPanel
+          :releases="releases"
+          :loading="loadingReleases"
+          :error="releasesError"
+          @refresh-list="fetchReleases"
+          @updated-releases="(items) => (releases = items)"
+          @select-release="openUpgradeModal"
+        />
+      </NTabPane>
+
+      <NTabPane name="jobs" tab="切换任务与进度" display-directive="show:lazy">
+        <UpgradeJobsPanel ref="jobsPanelRef" :focus-job-id="focusJobId" />
+      </NTabPane>
+    </NTabs>
+
+    <UpgradeConfirmModal
+      v-model:show="confirmOpen"
+      :release="selectedRelease"
+      :instances="instances"
+      :nodes-map="nodesMap"
+      @created="handleJobCreated"
+    />
+  </section>
 </template>
+
+<style scoped>
+.releases-page {
+  display: flex;
+  flex-direction: column;
+}
+
+@media (max-width: 767px) {
+  .releases-tabs :deep(.n-tabs-tab-pad) {
+    width: 14px;
+  }
+
+  .releases-tabs :deep(.n-tabs-tab) {
+    font-size: 13px;
+  }
+}
+</style>
