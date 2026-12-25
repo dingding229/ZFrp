@@ -118,7 +118,11 @@ sync_up() {
 
 if [ "$1" = init ]; then on_server init; shift; fi
 [ $# -gt 0 ] || exit 0
-if [ "$1" = claim ]; then on_server claim; shift; else on_server open; fi
+case $1 in
+  claim) on_server claim; shift ;;
+  down | clean | logs) on_server verify ;; # 没有任务标记就退出，不会新建
+  *) on_server open ;;
+esac
 [ $# -gt 0 ] || exit 0
 acquire
 
