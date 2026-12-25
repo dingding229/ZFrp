@@ -1,4 +1,5 @@
-# 节点程序。注意：agent 尚未实现，目前启动会报错退出（见 docs/plan.md）。
+# 节点程序。首次使用：在面板创建注册码，填入 .env 的 ZFRP_PANEL_URL 与 ZFRP_ENROLL_CODE，
+# 然后运行 docker compose -f compose.agent.yaml up -d。接入成功后可删除 .env 中的注册码。
 name: zfrp-agent
 
 services:
@@ -14,6 +15,8 @@ services:
     environment:
       ZFRP_PANEL_URL: ${ZFRP_PANEL_URL:?请填写面板地址}
       ZFRP_ENROLL_CODE: ${ZFRP_ENROLL_CODE:-}
+      # 仅当面板没有 HTTPS 时设为 true，凭证会明文传输。
+      ZFRP_ALLOW_INSECURE: ${ZFRP_ALLOW_INSECURE:-false}
       ZFRP_LOG_LEVEL: ${ZFRP_LOG_LEVEL:-info}
     volumes:
       # 含节点凭证、frp 配置与各版本 frp 程序。
