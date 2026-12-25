@@ -27,8 +27,10 @@ id=$("${D[@]}" ps -q proxy)
 export PROXY_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$id")
 [[ $PROXY_IP =~ ^[0-9.]+$ ]] || exit 1
 timeout 90s "${D[@]}" up -d panel client1 client2
-ip1=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$("${D[@]}" ps -q client1)")
-ip2=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$("${D[@]}" ps -q client2)
+id1=$("${D[@]}" ps -q client1)
+id2=$("${D[@]}" ps -q client2)
+ip1=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$id1")
+ip2=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$id2")
 [[ -n $ip1 && -n $ip2 && $ip1 != "$ip2" && $ip1 != "$PROXY_IP" && $ip2 != "$PROXY_IP" ]] || exit 1
 timeout 120s "${D[@]}" exec -T -e E2E_SETUP_TOKEN="$E2E_SETUP_TOKEN" client1 python /tests/proxy/client.py setup
 timeout 120s "${D[@]}" exec -T client1 python /tests/proxy/client.py blocked

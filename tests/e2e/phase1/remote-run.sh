@@ -16,5 +16,7 @@ mkdir -p "$tmp/tests/e2e/phase1"
 cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ZFRP_TEST_PORT")
 # The remote side creates and owns a private temporary directory under the task root.
-COPYFILE_DISABLE=1 tar -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \
+tar_flags=()
+if tar --version | grep -q bsdtar; then tar_flags=(--no-xattrs --no-mac-metadata); fi
+COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \
   "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'if [ -f \"\$d/.cleanup-ok\" ]; then rm -rf -- \"\$d\"; else echo \"Test directory retained for cleanup: \$d\" >&2; fi' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\" '$suite'"
