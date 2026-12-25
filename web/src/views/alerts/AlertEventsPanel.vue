@@ -10,7 +10,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { h, onMounted, ref } from 'vue'
+import { h, onMounted, onUnmounted, ref } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
@@ -45,7 +45,16 @@ const total = ref(0)
 const statusFilter = ref<string>('all')
 const timeRange = ref<[number, number] | null>(null)
 
+let fetchSeq = 0
+let abortCtrl: AbortController | null = null
+let eventThrottleTimer: ReturnType<typeof setTimeout> | null = null
+
 async function fetchEvents() {
+  const seq = ++fetchSeq
+  abortCtrl?.abort()
+  const controller = new AbortController()
+  abortCtrl = controller
+
   loading.value = true
   error.value = null
   try {
@@ -63,20 +72,35 @@ async function fetchEvents() {
             to: timeRange.value ? new Date(timeRange.value[1]).toISOString() : undefined,
           },
         },
+        signal: controller.signal,
       }),
     )
+    if (seq !== fetchSeq) return
     events.value = res.items
     total.value = res.total
   } catch (err) {
+    if (seq !== fetchSeq) return
+    if (err instanceof Error && err.name === 'AbortError') return
     error.value = err
   } finally {
-    loading.value = false
+    if (seq === fetchSeq) {
+      loading.value = false
+      if (abortCtrl === controller) abortCtrl = null
+    }
   }
 }
 
 function resetAndFetch() {
   page.value = 1
   void fetchEvents()
+}
+
+function scheduleRealtimeRefresh() {
+  if (page.value !== 1 || eventThrottleTimer !== null) return
+  eventThrottleTimer = setTimeout(() => {
+    eventThrottleTimer = null
+    if (page.value === 1) void fetchEvents()
+  }, 1000)
 }
 
 function renderDeliveries(deliveries: Delivery[]) {
@@ -152,7 +176,7 @@ const columns: DataTableColumns<AlertEvent> = [
 
 useRealtimeSubscription(['alert.changed'], {
   onEvent() {
-    if (page.value === 1) void fetchEvents()
+    scheduleRealtimeRefresh()
   },
   onResync() {
     void fetchEvents()
@@ -161,6 +185,15 @@ useRealtimeSubscription(['alert.changed'], {
 
 onMounted(() => {
   void fetchEvents()
+})
+
+onUnmounted(() => {
+  abortCtrl?.abort()
+  abortCtrl = null
+  if (eventThrottleTimer !== null) {
+    clearTimeout(eventThrottleTimer)
+    eventThrottleTimer = null
+  }
 })
 </script>
 

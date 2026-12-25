@@ -20,6 +20,7 @@ import { computed, h, onMounted, reactive, ref } from 'vue'
 import { api, getFieldErrors, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
+import { formatBytes } from '@/utils/format'
 import {
   CHANNEL_TYPE_LABELS,
   RULE_TYPE_DESCRIPTIONS,
@@ -38,10 +39,14 @@ const RULE_TYPE_OPTIONS: SelectOption[] = (Object.keys(RULE_TYPE_LABELS) as Aler
   }),
 )
 
+const MB = 1024 * 1024
+const GB = 1024 * 1024 * 1024
+const TB = 1024 * 1024 * 1024 * 1024
+
 const TRAFFIC_UNIT_OPTIONS: SelectOption[] = [
-  { label: 'MB', value: 1024 * 1024 },
-  { label: 'GB', value: 1024 * 1024 * 1024 },
-  { label: 'TB', value: 1024 * 1024 * 1024 * 1024 },
+  { label: 'MB', value: MB },
+  { label: 'GB', value: GB },
+  { label: 'TB', value: TB },
 ]
 
 const TRAFFIC_PERIOD_OPTIONS: SelectOption[] = [
@@ -68,20 +73,22 @@ const modalOpen = ref(false)
 const editingRule = ref<AlertRule | null>(null)
 const modalError = ref<unknown>(null)
 const fieldErrors = ref<Record<string, string>>({})
+const originalTrafficBytes = ref<number | null>(null)
+const trafficDirty = ref(false)
 
 const form = reactive({
   name: '',
   type: 'node_offline' as AlertRuleType,
   enabled: true,
   channelIds: [] as string[],
-  forSeconds: 60,
-  cooldownSeconds: 3600,
+  forSeconds: 60 as number | null,
+  cooldownSeconds: 3600 as number | null,
   notifyRecovery: true,
   targetIds: [] as string[],
-  trafficValue: 10,
-  trafficUnit: 1024 * 1024 * 1024,
+  trafficValue: 10 as number | null,
+  trafficUnit: GB,
   trafficPeriod: 'day' as 'day' | 'month',
-  failureCount: 5,
+  failureCount: 5 as number | null,
 })
 
 const isEdit = computed(() => editingRule.value !== null)
@@ -137,9 +144,11 @@ function resetForm() {
   form.notifyRecovery = true
   form.targetIds = []
   form.trafficValue = 10
-  form.trafficUnit = 1024 * 1024 * 1024
+  form.trafficUnit = GB
   form.trafficPeriod = 'day'
   form.failureCount = 5
+  originalTrafficBytes.value = null
+  trafficDirty.value = false
   modalError.value = null
   fieldErrors.value = {}
 }
@@ -148,6 +157,8 @@ function openCreate() {
   editingRule.value = null
   resetForm()
   modalOpen.value = true
+  void refreshChannelsOnly()
+  void fetchOptionalTargets()
 }
 
 function openEdit(rule: AlertRule) {
@@ -166,21 +177,64 @@ function openEdit(rule: AlertRule) {
 
   const bytes = rule.params?.traffic_bytes ?? 0
   if (bytes > 0) {
-    const tb = 1024 * 1024 * 1024 * 1024
-    const gb = 1024 * 1024 * 1024
-    const mb = 1024 * 1024
-    if (bytes >= tb && bytes % tb === 0) {
-      form.trafficUnit = tb
-      form.trafficValue = bytes / tb
-    } else if (bytes >= gb && bytes % gb === 0) {
-      form.trafficUnit = gb
-      form.trafficValue = bytes / gb
+    originalTrafficBytes.value = bytes
+    if (bytes >= TB) {
+      form.trafficUnit = TB
+      form.trafficValue = Number((bytes / TB).toFixed(4))
+    } else if (bytes >= GB) {
+      form.trafficUnit = GB
+      form.trafficValue = Number((bytes / GB).toFixed(4))
     } else {
-      form.trafficUnit = mb
-      form.trafficValue = Math.max(1, Math.round(bytes / mb))
+      form.trafficUnit = MB
+      form.trafficValue = Number((bytes / MB).toFixed(4))
     }
   }
+  trafficDirty.value = false
   modalOpen.value = true
+  void refreshChannelsOnly()
+  void fetchOptionalTargets()
+}
+
+function handleTypeChange(nextType: AlertRuleType) {
+  if (form.type !== nextType) {
+    form.type = nextType
+    if (!isEdit.value) {
+      form.targetIds = []
+    }
+  }
+}
+
+async function fetchAllNodes(): Promise<Schemas['Node'][]> {
+  const all: Schemas['Node'][] = []
+  let page = 1
+  while (page <= 50) {
+    const res = await unwrap(api.GET('/nodes', { params: { query: { page, page_size: 100 } } }))
+    all.push(...res.items)
+    if (all.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return all
+}
+
+async function fetchAllTunnels(): Promise<Schemas['Tunnel'][]> {
+  const all: Schemas['Tunnel'][] = []
+  let page = 1
+  while (page <= 50) {
+    const res = await unwrap(api.GET('/tunnels', { params: { query: { page, page_size: 100 } } }))
+    all.push(...res.items)
+    if (all.length >= res.total || res.items.length === 0) break
+    page += 1
+  }
+  return all
+}
+
+async function refreshChannelsOnly() {
+  try {
+    const res = await unwrap(api.GET('/alert-channels'))
+    channels.value = res.items
+  } catch {
+    // 静默忽略，列表接口另有提示
+  }
 }
 
 async function fetchData() {
@@ -205,13 +259,13 @@ async function fetchData() {
 
 async function fetchOptionalTargets() {
   const [nodesRes, insRes, tunRes] = await Promise.all([
-    unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
+    fetchAllNodes().catch(() => null),
     unwrap(api.GET('/instances')).catch(() => null),
-    unwrap(api.GET('/tunnels', { params: { query: { page: 1, page_size: 100 } } })).catch(() => null),
+    fetchAllTunnels().catch(() => null),
   ])
-  if (nodesRes) nodes.value = nodesRes.items
+  if (nodesRes) nodes.value = nodesRes
   if (insRes) instances.value = insRes.items
-  if (tunRes) tunnels.value = tunRes.items
+  if (tunRes) tunnels.value = tunRes
 }
 
 async function handleSave() {
@@ -224,21 +278,58 @@ async function handleSave() {
     return
   }
 
+  if (
+    form.forSeconds === null ||
+    !Number.isInteger(form.forSeconds) ||
+    form.forSeconds < 0 ||
+    form.forSeconds > 86400
+  ) {
+    modalError.value = new Error('持续时间必须为 0–86400 之间的整数（秒）')
+    return
+  }
+
+  if (
+    form.cooldownSeconds === null ||
+    !Number.isInteger(form.cooldownSeconds) ||
+    form.cooldownSeconds < 0 ||
+    form.cooldownSeconds > 604800
+  ) {
+    modalError.value = new Error('冷却时间必须为 0–604800 之间的整数（秒）')
+    return
+  }
+
   const params: NonNullable<Schemas['AlertRuleFields']['params']> = {}
   if (supportsTargets.value && form.targetIds.length > 0) {
     params.target_ids = form.targetIds
   }
   if (form.type === 'traffic_threshold') {
-    const bytes = Math.round(form.trafficValue * form.trafficUnit)
+    let bytes: number
+    if (isEdit.value && !trafficDirty.value && originalTrafficBytes.value !== null) {
+      bytes = originalTrafficBytes.value
+    } else {
+      if (form.trafficValue === null || !Number.isFinite(form.trafficValue) || form.trafficValue <= 0) {
+        modalError.value = new Error('请填写大于 0 的有效流量阈值')
+        return
+      }
+      bytes = Math.round(form.trafficValue * form.trafficUnit)
+    }
     if (!Number.isFinite(bytes) || bytes < 1) {
-      modalError.value = new Error('请填写有效的流量阈值')
+      modalError.value = new Error('请填写有效的流量阈值（至少 1 字节）')
       return
     }
     params.traffic_bytes = bytes
     params.traffic_period = form.trafficPeriod
   }
   if (form.type === 'login_failed') {
-    params.failure_count = Math.max(1, Math.round(form.failureCount))
+    if (
+      form.failureCount === null ||
+      !Number.isInteger(form.failureCount) ||
+      form.failureCount < 1
+    ) {
+      modalError.value = new Error('10 分钟内失败次数阈值必须为大于等于 1 的整数')
+      return
+    }
+    params.failure_count = form.failureCount
   }
 
   saving.value = true
@@ -415,6 +506,10 @@ onMounted(() => {
   void fetchData()
   void fetchOptionalTargets()
 })
+
+defineExpose({
+  refreshChannels: refreshChannelsOnly,
+})
 </script>
 
 <template>
@@ -514,7 +609,12 @@ onMounted(() => {
           required
           :feedback="RULE_TYPE_DESCRIPTIONS[form.type]"
         >
-          <NSelect v-model:value="form.type" :options="RULE_TYPE_OPTIONS" :disabled="isEdit" />
+          <NSelect
+            :value="form.type"
+            :options="RULE_TYPE_OPTIONS"
+            :disabled="isEdit"
+            @update:value="(v) => handleTypeChange(v as AlertRuleType)"
+          />
         </NFormItem>
 
         <NFormItem label="通知渠道（可多选）">
@@ -541,28 +641,61 @@ onMounted(() => {
           />
         </NFormItem>
 
-        <div v-if="form.type === 'traffic_threshold'" class="threshold-row">
-          <NFormItem label="统计周期" required class="threshold-period">
-            <NSelect v-model:value="form.trafficPeriod" :options="TRAFFIC_PERIOD_OPTIONS" />
-          </NFormItem>
-          <NFormItem label="流量阈值" required class="threshold-val">
-            <NInputNumber v-model:value="form.trafficValue" :min="1" style="width: 100%" />
-          </NFormItem>
-          <NFormItem label="单位" required class="threshold-unit">
-            <NSelect v-model:value="form.trafficUnit" :options="TRAFFIC_UNIT_OPTIONS" />
-          </NFormItem>
-        </div>
+        <template v-if="form.type === 'traffic_threshold'">
+          <div class="threshold-row">
+            <NFormItem label="统计周期" required class="threshold-period">
+              <NSelect v-model:value="form.trafficPeriod" :options="TRAFFIC_PERIOD_OPTIONS" />
+            </NFormItem>
+            <NFormItem label="流量阈值" required class="threshold-val">
+              <NInputNumber
+                :value="form.trafficValue"
+                :min="0.01"
+                :precision="4"
+                style="width: 100%"
+                @update:value="(v) => { form.trafficValue = v; trafficDirty = true }"
+              />
+            </NFormItem>
+            <NFormItem label="单位" required class="threshold-unit">
+              <NSelect
+                :value="form.trafficUnit"
+                :options="TRAFFIC_UNIT_OPTIONS"
+                @update:value="(v) => { form.trafficUnit = v; trafficDirty = true }"
+              />
+            </NFormItem>
+          </div>
+          <p v-if="isEdit && !trafficDirty && originalTrafficBytes !== null" class="threshold-exact-hint">
+            当前精确阈值：{{ formatBytes(originalTrafficBytes) }}（{{ originalTrafficBytes.toLocaleString() }} 字节）；未修改阈值数值或单位时将保持原精确字节数不变。
+          </p>
+        </template>
 
         <NFormItem v-if="form.type === 'login_failed'" label="10 分钟内失败次数阈值" required>
-          <NInputNumber v-model:value="form.failureCount" :min="1" :max="1000" style="width: 100%" />
+          <NInputNumber
+            v-model:value="form.failureCount"
+            :min="1"
+            :max="1000"
+            :precision="0"
+            style="width: 100%"
+          />
         </NFormItem>
 
         <div class="timing-row">
           <NFormItem label="持续时间（秒）" feedback="避免瞬时抖动误报，0 为立即触发" class="timing-col">
-            <NInputNumber v-model:value="form.forSeconds" :min="0" :max="86400" style="width: 100%" />
+            <NInputNumber
+              v-model:value="form.forSeconds"
+              :min="0"
+              :max="86400"
+              :precision="0"
+              style="width: 100%"
+            />
           </NFormItem>
           <NFormItem label="冷却时间（秒）" feedback="同一对象重复告警最小间隔" class="timing-col">
-            <NInputNumber v-model:value="form.cooldownSeconds" :min="0" :max="604800" style="width: 100%" />
+            <NInputNumber
+              v-model:value="form.cooldownSeconds"
+              :min="0"
+              :max="604800"
+              :precision="0"
+              style="width: 100%"
+            />
           </NFormItem>
         </div>
 
@@ -649,6 +782,12 @@ onMounted(() => {
 
 .threshold-unit {
   flex: 0 0 96px;
+}
+
+.threshold-exact-hint {
+  margin: -8px 0 12px;
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
 }
 
 .timing-col {

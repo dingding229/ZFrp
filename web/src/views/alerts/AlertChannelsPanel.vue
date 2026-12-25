@@ -19,7 +19,7 @@ import {
   type SelectOption,
 } from 'naive-ui'
 import { computed, h, onMounted, reactive, ref } from 'vue'
-import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
+import { api, getErrorMessage, getFieldErrors, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { formatDateTime } from '@/utils/format'
@@ -30,6 +30,10 @@ import {
 } from './alertMeta'
 
 type AlertChannel = Schemas['AlertChannel']
+
+const emit = defineEmits<{
+  changed: []
+}>()
 
 const TYPE_OPTIONS: SelectOption[] = [
   { label: 'Telegram 机器人', value: 'telegram' },
@@ -48,10 +52,10 @@ const confirm = useConfirm()
 
 const loading = ref(false)
 const saving = ref(false)
-const testingId = ref<string | null>(null)
+const testingIds = reactive<Record<string, boolean>>({})
 const deletingId = ref<string | null>(null)
 const error = ref<unknown>(null)
-const testResultError = ref<unknown>(null)
+const testFailure = ref<{ channelName: string; err: unknown } | null>(null)
 const channels = ref<AlertChannel[]>([])
 
 const modalOpen = ref(false)
@@ -69,7 +73,7 @@ const form = reactive({
   tgClearToken: false,
   // Email
   emailHost: '',
-  emailPort: 587,
+  emailPort: 587 as number | null,
   emailSecurity: 'starttls' as 'starttls' | 'tls' | 'none',
   emailUsername: '',
   emailPassword: '',
@@ -186,13 +190,18 @@ function buildPayload(): Record<string, unknown> | null {
     const host = form.emailHost.trim()
     const from = form.emailFrom.trim()
     const to = form.emailTo.map((s) => s.trim()).filter(Boolean)
+    const port = form.emailPort
+    if (port === null || !Number.isInteger(port) || port < 1 || port > 65535) {
+      modalError.value = new Error('SMTP 端口必须为 1–65535 之间的整数')
+      return null
+    }
     if (!host || !from || to.length === 0) {
       modalError.value = new Error('请填写完整的 SMTP 主机、发件人地址和至少一个收件人邮箱')
       return null
     }
     const email: Record<string, unknown> = {
       host,
-      port: form.emailPort,
+      port,
       security: form.emailSecurity,
       from,
       to,
@@ -255,6 +264,7 @@ async function handleSave() {
       message.success('通知渠道已创建')
     }
     modalOpen.value = false
+    emit('changed')
     await fetchChannels()
   } catch (err) {
     modalError.value = err
@@ -265,19 +275,23 @@ async function handleSave() {
 }
 
 async function handleTest(channel: AlertChannel) {
-  testingId.value = channel.id
-  testResultError.value = null
+  testingIds[channel.id] = true
+  const chName = channel.name || channel.id
+  if (testFailure.value?.channelName === chName) {
+    testFailure.value = null
+  }
   try {
     await unwrap(
       api.POST('/alert-channels/{id}/test', {
         params: { path: { id: channel.id } },
       }),
     )
-    message.success(`渠道「${channel.name}」测试通知发送成功`)
+    message.success(`渠道「${chName}」测试通知发送成功`)
   } catch (err) {
-    testResultError.value = err
+    testFailure.value = { channelName: chName, err }
+    message.error(`渠道「${chName}」测试发送失败：${getErrorMessage(err)}`)
   } finally {
-    testingId.value = null
+    delete testingIds[channel.id]
   }
 }
 
@@ -298,6 +312,7 @@ async function handleDelete(channel: AlertChannel) {
       }),
     )
     message.success('通知渠道已删除')
+    emit('changed')
     await fetchChannels()
   } catch (err) {
     error.value = err
@@ -387,7 +402,7 @@ const columns: DataTableColumns<AlertChannel> = [
           {
             size: 'small',
             secondary: true,
-            loading: testingId.value === row.id,
+            loading: Boolean(testingIds[row.id]),
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
               void handleTest(row)
@@ -443,10 +458,11 @@ onMounted(() => {
   <div class="channels-panel">
     <ErrorAlert :error="error" retryable @retry="fetchChannels" />
     <ErrorAlert
-      :error="testResultError"
-      title="测试通知发送失败"
+      v-if="testFailure"
+      :error="testFailure.err"
+      :title="`渠道「${testFailure.channelName}」测试通知发送失败`"
       closable
-      @close="testResultError = null"
+      @close="testFailure = null"
     />
 
     <ResponsiveTable
@@ -496,7 +512,7 @@ onMounted(() => {
       </template>
 
       <template #card-actions="{ item }">
-        <NButton size="small" secondary :loading="testingId === item.id" @click="handleTest(item)">
+        <NButton size="small" secondary :loading="Boolean(testingIds[item.id])" @click="handleTest(item)">
           发送测试
         </NButton>
         <NButton size="small" secondary @click="openEdit(item)">编辑</NButton>
@@ -589,7 +605,13 @@ onMounted(() => {
 
           <div class="email-row">
             <NFormItem label="端口" required class="email-port">
-              <NInputNumber v-model:value="form.emailPort" :min="1" :max="65535" style="width: 100%" />
+              <NInputNumber
+                v-model:value="form.emailPort"
+                :min="1"
+                :max="65535"
+                :precision="0"
+                style="width: 100%"
+              />
             </NFormItem>
             <NFormItem label="加密方式" required class="email-sec">
               <NSelect v-model:value="form.emailSecurity" :options="SECURITY_OPTIONS" />

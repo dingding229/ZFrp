@@ -11,6 +11,7 @@ type AlertTab = 'events' | 'rules' | 'channels'
 
 const route = useRoute()
 const router = useRouter()
+const rulesPanelRef = ref<InstanceType<typeof AlertRulesPanel> | null>(null)
 
 function parseTab(raw: unknown): AlertTab {
   if (raw === 'rules' || raw === 'channels') return raw
@@ -29,12 +30,19 @@ watch(
 function handleTabChange(next: string) {
   const tab = parseTab(next)
   activeTab.value = tab
+  if (tab === 'rules') {
+    void rulesPanelRef.value?.refreshChannels()
+  }
   void router.replace({
     query: {
       ...route.query,
       tab: tab === 'events' ? undefined : tab,
     },
   })
+}
+
+function handleChannelsChanged() {
+  void rulesPanelRef.value?.refreshChannels()
 }
 </script>
 
@@ -57,11 +65,11 @@ function handleTabChange(next: string) {
       </NTabPane>
 
       <NTabPane name="rules" tab="告警规则" display-directive="show:lazy">
-        <AlertRulesPanel />
+        <AlertRulesPanel ref="rulesPanelRef" />
       </NTabPane>
 
       <NTabPane name="channels" tab="通知渠道" display-directive="show:lazy">
-        <AlertChannelsPanel />
+        <AlertChannelsPanel @changed="handleChannelsChanged" />
       </NTabPane>
     </NTabs>
   </section>
