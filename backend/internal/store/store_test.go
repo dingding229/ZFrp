@@ -97,6 +97,7 @@ func TestSchemaConstraints(t *testing.T) {
 		('c1','n2','frpc','c1','0.72.1',0,0),('c2','n2','frpc','c2','0.72.1',0,0)`)
 	must(`INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES
 		('s1','h',7000,x'00',0,0),('s2','h',7001,x'00',0,0)`)
+	reject("frpc 的节点与实例不一致", `INSERT INTO frpc_clients (id,node_id,frps_id,created_at,updated_at) VALUES ('c1','n1','s1',0,0)`)
 	reject("frpc 实例不能登记为 frps", `INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('c1','h',7000,x'00',0,0)`)
 	must(`INSERT INTO frpc_clients (id,node_id,frps_id,created_at,updated_at) VALUES ('c1','n2','s1',0,0),('c2','n2','s2',0,0)`)
 

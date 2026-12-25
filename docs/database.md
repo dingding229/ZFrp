@@ -16,10 +16,10 @@ SQLite，纯 Go 驱动（`modernc.org/sqlite`），无需 CGO。文件为 `$ZFRP
 ## 关系
 
 ```
-nodes ─┬─ node_credentials / enrollments / node_commands / node_events
+nodes ─┬─ node_credentials / enrollments / node_commands / node_events / orphan_instances
        └─ instances ─┬─ config_revisions
                      ├─ frps_servers ─┬─ frps_allow_ports
-                     │                └─ traffic_cursors
+                     │                └─ traffic_streams / traffic_cursors
                      └─ frpc_clients（节点 × frps 唯一）
                            ├─ tunnels ── tunnel_domains
                            └─ visitors ─▶ tunnels（必须在同一台 frps）
@@ -47,11 +47,13 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 | `node_commands` | 发给 agent 的持久命令，主键就是协议命令 ID |
 | `node_events` | 节点与实例事件，主键沿用 agent 的消息 ID 以去重 |
 | `instances` | frp 进程的期望状态与实际状态 |
+| `orphan_instances` | agent 上有、面板没有记录的实例，等管理员确认 |
 | `config_revisions` | 配置修订，内容加密 |
 | `frps_servers` `frps_allow_ports` | frps 参数、允许的端口范围 |
 | `frpc_clients` | 设备与 frps 的连接 |
 | `tunnels` `tunnel_domains` `visitors` | 隧道、自定义域名、访问端 |
-| `traffic_cursors` | 每个代理上次采样的位置 |
+| `traffic_streams` | 每台 frps 已处理的样本序号，用于去重 |
+| `traffic_cursors` | 每个代理上次采样的累计值 |
 | `traffic_hourly` `traffic_daily` | 按小时（UTC）、按天（面板时区）汇总 |
 | `alert_channels` `alert_rules` `alert_rule_channels` | 通知渠道、规则及其关联 |
 | `alert_events` `alert_deliveries` | 告警记录、逐渠道发送状态与重试 |
@@ -63,6 +65,7 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 ## 由数据库保证的约束
 
 - 同一台 frps 上，同类型（tcp 或 udp）的远程端口不重复。停用的隧道仍占用端口；负载均衡组除外。
+- frpc 所属节点与其实例一致，同一节点对同一 frps 只有一个 frpc。
 - 隧道、访问端所属的 frps 与其 frpc 一致；访问端与目标隧道在同一台 frps。
 - frps 仍有 frpc、frpc 仍有隧道、节点仍有实例时不能删除。
 - 同一规则、同一对象最多一条未恢复告警；同一实例最多一个进行中的版本切换。
@@ -75,7 +78,11 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 - 文件名为 `NNNN_说明.sql`，内嵌在程序中，启动时自动执行，每个文件一个事务。
 - **已合并的迁移不能修改**，校验和不符会拒绝启动。需要调整时新增文件。
 - 是否执行取决于“有没有执行过”，不看编号大小，因此并行分支可使用各自的编号段（见 [plan.md](plan.md)）。
-  跨编号段的迁移不得互相依赖；有依赖时放在同一任务中。
+- **并行编号段内只允许与顺序无关的改动**：新建自己的表和索引，或给自己的表增加带默认值的列。
+  以下改动必须使用 **1000 以上的顺序编号**，由数据库文档负责人（S1）逐个分配，按编号先后合并，
+  并在文件开头用注释写明依赖的迁移：修改或回填已有数据、改动其他模块的表、依赖其他编号段的结果。
+  编号空着不代表可以插入；否则升级安装与全新安装会得到不同结果。
+- 每个迁移在写锁内重新读取已执行记录再执行，多个进程同时启动也不会重复执行。
 - 数据库中有程序不认识的迁移时拒绝启动，防止旧版本打开新数据库。
 - 优先用 `ALTER TABLE ADD COLUMN` 或新建表。迁移在事务中执行，无法关闭外键，而 `DROP TABLE` 会触发
   `ON DELETE CASCADE` 删除子表数据，因此**不要重建被其他表引用的表**；确有必要时先扩展迁移执行器。

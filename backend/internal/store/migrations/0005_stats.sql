@@ -1,5 +1,13 @@
 -- 流量统计。frps 的计数在内存中、按天归零，面板按差值累加。
 
+-- 样本按 agent 分配的序号去重，不依赖设备时钟。与游标、汇总在同一事务更新，提交后才回复 ack。
+CREATE TABLE traffic_streams (
+    frps_id        TEXT PRIMARY KEY REFERENCES frps_servers (id) ON DELETE CASCADE,
+    stream_id      TEXT NOT NULL,                       -- agent 本地状态重建后变化，序号重新开始
+    last_sequence  INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE traffic_cursors (
     frps_id      TEXT NOT NULL REFERENCES frps_servers (id) ON DELETE CASCADE,
     proxy_name   TEXT NOT NULL,
@@ -7,7 +15,7 @@ CREATE TABLE traffic_cursors (
     server_day   TEXT NOT NULL,                         -- frps 本地日期 YYYY-MM-DD
     last_in      INTEGER NOT NULL,
     last_out     INTEGER NOT NULL,
-    sampled_at   INTEGER NOT NULL,                      -- 不晚于此时间的样本视为重复
+    sampled_at   INTEGER NOT NULL,                      -- 仅供参考，不参与去重
     PRIMARY KEY (frps_id, proxy_name)
 ) STRICT, WITHOUT ROWID;
 

@@ -122,7 +122,8 @@ smoke)
   wait_healthy
   runs=$(compose logs --no-log-prefix panel | grep -o '"migrations_applied":[0-9]*' | cut -d: -f2 | xargs)
   echo "各次启动执行的迁移数：$runs"
-  [[ $runs =~ ^[1-9][0-9]*(\ 0)+$ ]] || fail "应为首次大于 0，之后为 0"
+  # 首次的数量取决于是否从空数据开始（先执行 down 即可），重启后必须为 0。
+  [[ $runs =~ ^[0-9]+(\ 0)+$ ]] || fail "重启后不应再次执行迁移"
   ;;
 logs) compose logs --tail 200 panel ;;
 down) compose down -v ;;
