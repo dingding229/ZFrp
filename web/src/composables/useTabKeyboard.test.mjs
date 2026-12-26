@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { useTabKeyboard } from './useTabKeyboard.ts'
 
-test('useTabKeyboard 输出 WAI-ARIA 属性并支持方向键、Home/End 与 onActivate 回调', () => {
+test('useTabKeyboard 输出 WAI-ARIA 属性并支持方向键、Home/End 与 onActivate 回调', async () => {
   const active = ref('instance')
   const activated = []
 
@@ -63,4 +63,5 @@ test('useTabKeyboard 输出 WAI-ARIA 属性并支持方向键、Home/End 与 onA
   assert.equal(active.value, 'instance')
 
   assert.deepEqual(activated, ['events', 'audit', 'instance', 'audit', 'instance'])
+  await nextTick()
 })

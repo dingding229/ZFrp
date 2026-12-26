@@ -1,4 +1,13 @@
-import { nextTick, onMounted, toValue, watch, type HTMLAttributes, type MaybeRefOrGetter, type Ref } from 'vue'
+import {
+  getCurrentInstance,
+  nextTick,
+  onMounted,
+  toValue,
+  watch,
+  type HTMLAttributes,
+  type MaybeRefOrGetter,
+  type Ref,
+} from 'vue'
 
 export interface UseTabKeyboardOptions {
   /** 用于避免同一页面多组标签页的 ID 冲突，默认为 tab。 */
@@ -68,9 +77,11 @@ export function useTabKeyboard(
     }
   }
 
-  onMounted(() => {
-    void nextTick(syncAriaAttributes)
-  })
+  if (getCurrentInstance()) {
+    onMounted(() => {
+      void nextTick(syncAriaAttributes)
+    })
+  }
 
   watch(
     activeTab,
@@ -82,6 +93,7 @@ export function useTabKeyboard(
 
   function focusTab(name: string) {
     void nextTick(() => {
+      if (typeof document === 'undefined') return
       const target =
         document.getElementById(getTabId(name)) ??
         document.querySelector<HTMLElement>(
