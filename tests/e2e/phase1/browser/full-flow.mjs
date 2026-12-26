@@ -1,6 +1,7 @@
 import { expect } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
+import { operations } from './operations.mjs'
 
 // The host-side fixture waits for these UI-created one-time codes and only
 // then starts the real agents; it never creates or substitutes enrollments.
@@ -86,4 +87,5 @@ export async function fullFlow(page, context, secrets) {
       } catch { return false }
     }, { timeout: 180000, intervals: [2000] }).toBe(true)
   } finally { await remote.close() }
+  if (process.env.E2E_OPERATIONS === '1') await operations(page, context, get)
 }
