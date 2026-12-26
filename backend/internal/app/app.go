@@ -245,7 +245,7 @@ func serveOn(ctx context.Context, cancel context.CancelCauseFunc, ln net.Listene
 	}
 	cancelRequests()
 	wg.Wait()
-	if cause := context.Cause(ctx); cause != context.Canceled {
+	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
 		return cause
 	}
 	return shutdownErr
