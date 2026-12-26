@@ -16,10 +16,11 @@ import (
 )
 
 var (
-	errRevoked  = errors.New("节点凭证无效或已被吊销；如需恢复，请在面板为该节点创建新的注册码并重新运行安装命令")
-	errVersion  = errors.New("面板与 agent 的协议版本不兼容，请升级较旧的一方")
-	errReplaced = errors.New("同一节点凭证在别处建立了连接；如果反复出现，说明凭证被复制到了多台设备")
-	errRotated  = errors.New("使用新凭证重新连接")
+	errRevoked               = errors.New("节点凭证无效或已被吊销；如需恢复，请在面板为该节点创建新的注册码并重新运行安装命令")
+	errHandshakeUnauthorized = fmt.Errorf("%w", errRevoked)
+	errVersion               = errors.New("面板与 agent 的协议版本不兼容，请升级较旧的一方")
+	errReplaced              = errors.New("同一节点凭证在别处建立了连接；如果反复出现，说明凭证被复制到了多台设备")
+	errRotated               = errors.New("使用新凭证重新连接")
 )
 
 const (
@@ -49,6 +50,7 @@ type session struct {
 func (l *Link) connect(ctx context.Context) (time.Duration, error) {
 	online, err := time.Duration(0), errRevoked
 	ident := l.identity()
+	explicitRevocation := false
 	for _, secret := range ident.candidates() {
 		var conn *websocket.Conn
 		if conn, err = l.dial(ctx, ident.NodeID+"."+secret); err != nil {
@@ -61,6 +63,10 @@ func (l *Link) connect(ctx context.Context) (time.Duration, error) {
 		if online, err = l.serve(ctx, conn, secret); !errors.Is(err, errRevoked) {
 			return online, err
 		}
+		explicitRevocation = true
+	}
+	if explicitRevocation {
+		return online, errRevoked
 	}
 	return online, err
 }
@@ -72,7 +78,7 @@ func (l *Link) dial(ctx context.Context, credential string) (*websocket.Conn, er
 		HTTPClient: l.http, HTTPHeader: http.Header{"Authorization": {"Bearer " + credential}}})
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			return nil, errRevoked
+			return nil, errHandshakeUnauthorized
 		}
 		return nil, fmt.Errorf("连接面板: %w", err)
 	}

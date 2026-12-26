@@ -85,6 +85,7 @@ type Module struct {
 	upload          sync.Mutex
 	uploadIdle      time.Duration
 	publicationSync func(string) error
+	restoring       atomic.Bool
 	gate            sync.Mutex // one expensive KDF/snapshot/restore operation at a time
 	jobs            chan backupJob
 	ready           atomic.Bool
@@ -98,6 +99,9 @@ type backupJob struct {
 }
 
 func New(d Deps) *Module { return &Module{Deps: d, jobs: make(chan backupJob, 1)} }
+
+// Restoring reports whether the staged restore is underway or awaiting restart.
+func (m *Module) Restoring() bool { return m.restoring.Load() }
 
 func (m *Module) tryLock() bool { return m.ready.Load() && m.gate.TryLock() }
 func busy() error               { return apierr.Conflict("backup_busy", "已有备份或恢复正在执行") }

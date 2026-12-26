@@ -305,7 +305,7 @@ func TestAuditFailureRollsBackSetupAndLogin(t *testing.T) {
 	if len(w.Result().Cookies()) != 0 {
 		t.Fatal("failed setup issued cookie")
 	}
-	found, err := f.initialized(t.Context())
+	found, err := f.Initialized(t.Context())
 	if err != nil || found {
 		t.Fatalf("failed setup left admin: %v %v", found, err)
 	}
