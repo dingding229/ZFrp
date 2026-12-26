@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"io"
 	"os"
 	"slices"
 
@@ -41,6 +42,7 @@ func (s *Supervisor) LogSource(ctx context.Context, id string) (frplog.Source, e
 
 const (
 	logSecretsFile    = "log-secrets.json"
+	logDisabledFile   = "log-secrets.disabled"
 	adminPasswordFile = "admin-password"
 	localAdminUser    = "zfrp"
 )
@@ -60,7 +62,7 @@ func (i *instance) readLogSecrets(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	snapshot := i.logSecrets.Load()
-	if snapshot != nil && !snapshot.disabled {
+	if _, err := os.Lstat(i.path(logDisabledFile)); errors.Is(err, os.ErrNotExist) && snapshot != nil && !snapshot.disabled {
 		if file, err := os.Lstat(i.path(logSecretsFile)); err == nil && snapshot.matches(file) {
 			return snapshot.values, nil
 		}
@@ -68,32 +70,63 @@ func (i *instance) readLogSecrets(ctx context.Context) ([]string, error) {
 	return nil, &protocol.Error{Code: protocol.ErrLogSecretsUnavailable, Message: "历史日志凭据损坏或不可用，已停用该实例的日志读取"}
 }
 
-// A missing password means this is the first launch with a persistent local
-// credential. Only generate it after the redaction registry has been initialized
-// or disabled. Never rotate a valid existing value on ordinary frp restarts.
+// Keep healthy credentials stable. Register the old value and its Basic
+// encoding before atomically replacing invalid or mispermissioned files.
 func (i *instance) loadAdminPassword() (string, error) {
 	path := i.path(adminPasswordFile)
 	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		password := rand.Text()
-		if err := writeFile(path, []byte(password)); err != nil {
-			return "", errors.New("无法保存 frp 本地管理口令")
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil || !info.Mode().IsRegular():
+		if err := i.disableLogSecrets(errors.New("无法核对旧管理口令")); err != nil {
+			return "", err
 		}
-		return password, nil
+	default:
+		raw, err := readAdminPassword(path)
+		if err == nil && info.Mode().Perm() == 0o600 && validAdminPassword(raw) {
+			return string(raw), nil
+		}
+		if err != nil {
+			if err := i.disableLogSecrets(errors.New("无法读取旧管理口令")); err != nil {
+				return "", err
+			}
+		} else if len(raw) > 0 {
+			if err := i.recordLogSecrets(source{}, endpoint{User: localAdminUser, Password: string(raw)}); err != nil {
+				return "", err
+			}
+		}
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		return "", errors.New("frp 本地管理口令文件不可用或权限不是 0600")
+	password := rand.Text()
+	if err := writeFile(path, []byte(password)); err != nil {
+		return "", errors.New("无法保存 frp 本地管理口令")
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) < 26 || len(raw) > 128 {
-		return "", errors.New("无法读取 frp 本地管理口令")
+	return password, nil
+}
+
+func readAdminPassword(path string) ([]byte, error) {
+	const max = 4096
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, max+1))
+	if len(raw) > max {
+		return nil, errors.New("管理口令文件过大")
+	}
+	return raw, err
+}
+
+func validAdminPassword(raw []byte) bool {
+	if len(raw) < 26 || len(raw) > 128 {
+		return false
 	}
 	for _, r := range raw {
 		if !(r >= 'A' && r <= 'Z' || r >= '2' && r <= '7') {
-			return "", errors.New("frp 本地管理口令格式无效")
+			return false
 		}
 	}
-	return string(raw), nil
+	return true
 }
 
 func (e endpoint) secrets() []string {
@@ -103,17 +136,42 @@ func (e endpoint) secrets() []string {
 	return []string{e.Password, base64.StdEncoding.EncodeToString([]byte(e.User + ":" + e.Password))}
 }
 
-// Called under the instance operation lock. Lost history disables the log
-// data plane, not the frp data plane; leave the file alone for recovery. Never
-// rebuild a damaged registry from only the credentials we can still see.
-func (i *instance) recordLogSecrets(src source, admin endpoint) {
+// Called under the operation lock. Once history cannot be proven complete,
+// no credentials may be used without a durable offline marker. The operator
+// must discard all old logs before clearing it; newer credentials can outlive
+// the current/previous directories while log reads are disabled.
+func (i *instance) recordLogSecrets(src source, admin endpoint) error {
+	if _, err := os.Lstat(i.path(logDisabledFile)); err == nil {
+		return i.disableLogSecrets(nil)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return i.disableLogSecrets(err)
+	}
 	if snapshot := i.logSecrets.Load(); snapshot != nil && snapshot.disabled {
-		return
+		return i.disableLogSecrets(errors.New("日志停用标记不可用"))
 	}
 	if err := i.rememberLogSecrets(src, admin); err != nil {
-		i.logSecrets.Store(&logSecretsState{disabled: true})
-		i.s.Log.Warn("已停用该实例的日志读取，frp 继续运行", "instance", i.id, "error", err)
+		return i.disableLogSecrets(err)
 	}
+	return nil
+}
+
+func (i *instance) disableLogSecrets(cause error) error {
+	snapshot := i.logSecrets.Load()
+	i.logSecrets.Store(&logSecretsState{disabled: true})
+	if _, err := os.Lstat(i.path(logDisabledFile)); err == nil {
+		// A previous atomic rename may have succeeded before directory sync failed.
+		if err := syncDir(i.dir); err != nil {
+			return errors.New("无法确认日志停用标记已持久保存，未使用新凭据")
+		}
+		return nil
+	}
+	if err := writeFile(i.path(logDisabledFile), []byte("discard all historical logs before clearing\n")); err != nil {
+		return errors.New("无法持久保存日志停用标记，未使用新凭据")
+	}
+	if snapshot == nil || !snapshot.disabled {
+		i.s.Log.Warn("已停用该实例的日志读取，frp 继续运行", "instance", i.id, "error", cause)
+	}
+	return nil
 }
 
 func (i *instance) rememberLogSecrets(src source, admin endpoint) error {
