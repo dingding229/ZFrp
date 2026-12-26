@@ -20,7 +20,7 @@
 | `backend/go.mod`、`go.sum` | O1 | 阶段 1 所需依赖已锁定；冲突时不要手工合并，合入 main 后运行 `remote.sh gen` |
 | `backend/internal/deps/` | O1 | 依赖被业务代码使用后再清理，不必各自修改 |
 | `web/` 全部（除 `schema.d.ts`） | Gemini | 前端内部按 G 任务划分 |
-| `deploy/`、`.dockerignore` | O1 | |
+| `deploy/`、`.dockerignore` | O1（基础设施）；O5（安装与部署，限 `deploy/`） | 顺序交接 |
 | `tests/e2e/` | T 系列 | |
 | `docs/` | 对应内容的负责人 | 架构与协议 O1，数据库 S1 |
 
@@ -159,17 +159,17 @@ deploy/test/remote.sh down clean     # 清理本任务
 | 任务 | 负责模型 | 目录 | 依赖 | 验收 |
 |---|---|---|---|---|
 | S4b 备份恢复 | GPT-6.2 Sol | `backend/internal/backup/` | S1。**可提前**，不依赖其他任务 | 错误口令、损坏文件、更新版本的备份不影响当前数据；恢复中途断电后可启动；恢复到新机器后节点能继续管理 |
-| O5 安装与多架构 | Opus 5.6 | `deploy/`、`node/` 的安装部分 | O1，安装脚本框架**可提前** | linux/amd64、arm64 镜像；单文件 agent 的安装、升级、卸载；systemd 服务 |
-| O6 稳定性 | Opus 5.6 | O 系列目录 | T2 | 100 个节点、1000 条隧道时接口响应正常；连续运行 24 小时无内存增长 |
+| O5 安装与多架构 | GPT-6.2 Sol | `deploy/`、`node/` 的安装部分、`README.md`、`docs/install.md` | O1，安装脚本框架**可提前** | linux/amd64、arm64 镜像；单文件 agent 的安装、升级、卸载；systemd 服务 |
+| O6 稳定性 | GPT-6.2 Sol | O 系列目录 | T2 | 100 个节点、1000 条隧道时接口响应正常；连续运行 24 小时无内存增长 |
 | G4 备份页面与整体打磨 | Gemini Hydrogen | `web/` | 备份页面**可提前** | 主要页面在 360、768、1440px 下无溢出；无障碍检查通过 |
-| T3 发布验收 | GPT-6.1 Terra | `tests/e2e/` | 以上全部 | 全量回归；旧版本数据库升级；按文档从零安装；安全检查（越权、跨站、注入、日志泄露） |
+| T3 发布验收 | GPT-6.1 Terra | `tests/e2e/` | 以上全部 | 全量回归；旧版本数据库升级；按文档从零安装；安全检查（越权、跨站、注入、日志泄露）；预览并导入现有 frps/frpc 配置，核对实例、隧道和实际连通性，未导入项有明确提示 |
 
 ## 并行安排
 
 | 模型 | 现在 | 完成后接着做 |
 |---|---|---|
-| Opus 5.6 | O1、O2（两个分支） | O3 的 `realtime` → O4 → O5 |
-| GPT-6.2 Sol | S1（先合并鉴权与审计）、S2 | S3 的累计逻辑、S4b → S4a → 总览 |
+| Opus 5.6 | O1、O2（两个分支） | O3 的 `realtime` → O4 |
+| GPT-6.2 Sol | S1（先合并鉴权与审计）、S2 | S3 的累计逻辑、S4b → S4a → 总览；O5 → O6 |
 | Gemini Hydrogen | G1、G2 | G3 → G4 |
 | GPT-6.1 Terra | T1 环境 | T1 用例 → T2 → T3 |
 
