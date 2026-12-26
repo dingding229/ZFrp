@@ -72,7 +72,7 @@ setup)
   [[ $result == 201 ]] || { echo "FAIL: setup returned HTTP $result"; exit 1; }
   echo 'PASS: initialized administrator using generated log code'
   ;;
-security)
+security|security-selftest)
   check_dir; cd "$dir/source/deploy"
   port=$(sed -n 's/^ZFRP_BIND=127.0.0.1://p' .env | tail -1)
   [[ -f $dir/cookies ]] || { echo 'Run setup first'; exit 1; }
@@ -89,9 +89,9 @@ security)
   # Revoke an actual session, then compare it with an absent session.
   result=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -b "$dir/cookies" -X POST "http://127.0.0.1:$port/api/v1/auth/logout")
   [[ $result == 204 ]] || { echo "Logout returned HTTP $result"; exit 1; }
-  python3 - "$dir/source/api/openapi.yaml" "$port" "$dir/cookies" "$dir/security-private.txt" <<'PYCODE'
+  python3 - "$dir/source/api/openapi.yaml" "$port" "$dir/cookies" "$dir/security-private.txt" "$action" <<'PYCODE'
 import http.client, pathlib, re, sys
-spec, port, cookiefile, report = sys.argv[1:]
+spec, port, cookiefile, report, mode = sys.argv[1:]
 port = int(port)
 ops = []
 path = method = access = None
@@ -118,7 +118,7 @@ with open(report,'w') as out:
         if value: headers['Cookie'] = value
         conn.request(method,url,body='{}' if method not in ('GET','HEAD') else None,headers=headers)
         response = conn.getresponse(); status = response.status; response.read(); conn.close()
-        if status in (401,403): counts['denied'] += 1
+        if status in ((499,) if mode == 'security-selftest' else (401,403)): counts['denied'] += 1
         else: counts['unexpected'] += 1; out.write(f'{label} {method} {path} -> {status}\n')
       except Exception as e:
         counts['error'] += 1; out.write(f'{label} {method} {path}: {type(e).__name__}\n')
@@ -127,11 +127,26 @@ if not counts['admin'] or counts['unexpected'] or counts['error']:
   raise SystemExit(1)
 PYCODE
   ;;
+agents|traffic|restore|verify|uninstall)
+  check_dir
+  [[ -f "$dir/suite/flow.py" && -f "$dir/suite/target.py" ]] || { echo 'Run push first' >&2; exit 1; }
+  T3_DIR="$dir" timeout 1200 python3 "$dir/suite/flow.py" "$action"
+  ;;
+proxy-prepare|proxy-nginx|proxy-caddy|proxy-down)
+  check_dir
+  T3_DIR="$dir" timeout 1200 python3 "$dir/suite/proxy.py" "${action#proxy-}"
+  ;;
 status)
   check_dir; cd "$dir/source/deploy"; compose ps
   ;;
 clean)
   check_dir; cd "$dir/source/deploy"
+  for name in zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target zfrp-t3-proxy zfrp-t3-browser; do
+    if timeout 10 docker container inspect "$name" >/dev/null 2>&1; then
+      [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo "Container owner mismatch" >&2; exit 1; }
+      timeout 45 docker rm -f "$name" >/dev/null
+    fi
+  done
   # Compose removes only this verified project, after verifying all matching resources.
   for type in container network volume; do
     case $type in container) ids=$(timeout 10 docker ps -aq --filter "label=com.docker.compose.project=$project");; network) ids=$(timeout 10 docker network ls -q --filter "label=com.docker.compose.project=$project");; volume) ids=$(timeout 10 docker volume ls -q --filter "label=com.docker.compose.project=$project");; esac
@@ -142,6 +157,16 @@ clean)
     done
   done
   compose down -v --remove-orphans
+  for name in zfrp-t3-frps_agent zfrp-t3-frpc_agent zfrp-t3-script-data zfrp-t3-restore-data; do
+    if timeout 10 docker volume inspect "$name" >/dev/null 2>&1; then
+      [[ $(timeout 10 docker volume inspect -f '{{index .Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo "Volume owner mismatch" >&2; exit 1; }
+      timeout 30 docker volume rm "$name" >/dev/null
+    fi
+  done
+  if timeout 10 docker network inspect zfrp-t3-proxy-net >/dev/null 2>&1; then
+    [[ $(timeout 10 docker network inspect -f '{{index .Labels "zfrp.t3.owner"}}' zfrp-t3-proxy-net) == "$owner" ]] || { echo "Proxy network owner mismatch" >&2; exit 1; }
+    timeout 30 docker network rm zfrp-t3-proxy-net >/dev/null
+  fi
   image=zfrp-t3-doc:local
   if timeout 10 docker image inspect "$image" >/dev/null 2>&1; then
     [[ $(timeout 10 docker image inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$image") == "$owner" ]] || { echo "Image owner mismatch" >&2; exit 1; }
