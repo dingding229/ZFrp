@@ -35,6 +35,7 @@ async function fits(page) {
 test('fresh setup, two-factor login and session return without secret leakage', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width, height: 900 } })
   const page = await context.newPage()
+  page.setDefaultTimeout(15000)
   const visible = []
   const secrets = [setup, password]
   page.on('console', message => visible.push(message.text()))
@@ -83,7 +84,7 @@ test('fresh setup, two-factor login and session return without secret leakage', 
     await page.getByRole('button', { name: '验证并登录' }).click()
     await expect(page).toHaveURL(/\/tunnels(?:[?#]|$)/)
     await fits(page)
-    if (process.env.E2E_FULL === '1') await fullFlow(page, context, secrets)
+    if (process.env.E2E_FULL === '1') { console.log('browser: starting device flow'); await fullFlow(page, context, secrets) }
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage }, url: location.href }))
     for (const secretValue of secrets) {
       expect(storage.includes(secretValue), 'secret in URL or browser storage').toBe(false)

@@ -25,8 +25,11 @@ export async function fullFlow(page, context, secrets) {
     await page.getByRole('button', { name: '我已复制，关闭' }).click()
     return code
   }
+  console.log('browser: creating frps enrollment')
   const serverCode = await enroll('ui-frps', 'frps')
+  console.log('browser: creating frpc enrollment')
   const clientCode = await enroll('ui-frpc', 'frpc')
+  console.log('browser: starting real agents')
   await writeFile('/work/ui-codes.env', `E2E_CODE_FRPS1=${serverCode}\nE2E_CODE_FRPC1=${clientCode}\n`, { mode: 0o600 })
   const get = path => page.evaluate(async p => {
     const r = await fetch(`/api/v1${p}`)
@@ -37,6 +40,7 @@ export async function fullFlow(page, context, secrets) {
     const result = await get('/nodes?page=1&page_size=100')
     return result?.items?.filter(x => ['ui-frps', 'ui-frpc'].includes(x.name) && x.online).length || 0
   }, { timeout: 180000, intervals: [2000] }).toBe(2)
+  console.log('browser: creating frps')
   await page.goto(url('/frps'))
   await page.getByRole('button', { name: '新建 frps', exact: true }).first().click()
   await choice('选择角色为 frps 或 hybrid 的节点', 'ui-frps')
@@ -48,6 +52,7 @@ export async function fullFlow(page, context, secrets) {
   await page.getByPlaceholder('留空自动生成').first().fill(frpsToken)
   await page.getByRole('button', { name: '创建 frps', exact: true }).click()
   await expect.poll(async () => (await get('/frps'))?.items?.find(x => x.name === 'ui-frps-server')?.id, { timeout: 30000 }).toBeTruthy()
+  console.log('browser: creating frpc')
   await page.goto(url('/devices'))
   await page.getByRole('button', { name: '连接 frps', exact: true }).first().click()
   await choice('选择要连接的设备', 'ui-frpc')
@@ -55,6 +60,7 @@ export async function fullFlow(page, context, secrets) {
   await page.getByPlaceholder('例如：公司内网 → 香港 frps').fill('ui-frpc-connection')
   await page.getByRole('button', { name: '建立连接', exact: true }).click()
   await expect.poll(async () => (await get('/frpc'))?.items?.find(x => x.name === 'ui-frpc-connection')?.id, { timeout: 30000 }).toBeTruthy()
+  console.log('browser: creating HTTP tunnel')
   await page.goto(url('/tunnels'))
   await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
   await choice('选择设备连接', 'ui-frpc-connection')
