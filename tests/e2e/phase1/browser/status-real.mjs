@@ -38,6 +38,8 @@ export async function statusReal(page, get) {
   }
   await signal('status-resume')
   await expect.poll(async () => (await tunnel()).sync.status, { timeout: 120000 }).toBe('synced')
+  await page.goto(url('/tunnels'))
+  await expect(row('ui-http').getByText('已生效', { exact: true }).first()).toBeVisible()
   expect(await patch('/tunnels/' + tunnelId, { local_ip: (await lookup('target')).address })).toBe(200)
   await expect.poll(async () => (await tunnel()).sync.status, { timeout: 120000 }).toBe('synced')
   console.log('status-real: paused agent resumed and converged')
