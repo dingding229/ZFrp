@@ -10,9 +10,10 @@ export async function matrix(page, context, get, width) {
   if (width === 1440) {
     const sider = page.locator('.app-sider')
     const full = await sider.boundingBox()
-    await page.locator('.n-layout-toggle-button').click()
+    console.log('matrix: sider toggle candidates', await sider.locator('[class*=trigger], [class*=toggle]').evaluateAll(els => els.map(e => ({tag:e.tagName, classes:e.className, role:e.getAttribute('role'), label:e.getAttribute('aria-label')}))))
+    await page.locator('.n-layout-toggle-bar').click()
     await expect.poll(async () => (await sider.boundingBox()).width).toBeLessThan(full.width)
-    await page.locator('.n-layout-toggle-button').click()
+    await page.locator('.n-layout-toggle-bar').click()
     await expect.poll(async () => (await sider.boundingBox()).width).toBeGreaterThan(200)
   } else {
     await page.getByRole('button', { name: '打开导航菜单' }).click()
