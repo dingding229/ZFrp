@@ -688,7 +688,7 @@ export interface paths {
         put?: never;
         /**
          * 预览已有 frp 配置，不保存改动
-         * @description 无法解析也返回 200，诊断见 issues；敏感值仅返回字段已填写的标记。
+         * @description 通常无法解析也返回 200，诊断见 issues；超出 TOML 键与表头预算时返回 422。敏感值仅返回字段已填写的标记。
          */
         post: operations["previewConfigImport"];
         delete?: never;
@@ -3550,6 +3550,15 @@ export interface operations {
                 };
             };
             413: components["responses"]["Error"];
+            /** @description TOML 结构超限，validation_failed，诊断见 issues */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportRejected"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };

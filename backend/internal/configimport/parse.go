@@ -1,7 +1,6 @@
 package configimport
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,10 +12,12 @@ import (
 )
 
 const (
-	maxContent = 1 << 20
-	maxEntries = 256
-	maxDepth   = 24
-	maxNodes   = 32768
+	maxContent        = 1 << 20
+	maxEntries        = 256
+	maxDepth          = 24
+	maxNodes          = 32768
+	maxTOMLStatements = 4096
+	maxTOMLNodes      = 8192
 )
 
 type object = map[string]any
@@ -56,7 +57,7 @@ func guessFormat(s string) string {
 	return ""
 }
 
-func parse(s, format string) (object, map[string]int, error) {
+func parse(s, format, kind string) (object, map[string]int, error) {
 	s = strings.TrimPrefix(s, "\ufeff")
 	if len(s) == 0 || !utf8.ValidString(s) {
 		return nil, nil, problem{"invalid_syntax", 0}
@@ -92,7 +93,7 @@ func parse(s, format string) (object, map[string]int, error) {
 			return nil, nil, problem{"invalid_syntax", 1 + strings.Count(s[:min(offset, int64(len(s)))], "\n")}
 		}
 	case "toml":
-		if err = tomlDepth(s); err != nil {
+		if err = scanTOML(s); err != nil {
 			return nil, nil, err
 		}
 		m := object{}
@@ -104,9 +105,9 @@ func parse(s, format string) (object, map[string]int, error) {
 			}
 			return nil, nil, problem{"invalid_syntax", line}
 		}
-		budget := maxNodes
+		budget := maxTOMLNodes
 		if !bounded(m, 1, &budget) {
-			return nil, nil, problem{"complexity_limit", 0}
+			return nil, nil, problem{"toml_structure_limit", 0}
 		}
 		root = m
 	case "yaml":
@@ -121,7 +122,7 @@ func parse(s, format string) (object, map[string]int, error) {
 		budget := maxNodes
 		root, err = yamlTree(doc.Content[0], "", lines, 1, &budget)
 	case "ini":
-		return parseINI(s)
+		return parseINI(s, kind)
 	default:
 		return nil, nil, problem{"invalid_format", 0}
 	}
@@ -131,6 +132,9 @@ func parse(s, format string) (object, map[string]int, error) {
 	m, ok := root.(object)
 	if !ok || len(m) == 0 {
 		return nil, nil, problem{"invalid_syntax", 0}
+	}
+	if err := normalizeV1(m, "", "", lines); err != nil {
+		return nil, nil, err
 	}
 	return m, lines, nil
 }
@@ -274,18 +278,24 @@ func yamlTree(n *yaml.Node, path string, lines map[string]int, depth int, budget
 	}
 }
 
-// Guard TOML recursive inline containers and dotted paths before library decode.
-// Quotes (including triple-quoted strings) and comments are opaque.
-func tomlDepth(s string) error {
-	b := []byte(s)
-	depth, dots, line := 0, 0, 1
+// scanTOML bounds the work passed to the decoder, whose duplicate-key checks
+// can be quadratic. Valid TOML has one unquoted equals sign per key (including
+// inline-table keys), and each table or array-table header starts a logical
+// line outside values. Quoted keys, strings, and comments are opaque.
+func scanTOML(b string) error {
+	depth, dots, line, statements, dottedParts := 0, 0, 1, 0, 0
+	first := true
 	for i := 0; i < len(b); i++ {
 		switch b[i] {
+		case ' ', '\t', '\r':
+			continue
 		case '\n':
+			first = true
 			line++
 			dots = 0
+			continue
 		case '#':
-			end := bytes.IndexByte(b[i:], '\n')
+			end := strings.IndexByte(b[i:], '\n')
 			if end < 0 {
 				return nil
 			}
@@ -322,6 +332,9 @@ func tomlDepth(s string) error {
 				}
 			}
 		case '[', '{':
+			if b[i] == '[' && depth == 0 && first {
+				statements++
+			}
 			depth++
 			if depth > maxDepth {
 				return problem{"complexity_limit", line}
@@ -330,12 +343,20 @@ func tomlDepth(s string) error {
 			depth = max(0, depth-1)
 		case '.':
 			dots++
+			dottedParts++
 			if dots >= maxDepth {
 				return problem{"complexity_limit", line}
 			}
 		case ',', '=':
+			if b[i] == '=' {
+				statements++
+			}
 			dots = 0
 		}
+		if statements > maxTOMLStatements || dottedParts > maxTOMLNodes {
+			return problem{"toml_structure_limit", line}
+		}
+		first = false
 	}
 	return nil
 }

@@ -1,0 +1,1 @@
+frp v0.72.1 configuration examples from `conf/` and `conf/legacy/`: https://github.com/fatedier/frp/tree/v0.72.1/conf . Copyright the frp contributors; Apache-2.0 (see `LICENSE-frp`). One trailing space in the legacy client fixture has been removed. These are fixtures only, not credentials or configuration for any real system.

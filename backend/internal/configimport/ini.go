@@ -6,7 +6,7 @@ import (
 )
 
 // Only literal key=value in named sections. No environment or file access.
-func parseINI(s string) (object, map[string]int, error) {
+func parseINI(s, kind string) (object, map[string]int, error) {
 	root := object{}
 	lines := make(map[string]int)
 	var section object
@@ -43,7 +43,7 @@ func parseINI(s string) (object, map[string]int, error) {
 				root = section
 				sectionLines = lines
 			} else {
-				if len(entries) >= maxEntries {
+				if len(entries) >= maxNodes {
 					return nil, nil, problem{"entry_limit", n}
 				}
 				entries = append(entries, item{k, section, n, sectionLines})
@@ -72,7 +72,28 @@ func parseINI(s string) (object, map[string]int, error) {
 	if !seen["common"] {
 		return nil, nil, problem{"invalid_syntax", 0}
 	}
+	server := kind == "frps" || (kind != "frpc" && hasAny(root, "bind_port", "bind_addr", "kcp_bind_port", "quic_bind_port", "vhost_http_port", "vhost_https_port", "subdomain_host"))
+	if !server && kind != "frpc" && !hasAny(root, "server_addr", "server_port", "user") && len(entries) > 0 {
+		server = true
+		for _, e := range entries {
+			if !strings.HasPrefix(e.name, "plugin.") {
+				server = false
+				break
+			}
+		}
+	}
+	plugins := object{}
 	for _, e := range entries {
+		if server && strings.HasPrefix(e.name, "plugin.") {
+			if len(plugins) == 0 {
+				lines["httpPlugins"] = e.line
+			}
+			plugins[e.name] = e.fields
+			continue
+		}
+		if len(proxies)+len(visitors) >= maxEntries {
+			return nil, nil, problem{"entry_limit", e.line}
+		}
 		group, index := "proxies", len(proxies)
 		if e.fields["role"] == "visitor" {
 			group, index = "visitors", len(visitors)
@@ -86,6 +107,9 @@ func parseINI(s string) (object, map[string]int, error) {
 		for k, n := range e.lines {
 			lines[joinPath(key, k)] = n
 		}
+	}
+	if len(plugins) > 0 {
+		root["httpPlugins"] = plugins
 	}
 	if len(proxies) > 0 {
 		root["proxies"] = proxies
@@ -102,4 +126,17 @@ func joinPath(prefix, k string) string {
 		return k
 	}
 	return prefix + "." + k
+}
+
+// frp v0.72.1 uses gopkg.in/ini.v1 v1.67.3. Match Key.Bool's accepted
+// spellings without calling Key.String, which would interpolate values.
+func legacyBool(str string) (bool, bool) {
+	switch str {
+	case "1", "t", "T", "true", "TRUE", "True", "YES", "yes", "Yes", "y", "ON", "on", "On":
+		return true, true
+	case "0", "f", "F", "false", "FALSE", "False", "NO", "no", "No", "n", "OFF", "off", "Off":
+		return false, true
+	default:
+		return false, false
+	}
 }

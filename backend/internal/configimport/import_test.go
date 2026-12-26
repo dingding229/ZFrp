@@ -166,7 +166,7 @@ func fixture(t *testing.T) *testFixture {
 	tu := tunnel.New(tunnel.Deps{Log: log, DB: db, Secrets: box, Bus: bus, Audit: a, Servers: fs, Clients: fc, Instances: i, Gateway: n})
 	fc.RegisterProxies(tu)
 	m := New(db, fs, fc, tu, a)
-	h, err := httpapi.New(httpapi.Options{Log: log, AdminAuth: testAuth{}, AgentAuth: testAuth{}, Ready: db.PingContext, Modules: []httpapi.Module{m}})
+	h, err := httpapi.New(httpapi.Options{Log: log, AdminAuth: testAuth{}, AgentAuth: testAuth{}, Ready: db.PingContext, Modules: []httpapi.Module{m, fs, fc}})
 	if err != nil {
 		t.Fatal(err)
 	}

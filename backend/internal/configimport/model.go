@@ -120,16 +120,16 @@ func interpret(in request) *preview {
 		p.add("error", "invalid_format", "format", "请选择支持的配置格式", nil)
 		return p
 	}
-	raw, lines, err := parse(in.Content, p.Format)
+	raw, lines, err := parse(in.Content, p.Format, in.Kind)
 	p.lines = lines
 	if err != nil {
 		e := err.(problem)
-		messages := map[string]string{"invalid_syntax": "配置无法解析", "duplicate_field": "配置含重复字段", "template_unsupported": "不支持模板，需手动处理", "yaml_alias_unsupported": "不支持 YAML 锚点或别名", "complexity_limit": "配置嵌套过深或过于复杂", "entry_limit": "代理和访问端总数超过限制", "invalid_format": "无法识别配置格式"}
+		messages := map[string]string{"invalid_syntax": "配置无法解析", "duplicate_field": "配置含重复字段", "template_unsupported": "不支持模板，需手动处理", "yaml_alias_unsupported": "不支持 YAML 锚点或别名", "complexity_limit": "配置嵌套过深或过于复杂", "entry_limit": "代理和访问端总数超过限制", "toml_structure_limit": "TOML 键和表头合计不得超过 4096，结构节点不得超过 8192", "invalid_format": "无法识别配置格式"}
 		p.Issues = append(p.Issues, issue{Severity: "error", Code: e.code, Line: e.line, Message: messages[e.code]})
 		return p
 	}
 	aliases := p.Format == "ini"
-	server := hasAny(raw, "bindPort", "bindAddr", "kcpBindPort", "quicBindPort", "vhostHTTPPort", "vhostHTTPSPort", "subDomainHost", "bind_port", "bind_addr", "kcp_bind_port", "quic_bind_port", "vhost_http_port", "vhost_https_port", "subdomain_host")
+	server := hasAny(raw, "httpPlugins", "bindPort", "bindAddr", "kcpBindPort", "quicBindPort", "vhostHTTPPort", "vhostHTTPSPort", "subDomainHost", "bind_port", "bind_addr", "kcp_bind_port", "quic_bind_port", "vhost_http_port", "vhost_https_port", "subdomain_host")
 	client := hasAny(raw, "serverAddr", "serverPort", "proxies", "visitors", "user", "server_addr", "server_port")
 	switch {
 	case server && client:
@@ -313,8 +313,7 @@ func convert(raw any, typ string, ini bool) (any, bool) {
 			return b, true
 		}
 		if s, ok := raw.(string); ok && ini {
-			b, err := strconv.ParseBool(s)
-			return b, err == nil
+			return legacyBool(s)
 		}
 	case "l":
 		if s, ok := raw.(string); ok && ini {
@@ -408,6 +407,13 @@ func (c cursor) frps(src object, in request) {
 		c.warn("token_replaced", "auth.token", "未提供符合面板要求的 token；将生成新 token，其他 frpc 均须更新")
 	}
 	if c.ini {
+		if plugins, ok := src["httpPlugins"]; ok {
+			delete(src, "httpPlugins")
+			c.p.add("unsupported", "http_plugins_unsupported", "httpPlugins", "旧 INI [plugin.*] HTTP 插件不导入，也不会执行", nil)
+			if hasSensitive("", plugins) {
+				c.p.SecretsSet = append(c.p.SecretsSet, "httpPlugins")
+			}
+		}
 		c.copyFields(src, "bind_addr:bind_addr:s bind_port:bind_port:i kcp_bind_port:kcp_bind_port:i quic_bind_port:quic_bind_port:i vhost_http_port:vhost_http_port:i vhost_https_port:vhost_https_port:i tcpmux_httpconnect_port:tcpmux_connect_port:i subdomain_host:subdomain_host:s proxy_bind_addr:options.proxy_bind_addr:s vhost_http_timeout:options.vhost_http_timeout:i tcpmux_passthrough:options.tcpmux_passthrough:b max_ports_per_client:options.max_ports_per_client:i user_conn_timeout:options.user_conn_timeout:i udp_packet_size:options.udp_packet_size:i detailed_errors_to_client:options.detailed_errors_to_client:b log_level:options.log_level:s log_max_days:options.log_max_days:i tcp_mux:options.transport.tcp_mux:b max_pool_count:options.transport.max_pool_count:i heartbeat_timeout:options.transport.heartbeat_timeout:i tls_only:options.transport.tls_force:b")
 		if raw, ok := src["allow_ports"]; ok {
 			delete(src, "allow_ports")
@@ -605,6 +611,14 @@ func (c cursor) entry(src object, starts []string) {
 	if len(starts) > 0 && !slices.Contains(starts, name) {
 		c.out["enabled"] = false
 	}
+	if v, ok := src["plugin"]; ok && v != "" {
+		c.e.Importable = false
+		c.p.add("unsupported", "plugin_unsupported", joinPath(c.path, "plugin"), "使用插件的代理或访问端需手动配置，不读取相关文件", c.e)
+		if hasSensitive("plugin", v) {
+			c.e.SecretsSet = append(c.e.SecretsSet, "plugin")
+		}
+		delete(src, "plugin")
+	}
 	if c.e.Kind == "visitor" {
 		if !slices.Contains([]string{"stcp", "sudp", "xtcp"}, t) {
 			c.invalid("type", "访问端仅支持 STCP、SUDP、XTCP")
@@ -677,13 +691,9 @@ func (c cursor) entry(src object, starts []string) {
 				delete(src, key)
 			}
 		}
-		if v, ok := src["plugin"]; ok && v != "" {
-			c.e.Importable = false
-			c.p.add("unsupported", "plugin_unsupported", joinPath(c.path, "plugin"), "插件代理需手动创建，不读取相关文件", c.e)
-			if hasSensitive("plugin", v) {
-				c.e.SecretsSet = append(c.e.SecretsSet, "plugin")
-			}
-			delete(src, "plugin")
+
+		if c.e.Importable && slices.Contains([]string{"stcp", "sudp", "xtcp"}, t) && c.e.credentials["secret_key"] == nil {
+			c.warn("private_key_generated", "secret_key", "未填写私有隧道密钥；面板将生成新密钥，原访问端需要更新")
 		}
 		if c.out["remote_port"] == 0 {
 			c.out["remote_port"] = nil

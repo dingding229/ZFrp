@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -34,15 +35,16 @@ type tunnels interface {
 	ImportTarget(context.Context, store.Querier, string, string, string) (string, string, error)
 }
 type Module struct {
-	db      *store.DB
-	servers servers
-	clients clients
-	tunnels tunnels
-	audit   auth.Auditor
+	db         *store.DB
+	servers    servers
+	clients    clients
+	tunnels    tunnels
+	audit      auth.Auditor
+	parseSlots chan struct{}
 }
 
 func New(db *store.DB, s servers, c clients, t tunnels, a auth.Auditor) *Module {
-	return &Module{db, s, c, t, a}
+	return &Module{db: db, servers: s, clients: c, tunnels: t, audit: a, parseSlots: make(chan struct{}, 2)}
 }
 
 func (m *Module) Routes(r httpapi.Router) {
@@ -70,9 +72,9 @@ func (m *Module) handle(confirm bool) httpapi.HandlerFunc {
 		}
 		p, out, err := m.run(r.Context(), in, confirm)
 		if err != nil {
-			return apierr.New(500, "internal_error", "无法检查或保存导入配置")
+			return apierr.New(500, "internal_error", "无法检查或保存导入配置").WithCause(fmt.Errorf("error_type=%T", firstCause(err)))
 		}
-		if !confirm {
+		if !confirm && !p.tomlTooComplex() {
 			return httpapi.WriteJSON(w, http.StatusOK, p)
 		}
 		if p.CanConfirm {
@@ -92,8 +94,11 @@ func (m *Module) handle(confirm bool) httpapi.HandlerFunc {
 var discard = errors.New("discard config import transaction")
 
 func (m *Module) run(ctx context.Context, in request, confirm bool) (*preview, result, error) {
-	p := interpret(in)
+	p, parseErr := m.parseRequest(ctx, in)
 	out := result{TunnelIDs: []string{}, VisitorIDs: []string{}, DesiredState: protocol.DesiredStopped}
+	if parseErr != nil {
+		return nil, out, parseErr
+	}
 	if p.Kind == "" || p.unsafe {
 		return p, out, nil
 	}
@@ -396,4 +401,42 @@ func (p *preview) business(err error, e *entry) bool {
 		p.add(severity, code, field, msg, e)
 	}
 	return true
+}
+
+// Limit concurrent decoding without holding a slot while waiting for SQLite.
+func (m *Module) parseRequest(ctx context.Context, in request) (*preview, error) {
+	select {
+	case m.parseSlots <- struct{}{}:
+		defer func() { <-m.parseSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p := interpret(in)
+	return p, ctx.Err()
+}
+
+func (p *preview) tomlTooComplex() bool {
+	return p.Format == "toml" && len(p.Issues) > 0 && p.Issues[0].Code == "toml_structure_limit"
+}
+
+// Never include the error message in logs: it can contain SQL values or input.
+func firstCause(err error) error {
+	for {
+		switch e := err.(type) {
+		case interface{ Unwrap() []error }:
+			if children := e.Unwrap(); len(children) > 0 {
+				err = children[0]
+				continue
+			}
+		case interface{ Unwrap() error }:
+			if child := e.Unwrap(); child != nil {
+				err = child
+				continue
+			}
+		}
+		return err
+	}
 }
