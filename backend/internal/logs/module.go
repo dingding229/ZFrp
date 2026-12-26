@@ -151,6 +151,8 @@ func agentError(err error) error {
 			return apierr.NotFound("实例")
 		case protocol.ErrInvalid:
 			return apierr.Validation()
+		case protocol.ErrLogSecretsUnavailable:
+			return logSecretsError()
 		case protocol.ErrUnsupported:
 			return apierr.New(502, "unsupported", "节点不支持读取日志")
 		default:
@@ -172,6 +174,10 @@ func agentError(err error) error {
 	}
 	return apierr.New(502, "agent_error", "节点未能读取日志")
 }
+func logSecretsError() error {
+	return apierr.New(502, string(protocol.ErrLogSecretsUnavailable), "设备的历史日志凭据损坏或不可用，已停用该实例的日志读取")
+}
+
 func validLevel(s string) bool {
 	switch s {
 	case "", "trace", "debug", "info", "warn", "error":
@@ -510,7 +516,11 @@ func (m *Module) onEnded(_ context.Context, nodeID string, e protocol.Envelope) 
 	if s == nil || s.node != nodeID {
 		return nil
 	}
-	err = apierr.New(502, protocol.LogsReadFailed, "设备持续无法读取日志，已停止订阅")
+	if ended.Reason == protocol.ErrLogSecretsUnavailable {
+		err = logSecretsError()
+	} else {
+		err = apierr.New(502, protocol.LogsReadFailed, "设备持续无法读取日志，已停止订阅")
+	}
 	for l := range s.listeners {
 		l.notify(realtime.LogNotice{Err: err})
 	}

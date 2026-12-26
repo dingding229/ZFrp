@@ -217,7 +217,12 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 					failingSince = time.Now()
 				}
 				if ack == nil && time.Since(failingSince) >= s.readFailureLimit {
-					l.end(q.SubscriptionID, send, tick.C)
+					var reason protocol.ErrorCode
+					var pe *protocol.Error
+					if errors.As(err, &pe) && pe.Code == protocol.ErrLogSecretsUnavailable {
+						reason = pe.Code
+					}
+					l.end(q.SubscriptionID, reason, send, tick.C)
 					return
 				}
 				continue
@@ -230,10 +235,10 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 	}
 }
 
-func (l *live) end(id string, send Sender, tick <-chan time.Time) {
+func (l *live) end(id string, reason protocol.ErrorCode, send Sender, tick <-chan time.Time) {
 	for l.ctx.Err() == nil {
 		ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
-		err := send(ctx, protocol.TypeLogsEnded, protocol.LogsEnded{SubscriptionID: id, Code: protocol.LogsReadFailed})
+		err := send(ctx, protocol.TypeLogsEnded, protocol.LogsEnded{SubscriptionID: id, Code: protocol.LogsReadFailed, Reason: reason})
 		cancel()
 		if err == nil {
 			return

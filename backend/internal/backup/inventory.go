@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -343,8 +344,28 @@ func startupBackup(db *store.DB, dataDir string) *Module {
 }
 
 func BeforeMigration(ctx context.Context, db *store.DB, dataDir string) (Backup, error) {
-	return startupBackup(db, dataDir).CreatePreMigration(ctx)
+	m := startupBackup(db, dataDir)
+	b, err := m.CreatePreMigration(ctx)
+	return b, preMigrationError(m.Dir, err)
 }
+
+func preMigrationError(dir string, err error) error {
+	if failureCode(err) == "insufficient_space" {
+		return migrationSpaceError{dir, err}
+	}
+	return err
+}
+
+type migrationSpaceError struct {
+	dir   string
+	cause error
+}
+
+func (e migrationSpaceError) Error() string {
+	return fmt.Sprintf("磁盘空间不足，请在备份目录 %q 所在磁盘腾出空间后重试", e.dir)
+}
+
+func (e migrationSpaceError) Unwrap() error { return e.cause }
 
 func (m *Module) copyInventory(ctx context.Context, destination *store.DB) error {
 	last, err := m.LatestOutcome(ctx)
