@@ -187,11 +187,11 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success ]]; then A+=(-f traffic.compose.yml); fi
   if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
@@ -267,6 +267,11 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     probe wait
     run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py server-finish
     run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
+    exit 0
+  fi
+  if [[ $E2E_SUITE == api-success ]]; then
+    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/api_success.py
     exit 0
   fi
   if [[ $E2E_SUITE == api-surface ]]; then
