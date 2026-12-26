@@ -187,11 +187,12 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
   # Generated exclusively by the probe and restricted to alphanumeric codes.
@@ -201,6 +202,26 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
+  if [[ $E2E_SUITE == combo ]]; then
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/combo.py setup
+    id=$(timeout 10s "${A[@]}" ps -q frpc1)
+    [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id") == "$COMPOSE_PROJECT_NAME" ]]
+    before=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $before =~ ^[0-9]+$ ]]
+    sleep 3
+    run_bounded 210s "${A[@]}" run --rm probe python -u /tests/combo.py trigger
+    after=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $after =~ ^[0-9]+$ && $after != "$before" ]] || { echo 'Control did not restart exactly one process' >&2; exit 1; }
+    run_bounded 30s "${A[@]}" stop panel
+    run_bounded 60s "${A[@]}" start panel
+    rm -f "$E2E_WORK/offline"
+    probe wait
+    run_bounded 210s "${A[@]}" run --rm probe python -u /tests/combo.py finish
+    final=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $final == "$after" ]] || { echo 'Command ran again after replay' >&2; exit 1; }
+    echo 'PASS: single execution and final result across link loss and panel restart'
+    exit 0
+  fi
   if [[ $E2E_SUITE == lifecycle-real ]]; then
     run_bounded 600s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py setup
     for pair in frps1:frps frpc1:frpc; do

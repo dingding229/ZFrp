@@ -54,7 +54,7 @@ export async function matrix(page, context, get, width) {
   ]
   for (const [type, port, domain, secret] of types) {
     await typeItem.locator('.n-base-selection').click()
-    await page.locator('.n-base-select-option').filter({ has: page.getByText(type, { exact: true }) }).first().click()
+    await page.locator('.n-base-select-option').filter({ hasText: new RegExp(`^${type} —`) }).first().click()
     for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret]]) {
       const item = page.locator('.n-form-item').filter({ hasText: label })
       if (present) await expect(item).toBeVisible(); else await expect(item).toHaveCount(0)
