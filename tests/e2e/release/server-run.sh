@@ -136,6 +136,45 @@ proxy-prepare|proxy-nginx|proxy-caddy|proxy-down)
   check_dir
   T3_DIR="$dir" timeout 1200 python3 "$dir/suite/proxy.py" "${action#proxy-}"
   ;;
+audit-matrix|audit-enroll-prepare|audit-enroll-expired|audit-credentials|audit-revoked|audit-expired-session|audit-cross-device|audit-inputs|audit-browser-input|audit-secrets|audit-login-rate)
+  check_dir
+  T3_DIR="$dir" timeout 1200 python3 "$dir/suite/security_audit.py" "${action#audit-}"
+  ;;
+audit-resume)
+  check_dir
+  for name in zfrp-t3-doc-panel-1 zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target; do
+    [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo 'Container owner mismatch' >&2; exit 1; }
+    timeout 30 docker start "$name" >/dev/null
+  done
+  ;;
+audit-units)
+  check_dir
+  for name in zfrp-t3-doc-panel-1 zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target; do
+    if timeout 10 docker container inspect "$name" >/dev/null 2>&1; then
+      [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo 'Container owner mismatch' >&2; exit 1; }
+      timeout 45 docker stop -t 10 "$name" >/dev/null
+    fi
+  done
+  if timeout 10 docker container inspect zfrp-t3-unit >/dev/null 2>&1; then echo 'Unit test container already exists' >&2; exit 1; fi
+  exec 9>>"$root/.build.lock" 8>>/run/lock/zfrp-test/build.lock
+  flock -w 1200 9; flock -w 1200 8
+  unit_cleanup() {
+    if timeout 10 docker container inspect zfrp-t3-unit >/dev/null 2>&1; then
+      [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' zfrp-t3-unit) == "$owner" ]] || return 1
+      timeout 30 docker rm -f zfrp-t3-unit >/dev/null || true
+    fi
+  }
+  trap unit_cleanup EXIT
+  timeout 1500 docker run --rm --name zfrp-t3-unit --label "zfrp.t3.owner=$owner" --network zfrp-t3-doc_default --cpus 0.75 --memory 1g --memory-swap 1g \
+    -e CGO_ENABLED=0 -e GOMAXPROCS=1 -e GOCACHE=/tmp/go-build -e GOMODCACHE=/tmp/go-mod \
+    -v "$dir/source/backend:/src:ro" -w /src golang:1.27-alpine sh -euc '
+      go test -count=1 -p 1 -parallel 1 -timeout 10m -v ./internal/alert -run "^(TestPrivateTargets|TestSMTPAddressPolicy)$"
+      go test -count=1 -p 1 -parallel 1 -timeout 10m -v ./internal/backup -run "^(TestUploadOrderAndStallDoNotHoldBackupGate|TestRestoreAuthorizationAndWarning|TestRejectInvalidBeforeSafetyCopy)$"
+      go test -count=1 -p 1 -parallel 1 -timeout 10m -v ./internal/agent/frpbin -run "^(TestExtractLimits|TestEnsureRejectsUnsafeInput)$"
+    '
+  trap - EXIT
+  unit_cleanup
+  ;;
 status)
   check_dir; cd "$dir/source/deploy"; compose ps
   ;;
