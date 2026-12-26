@@ -375,6 +375,22 @@ func closeRestoredRuns(ctx context.Context, q store.Querier, now int64, closedOn
 	return nil
 }
 
+// onUpgradeConnect 确认跨过了一次重连，之前的离线时间不计入下一次离线。
+func (m *Module) onUpgradeConnect(ctx context.Context, nid string, _ protocol.Hello) error {
+	_, err := m.DB.ExecContext(ctx, `UPDATE upgrade_item_runs SET offline_since=NULL,next_attempt_at=0
+  WHERE node_id=? AND command_id IS NULL AND offline_since IS NOT NULL AND status IN `+activeItem, nid)
+	if err == nil {
+		m.signal()
+	}
+	return err
+}
+
+func clearOfflineWait(ctx context.Context, q store.Querier, nid string) error {
+	_, err := q.ExecContext(ctx, `UPDATE upgrade_item_runs SET offline_since=NULL, next_attempt_at=0
+   WHERE node_id=? AND command_id IS NULL AND offline_since IS NOT NULL AND status IN `+activeItem, nid)
+	return err
+}
+
 func (m *Module) advance(ctx context.Context) error {
 	now := store.Millis(m.now())
 	// 兼容旧版恢复逻辑：把已关闭父任务里遗留的活动子项先收尾，不可再次发包。
@@ -527,7 +543,7 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 			return waitOffline()
 		}
 		if open {
-			return nil
+			return clearOfflineWait(ctx, tx, nid)
 		}
 		if m.Upgrades == nil {
 			return finish("failed", "not_implemented", "版本切换下发尚未接入", now)
@@ -582,6 +598,9 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 			if e.Code == "node_offline" {
 				return waitOffline()
 			}
+			if err := clearOfflineWait(ctx, tx, nid); err != nil {
+				return err
+			}
 			if e.Code == "node_credential_unavailable" {
 				return failNode(e.Code, "节点没有有效凭证，未登记切换命令")
 			}
@@ -622,7 +641,7 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 			return err
 		}
 		// 只有成功登记命令，才确认节点已恢复而不是仅有在线信号。
-		if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET offline_since=NULL WHERE node_id=? AND command_id IS NULL AND offline_since IS NOT NULL`, nid); err != nil {
+		if err := clearOfflineWait(ctx, tx, nid); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET command_id=?,open_command_id=? WHERE job_id=? AND instance_id=?`, commandID, commandID, k.job, k.instance); err != nil {

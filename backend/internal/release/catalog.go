@@ -210,6 +210,19 @@ func (m *Module) resolve(ctx context.Context, v, os, arch string, current bool) 
 	if err != nil {
 		return a, err
 	}
+	return m.withMirror(ctx, a)
+}
+
+// ResolveUpgrade 读取事务内固定的官方资产，并按设置加上设备使用的下载镜像。
+func (m *Module) ResolveUpgrade(ctx context.Context, q store.Querier, v, os, arch string) (protocol.Asset, error) {
+	a, err := m.ResolveAsset(ctx, q, v, os, arch)
+	if err != nil {
+		return a, err
+	}
+	return m.withMirror(ctx, a)
+}
+
+func (m *Module) withMirror(ctx context.Context, a protocol.Asset) (protocol.Asset, error) {
 	if m.Settings != nil {
 		s, err := m.Settings.Get(ctx)
 		if err != nil && apierr.From(err).Status != http.StatusNotImplemented {

@@ -420,6 +420,23 @@ func TestUnqueuedItemsStopWhenNodeOfflineRevokedOrExpired(t *testing.T) {
 			t.Fatal(f.calls)
 		}
 	})
+	t.Run("reconnection starts a new offline clock", func(t *testing.T) {
+		m, g, _, now, req := upgradeFixture(t, 1)
+		j := submitJob(t, m, req)
+		g.offline["n1"] = true
+		advanceJobs(t, m)
+		*now = now.Add(offlineGrace - time.Second)
+		// An online session was observed, even though it ended before the next advance tick.
+		if err := m.onUpgradeConnect(t.Context(), "n1", protocol.Hello{}); err != nil {
+			t.Fatal(err)
+		}
+		*now = now.Add(2 * time.Second)
+		advanceJobs(t, m)
+		wantItems(t, m, j, "pending", "")
+		*now = now.Add(offlineGrace)
+		advanceJobs(t, m)
+		wantItems(t, m, j, "failed", "node_offline")
+	})
 	t.Run("revoked during offline backoff", func(t *testing.T) {
 		m, g, f, _, req := upgradeFixture(t, 2)
 		j := submitJob(t, m, req)
@@ -678,4 +695,26 @@ func TestLatestOutcomeAfterClockRollback(t *testing.T) {
 	execSQL(t, m.DB, `UPDATE instances SET desired_version='0.73.0',actual_version='0.73.0'`)
 	immediate := submitJob(t, m, req)
 	wantLatest(immediate, previousTime.Add(2*time.Millisecond))
+}
+
+func TestResolveUpgradePinsTransactionalAssetAndSupportsMirror(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "mirror.db"))
+	const v = "0.73.0"
+	m := New(Deps{DB: db, Settings: fakeSettings{prefix: "https://mirror.example/frp/"}})
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		name := archiveName(v, "amd64")
+		execSQL(t, tx, "INSERT INTO frp_releases(version,prerelease,support,notes_url,fetched_at) VALUES(?,0,'untested','',0)", v)
+		execSQL(t, tx, "INSERT INTO frp_release_assets(version,os,arch,file_name,sha256) VALUES(?,'linux','amd64',?,?)", v, name, sampleSum)
+		asset, err := m.ResolveUpgrade(t.Context(), tx, v, "linux", "amd64")
+		if err != nil || asset.SHA256 != sampleSum || asset.URL != "https://mirror.example/frp/"+downloadURL(v, name) {
+			t.Fatal(asset, err)
+		}
+		execSQL(t, tx, "INSERT INTO frp_release_issues(version,reason) VALUES(?,'checksum_changed')", v)
+		if _, err := m.ResolveUpgrade(t.Context(), tx, v, "linux", "amd64"); err == nil || apierr.From(err).Code != "release_checksum_changed" {
+			t.Fatal(err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

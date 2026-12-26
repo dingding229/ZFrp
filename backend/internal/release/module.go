@@ -60,6 +60,7 @@ func New(d Deps) *Module {
 	}
 	m := &Module{Deps: d, upstream: upstreamClient(), wake: make(chan struct{}, 1), now: time.Now}
 	if d.Gateway != nil {
+		d.Gateway.OnConnect(m.onUpgradeConnect)
 		d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 		// O1 可能在回调之后才提交结果。仅唤醒；定时对账以已落库的结果为准。
 		d.Gateway.Handle(protocol.TypeResult, func(ctx context.Context, nid string, e protocol.Envelope) error {
