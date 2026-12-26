@@ -91,6 +91,8 @@ const isKeepCountReduced = computed(() => {
   return form.keep_count < original.value.keep_count
 })
 
+const serverUpdatedNotice = ref(false)
+
 const hasChanges = computed(() => {
   const base = original.value
   if (!base) return false
@@ -102,6 +104,8 @@ const hasChanges = computed(() => {
     form.passphrase.length > 0
   )
 })
+
+const isDirty = computed(() => hasChanges.value || form.confirm_passphrase.length > 0)
 
 function clearSecrets() {
   form.passphrase = ''
@@ -117,12 +121,21 @@ function applySchedule(data: BackupSchedule) {
   clearSecrets()
 }
 
-async function fetchSchedule() {
+async function fetchSchedule(options?: { fromSync?: boolean }) {
+  if (options?.fromSync && (isDirty.value || saving.value)) {
+    serverUpdatedNotice.value = true
+    return
+  }
   loading.value = true
   loadError.value = null
   try {
     const scheduleData = await unwrap(api.GET('/backup-schedule'))
+    if (options?.fromSync && (isDirty.value || saving.value)) {
+      serverUpdatedNotice.value = true
+      return
+    }
     applySchedule(scheduleData)
+    serverUpdatedNotice.value = false
   } catch (err) {
     loadError.value = err
   } finally {
@@ -135,6 +148,13 @@ function resetForm() {
   applySchedule(original.value)
   saveError.value = null
   fieldErrors.value = {}
+}
+
+async function discardAndReload() {
+  serverUpdatedNotice.value = false
+  saveError.value = null
+  fieldErrors.value = {}
+  await fetchSchedule()
 }
 
 async function handleSave() {
@@ -160,6 +180,7 @@ async function handleSave() {
   try {
     const updated = await unwrap(api.PUT('/backup-schedule', { body }))
     applySchedule(updated)
+    serverUpdatedNotice.value = false
     message.success('定时备份设置已保存')
   } catch (err) {
     saveError.value = err
@@ -189,6 +210,22 @@ defineExpose({
       <ErrorAlert :error="loadError" retryable @retry="fetchSchedule" />
       <ErrorAlert :error="saveError" />
 
+      <NAlert
+        v-if="serverUpdatedNotice"
+        type="warning"
+        title="服务器上的设置可能已更新"
+        class="schedule-sync-alert"
+      >
+        <div class="schedule-sync-alert-body">
+          <span>
+            连接已重新同步，但检测到当前表单有未保存的修改或口令输入（或正在保存），页面已保留您的输入而未覆盖。
+          </span>
+          <NButton size="small" secondary :loading="loading" @click="discardAndReload">
+            放弃修改并重新加载
+          </NButton>
+        </div>
+      </NAlert>
+
       <NForm
         v-if="original"
         ref="formRef"
@@ -216,7 +253,7 @@ defineExpose({
               <div class="schedule-enable-info">
                 <label for="schedule-enabled" class="schedule-enable-label">启用定时备份</label>
                 <p class="schedule-enable-hint">
-                  按面板系统时区每日在指定时间检查并自动创建加密备份。
+                  按设置中的时区每日在指定时间检查并自动创建加密备份。
                 </p>
               </div>
               <NSwitch
@@ -364,7 +401,7 @@ defineExpose({
                       id: 'schedule-passphrase-confirm',
                       autocomplete: 'new-password',
                     }"
-                    :disabled="saving || !form.passphrase"
+                    :disabled="saving"
                   />
                 </NFormItem>
               </NGi>
@@ -383,7 +420,7 @@ defineExpose({
               </template>
               保存定时设置
             </NButton>
-            <NButton :disabled="saving || !hasChanges" @click="resetForm">
+            <NButton :disabled="saving || !isDirty" @click="resetForm">
               <template #icon>
                 <NIcon :component="RotateCcw" />
               </template>
@@ -464,5 +501,13 @@ defineExpose({
 .schedule-actions {
   display: flex;
   flex-wrap: wrap;
+}
+
+.schedule-sync-alert-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 </style>

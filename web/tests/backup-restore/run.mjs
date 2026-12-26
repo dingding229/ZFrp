@@ -82,11 +82,13 @@ function createInitialState() {
     totpEnabled: true,
     sessionValid: true,
     backupsForce401: false,
+    backupsForce500: false,
     settingsForce401: false,
     readyScript: [], // 'ready' | 'not_ready' | 'proxy_502'
     authScript: [], // 'valid' | 'zfrp_401' | 'proxy_json_401' | 'proxy_html_401' | 'proxy_502'
     restoreMode: 'ok',
     restorePostCount: 0,
+    backupsGetCount: 0,
     recordedRestoreFieldOrders: [],
     wsConnections: 0,
     wsSockets: new Set(),
@@ -113,6 +115,21 @@ function createInitialState() {
       last_run_at: '2026-12-22T02:00:04Z',
     },
   }
+}
+
+function sendWsJson(socket, data) {
+  if (socket.destroyed) return
+  const payload = Buffer.from(JSON.stringify(data))
+  let header
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length])
+  } else {
+    header = Buffer.alloc(4)
+    header[0] = 0x81
+    header[1] = 126
+    header.writeUInt16BE(payload.length, 2)
+  }
+  socket.write(Buffer.concat([header, payload]))
 }
 
 function sendWsClose(socket, code) {
@@ -188,8 +205,12 @@ function startMockServer() {
     }
 
     if (pathname === '/api/v1/backups' && req.method === 'GET') {
+      state.backupsGetCount += 1
       if (state.backupsForce401) {
         return zfrpError(res, 401, 'unauthorized', '会话已失效')
+      }
+      if (state.backupsForce500) {
+        return zfrpError(res, 500, 'internal_error', '模拟备份列表加载失败')
       }
       return json(res, 200, {
         items: state.backups,
@@ -235,6 +256,12 @@ function startMockServer() {
         }
         if (state.restoreMode === 'zfrp_401') {
           return zfrpError(res, 401, 'unauthorized', '请先登录')
+        }
+        if (state.restoreMode === 'zfrp_501') {
+          return zfrpError(res, 501, 'not_implemented', '此功能尚未启用')
+        }
+        if (state.restoreMode === 'zfrp_503') {
+          return zfrpError(res, 503, 'service_unavailable', '备份功能暂不可用，请稍后再试')
         }
         if (state.restoreMode === 'zfrp_422_invalid_backup') {
           return zfrpError(res, 422, 'invalid_backup', '备份口令错误')
@@ -406,6 +433,15 @@ async function main() {
     await page.keyboard.type('123456')
     await page.locator('#restore-passphrase').focus()
     await page.keyboard.type('BackupPass123!')
+    const step3NextBtn = page.getByRole('button', { name: /下一步：最终确认/ })
+    const btnOverflow = await step3NextBtn.evaluate((el) => {
+      const content = el.querySelector('.n-button__content') || el
+      return { scrollWidth: content.scrollWidth, clientWidth: content.clientWidth }
+    })
+    assert.ok(
+      btnOverflow.scrollWidth <= btnOverflow.clientWidth + 1,
+      `360px "下一步：最终确认" must not truncate: scrollWidth=${btnOverflow.scrollWidth} clientWidth=${btnOverflow.clientWidth}`,
+    )
     await pressTabUntilFocused(page, () => document.activeElement?.textContent?.includes('下一步：最终确认') ?? false)
     await page.keyboard.press('Enter')
     await checkNoHorizontalOverflow(page, '360px keyboard step 4')
@@ -449,6 +485,21 @@ async function main() {
     assert.equal(state.wsConnections, wsCountBefore401, 'must NOT open new WS after POST 401')
     assert.equal(await page.getByRole('button', { name: '前往登录页' }).count(), 1)
     console.log('✓ Case 3: Verified POST 401 -> no WS reconnect, no auto-redirect, manual login button shown')
+
+    // 2B) 501 / 503 区分提示（不误导为磁盘空间不足）
+    for (const [mode, expectedTitle] of [
+      ['zfrp_501', '此功能尚未启用'],
+      ['zfrp_503', '备份功能暂不可用'],
+    ]) {
+      await page.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
+      await page.locator('#backups-tab-restore').click()
+      await prepareWizardToStep3(page, tmpBakPath)
+      state.restoreMode = mode
+      await submitRestoreStep3To4(page)
+      await page.getByText(expectedTitle, { exact: true }).first().waitFor()
+      assert.equal(await page.getByText('服务器磁盘空间不足').count(), 0, `${mode} must not show disk space title`)
+    }
+    console.log('✓ Case 2B: Verified 501 and 503 distinct guidance')
 
     // 3) 明确 422 拒绝：释放暂停、重连 WS，且回到向导后清空确认文字、验证码与影响勾选
     await page.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
@@ -502,12 +553,48 @@ async function main() {
     assert.equal(await page.getByRole('button', { name: '返回恢复向导' }).count(), 0, 'connected_unverified must NOT offer return-to-wizard')
     assert.equal(await page.getByRole('button', { name: '核实面板状态' }).count(), 1)
     assert.equal(await page.getByRole('button', { name: '手动前往登录页' }).count(), 1)
+    const unverifiedCardText = await page.locator('.status-card').textContent()
+    assert.ok(
+      !unverifiedCardText?.includes('列表数据已变为备份文件中的数据'),
+      'connected_unverified must NOT claim list data changed proves restore',
+    )
+    assert.ok(
+      unverifiedCardText?.includes('restore-pending') && unverifiedCardText?.includes('不能证明恢复已执行'),
+      'connected_unverified must explain pre_restore and restore-pending verification rule',
+    )
     await page.waitForTimeout(250)
     assert.ok(state.wsConnections > wsCountBeforeUnverified, 'WS may reconnect when session is momentarily valid in unverified state')
 
-    // 切到「备份列表」标签，再切回恢复状态页，仍保持待确认且 POST 总数始终为 1
+    // 待确认期间服务器新增 pre_restore 备份，点击「前往备份列表核实」必须触发重新加载并直接看到新备份；
+    // 若列表加载失败，则明确提示「列表可能不是最新」
+    const newPreRestoreName = 'zfrp-pre-restore-uncertain.zfrpbak'
+    state.backups.unshift({
+      id: 'bak_pre_restore_new',
+      file_name: newPreRestoreName,
+      trigger: 'pre_restore',
+      status: 'succeeded',
+      size_bytes: 1024 * 1024,
+      sha256: 'def456',
+      app_version: '0.1.0',
+      error: '',
+      created_at: '2026-12-26T08:05:00Z',
+      finished_at: '2026-12-26T08:05:04Z',
+    })
+    const backupsGetsBeforeSwitch = state.backupsGetCount
     await page.getByRole('button', { name: '前往备份列表核实' }).click()
     await page.getByText('恢复结果待确认', { exact: true }).waitFor()
+    await page.getByText(newPreRestoreName).waitFor()
+    assert.ok(state.backupsGetCount > backupsGetsBeforeSwitch, 'switching from restore to list must reload /backups')
+
+    // 列表加载失败时，必须显示「列表可能不是最新」
+    state.backupsForce500 = true
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await page.getByText('列表可能不是最新', { exact: true }).waitFor()
+    state.backupsForce500 = false
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await page.waitForFunction(() => !document.body.textContent?.includes('列表可能不是最新'))
+    assert.equal(await page.getByText('列表可能不是最新', { exact: true }).count(), 0, 'stale warning clears after successful reload')
+
     await page.getByRole('button', { name: '返回恢复状态' }).click()
     await page.getByText('无法确认恢复是否执行', { exact: true }).waitFor()
     await page.getByRole('button', { name: '前往备份列表核实' }).click()
@@ -552,6 +639,90 @@ async function main() {
     await page.waitForURL((u) => u.pathname === '/login', { waitUntil: 'commit', timeout: 10000 })
     await page.getByRole('heading', { name: '登录 ZFrp' }).waitFor()
     console.log('✓ Case 4: 202 -> proxy 502 -> old session 200 -> ZFrp 401 -> manual login redirect passed')
+
+    // 6) 定时备份表单未保存修改（含口令与仅填确认口令）在 WS 重连和 resync 时不得被覆盖
+    state.authScript = []
+    state.readyScript = []
+    state.sessionValid = true
+    await page.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
+    await page.waitForTimeout(200)
+    await page.locator('#backups-tab-schedule').click()
+    await page.locator('#schedule-time-of-day').waitFor()
+    assert.equal(await page.locator('#schedule-time-of-day').inputValue(), '02:00')
+
+    // 6A: 修改保留份数并输入定时口令 -> 服务端配置更新并推送 resync + 断线重连
+    await page.locator('#schedule-keep-count').fill('5')
+    await page.locator('#schedule-keep-count').press('Enter')
+    await page.locator('#schedule-passphrase').fill('MyDirtySchedulePass123!')
+    state.schedule = {
+      ...state.schedule,
+      time_of_day: '04:30',
+      keep_count: 12,
+    }
+    for (const sock of [...state.wsSockets]) {
+      sendWsJson(sock, { type: 'resync' })
+    }
+    await page.getByText('服务器上的设置可能已更新', { exact: true }).waitFor()
+    assert.equal(await page.locator('#schedule-keep-count').inputValue(), '5', 'resync must preserve modified keep_count')
+    assert.equal(await page.locator('#schedule-passphrase').inputValue(), 'MyDirtySchedulePass123!', 'resync must preserve unsaved passphrase')
+    assert.equal(await page.locator('#schedule-time-of-day').inputValue(), '02:00', 'resync must not overwrite untouched fields while form is dirty')
+
+    // 再模拟一次 WS 断线重连 (ready -> wasReconnect -> onResync)，输入依然保留
+    const prevWsConnCount = state.wsConnections
+    for (const sock of [...state.wsSockets]) {
+      sendWsClose(sock, 1012)
+    }
+    await waitForCondition(() => state.wsConnections > prevWsConnCount, 3000, 'WS must reconnect after 1012 close')
+    await page.waitForTimeout(250)
+    assert.equal(await page.locator('#schedule-keep-count').inputValue(), '5', 'WS reconnect must preserve modified keep_count')
+    assert.equal(await page.locator('#schedule-passphrase').inputValue(), 'MyDirtySchedulePass123!', 'WS reconnect must preserve passphrase')
+
+    // 点击「放弃修改并重新加载」后应加载服务器最新设置并清除提示
+    await page.getByRole('button', { name: '放弃修改并重新加载' }).click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#schedule-time-of-day')
+      return el && el.value === '04:30'
+    })
+    assert.equal(await page.locator('#schedule-keep-count').inputValue(), '12')
+    assert.equal(await page.locator('#schedule-passphrase').inputValue(), '')
+    assert.equal(await page.getByText('服务器上的设置可能已更新', { exact: true }).count(), 0)
+
+    // 6B: 仅填写确认口令时，resync 也不得覆盖表单，需提示并提供放弃重载按钮
+    await page.locator('#schedule-passphrase-confirm').fill('OnlyConfirmPass123!')
+    state.schedule = {
+      ...state.schedule,
+      time_of_day: '05:15',
+    }
+    for (const sock of [...state.wsSockets]) {
+      sendWsJson(sock, { type: 'resync' })
+    }
+    await page.getByText('服务器上的设置可能已更新', { exact: true }).waitFor()
+    assert.equal(
+      await page.locator('#schedule-passphrase-confirm').inputValue(),
+      'OnlyConfirmPass123!',
+      'resync must preserve confirm_passphrase when only confirm_passphrase is filled',
+    )
+    await page.getByRole('button', { name: '放弃修改并重新加载' }).click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#schedule-time-of-day')
+      return el && el.value === '05:15'
+    })
+    assert.equal(await page.locator('#schedule-passphrase-confirm').inputValue(), '')
+
+    // 6C: 无未保存修改时，resync 照常刷新为服务器最新设置
+    state.schedule = {
+      ...state.schedule,
+      time_of_day: '06:00',
+    }
+    for (const sock of [...state.wsSockets]) {
+      sendWsJson(sock, { type: 'resync' })
+    }
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#schedule-time-of-day')
+      return el && el.value === '06:00'
+    })
+    assert.equal(await page.getByText('服务器上的设置可能已更新', { exact: true }).count(), 0)
+    console.log('✓ Case 6 (Schedule dirty protection): dirty settings, passphrase, confirm_passphrase preserved on resync/reconnect; clean form refreshes')
 
     await context.close()
 

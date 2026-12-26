@@ -99,11 +99,47 @@ export function describeBackupError(row: BackupItem): {
         text: '归档文件权限异常或暂不可读取，尝试下载可能失败，请检查数据卷文件权限。',
         downloadHint: '权限或读取异常，下载可能失败',
       }
-    default:
+    case 'insufficient_space':
       return {
-        text: row.error || '备份未完成或生成失败（仍可尝试下载已保留的归档用于排查）',
+        text: '服务器磁盘空间不足，未能完成归档（insufficient_space）；仍可尝试下载检查或清理磁盘后重试。',
+        downloadHint: '空间不足导致失败，可尝试下载排查',
+      }
+    case 'permission_denied':
+    case 'backup_directory_permissions':
+      return {
+        text: `备份目录或文件权限不符合私有安全要求（${row.error}），请检查服务器目录归属与权限设置。`,
+        downloadHint: '权限异常，下载或写入可能失败',
+      }
+    case 'database_too_large':
+      return {
+        text: '面板数据库体积超出归档封装上限（database_too_large），请清理历史审计/日志数据后重试。',
+        downloadHint: '备份超出上限，可尝试下载排查',
+      }
+    case 'schedule_key_unavailable':
+      return {
+        text: '当前主密钥无法解密已保存的定时备份口令（schedule_key_unavailable），请重新配置定时备份口令。',
+        downloadHint: '口令密钥不可用，可尝试下载旧归档',
+      }
+    case 'restore_validation_timeout':
+      return {
+        text: '恢复前或恢复包校验超时（restore_validation_timeout），请检查磁盘 I/O 与面板日志。',
+        downloadHint: '校验超时，可尝试下载排查',
+      }
+    default: {
+      if (!row.error) {
+        return {
+          text: '备份未完成或生成失败（仍可尝试下载已保留的归档用于排查）',
+          downloadHint: '备份状态异常，可尝试下载排查',
+        }
+      }
+      const hasChinese = /[\u4e00-\u9fff]/.test(row.error)
+      return {
+        text: hasChinese
+          ? row.error
+          : `备份未能正常完成，出现未识别的异常（原代码：${row.error}）；仍可尝试下载排查或查看面板日志。`,
         downloadHint: '备份状态异常，可尝试下载排查',
       }
+    }
   }
 }
 

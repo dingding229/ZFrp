@@ -60,9 +60,12 @@ import {
 } from './backupApi'
 import { createRecoveryEvaluator } from './restoreState'
 
+export type RestoreBannerState = 'none' | 'uncertain' | 'expired_401' | 'relogin_required'
+
 const emit = defineEmits<{
   switchToList: []
   uncertainChange: [uncertain: boolean]
+  bannerStateChange: [state: RestoreBannerState]
 }>()
 
 const router = useRouter()
@@ -252,6 +255,24 @@ const errorGuidance = computed(() => {
     }
   }
 
+  if (err.status === 501 || err.code === 'not_implemented') {
+    return {
+      kind: 'not_implemented' as const,
+      title: '此功能尚未启用',
+      summary: '此功能尚未启用（服务端返回 501），当前面板未开放或未接入在线恢复接口。',
+      tips: ['请确认当前面板版本及服务端功能开关配置，暂无法通过此页面执行恢复。'],
+    }
+  }
+
+  if (err.status === 503 || err.code === 'service_unavailable' || err.code === 'backup_unavailable') {
+    return {
+      kind: 'service_unavailable' as const,
+      title: '备份功能暂不可用',
+      summary: '备份功能暂不可用，请稍后再试（服务端返回 503）。',
+      tips: ['请稍后重试，或登录服务器检查备份模块状态、备份目录初始化及权限情况。'],
+    }
+  }
+
   if (isDiskSpaceError(err) || err.status >= 500) {
     return {
       kind: 'disk_or_server' as const,
@@ -299,6 +320,28 @@ const isUncertainState = computed(() => {
   )
 })
 
+const restoreBannerState = computed<RestoreBannerState>(() => {
+  if (isUncertainState.value) {
+    return 'uncertain'
+  }
+  if (
+    phase.value === 'recovered' ||
+    phase.value === 'probe_timeout' ||
+    phase.value === 'session_still_valid' ||
+    (phase.value === 'probing' && has202.value)
+  ) {
+    return 'relogin_required'
+  }
+  if (
+    phase.value === 'error' &&
+    restoreError.value instanceof ApiError &&
+    restoreError.value.status === 401
+  ) {
+    return 'expired_401'
+  }
+  return 'none'
+})
+
 watch(
   isUncertainState,
   (val) => {
@@ -306,6 +349,37 @@ watch(
   },
   { immediate: true },
 )
+
+watch(
+  restoreBannerState,
+  (val) => {
+    emit('bannerStateChange', val)
+  },
+  { immediate: true },
+)
+
+function getLeaveGuardMessage(): string | null {
+  if (phase.value !== 'uploading') return null
+  if (uploadStage.value === 'awaiting_server') {
+    return '备份文件已传完并正在等待服务器处理，现在离开将无法接收本次受理结果（结果可能无法确认）。确定要离开此页面吗？'
+  }
+  return '备份文件正在传输中，现在离开将中止上传。确定要离开此页面吗？'
+}
+
+function handleBeforeUnload(event: BeforeUnloadEvent) {
+  const msg = getLeaveGuardMessage()
+  if (!msg) return
+  event.preventDefault()
+  event.returnValue = msg
+}
+
+watch(phase, (nextPhase, prevPhase) => {
+  if (nextPhase === 'uploading' && prevPhase !== 'uploading') {
+    window.addEventListener('beforeunload', handleBeforeUnload)
+  } else if (nextPhase !== 'uploading' && prevPhase === 'uploading') {
+    window.removeEventListener('beforeunload', handleBeforeUnload)
+  }
+})
 
 /**
  * 清除未提交的表单密文输入（用于切换出恢复标签时，不影响已受理的后台恢复探测与暂停保护）。
@@ -326,6 +400,7 @@ function clearUnsubmittedSecrets() {
  * 离开页面或组件卸载时清理所有密码输入、中止未完成的探测/上传并释放未授权跳转暂停句柄。
  */
 function clearAllAndAbort() {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
   activeUploadTask?.abort()
   activeUploadTask = null
   pollAbortController?.abort()
@@ -659,6 +734,7 @@ onUnmounted(() => {
 defineExpose({
   clearUnsubmittedSecrets,
   clearSecrets: clearAllAndAbort,
+  getLeaveGuardMessage,
 })
 </script>
 
@@ -768,7 +844,11 @@ defineExpose({
               </li>
               <li>
                 <strong>密码、恢复码与定时口令将变回备份时的状态：</strong>
-                备份点之后修改过的管理员密码、两步验证设置、当时有效的恢复码以及定时备份加密口令均会回退到该备份创建时的状态。
+                备份点之后修改过的管理员密码、两步验证设置、当时有效的恢复码以及定时备份加密口令均会回退到该备份创建时的状态；其中定时备份保留份数（<span class="mono">keep_count</span>）会取当前值与备份值中较大的一个。
+              </li>
+              <li>
+                <strong>两步验证动态码时间步：</strong>
+                恢复后登录若启用了两步验证，同一时间步的验证码可能已被消耗，如提示验证码无效请稍候等待下一个两步验证码再试。
               </li>
               <li>
                 <strong>旧注册码、待生效凭证及未结束命令/升级任务会失效：</strong>
@@ -1060,7 +1140,7 @@ defineExpose({
           </p>
           <ul class="error-tips">
             <li>点击下方“核实面板状态”，检测 ZFrp 面板当前是否可连通；</li>
-            <li>前往“备份列表”查看是否新生成了“恢复前（<span class="mono">pre_restore</span>）”自动备份，并结合服务器面板日志及数据目录中的 <span class="mono">restore-pending</span> 状态核实。</li>
+            <li>前往“备份列表”查看是否新生成了“恢复前（<span class="mono">pre_restore</span>）”自动备份——请注意：出现新的“恢复前”备份只表示处理到了自动备份这一步，不能证明恢复已执行；没有出现也不能证明没有执行。是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准。</li>
           </ul>
         </NAlert>
 
@@ -1202,8 +1282,12 @@ defineExpose({
           </p>
           <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
-            <li>前往“备份列表”核实是否生成了新的“恢复前（<span class="mono">pre_restore</span>）”自动备份，或列表数据是否已变为备份文件中的数据；</li>
-            <li>登录服务器查看面板日志及数据目录中是否存在 <span class="mono">restore-pending</span> 或 <span class="mono">restore-previous-*</span> 目录；</li>
+            <li>
+              前往“备份列表”查看是否出现新的“恢复前（<span class="mono">pre_restore</span>）”备份：出现新的“恢复前”备份<strong>只表示处理到了自动备份这一步，不能证明恢复已执行</strong>；没有出现也不能证明没有执行；
+            </li>
+            <li>
+              是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准；
+            </li>
             <li>确认结果后如需再次恢复，请先离开备份页面（如切换至其他菜单页）再重新进入，以清空本次待确认状态并释放保护。</li>
           </ul>
         </NAlert>
@@ -1537,7 +1621,18 @@ defineExpose({
 @media (max-width: 767px) {
   .step-footer :deep(.n-button),
   .status-actions :deep(.n-button) {
-    flex: 1 1 140px;
+    flex: 1 1 auto;
+    max-width: 100%;
+    height: auto;
+    min-height: 36px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .step-footer :deep(.n-button__content),
+  .status-actions :deep(.n-button__content) {
+    white-space: normal;
+    text-align: center;
   }
 }
 </style>

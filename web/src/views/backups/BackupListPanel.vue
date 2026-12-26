@@ -20,6 +20,7 @@ const message = useMessage()
 
 const loading = ref(false)
 const loadError = ref<unknown>(null)
+const hasLoadedOnce = ref(false)
 const items = ref<BackupItem[]>([])
 const page = ref(1)
 const pageSize = ref(20)
@@ -39,6 +40,19 @@ const showSingleVisibleSucceededReminder = computed(() => {
   if (!deleteTarget.value || deleteTarget.value.status !== 'succeeded') return false
   const visibleSucceeded = items.value.filter((item) => item.status === 'succeeded').length
   return total.value <= items.value.length && visibleSucceeded <= 1
+})
+
+const isStaleList = computed(
+  () => loadError.value !== null || (loading.value && hasLoadedOnce.value),
+)
+
+const staleListMessage = computed(() => {
+  if (loadError.value !== null) {
+    return hasLoadedOnce.value
+      ? '重新加载备份列表失败，下方当前显示的是之前缓存的记录，列表可能不是最新，请点击重试刷新。'
+      : '未能从服务器获取最新备份列表，无法确认最新状态，请点击重试刷新。'
+  }
+  return '正在从服务器重新加载最新备份列表，当前显示的是先前缓存的数据，列表可能不是最新…'
 })
 
 function syncRunningPolling() {
@@ -78,6 +92,7 @@ async function fetchBackups(options?: { silent?: boolean }) {
     page.value = res.page
     pageSize.value = res.page_size
     total.value = res.total
+    hasLoadedOnce.value = true
   } catch (err) {
     loadError.value = err
   } finally {
@@ -258,7 +273,20 @@ defineExpose({
 
 <template>
   <div class="backup-list-panel">
+    <NAlert
+      v-if="isStaleList"
+      type="warning"
+      title="列表可能不是最新"
+      class="list-stale-alert"
+    >
+      {{ staleListMessage }}
+    </NAlert>
+
     <ErrorAlert :error="loadError" retryable @retry="fetchBackups" />
+
+    <NAlert type="info" class="list-sensitive-notice">
+      备份文件包含数据库快照及面板主密钥等敏感数据，下载后请妥善保管并加密存放。
+    </NAlert>
 
     <ResponsiveTable
       :columns="columns"

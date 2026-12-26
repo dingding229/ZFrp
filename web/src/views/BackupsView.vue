@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { HelpCircle, Plus } from 'lucide-vue-next'
 import { NAlert, NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { PageHeader } from '@/components'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import BackupListPanel from './backups/BackupListPanel.vue'
-import BackupRestorePanel from './backups/BackupRestorePanel.vue'
+import BackupRestorePanel, { type RestoreBannerState } from './backups/BackupRestorePanel.vue'
 import BackupSchedulePanel from './backups/BackupSchedulePanel.vue'
 import CreateBackupModal from './backups/CreateBackupModal.vue'
 
@@ -15,12 +15,37 @@ const TAB_NAMES = ['list', 'schedule', 'restore'] as const
 
 const activeTab = ref<string>('list')
 const createModalOpen = ref(false)
-const restoreUncertain = ref(false)
+const restoreBannerState = ref<RestoreBannerState>('none')
 
 const listPanelRef = ref<InstanceType<typeof BackupListPanel> | null>(null)
 const schedulePanelRef = ref<InstanceType<typeof BackupSchedulePanel> | null>(null)
 const restorePanelRef = ref<InstanceType<typeof BackupRestorePanel> | null>(null)
 const createModalRef = ref<InstanceType<typeof CreateBackupModal> | null>(null)
+
+const topBannerMeta = computed(() => {
+  switch (restoreBannerState.value) {
+    case 'uncertain':
+      return {
+        type: 'warning' as const,
+        title: '恢复结果待确认',
+        body: '当前仍有一次恢复请求结果待确认，页面已继续暂停 401 自动登出与跳转。核实备份列表后可切回“从备份恢复”继续核对或手动登录。',
+      }
+    case 'expired_401':
+      return {
+        type: 'error' as const,
+        title: '登录已过期（已暂停自动跳转）',
+        body: '此前的恢复请求收到了可验证的 401 响应，为防止丢失页面现场，页面当前未自动登出；继续操作其他接口可能失败，请切回“从备份恢复”手动前往登录页。',
+      }
+    case 'relogin_required':
+      return {
+        type: 'info' as const,
+        title: '恢复请求已受理（202），页面已暂停自动登出',
+        body: '面板此前已返回 202 受理恢复并暂停自动跳转；若旧会话失效或服务正在重启，当前列表请求可能受影响，请切回“从备份恢复”查看探测进展或重新登录。',
+      }
+    default:
+      return null
+  }
+})
 
 const { getTabProps, getTabId, getPanelId } = useTabKeyboard(TAB_NAMES, activeTab, {
   idPrefix: 'backups-tab',
@@ -49,20 +74,28 @@ useRealtimeSubscription(['backup.changed'], {
   },
   onResync: () => {
     refreshListView()
-    void schedulePanelRef.value?.refresh()
+    void schedulePanelRef.value?.refresh({ fromSync: true })
   },
 })
 
-// 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留同一页面内的恢复状态探测与暂停保护
-watch(activeTab, (_newTab, oldTab) => {
+// 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留同一页面内的恢复状态探测与暂停保护；
+// 从恢复页切回备份列表时始终强制重新加载列表，避免旧缓存误导结果核实。
+watch(activeTab, (newTab, oldTab) => {
   if (oldTab === 'schedule') {
     schedulePanelRef.value?.clearSecrets()
   } else if (oldTab === 'restore') {
     restorePanelRef.value?.clearUnsubmittedSecrets()
   }
+  if (newTab === 'list' && oldTab === 'restore') {
+    refreshListView()
+  }
 })
 
 onBeforeRouteLeave(() => {
+  const guardMessage = restorePanelRef.value?.getLeaveGuardMessage()
+  if (guardMessage && !window.confirm(guardMessage)) {
+    return false
+  }
   clearAllSecrets()
 })
 
@@ -88,9 +121,9 @@ onUnmounted(() => {
     </PageHeader>
 
     <NAlert
-      v-if="restoreUncertain && activeTab !== 'restore'"
-      type="warning"
-      title="恢复结果待确认"
+      v-if="topBannerMeta && activeTab !== 'restore'"
+      :type="topBannerMeta.type"
+      :title="topBannerMeta.title"
       class="restore-uncertain-banner"
     >
       <template #icon>
@@ -98,7 +131,7 @@ onUnmounted(() => {
       </template>
       <div class="restore-uncertain-banner-body">
         <span>
-          当前仍有一次恢复请求结果待确认，页面已继续暂停 401 自动登出与跳转。核实备份列表后可切回“从备份恢复”继续核对或手动登录。
+          {{ topBannerMeta.body }}
         </span>
         <NButton size="small" secondary @click="activeTab = 'restore'">返回恢复状态</NButton>
       </div>
@@ -144,7 +177,7 @@ onUnmounted(() => {
         <BackupRestorePanel
           ref="restorePanelRef"
           @switch-to-list="activeTab = 'list'"
-          @uncertain-change="restoreUncertain = $event"
+          @banner-state-change="restoreBannerState = $event"
         />
       </NTabPane>
     </NTabs>
