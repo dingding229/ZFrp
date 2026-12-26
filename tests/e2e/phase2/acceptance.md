@@ -4,7 +4,7 @@
 
 | 范围 | 状态 | 实际证据和剩余 |
 |---|---|---|
-| 原始完整 check | 未验证 | `ceff320` 的 OpenAPI 验证成功，但原始 check 在锁内同时跑测试且容器限额合计 2 核/3 GiB，不符合本任务；已中止，Go 格式、模块一致性、vet、build 随后单独完成。后端全量预编译测试和前端单测分别锁外运行；旧版测试入口运行中被编辑导致收尾报 shell 语法错误，需重新确认退出及清理。`422fcb3` 待回归。 |
+| 原始完整 check | 未验证 | `ceff320` 的 OpenAPI 验证成功，但原始 check 在锁内同时跑测试且容器限额合计 2 核/3 GiB，不符合本任务；已中止，`422fcb3` 的 `build-check` 完成 Go 格式、模块一致性、vet 和 build，`typecheck` 与前端 62 项单测通过，`backend-known` 除上游已知失败测试外完成并退出 0。标准 check 尚未原样完成，最新 OpenAPI 校验待补；`TestInstallScript` 与 `TestInstallCommandRefusesDowngrade` 因容器无 curl/GNU wget 跳过。 |
 | 阶段一从零登录、设备、隧道与真实流量 | 通过 | `browser-full` 在 `ceff320` 的 1440、360 两种尺寸通过；`browser-import` 在 `422fcb3` 从零执行同一流程及真实流量，1440px 通过，退出码 0。 |
 | O3 翻页、轮转、泄密、吞吐与会话失效 | 通过（模块及真实程序） | `backend-known` 在 `422fcb3` 的 `TestE2EStage3Logs`、`TestPositionOracleRandomAppendRotationRestartAndPagedFilters`、`TestCredentialIntervalsHistoryLiveAndSearch`、`TestPanelHeapUnderSustainedIngress`、`TestS1SessionLifecycle` 均 PASS；高吞吐为模块模拟 2400 行/秒而非真实 frp 压测。 |
 | O4 升级校验、失败回滚、中断、批量 | 部分通过 | `422fcb3` 的 `TestE2EO4PanelUpgrade` 和 `TestUpgradeRecoversAfterSIGKILL` 通过；协调者告知当前 main 上 `TestE2EO4Upgrade` 已知失败，正由 Sol 排查，本次全量测试显式跳过它，待修复回归。 |
@@ -13,7 +13,7 @@
 | G3 新页面操作及实时更新 | 未验证 | `browser-phase2` 在 `422fcb3` 的 1440/768/360 实测页面及选项卡鼠标点击、无横向溢出通过；日志、告警与版本页 tab 缺少无障碍语义，详见 issues。更完整操作及实时更新未验证。 |
 | S4b 错误备份、崩溃恢复和新面板接管 | 部分通过 | `422fcb3` 的 `TestE2EStage3Restore`、`TestRestoreCrashRecovery` 等 PASS，测试层级为真实面板/agent 程序及模块；从实际 `d3f1553` 数据库迁移的独立测试已编写但未运行。 |
 | G4 多宽度、无障碍 | 未通过 |`browser-phase2` 发现日志、告警与版本页标签没有角色或焦点属性，见 issues；鼠标操作的三种宽度无横向溢出。完整辅助技术检查未完成。 |
-| 总览、系统信息与实时更新 | 部分通过（旧基线） | `overview` 五台真实 agent 独立核对总览节点数、空实例数及系统信息，旧入口收尾语法错误待重跑；`TestE2EStage3Restore` 核对有真实实例/隧道时的统计。WebSocket 自动重连及无需刷新页面更新待验证。 |
+| 总览、系统信息与实时更新 | 部分通过（旧基线） | `TestE2EStage3Restore` 在 `422fcb3` 核对真实实例、隧道和总览；`browser-phase2` 在真实面板上验证 WebSocket 人为断开后重连、API 创建备份后页面无需刷新出现、注销后连接关闭。独立五 agent 总览计数目前仅旧基线运行，新基线待补。 |
 | 配置导入 | 通过 | `browser-import`（`422fcb3`，驱动 `d9a1c48`）真实 frps/frpc 预览、默认停止、手动启动、TCP 流量及预览页端口冲突提示均通过，退出码 0，项目资源清理完成；桌面 1440px。 |
 
 补充：旧基线 `backend-all` 因容器缺少 curl/GNU wget 跳过 `TestInstallScript` 和 `TestInstallCommandRefusesDowngrade`，不应宣称无遗漏的全量回归。未完成项不能算通过。
