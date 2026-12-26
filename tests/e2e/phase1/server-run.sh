@@ -159,12 +159,12 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         deadline=$((SECONDS + 900))
         while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
           ((SECONDS < deadline)) || { echo 'Browser offline suite timed out' >&2; exit 124; }
-          for name in offline1 online1 offline2 process-check; do
+          for name in offline1 online1 offline2 process-check process-check2; do
             if [[ -f $E2E_WORK/$name.request && ! -f $E2E_WORK/$name.ack ]]; then
               case "$name" in
                 offline*) run_bounded 30s docker network disconnect "$network" "$agent" ;;
                 online*) run_bounded 30s docker network connect "$network" "$agent" ;;
-                process-check) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
+                process-check*) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
               esac
               echo ok > "$E2E_WORK/$name.ack"
             fi
