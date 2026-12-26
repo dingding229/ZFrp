@@ -1202,3 +1202,39 @@ func TestUpgradeCommandExpiresInOneHour(t *testing.T) {
 		t.Fatalf("instance.upgrade 有效期 %d ms，应为一小时", ttl)
 	}
 }
+
+func TestReadyForDeployWaitsForHelloReconciliation(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	allow := sync.OnceFunc(func() { close(release) })
+	defer allow()
+	p := newPanel(t, func(n *node.Module) {
+		n.OnConnect(func(ctx context.Context, _ string, _ protocol.Hello) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	})
+	c := newNode(t, p, "deploy-ready")
+	conn := open(t, p, c)
+	conn.send(protocol.TypeHello, "", hello())
+	conn.recv()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hello reconciliation did not start")
+	}
+	if !p.Node.Online(c.nodeID) || p.Node.ReadyForDeploy(c.nodeID) {
+		t.Fatal("connected node looked ready before reconciliation committed")
+	}
+	allow()
+	for end := time.Now().Add(5 * time.Second); !p.Node.ReadyForDeploy(c.nodeID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("node did not become ready after reconciliation")
+		}
+	}
+}

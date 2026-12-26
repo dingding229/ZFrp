@@ -64,7 +64,7 @@ func (f mockTransport) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 type fakeSettings struct{ prefix string }
 
-func (f fakeSettings) Get(context.Context) (settings.Settings, error) {
+func (f fakeSettings) GetFrom(context.Context, store.Querier) (settings.Settings, error) {
 	return settings.Settings{FRPDownloadMirror: f.prefix}, nil
 }
 

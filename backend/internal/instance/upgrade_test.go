@@ -57,11 +57,11 @@ func (m *Module) seedUpgradeRevision(t *testing.T, rev int64, version, reason, s
 
 func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 	for _, tc := range []struct {
-		name                               string
-		newer, badDigest, restored, pruned bool
+		name                                      string
+		newer, badDigest, restored, pruned, abort bool
 	}{
 		{name: "expired but no newer version"}, {name: "expired command history was cleaned", pruned: true}, {name: "newer upgrade already queued", newer: true},
-		{name: "unproven revision", badDigest: true}, {name: "restored command", restored: true},
+		{name: "unproven revision", badDigest: true}, {name: "restored command", restored: true}, {name: "rollback suppresses event", abort: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := upgradeStore(t)
@@ -85,8 +85,13 @@ func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 			if tc.badDigest {
 				rep.AppliedDigest = "unknown"
 			}
+			sub := m.Bus.Subscribe(16)
+			defer sub.Close()
+			if tc.abort {
+				m.execUpgradeTest(t, "CREATE TRIGGER abort_report BEFORE UPDATE OF observed_seq ON instances BEGIN SELECT RAISE(ABORT,'test rollback'); END")
+			}
 			for range 2 {
-				if err := m.reconcile(t.Context(), "n", []protocol.InstanceReport{rep}, false, fromStatus); err != nil {
+				if err := m.reconcile(t.Context(), "n", []protocol.InstanceReport{rep}, false, fromStatus); (err != nil) != tc.abort {
 					t.Fatal(err)
 				}
 			}
@@ -95,7 +100,7 @@ func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 				t.Fatal(err)
 			}
 			want, n := "0.73.0", 1
-			if tc.newer || tc.badDigest || tc.restored {
+			if tc.newer || tc.badDigest || tc.restored || tc.abort {
 				want, n = "0.72.1", 0
 			}
 			var count int
@@ -109,6 +114,20 @@ func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 			wantCommand := "expired"
 			if tc.pruned {
 				wantCommand = ""
+			}
+			published := 0
+			for len(sub.C) > 0 {
+				event := <-sub.C
+				if event.Topic == events.NodeEvent {
+					published++
+					e, ok := event.Data.(node.Event)
+					if !ok || event.EntityID != "n" || e.ID != "evt_upgrade_upgrade" || e.Type != "instance.upgrade_observed" {
+						t.Fatal(event)
+					}
+				}
+			}
+			if published != n {
+				t.Fatalf("published %d node events, expected %d", published, n)
 			}
 			if r.DesiredVersion != want || count != n || commandStatus != wantCommand {
 				t.Fatal(r.DesiredVersion, count, commandStatus)
@@ -159,5 +178,69 @@ func TestOnlyVerifiedRunningRevisionCanResolveQuarantinedVersion(t *testing.T) {
 	try(false)
 	if p.strictCalls != 3 {
 		t.Fatal(p.strictCalls)
+	}
+}
+
+type deployReadinessGateway struct {
+	node.Gateway
+	ready     bool
+	installed []string
+}
+
+func (g *deployReadinessGateway) Online(string) bool         { return true }
+func (g *deployReadinessGateway) ReadyForDeploy(string) bool { return g.ready }
+func (g *deployReadinessGateway) Enqueue(_ context.Context, _ store.Querier, _ string, _ protocol.Type, payload any) (string, error) {
+	g.installed = append(g.installed, payload.(protocol.InstanceApply).Asset.Version)
+	return "apply_after_hello", nil
+}
+
+type deployReadinessNodes struct {
+	node.Service
+	onGet func()
+}
+
+func (n *deployReadinessNodes) Get(context.Context, string) (node.Node, error) {
+	if n.onGet != nil {
+		n.onGet()
+	}
+	return node.Node{Capabilities: []string{"frps"}, OS: "linux", Arch: "amd64"}, nil
+}
+
+type deployReadinessAssets struct{}
+
+func (deployReadinessAssets) Resolve(_ context.Context, v, _, _ string) (protocol.Asset, error) {
+	return protocol.Asset{Version: v, SHA256: testUpgradePin}, nil
+}
+
+type deployReadinessRenderer struct{}
+
+func (deployReadinessRenderer) Render(context.Context, store.Querier, string) (Rendered, error) {
+	return Rendered{Config: "{}", AuthToken: "test"}, nil
+}
+
+func TestDeployWaitsForReconciliationBeforeAndAfterAssetResolution(t *testing.T) {
+	m := upgradeStore(t)
+	g, n := &deployReadinessGateway{}, &deployReadinessNodes{}
+	m.Gateway, m.Nodes, m.assets = g, n, deployReadinessAssets{}
+	m.renderers = map[protocol.Kind]Renderer{protocol.KindFRPS: deployReadinessRenderer{}}
+	m.seedUpgradeRevision(t, 2, "0.73.0", reasonUpgrade, revSuperseded, "upgrade", content{AssetSHA256: testUpgradePin, Seq: 2, PreviousVersion: "0.72.1"})
+	m.execUpgradeTest(t, "UPDATE config_revisions SET error_code='expired' WHERE command_id='upgrade'")
+	m.execUpgradeTest(t, "UPDATE instances SET latest_revision=2,latest_seq=2,deploy_requested_at=1,deploy_reason=?", reasonRedeploy)
+	if err := m.deployAll(t.Context()); err != nil || len(g.installed) != 0 {
+		t.Fatal("handshake queued an old-version apply", g.installed, err)
+	}
+	g.ready = true
+	n.onGet = func() { g.ready = false } // Connection is replaced while the asset is resolved, before the write transaction.
+	if err := m.deployAll(t.Context()); err != nil || len(g.installed) != 0 {
+		t.Fatal("replacement queued an old-version apply", g.installed, err)
+	}
+	rep := protocol.InstanceReport{InstanceID: "i", Kind: protocol.KindFRPS, State: protocol.StateRunning, DesiredState: protocol.DesiredRunning, FRPVersion: "0.73.0", AppliedRevision: 2, HighestRevision: 2, HighestSeq: 2, AppliedDigest: "digest"}
+	if err := m.reconcile(t.Context(), "n", []protocol.InstanceReport{rep}, true, fromHello); err != nil {
+		t.Fatal(err)
+	}
+	n.onGet = nil
+	g.ready = true
+	if err := m.deployAll(t.Context()); err != nil || len(g.installed) != 1 || g.installed[0] != "0.73.0" {
+		t.Fatal("did not deploy the version adopted by hello", g.installed, err)
 	}
 }

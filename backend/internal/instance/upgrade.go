@@ -51,7 +51,7 @@ func (m *Module) Upgrade(ctx context.Context, q store.Querier, job, iid, version
 	if r.Deleting {
 		return "", apierr.Conflict("instance_deleting", "实例正在移除")
 	}
-	if !m.Gateway.Online(r.NodeID) {
+	if !m.readyForDeploy(r.NodeID) {
 		return "", apierr.Conflict("node_offline", "节点已离线")
 	}
 	if r.last.open() || r.control != "" || r.AppliedRevision == 0 || r.ActualVersion != r.DesiredVersion ||
@@ -251,10 +251,16 @@ func (m *Module) adoptLateUpgrade(ctx context.Context, q store.Querier, c *chang
 	if _, err := q.ExecContext(ctx, "UPDATE config_revisions SET status='applied',error_code='',error_message='',finished_at=? WHERE instance_id=? AND revision=?", now, r.ID, rep.AppliedRevision); err != nil {
 		return err
 	}
-	if _, err := q.ExecContext(ctx, `INSERT INTO node_events(id,node_id,instance_id,level,type,message,detail,occurred_at,created_at)
-   VALUES(?,?,?,'warning','instance.upgrade_observed','升级命令已过期，按设备确认的运行版本更新期望版本','{}',?,?)`, "evt_upgrade_"+command, r.NodeID, r.ID, now, now); err != nil {
+	e := node.Event{ID: "evt_upgrade_" + command, NodeID: r.NodeID, InstanceID: &r.ID,
+		Level: protocol.LevelWarning, Type: "instance.upgrade_observed", Message: "升级命令已过期，按设备确认的运行版本更新期望版本", OccurredAt: store.FromMillis(now)}
+	if err := q.QueryRowContext(ctx, "SELECT name FROM nodes WHERE id=?", r.NodeID).Scan(&e.NodeName); err != nil {
 		return err
 	}
+	if _, err := q.ExecContext(ctx, `INSERT INTO node_events(id,node_id,instance_id,level,type,message,detail,occurred_at,created_at)
+ VALUES(?,?,?,?,?,?,'{}',?,?)`, e.ID, e.NodeID, r.ID, e.Level, e.Type, e.Message, now, now); err != nil {
+		return err
+	}
+	c.committedEvents = append(c.committedEvents, e)
 	r.DesiredVersion = target
 	c.instances[r.ID] = true
 	c.revisions = append(c.revisions, revisionChange{r.ID, rep.AppliedRevision, revApplied})

@@ -8,6 +8,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -25,9 +26,10 @@ const (
 
 // change 收集事务中的变化，提交后再发布事件。
 type change struct {
-	instances map[string]bool
-	revisions []revisionChange
-	events    []nodeEvent
+	instances       map[string]bool
+	revisions       []revisionChange
+	events          []nodeEvent
+	committedEvents []node.Event
 }
 
 type revisionChange struct {
@@ -58,6 +60,9 @@ func (m *Module) publishChanges(ctx context.Context, c *change) {
 	}
 	for id := range c.instances {
 		m.Bus.Publish(events.InstanceChanged, id, nil)
+	}
+	for _, e := range c.committedEvents {
+		m.Bus.Publish(events.NodeEvent, e.NodeID, e)
 	}
 	for _, e := range c.events {
 		m.recordEvent(ctx, e)

@@ -187,3 +187,51 @@ func TestUpgradeReportsRollbackFailureAndRecovers(t *testing.T) {
 	s.inject.set("restore-previous", 0)
 	s.onFirst("failed rollback recovered the prior listener")
 }
+
+func TestUpgradeRollsBackWhenCandidateExitsDuringObservation(t *testing.T) {
+	s := newSolo(t, func(a *agentUnderTest) { a.time.upgradeStable = 3 * time.Second })
+	before := s.report("ins_s")
+	a := s.asset
+	a.Version = "0.72.2"
+	killed := make(chan error, 1)
+	s.inject.once("ready", func() {
+		s.mu.Lock()
+		i := s.instances["ins_s"]
+		s.mu.Unlock()
+		p := i.proc.cmd.Process // This callback runs on the candidate's operation goroutine.
+		time.AfterFunc(200*time.Millisecond, func() { killed <- p.Kill() })
+	})
+	r, e := supervisorUpgrade(t, s.agentUnderTest, upgraded(s.config(1, s.portA), a, 2))
+	wantCode(t, e, protocol.ErrRolledBack)
+	select {
+	case err := <-killed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("candidate never reached readiness before exiting")
+	}
+	if r.Report.FRPVersion != before.FRPVersion || r.Report.AppliedRevision != 1 || r.Report.Epoch == before.Epoch {
+		t.Fatal(r)
+	}
+	s.onFirst("prior frps restarted after observing the candidate exit")
+}
+
+func TestUpgradeRollsBackWhenPreviouslyLoggedInClientCannotReconnect(t *testing.T) {
+	l := newLab(t)
+	var oldLoggedIn bool
+	l.op("ins_c", func(i *instance) { oldLoggedIn = i.proc.admin.loggedIn(t.Context()) })
+	if !oldLoggedIn {
+		t.Fatal("old client has no successful login")
+	}
+	a := l.asset
+	a.Version = "0.72.2"
+	l.inject.once("upgrade-stopped-old", func() { l.control("ins_s", protocol.ActionStop) })
+	l.inject.once("rollback", func() { l.control("ins_s", protocol.ActionStart) })
+	r, e := supervisorUpgrade(t, l.agentUnderTest, upgraded(l.frpc(1, nil), a, 2))
+	wantCode(t, e, protocol.ErrRolledBack)
+	if !strings.Contains(e.Message, "未能登录 frps") || r.Report.FRPVersion != l.asset.Version || r.Report.AppliedRevision != 1 {
+		t.Fatal(r, e)
+	}
+	l.tunnelWorks("A", l.remoteA)
+}

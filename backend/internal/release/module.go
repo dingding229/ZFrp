@@ -33,11 +33,13 @@ type UpgradeEnqueuer interface {
 }
 
 type Deps struct {
-	Log       *slog.Logger
-	DB        *store.DB
-	Bus       *events.Bus
-	Audit     auth.Auditor
-	Settings  settings.Service
+	Log      *slog.Logger
+	DB       *store.DB
+	Bus      *events.Bus
+	Audit    auth.Auditor
+	Settings interface {
+		GetFrom(context.Context, store.Querier) (settings.Settings, error)
+	}
 	Instances instance.Service // 保留现有组装依赖；第二部分接入实际下发
 	Gateway   node.Gateway
 	Baseline  BaselineAssets

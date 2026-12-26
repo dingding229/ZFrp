@@ -21,6 +21,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/id"
 	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/settings"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -716,5 +717,68 @@ func TestResolveUpgradePinsTransactionalAssetAndSupportsMirror(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The writer owns the immediate transaction while all other writers wait.
+// The settings read must use that transaction even when the pool is full.
+func TestResolveUpgradeRealSettingsWithSaturatedPool(t *testing.T) {
+	for _, tc := range []struct{ limit, writers int }{{1, 0}, {8, 9}} {
+		t.Run(fmt.Sprintf("pool=%d,writers=%d", tc.limit, tc.writers), func(t *testing.T) {
+			db := openDB(t, filepath.Join(t.TempDir(), "mirror.db"))
+			db.SetMaxOpenConns(tc.limit)
+			const v = "0.73.0"
+			seedAsset(t, db, v)
+			m := New(Deps{DB: db, Settings: settings.New(settings.Deps{DB: db})})
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			results := make(chan error, tc.writers)
+			started := false
+			err := db.Tx(ctx, func(tx *sql.Tx) error {
+				// Uncommitted mirror must be visible through the transaction snapshot.
+				if _, err := tx.ExecContext(ctx, "INSERT INTO settings(key,value,updated_at) VALUES('general.frp_download_mirror',?,0)", `"https://mirror.example/frp"`); err != nil {
+					return err
+				}
+				waits := db.Stats().WaitCount
+				started = true
+				for range tc.writers {
+					go func() {
+						results <- db.Tx(ctx, func(w *sql.Tx) error {
+							_, err := w.ExecContext(ctx, "UPDATE frp_releases SET fetched_at=fetched_at+1 WHERE version=?", v)
+							return err
+						})
+					}()
+				}
+				if tc.writers > 0 {
+					tick := time.NewTicker(5 * time.Millisecond)
+					defer tick.Stop()
+					for db.Stats().InUse != tc.limit || db.Stats().WaitCount-waits < int64(tc.writers-tc.limit+1) {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-tick.C:
+						}
+					}
+				}
+				a, err := m.ResolveUpgrade(ctx, tx, v, "linux", "amd64")
+				if err != nil {
+					return err
+				}
+				if a.SHA256 != sampleSum || a.URL != "https://mirror.example/frp/"+downloadURL(v, archiveName(v, "amd64")) {
+					return fmt.Errorf("wrong asset: %+v", a)
+				}
+				return nil
+			})
+			if started {
+				for range tc.writers {
+					if e := <-results; e != nil && err == nil {
+						err = e
+					}
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

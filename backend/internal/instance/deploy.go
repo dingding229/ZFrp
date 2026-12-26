@@ -74,6 +74,14 @@ func (m *Module) Run(ctx context.Context) error {
 	}
 }
 
+// readyForDeploy 真实网关必须先完成握手对账。无握手的网关实现沿用 Online。
+func (m *Module) readyForDeploy(nodeID string) bool {
+	if g, ok := m.Gateway.(interface{ ReadyForDeploy(string) bool }); ok {
+		return g.ReadyForDeploy(nodeID)
+	}
+	return m.Gateway.Online(nodeID)
+}
+
 func (m *Module) deployAll(ctx context.Context) error {
 	// 唤醒可能早于调用方提交。写事务要等对方提交后才能开始，因此在写事务中读取不会漏掉。
 	var pending []row
@@ -85,7 +93,7 @@ func (m *Module) deployAll(ctx context.Context) error {
 		return err
 	}
 	for _, r := range pending { // frps 在前，frpc 可能要等它
-		if r.last.open() || (r.last.Reason == reasonUpgrade && r.last.Status == revSuperseded && r.control != "") || !m.Gateway.Online(r.NodeID) {
+		if r.last.open() || (r.last.Reason == reasonUpgrade && r.last.Status == revSuperseded && r.control != "") || !m.readyForDeploy(r.NodeID) {
 			continue
 		}
 		note, failed := "", false
@@ -140,7 +148,8 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 		if err != nil {
 			return err
 		}
-		if !cur.requested || cur.Deleting || cur.last.open() || cur.DesiredVersion != asset.Version ||
+		// 网关登记新连接同样持有写事务；在这里复核，防止解析资产期间换连接。
+		if !m.readyForDeploy(cur.NodeID) || !cur.requested || cur.Deleting || cur.last.open() || cur.DesiredVersion != asset.Version ||
 			(cur.last.Reason == reasonUpgrade && cur.last.Status == revSuperseded && cur.control != "") {
 			return nil // 情况已变化，下一轮再处理
 		}

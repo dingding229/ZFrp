@@ -69,6 +69,22 @@ func (m *Module) Online(nodeID string) bool {
 	return m.conns[nodeID].active()
 }
 
+// ReadyForDeploy 区分已连接和已完成 hello 对账；普通配置只能在后者生成。
+func (m *Module) ReadyForDeploy(nodeID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.conns[nodeID]
+	if !c.active() {
+		return false
+	}
+	select {
+	case <-c.ready:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *conn) active() bool { return c != nil && !c.retired.Load() && c.ctx.Err() == nil }
 
 func (m *Module) isCurrent(c *conn) bool {
