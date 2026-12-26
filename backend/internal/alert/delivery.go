@@ -70,8 +70,17 @@ var smtpInfrastructure = map[netip.Addr]bool{
 	netip.MustParseAddr("168.63.129.16"):   true,
 }
 
+var (
+	zeroV4     = netip.MustParsePrefix("0.0.0.0/8")
+	reservedV4 = netip.MustParsePrefix("240.0.0.0/4")
+)
+
 func smtpIP(ip netip.Addr) bool {
-	return ip.Zone() == "" && ip.Unmap().IsGlobalUnicast() && !smtpInfrastructure[ip.Unmap()]
+	if ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !smtpInfrastructure[ip] && !zeroV4.Contains(ip) && !reservedV4.Contains(ip)
 }
 
 var blockedNetworks = func() []netip.Prefix {
