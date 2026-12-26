@@ -37,6 +37,7 @@ type session struct {
 	agentCtx context.Context // agent 停止才取消
 	cancel   context.CancelCauseFunc
 	started  time.Time
+	streams  map[string]string // immutable snapshot of the actual hello
 	subs     chan protocol.Envelope
 	queries  chan struct{}
 	waiting  chan struct{}
@@ -129,10 +130,11 @@ func (l *Link) serve(agentCtx context.Context, conn *websocket.Conn, secret stri
 func (s *session) handshake() (protocol.Welcome, error) {
 	o := s.l.opts
 	var none protocol.Welcome
+	reports := s.l.helloReports()
 	hello, err := protocol.NewEnvelope(id.New("msg"), protocol.TypeHello, "", protocol.Hello{
 		ProtocolMin: protocol.MinVersion, ProtocolMax: protocol.MaxVersion, AgentVersion: o.Version,
 		Hostname: o.Hostname, OS: o.OS, Arch: o.Arch, BootID: o.BootID,
-		Capabilities: s.l.capabilities(), Instances: s.l.instanceReports()})
+		Capabilities: s.l.capabilities(), Instances: reports})
 	if err != nil {
 		return none, err
 	}
@@ -154,6 +156,12 @@ func (s *session) handshake() (protocol.Welcome, error) {
 	}
 	if w.Protocol < protocol.MinVersion || w.Protocol > protocol.MaxVersion {
 		return none, fmt.Errorf("%w：面板选择了版本 %d，本机支持 %d-%d", errVersion, w.Protocol, protocol.MinVersion, protocol.MaxVersion)
+	}
+	s.streams = make(map[string]string)
+	for _, report := range reports {
+		if report.Kind == protocol.KindFRPS && report.StreamID != "" {
+			s.streams[report.InstanceID] = report.StreamID
+		}
 	}
 	return w, nil
 }
@@ -227,13 +235,14 @@ func (s *session) acked(msgID string) {
 			return
 		}
 	}
-	s.l.outbox.ack(msgID)
+	if !s.l.outbox.ack(msgID) && msgID != "" && s.l.onAck != nil {
+		s.l.onAck(TrafficSession{s}, msgID)
+	}
 }
 
 // dispatchTransient 处理日志类命令：不落盘、不重发，断线即取消。
 func (s *session) dispatchTransient(cmd protocol.Envelope) {
-	h := s.l.handlers[cmd.Type]
-	if h == nil {
+	if s.l.handlers[cmd.Type] == nil && s.l.transient[cmd.Type] == nil {
 		s.goSend(unsupported(cmd))
 		return
 	}
@@ -259,8 +268,7 @@ func (s *session) dispatchTransient(cmd protocol.Envelope) {
 		case <-s.ctx.Done():
 			return
 		}
-		r, _ := s.l.call(s.ctx, cmd)
-		s.trySend(r)
+		s.runTransient(cmd)
 	})
 }
 
@@ -274,8 +282,7 @@ func (s *session) runSubscriptions() {
 		case <-s.ctx.Done():
 			return
 		case cmd := <-s.subs:
-			r, _ := s.l.call(s.ctx, cmd)
-			s.trySend(r)
+			s.runTransient(cmd)
 		}
 	}
 }
@@ -352,21 +359,39 @@ func (s *session) trySend(e protocol.Envelope) {
 }
 
 func (s *session) write(e protocol.Envelope) error {
+	_, err := s.writeContext(s.ctx, e)
+	return err
+}
+
+// writeContext reports whether the original frame, not an oversized-result fallback, was written.
+func (s *session) writeContext(caller context.Context, e protocol.Envelope) (bool, error) {
+	ctx, cancel := context.WithTimeout(caller, s.l.timing.write)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	if err := s.ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	raw, err := json.Marshal(e)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if len(raw) > protocol.MaxMessageBytes {
+	original := len(raw) <= protocol.MaxMessageBytes
+	if !original {
 		if e.Type != protocol.TypeResult {
-			return fmt.Errorf("%s 消息过大", e.Type)
+			return false, fmt.Errorf("%s 消息过大", e.Type)
 		}
 		if raw, err = json.Marshal(newResult(e.ReplyTo, nil, &protocol.Error{Code: protocol.ErrInternal, Message: "结果过大，无法上传"})); err != nil {
-			return err
+			return false, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, s.l.timing.write)
-	defer cancel()
-	return s.conn.Write(ctx, websocket.MessageText, raw)
+	if err := s.conn.Write(ctx, websocket.MessageText, raw); err != nil {
+		return false, err
+	}
+	return original, nil
 }
 
 func (l *Link) envelope(t protocol.Type, payload any) protocol.Envelope {
