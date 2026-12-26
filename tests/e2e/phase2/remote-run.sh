@@ -12,7 +12,7 @@ ref=${1:-HEAD}
 suite=${2:-auth}
 commit=$(git rev-parse "$ref^{commit}")
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, combo, api-success, api-surface, backend-all, typecheck, web-tests, cross, security, secrets, browser, browser-full, browser-ops, browser-offline, browser-controls, browser-deletes, browser-matrix or browser-status-real' >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets || $suite == overview ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, combo, api-success, api-surface, backend-all, typecheck, web-tests, cross, security, secrets, browser, browser-full, browser-ops, browser-offline, browser-controls, browser-deletes, browser-matrix or browser-status-real' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
@@ -20,6 +20,7 @@ mkdir -p "$tmp/tests/e2e/phase1"
 cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 mkdir -p "$tmp/tests/e2e/phase2"
 cp tests/e2e/phase2/server-run.sh "$tmp/tests/e2e/phase2/"
+cp tests/e2e/phase2/overview_probe.py "$tmp/tests/e2e/phase1/"
 sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ZFRP_TEST_PORT")
 # The remote side creates and owns a private temporary directory under the task root.
 tar_flags=()
