@@ -245,3 +245,84 @@ func testFrpStatusDuringWelcome(t *testing.T, sendWelcome bool) {
 		t.Fatal("welcome 后丢失了握手期间的状态变化")
 	}
 }
+
+func TestReportChangesBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := &frpComponent{changed: make(chan struct{}, 1)}
+		done := make(chan struct{})
+		var calls int
+		var received []int
+		online, revision := false, 1
+		go func() {
+			defer close(done)
+			c.reportChanges(ctx, func() error {
+				calls++
+				if !online {
+					return link.ErrOffline
+				}
+				received = append(received, revision)
+				return nil
+			})
+		}()
+		retryAfter := func(delay time.Duration) {
+			t.Helper()
+			before := calls
+			time.Sleep(delay - time.Nanosecond)
+			synctest.Wait()
+			if calls != before {
+				t.Fatalf("未到 %v 就重试: %d -> %d", delay, before, calls)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if calls != before+1 {
+				t.Fatalf("应恰好在 %v 重试一次: %d -> %d", delay, before, calls)
+			}
+		}
+		c.changed <- struct{}{}
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("首次变化应立即发送: %d", calls)
+		}
+		for _, delay := range []time.Duration{200, 400, 800, 1600, 3200, 5000, 5000} {
+			retryAfter(delay * time.Millisecond)
+		}
+
+		// 在 5 秒退避期间收到新变化，缩短为 200ms；相邻变化不能把它再往后推。
+		time.Sleep(time.Second)
+		revision = 2
+		c.changed <- struct{}{}
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		revision = 3
+		c.changed <- struct{}{}
+		synctest.Wait()
+		retryAfter(100 * time.Millisecond)
+		online = true
+		retryAfter(400 * time.Millisecond)
+		if len(received) != 1 || received[0] != 3 {
+			t.Fatalf("连接恢复后只发送合并的最新状态: %v", received)
+		}
+		before := calls
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if calls != before {
+			t.Fatal("发送成功后不应继续重试")
+		}
+		online = false
+		c.changed <- struct{}{}
+		synctest.Wait()
+		if calls != before+1 {
+			t.Fatal("成功后的新变化应立即尝试发送")
+		}
+		retryAfter(200 * time.Millisecond)
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("等待重试时取消应立即退出")
+		}
+	})
+}
