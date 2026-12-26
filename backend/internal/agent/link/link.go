@@ -58,7 +58,7 @@ var defaultTiming = timing{
 	resend: time.Minute, status: time.Minute,
 }
 
-// Link 是与面板的连接。Handle、Capability、Reports、Streams 只能在 Run 之前调用，其余方法可并发使用。
+// Link 是与面板的连接。处理函数、能力与状态来源须在 Run 之前注册；发送和取会话的方法可并发调用。
 type Link struct {
 	opts   Options
 	log    *slog.Logger
@@ -66,10 +66,12 @@ type Link struct {
 	http   *http.Client
 	timing timing
 
-	handlers map[protocol.Type]CommandFunc
-	caps     []string
-	reports  func() []protocol.InstanceReport
-	stream   func(instanceID string) (string, error)
+	handlers  map[protocol.Type]CommandFunc
+	transient map[protocol.Type]TransientCommandFunc
+	caps      []string
+	reports   func() []protocol.InstanceReport
+	hello     func([]protocol.InstanceReport) ([]protocol.InstanceReport, error)
+	onAck     func(TrafficSession, string)
 
 	journal *journal
 	outbox  *outbox
@@ -78,11 +80,12 @@ type Link struct {
 	ident    identity
 	identErr error // identity.json 无法读取，只停用与面板的连接
 
-	mu       sync.Mutex
-	sess     *session
-	active   map[string]bool     // 排队或执行中的持久命令
-	queues   map[string][]queued // 每个实例一个队列，存在即有协程在处理
-	commands sync.WaitGroup
+	mu            sync.Mutex
+	sess          *session
+	lastReconnect time.Time
+	active        map[string]bool     // 排队或执行中的持久命令
+	queues        map[string][]queued // 每个实例一个队列，存在即有协程在处理
+	commands      sync.WaitGroup
 }
 
 // queued 是等待执行的命令。
@@ -93,7 +96,7 @@ type queued struct {
 
 func New(o Options) (*Link, error) {
 	l := &Link{opts: o, log: o.Log, dir: o.Dir, timing: defaultTiming,
-		handlers: map[protocol.Type]CommandFunc{}, active: map[string]bool{}, queues: map[string][]queued{},
+		handlers: map[protocol.Type]CommandFunc{}, transient: map[protocol.Type]TransientCommandFunc{}, active: map[string]bool{}, queues: map[string][]queued{},
 		reports: func() []protocol.InstanceReport { return nil },
 		// 不跟随跳转，避免把注册码或凭证交给其他地址。
 		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -114,17 +117,16 @@ func New(o Options) (*Link, error) {
 }
 
 // Handle 注册命令的处理函数。没有处理函数的命令回复 unsupported。
-func (l *Link) Handle(t protocol.Type, h CommandFunc) { l.handlers[t] = h }
+func (l *Link) Handle(t protocol.Type, h CommandFunc) {
+	delete(l.transient, t)
+	l.handlers[t] = h
+}
 
 // Capability 声明 agent 具备的能力，随 hello 上报。
 func (l *Link) Capability(names ...string) { l.caps = append(l.caps, names...) }
 
-// Reports 设置全部实例状态的来源，用于 hello 和每分钟一次的全量上报。StreamID 由 link 填写。
+// Reports 设置全部实例状态的来源，用于 hello 和每分钟一次的全量上报。
 func (l *Link) Reports(f func() []protocol.InstanceReport) { l.reports = f }
-
-// Streams 设置 frps 实例流量流 ID 的来源，由流量采集模块提供。发送 hello 和全量状态前对每个 frps 调用；
-// 还没有流时应当场建立并写盘后再返回，使面板在收到第一个样本之前就知道当前流。
-func (l *Link) Streams(f func(instanceID string) (string, error)) { l.stream = f }
 
 // Send 立即发送一条不需要确认的消息，例如状态变化和实时日志；离线时返回 ErrOffline。
 func (l *Link) Send(t protocol.Type, payload any) error {
@@ -167,6 +169,8 @@ func (l *Link) Run(ctx context.Context) error {
 		switch {
 		case errors.Is(err, errRotated):
 			level = slog.LevelInfo
+		case errors.Is(err, errReconnect):
+			d, level = wait.next(l.timing), slog.LevelInfo
 		case errors.Is(err, errRevoked), errors.Is(err, errVersion):
 			d, level = l.timing.rejected, slog.LevelError
 		case errors.Is(err, errReplaced):
@@ -327,22 +331,7 @@ func instanceOf(cmd protocol.Envelope) string {
 // instanceReports 返回全部实例状态，并为 frps 补上流量流的 ID：面板只在 hello 中据此更换当前流。
 // 取不到流 ID 只影响流量统计，不妨碍接入。
 func (l *Link) instanceReports() []protocol.InstanceReport {
-	reports := append([]protocol.InstanceReport{}, l.reports()...)
-	if l.stream == nil {
-		return reports
-	}
-	for i, r := range reports {
-		if r.Kind != protocol.KindFRPS {
-			continue
-		}
-		streamID, err := l.stream(r.InstanceID)
-		if err != nil {
-			l.log.Error("读取流量流 ID 失败", "instance_id", r.InstanceID, "error", err)
-			continue
-		}
-		reports[i].StreamID = streamID
-	}
-	return reports
+	return append([]protocol.InstanceReport{}, l.reports()...)
 }
 
 func (l *Link) capabilities() []string {
