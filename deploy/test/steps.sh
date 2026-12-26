@@ -726,7 +726,7 @@ main() {
   trap 'stop_temp || true' EXIT
 
   case $step in
-    o6-build | o6-profile | o6-scale | o6-short | o6-soak)
+    o6-build | o6-profile | o6-scale | o6-quick | o6-short | o6-soak)
       . "$src/tests/load/runner.sh" ;;
   esac
   case $step in
@@ -737,6 +737,7 @@ main() {
     o6-build) o6_build ;;
     o6-profile) o6_profile ;;
     o6-scale) o6_start scale 30m; o6_wait_scale ;;
+    o6-quick) o6_start soak 3m ;;
     o6-short) o6_start soak 30m ;;
     o6-soak) o6_start soak 24h ;;
     o6-report | o6-stop)

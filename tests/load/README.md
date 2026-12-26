@@ -9,13 +9,14 @@ deploy/test/remote.sh o6-report  # tests/load/results/，本地不入 Git
 deploy/test/remote.sh o6-profile # 单独取得空闲 CPU 采样的 pprof 汇总
 deploy/test/remote.sh o6-stop    # 保存报告后再删测试容器和数据
 
-deploy/test/remote.sh o6-short   # 后台 30 分钟，自准备完成后计时
+deploy/test/remote.sh o6-quick   # 可选：后台 3 分钟，验证采样和报告
+# 或：deploy/test/remote.sh o6-short  # 后台 30 分钟，自准备完成后计时
 deploy/test/remote.sh o6-status # 随时查看
 deploy/test/remote.sh o6-wait   # 可选，等待自然退出并输出结论
 # 结束后下载报告并执行 o6-stop；最后执行 clean。
 ```
 
-正式运行须获准，在最终代码上先重建 `image o6-build`，然后用 `deploy/test/remote.sh o6-soak`。30 分钟只验证运转和采样链路，不能得出 24 小时结论。样本为 JSON Lines：开始、每分钟、以及结束各采集一次；自然结束后主动停止面板和 agent，保留报告，异常则以非零退出并尽量写 `failure.json`。`o6-status` 查看退出码、OOM 与最后样本，`o6-report` 只下载白名单报告，不传数据库、密钥或诊断日志。下一次运行前先保存结果到不同位置，避免同名报告覆盖。
+正式运行须获准，在最终代码上先重建 `image o6-build`，然后用 `deploy/test/remote.sh o6-soak`。3 分钟和 30 分钟都只验证运转和采样链路，不能得出 24 小时结论。样本为 JSON Lines：开始、每分钟、以及结束各采集一次；自然结束后主动停止面板和 agent，保留报告，异常则以非零退出并尽量写 `failure.json`。`o6-status` 查看退出码、OOM 与最后样本，`o6-report` 只下载白名单报告，不传数据库、密钥或诊断日志。下一次运行前先保存结果到不同位置，避免同名报告覆盖。
 
 ## 测量范围
 
@@ -25,4 +26,6 @@ deploy/test/remote.sh o6-wait   # 可选，等待自然退出并输出结论
 - 限额：规模 1.5 核 / 2 GB，混合 1 核 / 1.5 GB，含面板、模拟器、真实 agent/frp 的同一容器；无对外端口，全体以镜像的非 root 用户 `10001:10001` 运行。容器日志轮转 2 × 4 MB；每两秒查专用数据目录大小与文件系统空闲量，数据到 2.7 GB 或空闲小于 5 GB 取消（采样保护，不是文件系统硬配额）。构建用共享锁，负载不占构建锁。
 - 混合连续运行以 3 个真实 agent、官方 frps 和两个官方 frpc 替代对应模拟角色；两条真实隧道每三秒各验证一次 1 KiB 往返。为避免混入模拟的 frps 数据，真实服务与模拟服务各用一个 frps，混合模式 100 节点、100 实例、1000 隧道。真实 agent 首次部署需要下载校验官方 frp，失败不改用模拟。短跑/长跑沿用真实设置的保留任务。
 - CPU 来自面板进程累计用户态/内核态时间，除以采样间隔；RSS/FD 来自 procfs，存活堆来自最近一次 GC，另保留当前堆和 goroutine、DB/WAL 字节数。`sqlite_busy_log_lines` 只计面板可观察到的 SQLITE_BUSY / database is locked 日志行，并非 SQLite 驱动内被重试或未记录的底层争用次数。报告分记夹具准备和正式采样阶段的可见日志。
-- 24h 判定：排除预热 1h，至少采到其余时间 95% 的样本；后续分成 6 个等长窗口比较中位数。5 个相邻窗口中至少 4 个上升且首尾超过阈值（RSS 8 MiB、live heap 4 MiB、goroutine/FD 各 5）视为持续增长。检查实际保留年龄、小时/日行数上界、真实流量、HTTP、日志活动；工作负载没跑起来不会判通过。文件尺寸仍可因 SQLite 页复用或 WAL checkpoint 波动，不能仅用文件尾减文件头判断泄漏。
+- 24h 判定：排除预热 1h，至少采到其余时间 95% 的分钟样本；比较最前与最后各六分之一的样本中位数，净增超过容差（RSS 8 MiB、live heap 4 MiB、goroutine/FD 各 5）即失败。中间的平段不是豁免；回落的尖峰或末尾个别尖峰不会改变判定。检查实际保留年龄、小时/日行数上界、真实流量、HTTP、日志活动；工作负载没跑起来不会判通过。文件尺寸仍可因 SQLite 页复用或 WAL checkpoint 波动，不能仅用文件尾减文件头判断泄漏。
+
+- 日志健康（短跑、长跑均检查）：每条样本的 `log_subscriptions` 按 1–5 记录每个订阅的确认在线状态、离线起点和最后一次收到新日志的时间（从未收到为 `null`），并保留超限标记。任一订阅连续未确认在线达到 **30 秒**，或距离上次新日志（从未收到则从启动订阅算）达到 **90 秒**，该次运行失败；若到结束从未收到新日志，也失败。短时重连允许；重连、空块及重放旧位置不重置新日志计时，采样之间发生且恢复的超时也不会抹掉。

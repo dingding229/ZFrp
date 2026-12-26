@@ -21,15 +21,17 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	p "github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 )
 
 type browsers struct {
 	active                    atomic.Int32
 	confirmed, chunks, events atomic.Uint64
 	lastError                 atomic.Pointer[string]
+	logs                      []logSubscription
 }
 
-func (b *browsers) connect(ctx context.Context, a *client, id string) error {
+func (b *browsers) connect(ctx context.Context, a *client, id string, health *logSubscription) error {
 	headers := http.Header{"Origin": {base}}
 	for _, cookie := range a.h.Jar.Cookies(wireURL()) {
 		headers.Add("Cookie", cookie.String())
@@ -45,10 +47,13 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(4 << 20)
-	var m struct {
+	type message struct {
 		Type, Topic string
+		RequestID   string `json:"request_id"`
+		Data        json.RawMessage
 		Error       struct{ Code string }
 	}
+	var m message
 	if err = wsRead(ctx, c, &m); err != nil {
 		return err
 	}
@@ -56,12 +61,14 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 		return fmt.Errorf("browser expected ready, got %s", m.Type)
 	}
 	logTopic := "logs:" + id
-	if err = wsWrite(ctx, c, obj{"type": "subscribe", "request_id": messageID(), "topics": []string{logTopic, "node.changed", "instance.changed", "tunnel.changed", "revision.changed", "traffic.updated", "alert.changed", "node.event"}}); err != nil {
+	requestID := messageID()
+	if err = wsWrite(ctx, c, obj{"type": "subscribe", "request_id": requestID, "topics": []string{logTopic, "node.changed", "instance.changed", "tunnel.changed", "revision.changed", "traffic.updated", "alert.changed", "node.event"}}); err != nil {
 		return err
 	}
 	subscribed := false
 	defer func() {
 		if subscribed {
+			health.setOnline(time.Now(), false)
 			b.active.Add(-1)
 		}
 	}()
@@ -70,17 +77,25 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 		if e != nil {
 			return e
 		}
-		m.Type, m.Topic = "", ""
+		m = message{}
 		if e = json.Unmarshal(raw, &m); e != nil {
 			return e
 		}
-		if m.Type == "subscribed" && m.Topic == logTopic && !subscribed {
+		if m.Type == "subscribed" && m.Topic == logTopic && m.RequestID == requestID && !subscribed {
 			subscribed = true
+			health.setOnline(time.Now(), true)
 			b.active.Add(1)
 			b.confirmed.Add(1)
 		}
 		if m.Topic == logTopic && m.Type == "event" {
-			b.chunks.Add(1)
+			if subscribed {
+				var chunk p.LogChunk
+				if err := json.Unmarshal(m.Data, &chunk); err != nil {
+					return fmt.Errorf("decode browser log event: %w", err)
+				}
+				health.observe(time.Now(), chunk.Lines)
+				b.chunks.Add(1)
+			}
 		} else if m.Type == "event" {
 			b.events.Add(1)
 		}
@@ -90,11 +105,14 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 	}
 }
 func initBrowsers(ctx context.Context, clients []*client, id string) (*browsers, error) {
-	b := &browsers{}
-	for _, a := range clients {
+	b := &browsers{logs: make([]logSubscription, len(clients))}
+	started := time.Now()
+	for i, a := range clients {
+		health := &b.logs[i]
+		health.started, health.offlineSince = started, started
 		go func() {
 			for ctx.Err() == nil {
-				if err := b.connect(ctx, a, id); err != nil {
+				if err := b.connect(ctx, a, id, health); err != nil {
 					msg := err.Error()
 					b.lastError.Store(&msg)
 				}
@@ -592,6 +610,7 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 	defer ticker.Stop()
 	var prev map[string]uint64
 	var records []map[string]uint64
+	var logSamples []logHealth
 	sample := func() error {
 		m, err := snapshot(ctx, mc)
 		if err != nil {
@@ -601,13 +620,20 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 		m["real_tcp_pair_successes"] = realOK.Load()
 		m["real_tcp_pair_errors"] = realErrors.Load()
 		m["http_errors"] = httpErrors.Load()
-		m["browser_active"] = uint64(b.active.Load())
-		row := obj{"elapsed_s": time.Since(start).Seconds(), "metrics": m}
+		now := time.Now()
+		logSamples = make([]logHealth, len(b.logs))
+		for i := range b.logs {
+			logSamples[i] = b.logs[i].snapshot(now, i+1)
+			if logSamples[i].Online {
+				m["browser_active"]++
+			}
+		}
+		row := obj{"elapsed_s": now.Sub(start).Seconds(), "metrics": m, "log_subscriptions": logSamples}
 		if prev != nil {
 			row["cpu_pct_single_core"] = cpuPct(prev, m)
 		}
 		prev = m
-		if time.Since(start) >= time.Hour {
+		if now.Sub(start) >= time.Hour {
 			records = append(records, m)
 		}
 		if err = enc.Encode(row); err != nil {
@@ -635,8 +661,9 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 				return err
 			}
 			report := obj{"seconds": time.Since(start).Seconds(), "real_tcp_pair_successes": realOK.Load(), "real_tcp_pair_errors": realErrors.Load(), "http_errors": httpErrors.Load(), "browser_log_events": b.chunks.Load(), "before": initial, "after": final, "sqlite_busy_log_lines": out.busy.Load(), "sqlite_busy_offline_seed_log_lines": f.seedBusy, "sqlite_busy_during_samples_log_lines": out.busy.Load() - busyBefore}
-			var reasons []string
-			if realOK.Load() == 0 || realErrors.Load() > 0 || httpErrors.Load() > 0 || b.chunks.Load() == 0 {
+			report["log_subscriptions"] = logSamples
+			reasons := logHealthFailures(logSamples)
+			if realOK.Load() == 0 || realErrors.Load() > 0 || httpErrors.Load() > 0 {
 				reasons = append(reasons, "real or simulated workload did not remain healthy")
 			}
 			now := time.Now().UTC()
@@ -671,27 +698,21 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 	}
 }
 
-// A transient peak is not sustained growth: compare six consecutive equal-window medians.
-// Require 95% of the minute samples after warmup so a sparse run cannot pass.
+// A plateau does not excuse earlier growth. Compare the first and final
+// sixth of the post-warmup samples using medians to suppress transient peaks.
 func sustainedGrowth(rows []map[string]uint64, key string, tolerance uint64) bool {
 	if len(rows) < 1311 {
 		return true
-	}
+	} // At least 95% of the 23-hour minute samples.
 	n := len(rows) / 6
-	medians := make([]uint64, 6)
-	for i := range medians {
-		a := make([]uint64, 0, n)
-		for _, r := range rows[i*n : (i+1)*n] {
-			a = append(a, r[key])
+	values := make([]uint64, n)
+	median := func(window []map[string]uint64) uint64 {
+		for i, r := range window {
+			values[i] = r[key]
 		}
-		slices.Sort(a)
-		medians[i] = a[n/2]
+		slices.Sort(values)
+		return values[n/2]
 	}
-	rises := 0
-	for i := 1; i < len(medians); i++ {
-		if medians[i] > medians[i-1] {
-			rises++
-		}
-	}
-	return rises >= 4 && medians[5] > medians[0]+tolerance
+	first, last := median(rows[:n]), median(rows[len(rows)-n:])
+	return last > first && last-first > tolerance
 }

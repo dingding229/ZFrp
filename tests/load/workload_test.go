@@ -35,6 +35,33 @@ func TestGrowthRejectsSparseAndSteadyIncrease(t *testing.T) {
 	}
 }
 
+func TestGrowthRejectsStairStepsForEveryTrackedMetric(t *testing.T) {
+	for _, tc := range []struct {
+		key             string
+		unit, tolerance uint64
+	}{
+		{"rss_bytes", 1 << 20, 8 << 20}, {"live_heap_bytes", 1 << 20, 4 << 20}, {"goroutines", 1, 5}, {"fds", 1, 5},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			rows := make([]map[string]uint64, 1380)
+			steps := []uint64{100, 100, 110, 110, 120, 120}
+			for i := range rows {
+				rows[i] = map[string]uint64{tc.key: steps[i/230] * tc.unit}
+			}
+			if !sustainedGrowth(rows, tc.key, tc.tolerance) {
+				t.Fatal("flat windows masked cumulative growth")
+			}
+			for i := range rows {
+				rows[i][tc.key] = 100 * tc.unit
+			}
+			rows[len(rows)-1][tc.key] = 200 * tc.unit
+			if sustainedGrowth(rows, tc.key, tc.tolerance) {
+				t.Fatal("one terminal spike changed the tail median")
+			}
+		})
+	}
+}
+
 func TestSimulatorApplyRetryDoesNotExecuteTwice(t *testing.T) {
 	s := simulator{instances: map[string]p.InstanceReport{}, results: map[string]p.Envelope{}}
 	cfg := p.InstanceApply{InstanceID: "load-i", Kind: p.KindFRPC, Revision: 1, Seq: 1, DesiredState: p.DesiredRunning, Asset: p.Asset{Version: "0.72.1"}, Config: `{"proxies":[{"name":"load-t","type":"tcp","remotePort":20000}]}`, AuthToken: "test-only"}
