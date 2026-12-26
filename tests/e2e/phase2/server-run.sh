@@ -97,18 +97,6 @@ setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t2.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
-if [[ $E2E_SUITE == logs-probe2 ]]; then
-  diagnostic="$root/zfrp-t2-logdiag2-$commit"
-  [[ -f $diagnostic/COMPLETE && $(cat "$diagnostic/COMPLETE") == "$commit" ]] || { echo 'diagnostic binary missing'; exit 1; }
-  for i in $(seq 1 30); do
-    echo "=== disk diagnostic cpu=0.35 run=$i ==="
-    run_bounded 180s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
-      --cpus 0.35 --memory 2g --memory-swap 2g -v "$artifact:/artifacts:ro" -v "$diagnostic:/diagnostic:ro" \
-      -e ZFRP_E2E_BINARY=/artifacts/zfrp -e GOTRACEBACK=all golang:1.27-alpine \
-      /diagnostic/logs-diagnostic.test -test.v -test.count=1 -test.timeout=150s -test.run '^TestE2EStage3Logs$' || { echo "diagnostic failure run=$i"; exit 1; }
-  done
-  exit 0
-fi
 if [[ $E2E_SUITE == logs-limited ]]; then
   for i in $(seq 1 20); do
     echo "=== logs test cpu=0.35 run=$i ==="
@@ -129,24 +117,6 @@ if [[ $E2E_SUITE == logs-baseline ]]; then
       /artifacts/tests/github.com_dingding229_ZFrp_backend_internal_app.test \
       -test.v -test.count=1 -test.timeout=150s -test.run '^TestE2EStage3Logs$' || exit 1
   done
-  exit 0
-fi
-if [[ $E2E_SUITE == logs-repeat ]]; then
-  diagnostic="$root/zfrp-t2-logdiag-$commit"
-  [[ -f $diagnostic/COMPLETE && $(cat "$diagnostic/COMPLETE") == "$commit" ]] || { echo 'diagnostic binary missing'; exit 1; }
-  failures=0
-  for cpu in 0.35 1.5; do
-    for i in $(seq 1 20); do
-      echo "=== logs-repeat cpu=$cpu run=$i ==="
-      run_bounded 180s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
-        --cpus "$cpu" --memory 2g --memory-swap 2g -v "$artifact:/artifacts:ro" -v "$diagnostic:/diagnostic:ro" \
-        -e ZFRP_E2E_BINARY=/artifacts/zfrp -e GOTRACEBACK=all golang:1.27-alpine \
-        /diagnostic/logs-diagnostic.test \
-        -test.v -test.count=1 -test.timeout=150s -test.run '^TestE2EStage3Logs$' || { echo "FAIL cpu=$cpu run=$i"; failures=$((failures+1)); }
-    done
-  done
-  echo "logs-repeat failures=$failures"
-  ((failures == 0)) || exit 1
   exit 0
 fi
 if [[ $E2E_SUITE == web-tests ]]; then

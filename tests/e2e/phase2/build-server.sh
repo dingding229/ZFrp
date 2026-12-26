@@ -4,10 +4,12 @@ set -Eeuo pipefail
 root=$1 src=$2 commit=$3
 [[ $commit =~ ^[0-9a-f]{40}$ && -f $root/.zfrp-test-root && ! -L $root/.build.lock ]] || exit 2
 short=${commit:0:12}
+run=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+[[ $run =~ ^[0-9a-f]{32}$ ]] || exit 2
 artifact="$root/zfrp-t2-artifacts-$commit"
-builder="zfrp-t2-builder-$short"
-compiler="zfrp-t2-compiler-$short"
-extractor="zfrp-t2-extract-$short"
+builder="zfrp-t2-builder-$short-$run"
+compiler="zfrp-t2-compiler-$short-$run"
+extractor="zfrp-t2-extract-$short-$run"
 image="zfrp-t2:$commit"
 # Never overwrite a directory or named Docker object that may belong to another run.
 if [[ -e $artifact ]]; then echo 'Artifact directory already exists; refusing to overwrite' >&2; exit 1; fi
@@ -21,18 +23,29 @@ timeout 300s docker pull -q golang:1.27-alpine
 timeout 300s docker pull -q moby/buildkit:buildx-stable-1
 mkdir -m 700 "$artifact"
 printf '%s\n' "$commit" >"$artifact/.zfrp-t2-owner"
+printf '%s\n' "$run" >"$artifact/.zfrp-t2-run"
 cleanup() {
   rc=$?
   trap - EXIT HUP INT TERM
   for name in "$compiler" "$extractor"; do
     owner=$(timeout 10s docker inspect -f '{{index .Config.Labels "zfrp.t2.owner"}}' "$name" 2>/dev/null || true)
-    if [[ $owner == "$commit" ]]; then timeout 30s docker rm -f "$name" >/dev/null || rc=1; fi
+    resource_run=$(timeout 10s docker inspect -f '{{index .Config.Labels "zfrp.t2.run"}}' "$name" 2>/dev/null || true)
+    if [[ $owner == "$commit" && $resource_run == "$run" ]]; then timeout 30s docker rm -f "$name" >/dev/null || rc=1; fi
   done
-  timeout 60s docker buildx rm -f "$builder" >/dev/null 2>&1 || true
+  builder_cleanup_failed=0
+  if [[ -f $artifact/.builder-created && $(cat "$artifact/.builder-created") == "$run" ]]; then
+    if ! timeout 60s docker buildx rm -f "$builder" >/dev/null; then
+      echo "Builder cleanup failed: $builder" >&2; builder_cleanup_failed=1; rc=1
+    fi
+  elif [[ -f $artifact/.builder-attempted ]]; then
+    echo "Builder creation outcome unconfirmed; not deleting $builder" >&2
+    builder_cleanup_failed=1; rc=1
+  fi
   if (( rc != 0 )); then
     image_owner=$(timeout 10s docker image inspect -f '{{index .Config.Labels "zfrp.t2.owner"}}' "$image" 2>/dev/null || true)
-    if [[ $image_owner == "$commit" ]]; then timeout 30s docker image rm "$image" >/dev/null || rc=1; fi
-    [[ $(cat "$artifact/.zfrp-t2-owner") == "$commit" ]] && rm -rf -- "$artifact"
+    image_run=$(timeout 10s docker image inspect -f '{{index .Config.Labels "zfrp.t2.run"}}' "$image" 2>/dev/null || true)
+    if [[ $image_owner == "$commit" && $image_run == "$run" ]]; then timeout 30s docker image rm "$image" >/dev/null || rc=1; fi
+    if (( builder_cleanup_failed == 0 )) && [[ $(cat "$artifact/.zfrp-t2-owner") == "$commit" && $(cat "$artifact/.zfrp-t2-run") == "$run" ]]; then rm -rf -- "$artifact"; fi
   fi
   exit "$rc"
 }
@@ -53,15 +66,17 @@ while :; do
 done
 # Outer timeout bounds the entire locked build. Its EXIT trap removes named
 # containers/builder even if Docker continues after its client is terminated.
-export root src commit short artifact builder compiler extractor image
+export root src commit short run artifact builder compiler extractor image
 set +e
 timeout --signal=TERM --kill-after=15s 1800s bash -Eeuo pipefail <<'BUILD'
+printf '%s\n' "$run" > "$artifact/.builder-attempted"
 docker buildx create --name "$builder" --driver docker-container --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
-docker buildx build --builder "$builder" --load --label "zfrp.t2.owner=$commit" -t "$image" -f "$src/deploy/Dockerfile" "$src"
-docker create --name "$extractor" --label "zfrp.t2.owner=$commit" "$image" >/dev/null
+printf '%s\n' "$run" > "$artifact/.builder-created"
+docker buildx build --builder "$builder" --load --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" -t "$image" -f "$src/deploy/Dockerfile" "$src"
+docker create --name "$extractor" --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" "$image" >/dev/null
 docker cp "$extractor:/usr/local/bin/zfrp" "$artifact/zfrp"
 docker rm "$extractor" >/dev/null
-docker run --name "$compiler" --label "zfrp.t2.owner=$commit" --cpus 2 --memory 3g --memory-swap 3g \
+docker run --name "$compiler" --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" --cpus 2 --memory 3g --memory-swap 3g \
   -v "$src:/src:ro" -v "$artifact:/out" -v zfrp-gocache:/cache -w /src/backend \
   -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 golang:1.27-alpine sh -euc '
     mkdir /out/tests
