@@ -13,7 +13,7 @@ suite=${2:-auth}
 commit=$(git rev-parse "$ref^{commit}")
 old_commit=$(git rev-parse d3f1553^{commit})
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets || $suite == overview || $suite == browser-phase2 || $suite == build-check || $suite == migration || $suite == browser-import || $suite == backend-known ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, combo, api-success, api-surface, backend-all, typecheck, web-tests, cross, security, secrets, browser, browser-full, browser-ops, browser-offline, browser-controls, browser-deletes, browser-matrix or browser-status-real' >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets || $suite == overview || $suite == browser-phase2 || $suite == build-check || $suite == migration || $suite == browser-import || $suite == backend-known || $suite == browser-monitor ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, combo, api-success, api-surface, backend-all, typecheck, web-tests, cross, security, secrets, browser, browser-full, browser-ops, browser-offline, browser-controls, browser-deletes, browser-matrix or browser-status-real' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
@@ -24,6 +24,11 @@ cp tests/e2e/phase2/server-run.sh "$tmp/tests/e2e/phase2/"
 cp tests/e2e/phase2/overview_probe.py tests/e2e/phase2/migration_probe.py "$tmp/tests/e2e/phase1/"
 if [[ $suite == backend-known ]]; then cp tests/e2e/phase2/binary-suite.sh "$tmp/tests/e2e/phase1/binary-suite.sh"; fi
 if [[ $suite == browser-phase2 ]]; then cp tests/e2e/phase2/browser-pages.spec.mjs "$tmp/tests/e2e/phase1/browser/bootstrap.spec.mjs"; fi
+if [[ $suite == browser-monitor ]]; then
+  cp tests/e2e/phase2/bootstrap-monitor.spec.mjs "$tmp/tests/e2e/phase1/browser/bootstrap.spec.mjs"
+  cp tests/e2e/phase2/full-flow-monitor.mjs "$tmp/tests/e2e/phase1/browser/full-flow.mjs"
+  cp tests/e2e/phase2/monitor-flow.mjs "$tmp/tests/e2e/phase1/browser/monitor-flow.mjs"
+fi
 if [[ $suite == browser-import ]]; then
   cp tests/e2e/phase2/full-flow-import.mjs "$tmp/tests/e2e/phase1/browser/full-flow.mjs"
   cp tests/e2e/phase2/import-flow.mjs "$tmp/tests/e2e/phase1/browser/import-flow.mjs"
