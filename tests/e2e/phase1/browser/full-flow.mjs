@@ -6,6 +6,7 @@ import { offlineFlow } from './offline.mjs'
 import { controls } from './controls.mjs'
 import { deletes } from './deletes.mjs'
 import { matrix } from './matrix.mjs'
+import { statusReal } from './status-real.mjs'
 
 // The host-side fixture waits for these UI-created one-time codes and only
 // then starts the real agents; it never creates or substitutes enrollments.
@@ -108,6 +109,7 @@ export async function fullFlow(page, context, secrets, clipboardPage) {
     }, { timeout: 180000, intervals: [2000] }).toBe(true)
   } finally { await remote.close() }
   await expect.poll(async () => (await get('/tunnels'))?.items?.find(x => x.name === 'ui-http')?.sync?.status, { timeout: 120000 }).toBe('synced')
+  if (process.env.E2E_STATUS_REAL === '1') await statusReal(page, get)
   if (process.env.E2E_MATRIX === '1') await matrix(page, context, get, Number(process.env.E2E_WIDTH))
   if (process.env.E2E_CONTROLS === '1') await controls(page, context, get)
   if (process.env.E2E_DELETES === '1') await deletes(page, context, get)

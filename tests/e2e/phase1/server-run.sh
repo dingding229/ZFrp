@@ -55,6 +55,8 @@ cleanup() {
         fi
         [[ $label == "$project" ]] || { echo "FAIL: refusing unowned $kind $id" >&2; failed=1; continue; }
         if [[ $kind == container ]]; then
+          paused=$(timeout 10s docker inspect -f '{{.State.Paused}}' "$id") || { failed=1; continue; }
+          if [[ $paused == true ]]; then timeout 20s docker unpause "$id" >/dev/null || failed=1; fi
           timeout 30s docker rm -f "$id" >/dev/null || failed=1
         else
           timeout 30s docker "$kind" rm "$id" >/dev/null || failed=1
@@ -120,18 +122,19 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix ]]; then
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
-  export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0
-  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix ]]; then
+  export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0 E2E_STATUS_REAL=0
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real ]]; then
     E2E_FULL=1
     if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
     if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
     if [[ $E2E_SUITE == browser-controls ]]; then E2E_CONTROLS=1; fi
     if [[ $E2E_SUITE == browser-deletes ]]; then E2E_DELETES=1; fi
     if [[ $E2E_SUITE == browser-matrix ]]; then E2E_MATRIX=1; fi
+    if [[ $E2E_SUITE == browser-status-real ]]; then E2E_STATUS_REAL=1; fi
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
@@ -157,8 +160,10 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
       set -a; . "$E2E_WORK/ui-codes.env"; set +a
       run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
-      if [[ $E2E_OFFLINE == 1 ]]; then
+      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 ]]; then
         agent=$(timeout 10s "${B[@]}" ps -q frpc1)
+        server=$(timeout 10s "${B[@]}" ps -q frps1)
+        [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
         network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
         [[ -n $agent && -n $network && $network != *$'\n'* ]]
         [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
@@ -166,12 +171,20 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         deadline=$((SECONDS + 900))
         while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
           ((SECONDS < deadline)) || { echo 'Browser offline suite timed out' >&2; exit 124; }
-          for name in offline1 online1 offline2 process-check process-check2; do
+          for name in offline1 online1 offline2 process-check process-check2 status-pause status-resume status-busy-server status-busy-tunnel; do
             if [[ -f $E2E_WORK/$name.request && ! -f $E2E_WORK/$name.ack ]]; then
               case "$name" in
                 offline*) run_bounded 30s docker network disconnect "$network" "$agent" ;;
                 online*) run_bounded 30s docker network connect "$network" "$agent" ;;
                 process-check*) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
+                status-pause) run_bounded 20s docker pause "$agent" ;;
+                status-resume) run_bounded 20s docker unpause "$agent" ;;
+                status-busy-*)
+                  if [[ $name == status-busy-server ]]; then port=17001; else port=12008; fi
+                  run_bounded 20s docker exec -d "$server" sh -c "exec nc -lk -p $port >/dev/null 2>&1"
+                  hex=$(printf '%04X' "$port"); sleep 1
+                  timeout 10s docker exec "$server" sh -c "grep -iq ':$hex ' /proc/net/tcp /proc/net/tcp6" ;;
+
               esac
               echo ok > "$E2E_WORK/$name.ack"
             fi

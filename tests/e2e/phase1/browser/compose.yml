@@ -14,6 +14,7 @@ services:
       E2E_CONTROLS: ${E2E_CONTROLS:-0}
       E2E_DELETES: ${E2E_DELETES:-0}
       E2E_MATRIX: ${E2E_MATRIX:-0}
+      E2E_STATUS_REAL: ${E2E_STATUS_REAL:-0}
     volumes:
       - .:/tests:ro
       - ${E2E_WORK:?}:/work

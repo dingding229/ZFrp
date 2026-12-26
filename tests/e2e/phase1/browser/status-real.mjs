@@ -39,7 +39,7 @@ export async function statusReal(page, get) {
   await expect.poll(async () => (await get('/instances/' + server.id)).sync.status, { timeout: 120000 }).toBe('failed')
   await page.goto(url('/frps'))
   await expect(row('ui-frps-server').getByText('下发失败', { exact: true }).first()).toBeVisible()
-  expect(await patch('/frps/' + server.id, { bind_port: 7000 })).toBe(200)
+  expect(await patch('/frps/' + server.id, { bind_port: server.bind_port })).toBe(200)
   await expect.poll(async () => (await get('/instances/' + server.id)).sync.status, { timeout: 120000 }).toBe('synced')
   await expect.poll(async () => (await get('/instances/' + client.id)).sync.status, { timeout: 120000 }).toBe('synced')
   console.log('status-real: occupied server port yields deployment failure and recovery')
