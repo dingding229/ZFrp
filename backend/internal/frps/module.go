@@ -104,7 +104,7 @@ type Deps struct {
 	DB        *store.DB
 	Secrets   *secret.Box
 	Audit     auth.Auditor
-	Nodes     node.Service
+	Nodes     node.TransactionalLookup
 	Instances instance.Service
 }
 

@@ -98,7 +98,11 @@ func (v nodeView) export() Node {
 }
 
 func (m *Module) Get(ctx context.Context, id string) (Node, error) {
-	v, err := m.node(ctx, m.DB, id)
+	return m.GetInTx(ctx, m.DB, id)
+}
+
+func (m *Module) GetInTx(ctx context.Context, q store.Querier, id string) (Node, error) {
+	v, err := m.node(ctx, q, id)
 	return v.export(), err
 }
 

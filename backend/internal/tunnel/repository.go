@@ -204,3 +204,21 @@ func (m *Module) Lookup(ctx context.Context, ids []string) (map[string]Ref, erro
 	}
 	return out, nil
 }
+
+// ImportTarget resolves one named private tunnel on the selected managed server.
+func (m *Module) ImportTarget(ctx context.Context, q store.Querier, frpsID, name, typ string) (string, string, error) {
+	rows, err := readRows(ctx, q, scanTunnel, tunnelSelect+` WHERE frps_id=? AND name=? AND type IN ('stcp','sudp','xtcp') LIMIT 2`, frpsID, name)
+	if err != nil {
+		return "", "", err
+	}
+	if len(rows) != 1 || rows[0].Type != typ {
+		return "", "", invalid("server_name", "未找到唯一且类型一致的目标隧道")
+	}
+	if err := m.requireWritableClient(ctx, q, rows[0].FrpcID); err != nil {
+		return "", "", err
+	}
+	if err := m.open(&rows[0]); err != nil {
+		return "", "", err
+	}
+	return rows[0].ID, rows[0].Secrets.SecretKey, nil
+}
