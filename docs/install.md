@@ -39,13 +39,14 @@ ZFRP_TRUSTED_PROXIES=<实际的网桥网关 IPv4>/32
 
 若使用 IPv6，填 `<实际 IPv6>/128`；多个地址用逗号分隔。改了 Compose 项目名，查询时用实际网络名。重建网络后应重新查询。若代理本身也在容器里，给它与面板配置专用共享网络，代理上游改用 `panel:8080`，并信任代理在该网络中的固定地址，不能填代理容器自身的环回地址。不要信任 `0.0.0.0/0`、`::/0` 或有不可信容器的共享网段。
 
-**Nginx 方案**：将 `map` 放在 `http` 层，`server` 中填写自己的证书路径。示例代理是公网流量进入面板的第一跳，因此直接覆盖客户端提供的转发头。
+**Nginx 方案**：将 `map` 和 `limit_req_zone` 放在 `http` 层，`server` 中填写自己的证书路径。示例代理是公网流量进入面板的第一跳，因此直接覆盖客户端提供的转发头。
 
 ```nginx
 map $http_upgrade $zfrp_connection {
     default upgrade;
     '' close;
 }
+limit_req_zone $binary_remote_addr zone=zfrp_agent_bootstrap:10m rate=10r/s;
 
 server {
     listen 443 ssl;
@@ -54,21 +55,35 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
     client_max_body_size 1g;
 
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $zfrp_connection;
+    proxy_read_timeout 120s;
+    proxy_request_buffering off;
+
+    # 只为大备份恢复放宽等待时间，不改变常规 API 或 WebSocket 的超时。
+    location = /api/v1/backups/restore {
+        proxy_read_timeout 15m;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # 同一来源 IP 的下载与注册共用额度，允许同一 NAT 后数十台设备并行安装。
+    location ~ ^/api/v1/agent/(download/|enroll$) {
+        limit_req zone=zfrp_agent_bootstrap burst=120 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $zfrp_connection;
-        proxy_read_timeout 120s;
-        proxy_request_buffering off;
     }
 }
 ```
 
-**Caddy 方案**：在 Caddyfile 中配置。Caddy 的 `reverse_proxy` 自动处理 WebSocket 以及 `X-Forwarded-For`、`X-Forwarded-Proto`；不用再手工添加 Upgrade 请求头。若 Caddy 前还有一层代理，另按 Caddy 的可信代理设置精确指定来源，不要信任任意传入的转发头。
+**Caddy 方案**：在 Caddyfile 中配置。Caddy 的 `reverse_proxy` 自动处理 WebSocket 以及 `X-Forwarded-For`、`X-Forwarded-Proto`；不用再手工添加 Upgrade 请求头。标准 Caddy 的 `reverse_proxy` 默认不做这些接口的限流；如需同等控制，请在入口侧限流。若 Caddy 前还有一层代理，另按 Caddy 的可信代理设置精确指定来源，不要信任任意传入的转发头。
 
 ```caddyfile
 panel.example.com {
@@ -116,7 +131,7 @@ agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本�
 1. **面板升级前**：在「备份恢复」创建手动加密备份，下载到主机以外，独立保存口令。还应停机完整备份原数据卷、保存 `.env` 和可启动的旧镜像。为了保留旧镜像，用新标签构建新版（例如在 `.env` 将 `ZFRP_IMAGE` 改为 `zfrp:new`），再运行 `docker compose up -d --build`。不要改项目名或换数据卷。
 2. 新版启动时若需要迁移已有数据库，会先自动生成 `pre_migration` 备份；备份失败则不会继续迁移。该备份用同一主密钥保护，只适合原部署，不代替可移机的手动备份。升级后查看 `docker compose logs panel`、`docker compose ps`，确认能登录、设备在线并检查备份列表。
 3. **回退面板**：旧镜像遇到它不认识的数据库迁移会拒绝启动；不要删迁移记录或仅替换数据库而忽略密钥。先停新版，保留当前完整数据卷用于排查，将升级前完整卷恢复到单独的卷，再用旧镜像与原配置挂载该卷启动。回退会丢失升级后新增的数据；新接入或换过凭证的设备可能要重新接入。
-4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式重新构建或换镜像标签后重建容器，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
+4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到 `/var/lib/private/zfrp-agent` 并创建兼容链接，235 由安装脚本停服迁移，更旧版本须先升级 systemd。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式重新构建或换镜像标签后重建容器，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
 
 ## 备份、恢复与忘记密码
 
