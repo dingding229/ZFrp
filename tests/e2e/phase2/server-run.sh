@@ -273,7 +273,8 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     [[ -n $network && $network != *$'\n'* ]]
     [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
     agent_ids=()
-    for service in frps1 frps2 frpc1 frpc2 frpc3; do
+    agent_services=(frps1 frps2 frpc1 frpc2 frpc3)
+    for service in "${agent_services[@]}"; do
       agent=$(timeout 10s "${A[@]}" ps -q "$service")
       [[ -n $agent && $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
       agent_ids+=("$agent")
@@ -295,7 +296,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
       ((SECONDS < deadline)) || { echo 'Portable restore timed out' >&2; exit 124; }
       if [[ -f $E2E_WORK/reconnect.request && ! -f $E2E_WORK/reconnect.ack ]]; then
-        for agent in "${agent_ids[@]}"; do run_bounded 20s docker network connect "$network" "$agent"; done
+        for i in "${!agent_ids[@]}"; do run_bounded 20s docker network connect --alias "${agent_services[$i]}" "$network" "${agent_ids[$i]}"; done
         echo ok > "$E2E_WORK/reconnect.ack"
       fi
       if [[ -f $E2E_WORK/restart-agent.request && ! -f $E2E_WORK/restart-agent.ack ]]; then
