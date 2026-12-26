@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"testing/synctest"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/link"
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/agent/state"
 	"github.com/dingding229/ZFrp/backend/internal/config"
 )
@@ -66,8 +68,13 @@ func TestLinkFailureKeepsInstances(t *testing.T) {
 		if err := os.WriteFile(dir.Path("identity.json"), []byte("{"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		for _, path := range []string{".quarantine-ins_1", ".create-ins_1", ".trash-ins_1"} {
+			if err := os.MkdirAll(dir.Path("instances", path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if hasInstances(dir) {
-			t.Fatal("没有实例目录")
+			t.Fatal("隐藏目录不代表有可运行的实例")
 		}
 		if err := os.MkdirAll(dir.Path("instances", "ins_1"), 0o700); err != nil {
 			t.Fatal(err)
@@ -98,4 +105,45 @@ func TestLinkFailureKeepsInstances(t *testing.T) {
 			t.Fatal(err, c.stopped)
 		}
 	})
+}
+
+func TestFrpComponentQueuesSupervisorEventsAndCoalescesChanges(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	dir, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	components, err := newComponents(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var component *frpComponent
+	for _, c := range components {
+		if f, ok := c.(*frpComponent); ok {
+			component = f
+		}
+	}
+	if component == nil {
+		t.Fatal("没有注册 frp 组件")
+	}
+	u := &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
+	l, err := link.New(link.Options{Log: log, Dir: dir, PanelURL: u})
+	if err != nil {
+		t.Fatal(err)
+	}
+	component.Register(l)
+	component.supervisor.Changed()
+	component.supervisor.Changed()
+	if n := len(component.changed); n != 1 {
+		t.Fatalf("两次状态变化应只缓冲一个信号，实际 %d", n)
+	}
+	component.supervisor.Emit(protocol.Event{Type: "config.restored", Message: "恢复事件", Level: protocol.LevelInfo})
+	entries, err := os.ReadDir(dir.Path("outbox"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("离线事件未进入发送队列: %v, %v", entries, err)
+	}
+	raw, err := os.ReadFile(dir.Path("outbox", entries[0].Name()))
+	if err != nil || !bytes.Contains(raw, []byte("config.restored")) {
+		t.Fatalf("发送队列事件不对: %s, %v", raw, err)
+	}
 }

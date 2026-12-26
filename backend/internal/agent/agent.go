@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/link"
@@ -54,7 +55,15 @@ func Run(ctx context.Context, cfg config.Agent, log *slog.Logger) error {
 // hasInstances 判断本机是否有面板下发过的实例。读取失败时按有处理：宁可多运行，也不误停隧道。
 func hasInstances(dir state.Dir) bool {
 	entries, err := os.ReadDir(dir.Path("instances"))
-	return len(entries) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // run 并行运行连接与各项功能；任意一项功能出错则全部停止。

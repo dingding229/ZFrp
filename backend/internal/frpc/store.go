@@ -275,7 +275,11 @@ func (m *Module) Render(ctx context.Context, q store.Querier, id string) (instan
 	}
 	proxies, err := m.source.ProxiesFor(ctx, q, id)
 	if err != nil {
-		return none, err
+		if apierr.From(err).Code != "not_implemented" {
+			return none, err
+		}
+		// 隧道模块尚未实现时，没有可管理的隧道；允许先应用设备与 frps 的连接配置。
+		proxies = Proxies{}
 	}
 	cfg := config{
 		ClientID: c.ID, ServerAddr: s.PublicHost, ServerPort: serverPort(s, c.Protocol), UDPPacketSize: s.UDPPacketSize,

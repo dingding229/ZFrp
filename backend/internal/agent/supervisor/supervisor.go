@@ -66,8 +66,9 @@ type Supervisor struct {
 	mu        sync.Mutex
 	instances map[string]*instance
 	graves    map[string]tombstone // tombstones.json 的内容
-	unknown   map[string]bool      // 有墓碑，但磁盘目录的序号无法验证
+	unknown   map[string]bool      // 磁盘目录的序号无法验证，不启动
 	doubt     map[string]bool      // 这些实例的墓碑写入出错，磁盘上可能是新内容也可能是旧内容
+	started   chan struct{}        // Run 完成初始看护登记后关闭
 	runCtx    context.Context      // Run 开始后非空
 	wg        sync.WaitGroup
 
@@ -92,15 +93,18 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
-		instances: map[string]*instance{}, graves: map[string]tombstone{}, unknown: map[string]bool{}, doubt: map[string]bool{},
+		instances: map[string]*instance{}, unknown: map[string]bool{}, doubt: map[string]bool{},
+		started:  make(chan struct{}),
 		fault:    func(string) error { return nil },
 		signal:   func(p *process, sig syscall.Signal) { _ = p.cmd.Process.Signal(sig) },
 		pickPort: freePort,
 		ready:    func(ctx context.Context, e endpoint, k protocol.Kind) bool { return e.ready(ctx, k) },
 		reload:   func(ctx context.Context, e endpoint) error { return e.reload(ctx) }}
-	if err := readJSON(s.gravesPath(), &s.graves); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	graves, err := s.readGraves()
+	if err != nil {
 		return nil, fmt.Errorf("读取墓碑: %w", err)
 	}
+	s.graves = graves
 	if err := os.MkdirAll(s.root(), 0o700); err != nil {
 		return nil, err
 	}
@@ -125,7 +129,7 @@ func New(o Options) (*Supervisor, error) {
 				o.Log.Error("移除实例没有完成，该实例不会启动", "instance", id, "error", err)
 			}
 		} else if present {
-			if err := os.RemoveAll(filepath.Join(s.root(), id)); err != nil {
+			if err := s.discardInstanceDir(id); err != nil {
 				o.Log.Warn("残留目录无法删除", "instance", id, "error", err)
 			}
 		}
@@ -148,9 +152,14 @@ func New(o Options) (*Supervisor, error) {
 			continue
 		}
 		i := s.newInstance(e.Name())
+		if _, _, err := s.diskSeq(i.id); err != nil {
+			s.unknown[i.id] = true
+			o.Log.Error(unknownSequence, "instance", i.id, "error", err)
+			continue
+		}
 		if err := i.load(); err != nil {
-			// 序号未知，无法安全地继续使用。单个实例损坏不影响其他实例；面板发现缺少它后会重新下发。
-			o.Log.Error("本地状态无法读取，已跳过该实例", "instance", e.Name(), "error", err)
+			s.unknown[i.id] = true
+			o.Log.Error(unknownSequence, "instance", i.id, "error", err)
 			continue
 		}
 		s.instances[i.id] = i
@@ -159,6 +168,17 @@ func New(o Options) (*Supervisor, error) {
 }
 
 func (s *Supervisor) gravesPath() string { return filepath.Join(s.Dir, "tombstones.json") }
+
+func (s *Supervisor) readGraves() (map[string]tombstone, error) {
+	var graves map[string]tombstone
+	if err := readJSON(s.gravesPath(), &graves); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if graves == nil {
+		graves = map[string]tombstone{} // 兼容文件不存在或内容为 null。
+	}
+	return graves, nil
+}
 
 // diskSeq 区分目录不存在、序号可比较和序号未知。显式的 0 是新建实例的合法水位，缺字段和 null 不是。
 func (s *Supervisor) diskSeq(id string) (seq int64, present bool, err error) {
@@ -258,12 +278,11 @@ func (s *Supervisor) confirmLocked() error {
 	if len(s.doubt) == 0 {
 		return nil
 	}
-	graves := map[string]tombstone{}
-	err := s.fault("bury-sync")
-	if err == nil {
-		err = readJSON(s.gravesPath(), &graves)
+	if err := s.fault("bury-sync"); err != nil {
+		return err
 	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	graves, err := s.readGraves()
+	if err != nil {
 		return err
 	}
 	if err := syncDir(s.Dir); err != nil {
@@ -280,21 +299,28 @@ func (s *Supervisor) grave(id string) tombstone {
 	return s.graves[id]
 }
 
-// purge 删除实例目录，再把墓碑改为 done。可以重复执行，失败时墓碑保持 removing。
-// 调用时进程必须已经停止，且同一实例没有其他操作在进行。
-func (s *Supervisor) purge(id string) error {
+// discardInstanceDir 先整体改名再清理，避免把半删的目录留在活动路径。
+func (s *Supervisor) discardInstanceDir(id string) error {
 	dir, trash := filepath.Join(s.root(), id), filepath.Join(s.root(), trashPrefix+id)
-	if err := s.fault("purge"); err != nil {
-		return err
-	}
-	// 先整体改名，避免留下只剩一半的实例。
 	if err := os.RemoveAll(trash); err != nil {
 		return err
 	}
 	if err := os.Rename(dir, trash); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := errors.Join(syncDir(s.root()), os.RemoveAll(trash)); err != nil {
+	if err := syncDir(s.root()); err != nil {
+		return err
+	}
+	return os.RemoveAll(trash)
+}
+
+// purge 删除实例目录，再把墓碑改为 done。可以重复执行，失败时墓碑保持 removing。
+// 调用时进程必须已经停止，且同一实例没有其他操作在进行。
+func (s *Supervisor) purge(id string) error {
+	if err := s.fault("purge"); err != nil {
+		return err
+	}
+	if err := s.discardInstanceDir(id); err != nil {
 		return err
 	}
 	t := s.grave(id)
@@ -376,10 +402,19 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 	if err != nil {
 		return report(), internal("移除没有完成", err)
 	}
+	if t.Stage != stageDone { // 旧的已完成命令重放时，不清理可能后来生成的隔离目录。
+		path := filepath.Join(s.root(), quarantinePrefix+id)
+		if err := s.discardInstanceDir(quarantinePrefix + id); err != nil {
+			s.Log.Warn("实例已移除，但隔离目录清理失败", "instance", id, "path", path, "error", err)
+		}
+	}
 	return t.report(id), nil
 }
 
 func (s *Supervisor) root() string { return filepath.Join(s.Dir, "instances") }
+
+// Started 在 Run 完成初始看护登记后关闭；此后可以执行面板命令。
+func (s *Supervisor) Started() <-chan struct{} { return s.started }
 
 // Run 按本地状态启动实例并持续看护，不等待面板。ctx 取消后停止全部 frp 进程再返回。
 func (s *Supervisor) Run(ctx context.Context) error {
@@ -392,6 +427,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	for _, i := range s.instances {
 		s.watch(i)
 	}
+	close(s.started)
 	s.mu.Unlock()
 	<-ctx.Done()
 	// 加锁确保不会再有新实例加入，再等待全部停止。

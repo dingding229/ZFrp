@@ -142,7 +142,7 @@ func TestUnknownDirectoryTakeover(t *testing.T) {
 		if tmb := a.grave(unknownID); tmb.Stage != stageDone || tmb.Seq != seq || a.report(unknownID).InstanceID != "" {
 			t.Fatalf("新移除未完成: %+v", tmb)
 		}
-		assertSavedLog(t, filepath.Join(a.root(), quarantinePrefix+unknownID))
+		assertQuarantineGone(t, a.root())
 	})
 }
 
@@ -170,12 +170,52 @@ func TestInterruptedUnknownDirectoryTakeover(t *testing.T) {
 		c := protocol.InstanceRemove{InstanceID: unknownID, Seq: grave.Seq + 1}
 		runUntilKilled(t, dir, "quarantined", planned("cmd_new", protocol.TypeInstanceRemove, c))
 		a := startAgent(t, dir)
+		assertSavedLog(t, filepath.Join(a.root(), quarantinePrefix+unknownID))
 		if _, e := a.exec("cmd_new", protocol.TypeInstanceRemove, c); e != nil {
 			t.Fatal(e)
 		}
 		if tmb := a.grave(unknownID); tmb.Stage != stageDone || tmb.Seq != c.Seq {
 			t.Fatalf("重发后应完成移除: %+v", tmb)
 		}
-		assertSavedLog(t, filepath.Join(a.root(), quarantinePrefix+unknownID))
+		assertQuarantineGone(t, a.root())
 	})
+}
+
+func assertQuarantineGone(t *testing.T, root string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(root, quarantinePrefix+unknownID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("移除成功后不能遗留隔离目录: %v", err)
+	}
+}
+
+func TestUnknownDirectoryWithoutTombstone(t *testing.T) {
+	t.Parallel()
+	dir, _ := graveWithDirectory(t, stageDone, true, "")
+	if err := os.Remove(filepath.Join(dir, "tombstones.json")); err != nil {
+		t.Fatal(err)
+	}
+	a := startAgent(t, dir)
+	if r := a.report(unknownID); r.State != protocol.StateFailed || r.LastError != unknownSequence {
+		t.Fatalf("没有墓碑也应上报故障: %+v", r)
+	}
+	assertSavedLog(t, filepath.Join(a.root(), unknownID))
+	c := command(unknownID, protocol.KindFRPS, 1, frptest.Asset(t), obj{"bindAddr": "127.0.0.1", "bindPort": frptest.Port(t)})
+	a.mustApply(c)
+	assertSavedLog(t, filepath.Join(a.root(), quarantinePrefix+unknownID))
+}
+
+func TestNullTombstones(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tombstones.json"), []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := startAgent(t, dir)
+	c := protocol.InstanceRemove{InstanceID: unknownID, Seq: 1}
+	if _, e := a.exec("cmd_remove", protocol.TypeInstanceRemove, c); e != nil {
+		t.Fatal(e)
+	}
+	if g := a.grave(unknownID); g.Stage != stageDone || g.Seq != c.Seq {
+		t.Fatalf("没有留下已完成的墓碑: %+v", g)
+	}
 }
