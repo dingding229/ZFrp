@@ -3,7 +3,10 @@
 Invoked inside the private Compose network. The writable work directory is
 private to this test invocation; enrollment codes are never printed.
 """
+import base64
+import hashlib
 import json
+import sqlite3
 import os
 import sys
 import time
@@ -71,11 +74,37 @@ def wait_states(spec):
     raise AssertionError(f'node states did not converge: {[(k, v.get("online")) for k, v in last.items()]}')
 
 
+def identity():
+    with open('/agent-frpc1/identity.json') as f:
+        return json.load(f)
+
+
+def secret_hash(secret):
+    return hashlib.sha256(base64.urlsafe_b64decode(secret + '=' * (-len(secret) % 4))).digest()
+
+
 def rotate(name):
+    if name != 'frpc1':
+        raise ValueError('only the designated isolated device has a mounted identity')
     c = login()
     node = nodes(c)[name]
     assert node['online'], f'{name} is offline before rotation'
+    old = identity()
+    assert old['node_id'] == node['id']
+    before = secret_hash(old['secret'])
     expect(c, 'POST', f'/nodes/{node["id"]}/credential/rotate', 202)
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        current = identity()
+        if current.get('node_id') == node['id'] and current.get('secret') != old['secret']:
+            after = secret_hash(current['secret'])
+            with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
+                rows = dict(db.execute('SELECT secret_hash, status FROM node_credentials WHERE node_id=?', (node['id'],)))
+            if rows.get(before) == 'revoked' and rows.get(after) == 'active':
+                print('PASS: rotated identity is active and old credential is revoked', flush=True)
+                return
+        time.sleep(2)
+    raise AssertionError('rotation did not activate the new credential and revoke the old credential')
 
 
 if __name__ == '__main__':
