@@ -58,11 +58,12 @@ const (
 
 // tombstone 记录正在移除或已移除的实例，使迟到的旧命令不会让它复活。不自动清理。
 type tombstone struct {
-	Stage     removalStage  `json:"stage"`
-	Kind      protocol.Kind `json:"kind,omitempty"` // 本机从未有过该实例时为空
-	Seq       int64         `json:"seq"`
-	Revision  int64         `json:"revision"`
-	CommandID string        `json:"command_id"`
+	Stage           removalStage  `json:"stage"`
+	Kind            protocol.Kind `json:"kind,omitempty"` // 本机从未有过该实例时为空
+	Seq             int64         `json:"seq"`
+	Revision        int64         `json:"revision"`
+	CommandID       string        `json:"command_id"`
+	CleanQuarantine bool          `json:"clean_quarantine,omitempty"` // 仅清理本次移除授权的隔离目录
 }
 
 func (t tombstone) report(id string) protocol.InstanceReport {
