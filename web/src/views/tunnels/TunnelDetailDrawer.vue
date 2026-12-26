@@ -107,7 +107,7 @@ async function handleRedeploy() {
             class="mt-block"
           >
             <div class="err-box">
-              <p v-if="tunnel.sync.error" class="err-p">
+              <p v-if="tunnel.sync.status === 'failed' && tunnel.sync.error" class="err-p">
                 <strong>下发失败原因：</strong>{{ tunnel.sync.error }}
               </p>
               <p v-if="tunnel.status_error" class="err-p">
