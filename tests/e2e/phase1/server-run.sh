@@ -145,11 +145,11 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full ]]; then
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real ]]; then A+=(-f traffic.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
   # Generated exclusively by the probe and restricted to alphanumeric codes.
@@ -159,6 +159,45 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
+  if [[ $E2E_SUITE == lifecycle-real ]]; then
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py setup
+    for pair in frps1:frps frpc1:frpc; do
+      service=${pair%%:*}; process=${pair##*:}
+      id=$(timeout 10s "${A[@]}" ps -q "$service")
+      [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id") == "$COMPOSE_PROJECT_NAME" ]]
+      before=$(timeout 10s docker exec "$id" pidof "$process")
+      [[ $before =~ ^[0-9]+$ ]] || { echo 'Expected exactly one frp process' >&2; exit 1; }
+      run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py restart "$process"
+      deadline=$((SECONDS + 120))
+      while :; do
+        after=$(timeout 10s docker exec "$id" pidof "$process" 2>/dev/null || true)
+        [[ $after =~ ^[0-9]+$ && $after != "$before" ]] && break
+        (( SECONDS < deadline )) || { echo 'Restart did not replace process' >&2; exit 1; }
+        sleep 2
+      done
+      before=$after
+      run_bounded 15s docker exec "$id" kill -KILL "$before"
+      deadline=$((SECONDS + 120))
+      while :; do
+        after=$(timeout 10s docker exec "$id" pidof "$process" 2>/dev/null || true)
+        [[ $after =~ ^[0-9]+$ && $after != "$before" ]] && break
+        (( SECONDS < deadline )) || { echo 'Killed process did not recover' >&2; exit 1; }
+        sleep 2
+      done
+      echo "PASS: $process restart and killed-process recovery replaced its PID"
+    done
+    id=$(timeout 10s "${A[@]}" ps -q frpc1)
+    network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
+    [[ -n $id && -n $network && $network != *$'\n'* ]]
+    [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+    run_bounded 30s docker network disconnect "$network" "$id"
+    probe wait frpc1
+    run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py offline
+    run_bounded 30s docker network connect "$network" "$id"
+    probe wait
+    run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
+    exit 0
+  fi
   if [[ $E2E_SUITE == secrets ]]; then
     run_bounded 360s "${A[@]}" run --rm probe python -u /tests/provision_secret.py
     run_bounded 30s "${A[@]}" logs --no-color panel frps1 frpc1 > "$E2E_WORK/container.log"
