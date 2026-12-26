@@ -22,6 +22,11 @@ test('new pages and their primary tabs are usable without horizontal overflow', 
     await page.getByRole('button', { name: '创建管理员并进入面板' }).click()
     await expect(page.getByRole('button', { name: '管理员菜单' })).toBeVisible({ timeout: 30000 })
     const pages = [
+      ['/', '总览', []],
+      ['/frps', '服务端（frps）', []],
+      ['/devices', '设备与连接', []],
+      ['/tunnels', '隧道与访问端', []],
+      ['/settings', '系统与安全设置', []],
       ['/logs', '日志与审计', ['实例日志', '节点事件', '审计日志']],
       ['/stats', '流量统计', []],
       ['/alerts', '告警中心', ['告警记录', '告警规则', '通知渠道']],
