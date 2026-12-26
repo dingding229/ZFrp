@@ -11,7 +11,7 @@ export async function monitorFlow(page) {
   await pause.click()
   await expect(page.getByRole('button', { name: /继续（\+/ })).toBeVisible()
   await page.getByRole('button', { name: /继续（\+/ }).click()
-  await page.getByLabel('关键词筛选').fill('info')
+  await page.locator('.filter-keyword input').fill('info')
   await page.getByRole('button', { name: '筛选', exact: true }).click()
   await page.getByRole('button', { name: '查看历史' }).click()
   await expect(page.getByRole('button', { name: '回到实时' })).toBeVisible()
