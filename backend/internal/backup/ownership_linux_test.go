@@ -48,11 +48,14 @@ func TestRestoreWithSharedVolumeOwnership(t *testing.T) {
 	wantKey, err := os.ReadFile(src.KeyPath)
 	must(t, err)
 	for _, tc := range []struct {
-		name string
-		uid  int
+		name   string
+		uid    int
+		groups []uint32
 	}{
-		{"different-gid-only", restoreTestUID},
-		{"different-uid-and-gid-fsgroup", 0},
+		// The owner can write, but lacks membership in the volume group.
+		{"different-gid-only", restoreTestUID, nil},
+		// The user is not the owner and can write only via fsGroup.
+		{"different-uid-and-gid-fsgroup", 0, []uint32{volumeTestGID}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, operation := range []string{"startup", "offline"} {
@@ -92,7 +95,7 @@ func TestRestoreWithSharedVolumeOwnership(t *testing.T) {
 					cmd.Env = append(os.Environ(), "ZFRP_TEST_RESTORE_CHILD="+volume)
 					cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
 						Uid: restoreTestUID, Gid: restoreTestGID,
-						Groups: []uint32{volumeTestGID},
+						Groups: tc.groups,
 					}}
 					out, err := cmd.CombinedOutput()
 					if err != nil {

@@ -693,7 +693,7 @@ func TestMissingRestoreHookRejectedBeforeReadingInputs(t *testing.T) {
 			r := httptest.NewRequest("POST", "/backups/restore", body)
 			got := apierr.From(m.restore(httptest.NewRecorder(), r))
 			if got.Status != 501 || got.Message != "未接入恢复后处理："+name {
-				t.Fatalf("wrong online rejection: %+v", got)
+				t.Errorf("wrong online rejection: %+v", got)
 			}
 			archive := filepath.Join(m.DataDir, "nonexistent")
 			err := RestoreOffline(t.Context(), m.DataDir, archive, body, hooks)

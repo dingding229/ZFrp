@@ -28,7 +28,12 @@ func TestRestorePanelStartupChild(t *testing.T) {
 	listen := make(chan string, 1)
 	log := slog.New(slog.NewJSONHandler(startupLog{listen}, nil))
 	done := make(chan error, 1)
-	go func() { done <- app.Run(ctx, config.Server{DataDir: dir, Listen: "127.0.0.1:0"}, log) }()
+	cfg := config.Server{
+		DataDir:    dir,
+		Listen:     "127.0.0.1:0",
+		SetupToken: "restore-test-fixture",
+	}
+	go func() { done <- app.Run(ctx, cfg, log) }()
 	var addr string
 	select {
 	case err := <-done:
