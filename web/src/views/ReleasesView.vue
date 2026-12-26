@@ -4,6 +4,7 @@ import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, PageHeader } from '@/components'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
 import type UpgradeJobsPanelType from './releases/UpgradeJobsPanel.vue'
@@ -31,7 +32,14 @@ function parseTab(raw: unknown): ReleaseTab {
   return 'catalog'
 }
 
+const RELEASE_TAB_NAMES = ['catalog', 'jobs'] as const
 const activeTab = ref<ReleaseTab>(parseTab(route.query.tab))
+
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(RELEASE_TAB_NAMES, activeTab, {
+  idPrefix: 'releases-tab',
+  label: 'frp 版本分类',
+  onActivate: handleTabChange,
+})
 const loadingReleases = ref(false)
 const releasesError = ref<unknown>(null)
 const loadingInstances = ref(false)
@@ -155,7 +163,15 @@ onMounted(() => {
       class="releases-tabs"
       @update:value="handleTabChange"
     >
-      <NTabPane name="catalog" tab="可用版本" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('catalog')"
+        name="catalog"
+        tab="可用版本"
+        role="tabpanel"
+        :aria-labelledby="getTabId('catalog')"
+        :tab-props="getTabProps('catalog')"
+        display-directive="show:lazy"
+      >
         <ReleaseCatalogPanel
           :releases="releases"
           :cache-status="cacheStatus"
@@ -169,7 +185,15 @@ onMounted(() => {
         />
       </NTabPane>
 
-      <NTabPane name="jobs" tab="切换任务与进度" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('jobs')"
+        name="jobs"
+        tab="切换任务与进度"
+        role="tabpanel"
+        :aria-labelledby="getTabId('jobs')"
+        :tab-props="getTabProps('jobs')"
+        display-directive="show:lazy"
+      >
         <UpgradeJobsPanel ref="jobsPanelRef" :focus-job-id="focusJobId" />
       </NTabPane>
     </NTabs>

@@ -5,6 +5,8 @@ export interface UseTabKeyboardOptions {
   idPrefix?: string
   /** 为 tablist 设置无障碍名称。 */
   label?: string
+  /** 键盘激活新页签时的回调（未传则直接写入 activeTab.value）。 */
+  onActivate?: (name: string) => void
 }
 
 /**
@@ -90,7 +92,11 @@ export function useTabKeyboard(
   }
 
   function activateTab(name: string) {
-    activeTab.value = name
+    if (options?.onActivate) {
+      options.onActivate(name)
+    } else {
+      activeTab.value = name
+    }
     focusTab(name)
   }
 

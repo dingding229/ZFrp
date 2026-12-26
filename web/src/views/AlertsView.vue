@@ -3,6 +3,7 @@ import { NTabPane, NTabs } from 'naive-ui'
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import AlertEventsPanel from './alerts/AlertEventsPanel.vue'
 import type AlertRulesPanelType from './alerts/AlertRulesPanel.vue'
@@ -25,7 +26,14 @@ function parseTab(raw: unknown): AlertTab {
   return 'events'
 }
 
+const ALERT_TAB_NAMES = ['events', 'rules', 'channels'] as const
 const activeTab = ref<AlertTab>(parseTab(route.query.tab))
+
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(ALERT_TAB_NAMES, activeTab, {
+  idPrefix: 'alerts-tab',
+  label: '告警分类',
+  onActivate: handleTabChange,
+})
 
 watch(
   () => route.query.tab,
@@ -67,15 +75,39 @@ function handleChannelsChanged() {
       class="alerts-tabs"
       @update:value="handleTabChange"
     >
-      <NTabPane name="events" tab="告警记录" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('events')"
+        name="events"
+        tab="告警记录"
+        role="tabpanel"
+        :aria-labelledby="getTabId('events')"
+        :tab-props="getTabProps('events')"
+        display-directive="show:lazy"
+      >
         <AlertEventsPanel />
       </NTabPane>
 
-      <NTabPane name="rules" tab="告警规则" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('rules')"
+        name="rules"
+        tab="告警规则"
+        role="tabpanel"
+        :aria-labelledby="getTabId('rules')"
+        :tab-props="getTabProps('rules')"
+        display-directive="show:lazy"
+      >
         <AlertRulesPanel ref="rulesPanelRef" />
       </NTabPane>
 
-      <NTabPane name="channels" tab="通知渠道" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('channels')"
+        name="channels"
+        tab="通知渠道"
+        role="tabpanel"
+        :aria-labelledby="getTabId('channels')"
+        :tab-props="getTabProps('channels')"
+        display-directive="show:lazy"
+      >
         <AlertChannelsPanel @changed="handleChannelsChanged" />
       </NTabPane>
     </NTabs>
