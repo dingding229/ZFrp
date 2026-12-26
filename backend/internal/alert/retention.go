@@ -41,12 +41,13 @@ func (m *Module) prune(ctx context.Context, now time.Time) error {
 			break
 		}
 	}
-	pendingCutoff := store.Millis(now.AddDate(0, 0, -max(2, settings.EventRetentionDays)))
+	pendingCutoff := store.Millis(now.UTC().AddDate(0, 0, -max(2, min(7, settings.EventRetentionDays))))
 	return m.expirePending(ctx, at, pendingCutoff)
 }
 
 func (m *Module) expirePending(ctx context.Context, at, cutoff int64) error {
 	const reason = "待发通知已超过事件保留期限"
+	totals := make(map[string]int)
 	for range 20 {
 		n := 0
 		err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
@@ -75,7 +76,8 @@ func (m *Module) expirePending(ctx context.Context, at, cutoff int64) error {
 				return err
 			}
 			for key, count := range counts {
-				if _, err := tx.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=1 WHERE id=?`, fmt.Sprintf("%s，本批次作废 %d 条", reason, count), at, key); err != nil {
+				totals[key] += count
+				if _, err := tx.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=1 WHERE id=?`, fmt.Sprintf("%s，本次作废 %d 条", reason, totals[key]), at, key); err != nil {
 					return err
 				}
 			}
@@ -103,6 +105,6 @@ func ResetAfterRestore(ctx context.Context, q store.Querier) error {
 	if _, err := q.ExecContext(ctx, `DELETE FROM alert_login_buckets`); err != nil {
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error='',last_error_at=NULL,error_sticky=0,last_refused_delivery=NULL`)
+	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error='',last_error_at=NULL,error_sticky=0,fresh_until=NULL,split_until=NULL`)
 	return err
 }

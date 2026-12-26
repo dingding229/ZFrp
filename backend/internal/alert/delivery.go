@@ -34,7 +34,6 @@ const (
 	deliveryRetry deliveryClass = iota
 	deliveryConfig
 	deliveryRate
-	deliveryPartial
 	deliveryPartialRetry
 	deliveryMessage
 	deliveryCanceled
@@ -47,6 +46,7 @@ type deliveryError struct {
 	delay     time.Duration
 	remaining []int
 	accepted  []int
+	refused   bool
 }
 
 func (e *deliveryError) Error() string { return e.message }
@@ -229,10 +229,9 @@ func (s deliverySender) send(ctx context.Context, c channel, n notification) *de
 }
 
 type telegramReply struct {
-	OK          bool   `json:"ok"`
-	ErrorCode   int    `json:"error_code"`
-	Description string `json:"description"`
-	Parameters  struct {
+	OK         bool `json:"ok"`
+	ErrorCode  int  `json:"error_code"`
+	Parameters struct {
 		RetryAfter int64 `json:"retry_after"`
 	} `json:"parameters"`
 }
@@ -281,8 +280,7 @@ func post(ctx context.Context, client *http.Client, provider, endpoint string, b
 		if code >= 400 && code < 500 && code != 408 && code != 425 {
 			class = deliveryConfig
 		}
-		description := strings.ToLower(reply.Description) // classify only; never log or return it.
-		if code == 413 || code == 422 || telegram && code == 400 && (strings.Contains(description, "message is too long") || strings.Contains(description, "can't parse entities") || strings.Contains(description, "message text is empty")) {
+		if code == 400 || code == 413 || code == 422 {
 			return failure(deliveryMessage, fmt.Sprintf("%s 拒绝此通知内容（HTTP %d）", provider, code))
 		}
 		if telegram && class == deliveryConfig {
@@ -384,18 +382,18 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 	}
 	accepted := make([]string, 0, len(indexes))
 	acceptedIndexes := make([]int, 0, len(indexes))
-	temporary := []int{}
-	rejected := 0
+	remaining := make([]int, 0, len(indexes))
+	refused := false
 	for _, i := range indexes {
 		if i < 0 || i >= len(c.To) {
-			return failure(deliveryMessage, "邮件待重试收件人索引无效")
+			return failure(deliveryBlocked, "邮件待重试收件人索引无效")
 		}
 		to := c.To[i]
 		if err := client.Rcpt(to); err != nil {
-			rejected++
+			remaining = append(remaining, i)
 			var reply *textproto.Error
-			if !errors.As(err, &reply) || reply.Code < 500 {
-				temporary = append(temporary, i)
+			if errors.As(err, &reply) && reply.Code >= 500 && reply.Code < 600 {
+				refused = true
 			}
 			continue
 		}
@@ -403,13 +401,10 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 		acceptedIndexes = append(acceptedIndexes, i)
 	}
 	if len(accepted) == 0 {
-		if len(temporary) > 0 {
-			return failure(deliveryRetry, "SMTP 暂未接受收件人，请检查服务器策略")
+		if refused {
+			return failure(deliveryConfig, "SMTP 拒绝待发收件人，请检查额度、地址与中继权限")
 		}
-		if len(n.recipients) > 0 {
-			return failure(deliveryMessage, "SMTP 永久拒绝此通知的待发收件人")
-		}
-		return failure(deliveryConfig, "SMTP 拒绝所有收件人，请检查地址和中继权限")
+		return failure(deliveryRetry, "SMTP 暂未接受收件人，请检查服务器策略")
 	}
 	w, err := client.Data()
 	if err != nil {
@@ -423,11 +418,8 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 	if err = w.Close(); err != nil {
 		return smtpMessageFailure(err, "SMTP 未接受此邮件，请检查服务器策略和网络")
 	}
-	if len(temporary) > 0 {
-		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(temporary)), remaining: temporary, accepted: acceptedIndexes}
-	}
-	if rejected > 0 {
-		return &deliveryError{class: deliveryPartial, message: fmt.Sprintf("SMTP 已投递，但拒绝了 %d 位收件人；请检查地址及权限", rejected), accepted: acceptedIndexes}
+	if len(remaining) > 0 {
+		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(remaining)), remaining: remaining, accepted: acceptedIndexes, refused: refused}
 	}
 	return nil
 }
@@ -438,7 +430,7 @@ func smtpMessageFailure(err error, text string) *deliveryError {
 		// a failure to the message. A generic 550/554 or quota response stays
 		// retryable via channel probes. Provider text is never surfaced.
 		details := strings.ToLower(reply.Msg)
-		if strings.HasPrefix(details, "5.6.") || strings.HasPrefix(details, "5.3.4") || strings.Contains(details, "spam") || strings.Contains(details, "content") || strings.Contains(details, "message too large") || strings.Contains(details, "virus") {
+		if strings.HasPrefix(details, "5.6.") || strings.HasPrefix(details, "5.3.4") || strings.Contains(details, "rejected as spam") || strings.Contains(details, "message content rejected") || strings.Contains(details, "message too large") || strings.Contains(details, "virus detected") {
 			return failure(deliveryMessage, text)
 		}
 	}

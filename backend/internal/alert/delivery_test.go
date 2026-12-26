@@ -206,7 +206,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	c1, _ := create(t, m.createChannel, `{"name":"hook","type":"webhook","webhook":{"url":"http://mock.example/hook/private-token?auth=private-query","signing_secret":"hook-secret"}}`)
 	c2, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"telegram-token"}}`)
 	email := func(name, security string, port int) string {
-		key, _ := create(t, m.createChannel, `{"name":"`+name+`","type":"email","email":{"host":"127.0.0.1","port":`+strconv.Itoa(port)+`,"security":"`+security+`","from":"from@example.com","to":["to@example.com","denied@example.com"],"username":"u","password":"secret"}}`)
+		key, _ := create(t, m.createChannel, `{"name":"`+name+`","type":"email","email":{"host":"127.0.0.1","port":`+strconv.Itoa(port)+`,"security":"`+security+`","from":"from@example.com","to":["to@example.com"],"username":"u","password":"secret"}}`)
 		return key
 	}
 	c3 := email("smtp", "starttls", smtpPort)
@@ -251,7 +251,6 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	m.sender = sender
 	sendDue(now.Add(5*time.Second), 3)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 4)
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND last_error LIKE 'SMTP 已投递%'`, 2)
 	if hitHook.Load() != 2 || hitTG.Load() != 2 || mailReceived.Load() != 1 || mailAttempts.Load() != 2 || tlsReceived.Load() != 1 {
 		t.Fatal("transport fixture did not see expected requests")
 	}
@@ -404,20 +403,12 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	if err := enqueue(ctx, m.DB, r, "two", "firing", now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if j, err := m.claimAt(ctx, now.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
-		t.Fatalf("probe gate failed: %+v %v", j, err)
+	if j, err := m.claimAt(ctx, now.Add(channelFreshInterval-time.Second)); err != nil || j.key != "" {
+		t.Fatalf("fresh gate failed: %+v %v", j, err)
 	}
-	for range 2 {
-		at := now.Add(channelProbeInterval)
-		j, err := m.claimAt(ctx, at)
-		if err != nil || j.key == "" {
-			t.Fatal("probe/backlog", err)
-		}
-		if result := m.deliver(ctx, j); result != nil {
+	for _, at := range []time.Time{now.Add(channelFreshInterval), now.Add(channelProbeInterval)} {
+		if result := processTestJob(t, m, mustClaimAt(t, m, at), at); result != nil {
 			t.Fatal(result)
-		}
-		if err := m.finish(ctx, j, at, nil); err != nil {
-			t.Fatal(err)
 		}
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 2)
@@ -534,7 +525,7 @@ func TestTemporarySMTPRecipientIsRetriedWithoutRedelivery(t *testing.T) {
 	}
 }
 
-func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *testing.T) {
+func TestMessageRejectionStaysPendingAndConfigChangeClearsPause(t *testing.T) {
 	m := fixture(t)
 	ctx := t.Context()
 	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"fixture"}}`)
@@ -557,8 +548,8 @@ func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *test
 	}))
 	defer mock.Close()
 	m.sender.telegramBase = mock.URL
-	for i := range 2 {
-		j, err := m.claimAt(ctx, now)
+	for i, at := range []time.Time{now, now.Add(channelFreshInterval)} {
+		j, err := m.claimAt(ctx, at)
 		if err != nil || j.key == "" {
 			t.Fatal("pending message blocked", err)
 		}
@@ -569,11 +560,11 @@ func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *test
 		if i == 1 && got != nil {
 			t.Fatal(got)
 		}
-		if err := m.finish(ctx, j, now, got); err != nil {
+		if err := m.finish(ctx, j, at, got); err != nil {
 			t.Fatal(err)
 		}
 	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 1)
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 1)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 1)
 	count(t, m, `SELECT count(*) FROM alert_channels WHERE config_blocked=0 AND last_error=''`, 1)
 	exec(t, m, `UPDATE alert_channels SET pause_until=?,pause_started_at=?,probe_until=?,probe_started_at=?,config_blocked=1,last_error='paused' WHERE id=?`, now.Add(time.Hour).UnixMilli(), now.UnixMilli(), now.Add(time.Minute).UnixMilli(), now.UnixMilli(), c)

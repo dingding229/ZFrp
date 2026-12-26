@@ -62,9 +62,61 @@ func webhookFixture(t *testing.T, m *Module, handler http.HandlerFunc) string {
 	return c
 }
 
-func TestRefusedDigestSplitsIntoIndividualAlerts(t *testing.T) {
+func Test403OutageKeepsAgedBacklogAsDigests(t *testing.T) {
 	m := fixture(t)
-	var digests atomic.Int32
+	ctx := t.Context()
+	var healthy atomic.Bool
+	var digests, singles, objects atomic.Int32
+	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(403)
+			return
+		}
+		var n notification
+		_ = json.NewDecoder(r.Body).Decode(&n)
+		if n.Kind == "digest" {
+			digests.Add(1)
+			objects.Add(int32(len(n.Targets)))
+		} else {
+			singles.Add(1)
+		}
+		w.WriteHeader(204)
+	})
+	r, _ := create(t, m.createRule, `{"name":"aged","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	for i := range 300 {
+		key := fmt.Sprintf("old-%03d", i)
+		queueTestEvent(t, m, r, key, key, now.Add(-25*time.Hour))
+	}
+	for step := range 120 {
+		at := now.Add(time.Duration(step) * time.Minute)
+		j, err := m.claimAt(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.key != "" {
+			if got := processTestJob(t, m, j, at); got == nil || got.class != deliveryConfig {
+				t.Fatalf("expected 403: %v", got)
+			}
+		}
+	}
+	healthy.Store(true)
+	at := now.Add(8 * time.Hour)
+	for range 2 {
+		if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
+			t.Fatal(got)
+		}
+	}
+	if digests.Load() != 2 || singles.Load() != 0 || objects.Load() != 300 {
+		t.Fatalf("403 outage lost digests: summaries=%d singles=%d objects=%d", digests.Load(), singles.Load(), objects.Load())
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND force_single=0`, 300)
+}
+
+func TestRefusedDigestSplitsAndPacesSingles(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	var digests, singles atomic.Int32
 	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
 		var n notification
 		_ = json.NewDecoder(r.Body).Decode(&n)
@@ -73,195 +125,200 @@ func TestRefusedDigestSplitsIntoIndividualAlerts(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
+		singles.Add(1)
 		w.WriteHeader(204)
 	})
-	r, _ := create(t, m.createRule, `{"name":"fair","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	r, _ := create(t, m.createRule, `{"name":"split","type":"deploy_failed","channel_ids":["`+c+`"]}`)
 	now := time.Now().Truncate(time.Millisecond)
-	for _, key := range []string{"old-a", "old-b"} {
+	for _, key := range []string{"one", "two", "three"} {
 		queueTestEvent(t, m, r, key, key, now.Add(-25*time.Hour))
 	}
-	if got := processTestJob(t, m, mustClaimAt(t, m, now), now); got == nil || got.class != deliveryConfig {
-		t.Fatal("expected rejected digest", got)
+	if got := processTestJob(t, m, mustClaimAt(t, m, now), now); got == nil || got.class != deliveryMessage {
+		t.Fatal("digest content rejection not recognized", got)
 	}
-	queueTestEvent(t, m, r, "fresh", "good", now.Add(time.Second))
 	at := now.Add(channelProbeInterval)
-	if j, err := m.claimAt(t.Context(), at.Add(-time.Second)); err != nil || j.key != "" {
-		t.Fatal("digest bypassed channel probe limit", err)
-	}
 	for i := range 3 {
 		j := mustClaimAt(t, m, at)
-		if i == 0 && j.rows[0].eventID != "fresh" {
-			t.Fatal("digest starved the fresh notification")
-		}
 		if len(j.rows) != 1 || j.payload.Kind != "firing" {
 			t.Fatal("rejected digest was not split into individual alerts")
 		}
 		if got := processTestJob(t, m, j, at); got != nil {
 			t.Fatal(got)
 		}
+		if i < 2 {
+			if got, err := m.claimAt(ctx, at.Add(splitInterval-time.Millisecond)); err != nil || got.key != "" {
+				t.Fatal("split sends were not paced", err)
+			}
+		}
+		at = at.Add(splitInterval)
 	}
-	if digests.Load() != 1 {
-		t.Fatal("digest was retried as a digest")
+	if digests.Load() != 1 || singles.Load() != 3 {
+		t.Fatal("wrong number of split or digest sends")
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 3)
 }
 
-func TestPoisonedSMTPMessageRequiresThreeConfirmedRounds(t *testing.T) {
+func TestThreeFaultsAndPeerSuccessesDoNotDiscard(t *testing.T) {
 	m := fixture(t)
-	ctx := t.Context()
-	c := simpleMailFixture(t, m, []string{"normal"}, nil, func(_ []string, text string) string {
-		if strings.Contains(text, "refused-body") {
-			return "550 5.7.1 policy denied"
-		}
-		return "250 accepted"
-	})
-	r, _ := create(t, m.createRule, `{"name":"fair","type":"deploy_failed","channel_ids":["`+c+`"]}`)
-	now := time.Now().Truncate(time.Millisecond)
-	queueTestEvent(t, m, r, "refused", "refused-body", now)
-	at := now
-	for i := range 3 {
-		j := mustClaimAt(t, m, at)
-		if j.rows[0].eventID != "refused" {
-			t.Fatal("not the poisoned payload", j.rows[0].eventID)
-		}
-		if got := processTestJob(t, m, j, at); got == nil || got.class != deliveryConfig {
-			t.Fatalf("expected config-class rejection: %v", got)
-		}
-		var rounds int
-		var status string
-		var planned int64
-		if err := m.DB.QueryRowContext(ctx, `SELECT refusal_rounds,status,next_attempt_at FROM alert_deliveries WHERE event_id='refused'`).Scan(&rounds, &status, &planned); err != nil || rounds != i || status != "pending" {
-			t.Fatalf("refusal was counted without a later peer success: rounds=%d status=%s err=%v", rounds, status, err)
-		}
-		var baseline int64
-		if err := m.DB.QueryRowContext(ctx, `SELECT refusal_success_count FROM alert_deliveries WHERE event_id='refused'`).Scan(&baseline); err != nil || baseline != int64(i) {
-			t.Fatalf("refusal did not refresh success baseline: %d %v", baseline, err)
-		}
-		wants := []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour}[i]
-		if planned != at.Add(wants).UnixMilli() {
-			t.Fatalf("individual refusal backoff did not increase: round=%d", i+1)
-		}
-		peer := fmt.Sprintf("peer-%d", i)
-		queueTestEvent(t, m, r, peer, "accepted-body", at)
-		if j, err := m.claimAt(ctx, at.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
-			t.Fatalf("rejection cleared channel probe limit: %v", err)
-		}
-		probe := at.Add(channelProbeInterval)
-		j = mustClaimAt(t, m, probe)
-		if j.rows[0].eventID != peer {
-			t.Fatal("poisoned notification blocked fresh probe")
-		}
-		if got := processTestJob(t, m, j, probe); got != nil {
-			t.Fatal(got)
-		}
-		if err := m.DB.QueryRowContext(ctx, `SELECT refusal_rounds,status FROM alert_deliveries WHERE event_id='refused'`).Scan(&rounds, &status); err != nil || rounds != i+1 || (status == "failed") != (i == 2) {
-			t.Fatalf("expected exactly one confirmed round and terminal only after three: rounds=%d status=%s err=%v", rounds, status, err)
-		}
-		at = at.Add(wants)
-	}
-	queueTestEvent(t, m, r, "last-good", "good", at)
-	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
-		t.Fatal(got)
-	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 4)
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 1)
-	if body := call(t, m.listChannels, "", "", 200); !strings.Contains(body, "此通知多次被拒") {
-		t.Fatal("channel lost isolated-refusal diagnostic")
-	}
-}
-
-func TestFlappingChannelDoesNotDiscardGoodAlerts(t *testing.T) {
-	for _, medium := range []string{"webhook_403", "smtp_quota_550"} {
-		t.Run(medium, func(t *testing.T) {
-			m := fixture(t)
-			var healthy atomic.Bool
-			var c string
-			if medium == "smtp_quota_550" {
-				c = simpleMailFixture(t, m, []string{"normal"}, nil, func(_ []string, _ string) string {
-					if healthy.Load() {
-						return "250 accepted"
-					}
-					return "550 5.7.1 quota reached"
-				})
-			} else {
-				c = webhookFixture(t, m, func(w http.ResponseWriter, _ *http.Request) {
-					if healthy.Load() {
-						w.WriteHeader(204)
-					} else {
-						w.WriteHeader(403)
-					}
-				})
-			}
-			r, _ := create(t, m.createRule, `{"name":"flap","type":"deploy_failed","channel_ids":["`+c+`"]}`)
-			now := time.Now().Truncate(time.Millisecond)
-			queueTestEvent(t, m, r, "a", "valid", now)
-			queueTestEvent(t, m, r, "b", "valid", now)
-			step := func(minute int, ok bool) {
-				t.Helper()
-				healthy.Store(ok)
-				at := now.Add(time.Duration(minute) * time.Minute)
-				got := processTestJob(t, m, mustClaimAt(t, m, at), at)
-				if (got == nil) != ok {
-					t.Fatalf("provider result at %d min = %v", minute, got)
-				}
-			}
-			step(0, false)
-			step(15, false)
-			queueTestEvent(t, m, r, "brief1", "valid", now.Add(30*time.Minute))
-			step(30, true)
-			step(30, false)
-			step(45, false)
-			queueTestEvent(t, m, r, "brief2", "valid", now.Add(60*time.Minute))
-			step(60, true)
-			step(60, false)
-			step(75, false)
-			count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 0)
-			count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 2)
-			step(150, true)
-			step(150, true)
-			count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 4)
-		})
-	}
-}
-
-func TestBrokenChannelKeepsPendingAndProbes(t *testing.T) {
-	m := fixture(t)
-	ctx := t.Context()
 	var healthy atomic.Bool
 	c := webhookFixture(t, m, func(w http.ResponseWriter, _ *http.Request) {
 		if healthy.Load() {
 			w.WriteHeader(204)
 		} else {
-			w.WriteHeader(400)
+			w.WriteHeader(403)
 		}
 	})
-	r, _ := create(t, m.createRule, `{"name":"outage","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	k, _ := create(t, m.createRule, `{"name":"flap","type":"deploy_failed","channel_ids":["`+c+`"]}`)
 	now := time.Now().Truncate(time.Millisecond)
-	queueTestEvent(t, m, r, "old", "old", now.Add(-25*time.Hour))
-	queueTestEvent(t, m, r, "new", "new", now)
-	for i := range 5 {
-		at := now.Add(time.Duration(i) * channelProbeInterval)
-		if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got == nil || got.class != deliveryConfig {
-			t.Fatalf("broken channel: %v", got)
+	queueTestEvent(t, m, k, "original", "valid", now)
+	for i, minute := range []int{0, 15, 45} {
+		at := now.Add(time.Duration(minute) * time.Minute)
+		healthy.Store(false)
+		j := mustClaimAt(t, m, at)
+		if j.rows[0].eventID != "original" {
+			t.Fatal("wrong retried alert")
 		}
-		if j, err := m.claimAt(ctx, at.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
-			t.Fatalf("probe cadenced incorrectly: %v", err)
+		if got := processTestJob(t, m, j, at); got == nil || got.class != deliveryConfig {
+			t.Fatal("expected 403", got)
 		}
-	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 2)
-	healthy.Store(true)
-	at := now.Add(3 * time.Hour)
-	for range 2 {
-		if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
+		peer := fmt.Sprintf("peer-%d", i)
+		probe := at.Add(15 * time.Minute)
+		queueTestEvent(t, m, k, peer, "good", probe)
+		healthy.Store(true)
+		if got := processTestJob(t, m, mustClaimAt(t, m, probe), probe); got != nil {
 			t.Fatal(got)
 		}
 	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 2)
+	var status string
+	if err := m.DB.QueryRowContext(t.Context(), `SELECT status FROM alert_deliveries WHERE event_id='original'`).Scan(&status); err != nil || status != "pending" {
+		t.Fatalf("normal notification discarded after three interruptions: %s %v", status, err)
+	}
+	at := now.Add(105 * time.Minute)
+	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
+		t.Fatal(got)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 4)
+}
+
+func TestReserveNewestFreshAndRetryLanesAcrossRestart(t *testing.T) {
+	for _, bad := range []int{1, 10} {
+		t.Run(strconv.Itoa(bad), func(t *testing.T) {
+			m := fixture(t)
+			ctx := t.Context()
+			c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+				var n notification
+				_ = json.NewDecoder(r.Body).Decode(&n)
+				if strings.HasPrefix(n.TargetID, "bad") {
+					w.WriteHeader(403)
+					return
+				}
+				w.WriteHeader(204)
+			})
+			k, _ := create(t, m.createRule, `{"name":"fair","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+			now := time.Now().Truncate(time.Millisecond)
+			for i := range bad {
+				key := fmt.Sprintf("bad-%02d", i)
+				queueTestEvent(t, m, k, key, key, now)
+			}
+			if got := processTestJob(t, m, mustClaimAt(t, m, now), now); got == nil {
+				t.Fatal("expected initial rejection")
+			}
+			sender := m.sender
+			m = New(m.Deps)
+			m.sender = sender
+			queueTestEvent(t, m, k, "new", "good", now.Add(time.Second))
+			at := now.Add(time.Minute)
+			if j, err := m.claimAt(ctx, at.Add(-time.Millisecond)); err != nil || j.key != "" {
+				t.Fatal("fresh lane ignored persisted gate", err)
+			}
+			j := mustClaimAt(t, m, at)
+			if j.rows[0].eventID != "new" {
+				t.Fatalf("fresh alert was blocked by older poison: %s", j.rows[0].eventID)
+			}
+			if got := processTestJob(t, m, j, at); got != nil {
+				t.Fatal(got)
+			}
+			count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 0)
+		})
+	}
+}
+
+func TestDaysOfOutageWithBriefRecoveryEventuallyDeliverOnce(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	var healthy atomic.Bool
+	var mu sync.Mutex
+	delivered := map[string]int{}
+	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(403)
+			return
+		}
+		var n notification
+		_ = json.NewDecoder(r.Body).Decode(&n)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(n.Targets) == 0 {
+			delivered[n.TargetID]++
+		}
+		for _, t := range n.Targets {
+			delivered[t.ID]++
+		}
+		w.WriteHeader(204)
+	})
+	k, _ := create(t, m.createRule, `{"name":"days","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	for i := range 25 {
+		key := fmt.Sprintf("nd-%d", i)
+		queueTestEvent(t, m, k, key, key, now)
+	}
+	sender := m.sender
+	for min := 0; min < 3*24*60; min += 5 {
+		at := now.Add(time.Duration(min) * time.Minute)
+		healthy.Store(min > 0 && min%360 == 0)
+		if min == 24*60 {
+			m = New(m.Deps)
+			m.sender = sender
+		}
+		j, err := m.claimAt(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.key != "" {
+			processTestJob(t, m, j, at)
+		}
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 0)
+	healthy.Store(true)
+	at := now.Add(4 * 24 * time.Hour)
+	for range 25 {
+		j, err := m.claimAt(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.key == "" {
+			break
+		}
+		if got := processTestJob(t, m, j, at); got != nil {
+			t.Fatal(got)
+		}
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 25)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 25 {
+		t.Fatal("outage lost notifications")
+	}
+	for id, n := range delivered {
+		if n != 1 {
+			t.Fatalf("duplicate %s: %d", id, n)
+		}
+	}
 }
 
 // A small implicit-TLS SMTP service for exercising envelope recipients and
 // deciding on DATA responses; only loopback inside the test container.
-func simpleMailFixture(t *testing.T, m *Module, users []string, rcpt func(string) bool, data func([]string, string) string) string {
+func simpleMailFixture(t *testing.T, m *Module, users []string, rcpt func(string) bool, data func([]string, string) string, rejectedReply ...func() string) string {
 	t.Helper()
 	tlsHTTP := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(tlsHTTP.Close)
@@ -299,7 +356,11 @@ func simpleMailFixture(t *testing.T, m *Module, users []string, rcpt func(string
 						addr := strings.TrimPrefix(line, "RCPT TO:")
 						addr = strings.Trim(addr, "<>")
 						if rcpt != nil && !rcpt(addr) {
-							fmt.Fprint(wire, "450 retry later\r\n")
+							reply := "450 retry later"
+							if len(rejectedReply) > 0 {
+								reply = rejectedReply[0]()
+							}
+							fmt.Fprint(wire, reply+"\r\n")
 							continue
 						}
 						accepted = append(accepted, addr)
@@ -410,7 +471,7 @@ func TestSMTPRecoveryReachesAcceptedRecipients(t *testing.T) {
 }
 
 func TestClaimRechecksTimeAfterConcurrentWriter(t *testing.T) {
-	for _, gate := range []string{"lease", "rate", "probe"} {
+	for _, gate := range []string{"lease", "rate", "probe", "fresh", "split"} {
 		t.Run(gate, func(t *testing.T) {
 			m := fixture(t)
 			ctx := t.Context()
@@ -449,7 +510,17 @@ func TestClaimRechecksTimeAfterConcurrentWriter(t *testing.T) {
 			case "rate":
 				_, err = writer.ExecContext(ctx, `UPDATE alert_channels SET pause_until=?,pause_started_at=?`, later.Add(deliveryHorizon).UnixMilli(), later.UnixMilli())
 			case "probe":
-				_, err = writer.ExecContext(ctx, `UPDATE alert_channels SET probe_until=?,probe_started_at=?`, later.Add(channelProbeInterval).UnixMilli(), later.UnixMilli())
+				_, err = writer.ExecContext(ctx, `UPDATE alert_channels SET config_blocked=1,probe_until=?,probe_started_at=?`, later.Add(channelProbeInterval).UnixMilli(), later.UnixMilli())
+				if err == nil {
+					_, err = writer.ExecContext(ctx, `UPDATE alert_deliveries SET attempts=1`)
+				}
+			case "fresh":
+				_, err = writer.ExecContext(ctx, `UPDATE alert_channels SET config_blocked=1,fresh_until=?`, later.Add(channelFreshInterval).UnixMilli())
+			case "split":
+				_, err = writer.ExecContext(ctx, `UPDATE alert_channels SET split_until=?`, later.Add(splitInterval).UnixMilli())
+				if err == nil {
+					_, err = writer.ExecContext(ctx, `UPDATE alert_deliveries SET force_single=1`)
+				}
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -475,6 +546,10 @@ func TestPendingRetentionExpiresAndRecordsChannelDiagnostic(t *testing.T) {
 	for _, key := range []string{"old1", "old2", "active"} {
 		queueTestEvent(t, m, r, key, key, now.Add(-49*time.Hour))
 	}
+	for i := range 200 {
+		key := fmt.Sprintf("old-bulk-%03d", i)
+		queueTestEvent(t, m, r, key, key, now.Add(-49*time.Hour))
+	}
 	queueTestEvent(t, m, r, "recent", "recent", now)
 	queueTestEvent(t, m, r, "digest-window", "digest-window", now.Add(-25*time.Hour))
 	exec(t, m, `UPDATE alert_deliveries SET lease_id='active-worker',lease_until=? WHERE event_id='active'`, now.Add(deliveryLease).UnixMilli())
@@ -482,11 +557,11 @@ func TestPendingRetentionExpiresAndRecordsChannelDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := m.DB.QueryRowContext(ctx, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`).Scan(&n); err != nil || n != 2 {
+	if err := m.DB.QueryRowContext(ctx, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`).Scan(&n); err != nil || n != 202 {
 		t.Fatalf("retention did not expire only unleased old deliveries: %d %v", n, err)
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 3)
-	if body := call(t, m.listChannels, "", "", 200); !strings.Contains(body, "作废 2 条") {
+	if body := call(t, m.listChannels, "", "", 200); !strings.Contains(body, "作废 202 条") {
 		t.Fatal("retention dropped the channel diagnostic")
 	}
 }
@@ -499,7 +574,7 @@ func TestSplitSMTPDigestKeepsAcceptedRecipientsAndAvoidsDuplicateRecovery(t *tes
 	counts := map[string]int{}
 	c := simpleMailFixture(t, m, []string{"normal", "grey"}, func(addr string) bool { return !strings.HasPrefix(addr, "grey@") || phase.Load() != 0 }, func(addrs []string, text string) string {
 		if phase.Load() == 1 && strings.Contains(text, "摘要") {
-			return "550 5.7.1 policy denied"
+			return "550 5.6.0 message content rejected"
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -528,7 +603,7 @@ func TestSplitSMTPDigestKeepsAcceptedRecipientsAndAvoidsDuplicateRecovery(t *tes
 	}
 	phase.Store(1)
 	at := now.Add(5 * time.Second)
-	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got == nil || got.class != deliveryConfig {
+	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got == nil || got.class != deliveryMessage {
 		t.Fatal("expected retry digest rejection", got)
 	}
 	phase.Store(2)
@@ -541,48 +616,13 @@ func TestSplitSMTPDigestKeepsAcceptedRecipientsAndAvoidsDuplicateRecovery(t *tes
 		if got := processTestJob(t, m, j, at); got != nil {
 			t.Fatal(got)
 		}
+		at = at.Add(splitInterval)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if counts["normal@example.com"] != 1 || counts["grey@example.com"] != 2 {
 		t.Fatalf("split repeated accepted recipients: %v", counts)
 	}
-}
-
-func TestIntermittent403DoesNotDiscardNormalNotification(t *testing.T) {
-	m := fixture(t)
-	var broken atomic.Bool
-	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
-		var n notification
-		_ = json.NewDecoder(r.Body).Decode(&n)
-		if n.TargetID == "intermittent" && broken.Load() {
-			w.WriteHeader(403)
-			return
-		}
-		w.WriteHeader(204)
-	})
-	r, _ := create(t, m.createRule, `{"name":"intermittent","type":"deploy_failed","channel_ids":["`+c+`"]}`)
-	now := time.Now().Truncate(time.Millisecond)
-	queueTestEvent(t, m, r, "intermittent", "valid", now)
-	for i, at := range []time.Time{now, now.Add(15 * time.Minute)} {
-		broken.Store(true)
-		if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got == nil || got.class != deliveryConfig {
-			t.Fatal("expected intermittent 403", got)
-		}
-		peer := fmt.Sprintf("other-%d", i)
-		queueTestEvent(t, m, r, peer, "valid", at)
-		probe := at.Add(15 * time.Minute)
-		if got := processTestJob(t, m, mustClaimAt(t, m, probe), probe); got != nil {
-			t.Fatal(got)
-		}
-	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE event_id='intermittent' AND status='pending' AND refusal_rounds=2`, 1)
-	broken.Store(false)
-	at := now.Add(45 * time.Minute)
-	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
-		t.Fatal(got)
-	}
-	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 3)
 }
 
 func TestRefusedOrdinaryBatchAlsoSplits(t *testing.T) {
@@ -612,14 +652,131 @@ func TestRefusedOrdinaryBatchAlsoSplits(t *testing.T) {
 	if got := processTestJob(t, m, first, now); got == nil || got.class != deliveryMessage {
 		t.Fatal("fixture did not reject the batch payload", got)
 	}
+	at := now.Add(channelProbeInterval)
 	for range 2 {
-		j, err := m.claimAt(ctx, now.Add(5*time.Second))
+		j, err := m.claimAt(ctx, at)
 		if err != nil || len(j.rows) != 1 || j.digested {
 			t.Fatalf("rejected ordinary batch was not split: %v", err)
 		}
-		if got := processTestJob(t, m, j, now.Add(5*time.Second)); got != nil {
+		if got := processTestJob(t, m, j, at); got != nil {
 			t.Fatal(got)
 		}
+		at = at.Add(splitInterval)
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 2)
+}
+
+func TestSMTPRecipientQuotaKeepsUnsentSubset(t *testing.T) {
+	m := fixture(t)
+	var phase atomic.Int32
+	var mu sync.Mutex
+	seen := map[string]int{}
+	c := simpleMailFixture(t, m, []string{"normal", "grey"}, func(addr string) bool {
+		return phase.Load() == 2 || phase.Load() == 0 && strings.HasPrefix(addr, "normal@")
+	}, func(addrs []string, _ string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, a := range addrs {
+			seen[a]++
+		}
+		return "250 accepted"
+	}, func() string {
+		if phase.Load() == 1 {
+			return "550 5.4.5 daily quota exceeded"
+		}
+		return "450 temporarily unavailable"
+	})
+	k, _ := create(t, m.createRule, `{"name":"quota","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	queueTestEvent(t, m, k, "quota", "valid", now)
+	if got := processTestJob(t, m, mustClaimAt(t, m, now), now); got == nil || got.class != deliveryPartialRetry {
+		t.Fatal("expected partial delivery", got)
+	}
+	phase.Store(1)
+	at := now.Add(5 * time.Second)
+	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got == nil || got.class != deliveryConfig {
+		t.Fatalf("SMTP quota at RCPT was not a channel refusal: %v", got)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending' AND smtp_remaining='[1]'`, 1)
+	phase.Store(2)
+	at = now.Add(5 * time.Hour)
+	if got := processTestJob(t, m, mustClaimAt(t, m, at), at); got != nil {
+		t.Fatal(got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["normal@example.com"] != 1 || seen["grey@example.com"] != 1 {
+		t.Fatalf("quota retry duplicated or lost a recipient: %v", seen)
+	}
+}
+
+func TestBackoffAndSevenDayRetentionCap(t *testing.T) {
+	m := fixture(t)
+	m.Settings = fakeSettings{days: 30}
+	ctx := t.Context()
+	c := webhookFixture(t, m, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(403) })
+	k, _ := create(t, m.createRule, `{"name":"cap","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	queueTestEvent(t, m, k, "refused", "valid", now)
+	at := now
+	for _, delay := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
+		j := mustClaimAt(t, m, at)
+		if got := processTestJob(t, m, j, at); got == nil || got.class != deliveryConfig {
+			t.Fatal("expected refusal", got)
+		}
+		at = at.Add(delay)
+		var planned int64
+		if err := m.DB.QueryRowContext(ctx, `SELECT next_attempt_at FROM alert_deliveries WHERE event_id='refused'`).Scan(&planned); err != nil || planned != at.UnixMilli() {
+			t.Fatalf("unexpected refusal backoff: next=%d want=%d err=%v", planned, at.UnixMilli(), err)
+		}
+	}
+	if err := m.prune(ctx, now.Add(7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 1)
+	if err := m.prune(ctx, now.Add(7*24*time.Hour+time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='failed'`, 1)
+}
+
+func TestDegradedRetryGateDoesNotConsumeFreshLane(t *testing.T) {
+	m := fixture(t)
+	ctx := t.Context()
+	c := webhookFixture(t, m, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(403) })
+	k, _ := create(t, m.createRule, `{"name":"lanes","type":"deploy_failed","channel_ids":["`+c+`"]}`)
+	now := time.Now().Truncate(time.Millisecond)
+	queueTestEvent(t, m, k, "tried-many", "valid", now.Add(-time.Minute))
+	queueTestEvent(t, m, k, "tried-once", "valid", now)
+	exec(t, m, `UPDATE alert_channels SET config_blocked=1 WHERE id=?`, c)
+	exec(t, m, `UPDATE alert_deliveries SET attempts=CASE event_id WHEN 'tried-many' THEN 3 ELSE 1 END`)
+	j := mustClaimAt(t, m, now)
+	if j.rows[0].eventID != "tried-once" {
+		t.Fatal("retry lane did not prefer fewest attempts")
+	}
+	processTestJob(t, m, j, now)
+	queueTestEvent(t, m, k, "fresh-old", "valid", now.Add(time.Second))
+	queueTestEvent(t, m, k, "fresh-new", "valid", now.Add(2*time.Second))
+	at := now.Add(2 * time.Second)
+	j = mustClaimAt(t, m, at)
+	if j.rows[0].eventID != "fresh-new" {
+		t.Fatal("fresh lane picked an older alert")
+	}
+	processTestJob(t, m, j, at)
+	if j, err := m.claimAt(ctx, at.Add(time.Minute-time.Millisecond)); err != nil || j.key != "" {
+		t.Fatal("fresh lane sent more than one notification a minute", err)
+	}
+	at = at.Add(time.Minute)
+	j = mustClaimAt(t, m, at)
+	if j.rows[0].eventID != "fresh-old" {
+		t.Fatal("retry gate interfered with fresh lane")
+	}
+	processTestJob(t, m, j, at)
+	if j, err := m.claimAt(ctx, now.Add(15*time.Minute-time.Millisecond)); err != nil || j.key != "" {
+		t.Fatal("retry lane sent more than once in fifteen minutes", err)
+	}
+	j = mustClaimAt(t, m, now.Add(15*time.Minute))
+	if j.rows[0].eventID != "tried-many" {
+		t.Fatal("retry gate was reset by fresh failure")
+	}
 }
