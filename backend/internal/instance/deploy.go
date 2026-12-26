@@ -130,6 +130,7 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 		return err
 	}
 	var created int64
+	var cleared bool
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		created = 0
 		cur, err := getRow(ctx, tx, r.ID)
@@ -148,6 +149,7 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE instances SET deploy_result_at = MAX(COALESCE(deploy_result_at, 0), ?) WHERE id = ?`, store.Millis(time.Now()), cur.ID); err != nil {
 				return err
 			}
+			cleared = true
 			return clearRequest(ctx, tx, cur.ID)
 		}
 		if err := m.awaitDependency(ctx, tx, cur, out); err != nil {
@@ -156,8 +158,12 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 		created, err = m.createRevision(ctx, tx, cur, asset, out, digest)
 		return err
 	})
-	if err == nil && created > 0 {
-		m.publishRevision(r.ID, created, revPending)
+	if err == nil {
+		if created > 0 {
+			m.publishRevision(r.ID, created, revPending)
+		} else if cleared {
+			m.Bus.Publish(events.InstanceChanged, r.ID, nil)
+		}
 	}
 	return err
 }

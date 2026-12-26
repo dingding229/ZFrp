@@ -76,7 +76,7 @@ func (m *Module) orphan(ctx context.Context, tx store.Querier, c *change, nodeID
 		return nil
 	}
 	c.events = append(c.events, nodeEvent{nodeID, protocol.Event{InstanceID: rep.InstanceID, Level: protocol.LevelWarning, Type: "instance.orphan_found",
-		Message: fmt.Sprintf("节点上有面板没有记录的 %s 实例 %s，它会继续运行，请确认是否移除", rep.Kind, rep.InstanceID), OccurredAt: time.Now().UTC()}})
+		Message: fmt.Sprintf("节点上有面板没有记录的 %s 实例 %s，不会自动移除，请检查设备端状态并确认是否移除", rep.Kind, rep.InstanceID), OccurredAt: time.Now().UTC()}})
 	return nil
 }
 

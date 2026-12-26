@@ -162,3 +162,39 @@ func TestOutdatedFailureIsDropped(t *testing.T) {
 	}
 	p.waitDeployment(id, instance.DeploymentSucceeded, 2)
 }
+
+func TestWithdrawWaitingDeploymentPublishesChange(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	s.call("POST", "/instances/"+s.frps+"/control", obj{"action": "stop"}, 202)
+	frptest.Eventually(t, "frps 停止", func() bool { return s.get(s.frps).ActualState == "stopped" })
+	before := s.get(s.frpc).LatestRevision
+	sub := s.inst.Bus.Subscribe(32)
+	defer sub.Close()
+	s.call("POST", "/frps/"+s.frps+"/rotate-token", obj{}, 202)
+	frptest.Eventually(t, "收到 frpc 等待 frps 的通知", func() bool {
+		for len(sub.C) > 0 {
+			e := <-sub.C
+			if e.Topic == events.InstanceChanged && e.EntityID == s.frpc {
+				i := s.get(s.frpc)
+				if i.Sync.Status == "pending" && i.Sync.Error != "" {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	s.call("POST", "/frps/"+s.frps+"/rotate-token", obj{"auth_token": fullToken}, 202)
+	frptest.Eventually(t, "撤回后通知客户端刷新已同步状态", func() bool {
+		for len(sub.C) > 0 {
+			e := <-sub.C
+			if e.Topic == events.InstanceChanged && e.EntityID == s.frpc && s.get(s.frpc).Sync.Status == "synced" {
+				return true
+			}
+		}
+		return false
+	})
+	if got := s.get(s.frpc).LatestRevision; got != before {
+		t.Fatalf("撤回不应生成新修订: %d -> %d", before, got)
+	}
+}
