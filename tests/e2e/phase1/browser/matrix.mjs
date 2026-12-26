@@ -63,9 +63,17 @@ export async function matrix(page, context, get, width) {
   for (const [type, port, domain, secret, plugin, group, locations, auth, rewrite] of types) {
     await typeItem.locator('.n-base-selection').click()
     await page.locator('.n-base-select-option').filter({ hasText: new RegExp(`^${type} —`) }).first().click()
-    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['子域名（subdomain）', domain], ['访问密钥（secrets.secret_key）', secret], ['本地服务映射方式', plugin], ['负载均衡组（lb_group）', group], ['负载均衡组密钥（secrets.lb_group_key）', group], ['URL 路径前缀（locations）', locations], ['HTTP 基本认证用户', auth], ['HTTP 基本认证密码', auth], ['按 HTTP 用户路由（route_by_http_user）', auth], ['Host 重写（host_header_rewrite）', rewrite]]) {
+    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['子域名（subdomain）', domain], ['访问密钥（secrets.secret_key）', secret], ['本地服务映射方式', plugin], ['负载均衡组（lb_group）', group], ['URL 路径前缀（locations）', locations], ['HTTP 基本认证用户', auth], ['HTTP 基本认证密码', auth], ['按 HTTP 用户路由（route_by_http_user）', auth], ['Host 重写（host_header_rewrite）', rewrite]]) {
       const item = page.locator('.n-form-item').filter({ hasText: label })
       if (present) await expect(item).toBeVisible(); else await expect(item).toHaveCount(0)
+    }
+    const groupKey = page.locator('.n-form-item').filter({ hasText: '负载均衡组密钥（secrets.lb_group_key）' })
+    await expect(groupKey).toHaveCount(0)
+    if (group) {
+      const groupInput = page.getByPlaceholder('可选，如 web-cluster')
+      await groupInput.fill('matrix-group')
+      await expect(groupKey).toBeVisible()
+      await groupInput.clear()
     }
     await expect(page.getByPlaceholder('127.0.0.1')).toBeVisible()
     await expect(page.getByPlaceholder('例如 22 / 8080')).toBeVisible()
