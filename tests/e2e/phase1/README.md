@@ -6,7 +6,8 @@
 tests/e2e/phase1/remote-build.sh <产品提交>
 tests/e2e/phase1/remote-run.sh <同一产品提交> auth
 # 随后依次运行 enrollment、agents、lifecycle、lifecycle-real、traffic、
-# traffic-real、xtcp、cross、secrets、api-surface、browser、browser-full、browser-ops、browser-offline
+# traffic-real、xtcp、cross、secrets、api-surface、typecheck、browser、browser-full、
+# browser-ops、browser-offline、browser-controls
 ```
 
 `remote-build.sh` 从指定提交制作一个可复用镜像、agent 和预编译 Go 测试程序，使用根构建锁及主机构建锁，单次等待上限三小时且超时重新排队，持锁内总构建上限 30 分钟，编译容器限 2 核/3 GiB。`remote-run.sh` 不获取构建锁；它用 T1 独占运行锁串行测试，等待主机可用内存达到 2.5 GiB，套件有超时，测试容器合计不超过 1.5 核/2 GiB。所有项目网络均不发布宿主机端口；浏览器、真实 frp 下载所需容器可连接专属出网网络。
