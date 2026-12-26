@@ -1,5 +1,9 @@
 """Exercise live success paths and print only templated route/status evidence."""
 import json
+import base64
+import hashlib
+import hmac
+import struct
 import socket
 import time
 import urllib.request
@@ -29,6 +33,7 @@ ok('GET', '/auth/me', 200)
 ok('GET', '/auth/sessions', 200)
 other = client()
 expect(other, 'POST', '/auth/login', 200, {'username': 'admin', 'password': 'Initial-password-34!'})
+print('SUCCESS POST /auth/login 200', flush=True)
 sessions = ok('GET', '/auth/sessions', 200)['items']
 id_other = next(s['id'] for s in sessions if not s['current'])
 ok('DELETE', '/auth/sessions/' + id_other, 204, template='/auth/sessions/{id}')
@@ -93,4 +98,15 @@ ok('DELETE', '/frpc/' + fid, 202, template='/frpc/{id}')
 wait('frpc deleted', lambda: request(c, 'GET', '/frpc/' + fid)[0] == 404)
 ok('DELETE', '/frps/' + sid, 202, template='/frps/{id}')
 wait('frps deleted', lambda: request(c, 'GET', '/frps/' + sid)[0] == 404)
+secret = ok('POST', '/auth/totp/setup', 200, {'password':'Initial-password-34!'})['secret']
+key = base64.b32decode(secret.upper() + '=' * (-len(secret) % 8))
+digest = hmac.new(key, struct.pack('>Q', int(time.time()) // 30), hashlib.sha1).digest()
+offset = digest[-1] & 15
+code = str((struct.unpack('>I', digest[offset:offset+4])[0] & 0x7fffffff) % 1000000).zfill(6)
+recovery = ok('POST', '/auth/totp/enable', 200, {'code':code})['codes']
+ok('POST', '/auth/totp/disable', 204, {'password':'Initial-password-34!', 'code':recovery[0]})
+new_password = 'Updated-api-password-49!'
+ok('POST', '/auth/password', 204, {'current_password':'Initial-password-34!', 'new_password':new_password})
+new_session = client()
+expect(new_session, 'POST', '/auth/login', 200, {'username':'admin', 'password':new_password})
 ok('POST', '/auth/logout', 204)
