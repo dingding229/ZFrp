@@ -5,10 +5,16 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"testing"
 	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/link"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -145,5 +151,97 @@ func TestFrpComponentQueuesSupervisorEventsAndCoalescesChanges(t *testing.T) {
 	raw, err := os.ReadFile(dir.Path("outbox", entries[0].Name()))
 	if err != nil || !bytes.Contains(raw, []byte("config.restored")) {
 		t.Fatalf("发送队列事件不对: %s, %v", raw, err)
+	}
+}
+
+// 真正的 link 在收到 welcome 前不能 Send。期间仅通知一次，验证不会等到每分钟的全量上报。
+func TestFrpStatusRetriesDuringWelcome(t *testing.T) {
+	t.Run("补发", func(t *testing.T) { testFrpStatusDuringWelcome(t, true) })
+	t.Run("停止", func(t *testing.T) { testFrpStatusDuringWelcome(t, false) })
+}
+
+func testFrpStatusDuringWelcome(t *testing.T, sendWelcome bool) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	hello, allowWelcome, received := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		var e protocol.Envelope
+		if err := wsjson.Read(ctx, conn, &e); err != nil || e.Type != protocol.TypeHello {
+			t.Errorf("没有收到 hello: %v (%s)", err, e.Type)
+			return
+		}
+		close(hello)
+		select {
+		case <-ctx.Done():
+			return
+		case <-allowWelcome:
+		}
+		welcome, _ := protocol.NewEnvelope("msg_welcome", protocol.TypeWelcome, "", protocol.Welcome{Protocol: protocol.MinVersion, NodeID: "nod_test", HeartbeatSeconds: 60})
+		if err := wsjson.Write(ctx, conn, welcome); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := wsjson.Read(ctx, conn, &e); err != nil || e.Type != protocol.TypeInstanceStatus {
+			t.Errorf("welcome 后未及时补发状态: %v (%s)", err, e.Type)
+			return
+		}
+		close(received)
+	}))
+	defer server.Close()
+	dir, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSON(dir.Path("identity.json"), map[string]string{"node_id": "nod_test", "secret": "test-credential"}); err != nil {
+		t.Fatal(err)
+	}
+	panelURL, _ := url.Parse(server.URL)
+	log := slog.New(slog.DiscardHandler)
+	l, err := link.New(link.Options{Log: log, Dir: dir, PanelURL: panelURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	components, err := newComponents(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := components[0].(*frpComponent)
+	c.Register(l)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, log, l, components, false) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("待重试的状态阻碍停机")
+		}
+	}()
+	select {
+	case <-hello:
+	case <-ctx.Done():
+		t.Fatal("未收到 hello")
+	}
+	c.supervisor.Changed()
+	// 给上报协程时间取出这个唯一信号并在离线状态下尝试发送。
+	select {
+	case <-time.After(3 * reportRetry):
+	case <-ctx.Done():
+		t.Fatal("等待延迟 welcome 超时")
+	}
+	if !sendWelcome {
+		return // cleanup 取消 ctx，此时仍在等待或重试，必须立即退出。
+	}
+	close(allowWelcome)
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal("welcome 后丢失了握手期间的状态变化")
 	}
 }

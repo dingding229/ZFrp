@@ -150,7 +150,11 @@ func TestInterruptedUnknownDirectoryTakeover(t *testing.T) {
 	t.Parallel()
 	for _, point := range []string{"quarantined", "create-staged"} {
 		t.Run("apply/"+point, func(t *testing.T) {
-			dir, _ := graveWithDirectory(t, stageRemoving, true, `{}`)
+			dir, prior := graveWithDirectory(t, stageRemoving, true, `{}`)
+			prior.CleanQuarantine = true // 新 apply 产生的隔离目录不受旧移除授权。
+			if err := writeJSON(filepath.Join(dir, "tombstones.json"), map[string]tombstone{unknownID: prior}); err != nil {
+				t.Fatal(err)
+			}
 			c := command(unknownID, protocol.KindFRPS, 2, frptest.Asset(t), obj{"bindAddr": "127.0.0.1", "bindPort": frptest.Port(t)})
 			runUntilKilled(t, dir, point, planned("cmd_new", protocol.TypeInstanceApply, c))
 			a := startAgent(t, dir)
@@ -178,6 +182,29 @@ func TestInterruptedUnknownDirectoryTakeover(t *testing.T) {
 			t.Fatalf("重发后应完成移除: %+v", tmb)
 		}
 		assertQuarantineGone(t, a.root())
+	})
+	t.Run("remove/buried", func(t *testing.T) {
+		dir, grave := graveWithDirectory(t, stageRemoving, true, `{}`)
+		c := protocol.InstanceRemove{InstanceID: unknownID, Seq: grave.Seq + 1}
+		runUntilKilled(t, dir, "buried", planned("cmd_new", protocol.TypeInstanceRemove, c))
+		q := filepath.Join(dir, "instances", quarantinePrefix+unknownID)
+		assertSavedLog(t, q)
+		a := startAgent(t, dir)
+		assertQuarantineGone(t, a.root())
+		if got := a.grave(unknownID); got.Stage != stageDone || got.Seq != c.Seq || got.CleanQuarantine {
+			t.Fatalf("重启应补完移除: %+v", got)
+		}
+		// 模拟后来一次接管留下的隔离目录，再重放早已完成的移除。
+		if err := os.MkdirAll(filepath.Join(q, "logs"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(q, "logs", "old.log"), []byte(savedLog), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, e := a.exec("cmd_new", protocol.TypeInstanceRemove, c); e != nil {
+			t.Fatal(e)
+		}
+		assertSavedLog(t, q)
 	})
 }
 
