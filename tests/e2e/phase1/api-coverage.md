@@ -26,7 +26,7 @@
 | PATCH | `/nodes/{id}` | 200；`api-success`（真实面板/agent） |
 | DELETE | `/nodes/{id}` | 204；`browser-offline`（真实面板，1440/360） |
 | POST | `/nodes/{id}/credential/revoke` | 204；`instance.TestE2EO2`（真实程序） |
-| POST | `/nodes/{id}/credential/rotate` | 202；`agents.py rotate`（真实面板/agent） |
+| POST | `/nodes/{id}/credential/rotate` | 202；`node.TestRotateRejects`（`d3f1553` 模块 HTTP）；`agents.py rotate`（`29fc4c8` 真实面板/agent） |
 | GET | `/nodes/{id}/orphans` | 200；`api-success`（真实面板/agent） |
 | DELETE | `/nodes/{id}/orphans/{instance_id}` | 202；`instance.TestE2EHybridDetach`（真实程序） |
 | POST | `/nodes/{id}/detach` | 204；`instance.TestE2EHybridDetach`（真实程序） |
