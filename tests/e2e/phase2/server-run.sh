@@ -112,6 +112,12 @@ if [[ $E2E_SUITE == typecheck ]]; then
     '
   exit 0
 fi
+if [[ $E2E_SUITE == upgrade-only ]]; then
+  run_bounded 900s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src:/src:ro" -v "$artifact:/artifacts:ro" \
+    -e ZFRP_E2E_BINARY=/artifacts/zfrp golang:1.27-alpine sh /src/tests/e2e/phase2/binary-upgrade.sh
+  exit 0
+fi
 if [[ $E2E_SUITE == backend-install ]]; then
   run_bounded 600s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
     --cpus 1.5 --memory 2g --memory-swap 2g -v "$src:/src:ro" -v "$artifact:/artifacts:ro" \
