@@ -96,7 +96,7 @@ func localTimezoneData(loc *time.Location, now time.Time) []byte {
 	type zone struct {
 		name string
 		off  int
-		dst bool
+		dst  bool
 	}
 	var zones []zone
 	var times []int64
