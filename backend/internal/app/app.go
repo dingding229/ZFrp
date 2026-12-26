@@ -190,6 +190,9 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, s
 	in.RegisterRenderer(protocol.KindFRPS, fs)
 	in.RegisterRenderer(protocol.KindFRPC, fc)
 	in.RegisterAssets(re)
+	if err := in.CheckUpgrade(context.Background()); err != nil {
+		return nil, nil, nil, fmt.Errorf("组装设备升级: %w", err)
+	}
 	fc.RegisterProxies(tu)
 	if err := lo.WireGateway(); err != nil {
 		return nil, nil, nil, err

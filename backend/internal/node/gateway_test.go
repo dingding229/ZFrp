@@ -289,7 +289,10 @@ func TestUpgradeBarrierExpiresWithoutApply(t *testing.T) {
 	if got := conn.recv(); got.ID != up {
 		t.Fatal(got)
 	}
-	conn.silent()
+	// A canceled websocket Read closes the connection; inspect persisted delivery state instead.
+	if got, next := status(p, stop), status(p, remove); got != "pending" || next != "pending" {
+		t.Fatalf("upgrade barrier let commands through: %s, %s", got, next)
+	}
 	if _, err := p.DB.Exec("UPDATE node_commands SET expires_at=1 WHERE id=?", up); err != nil {
 		t.Fatal(err)
 	}

@@ -527,7 +527,7 @@ func TestStopRestartAndRemove(t *testing.T) {
 	_, e = l.exec("cmd_g2", protocol.TypeInstanceApply, ghost)
 	wantCode(t, e, protocol.ErrStaleRevision)
 	_, e = l.exec("cmd_y", protocol.TypeInstanceUpgrade, obj{})
-	wantCode(t, e, protocol.ErrUnsupported)
+	wantCode(t, e, protocol.ErrInvalid)
 }
 
 // processes 统计命令行中含 text 的进程数。

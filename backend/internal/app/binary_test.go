@@ -396,7 +396,7 @@ func TestE2EStage3Restore(t *testing.T) {
 		}
 		return stat == 200 && json.Unmarshal(raw, &o) == nil && o.Nodes.Total == 2 && o.Nodes.Online == 2 && o.Frps.Total == 1 && o.Frps.Running == 1 && o.Frpc.Total == 1 && o.Frpc.Running == 1 && o.Tunnels.Total == 1 && o.Tunnels.Running == 1 && len(o.RecentEvents) > 0
 	})
-	s.call("POST", "/upgrades", obj{"version": "0.72.2", "instance_ids": []string{v.frpcID}, "allow_untested": true}, 409)
+	s.call("POST", "/upgrades", obj{"version": "999.999.999", "instance_ids": []string{v.frpcID}, "allow_untested": true}, 409)
 	if list := s.call("GET", "/upgrades", nil, 200); list["total"] != float64(0) {
 		t.Fatal("未知版本不应创建任务")
 	}
