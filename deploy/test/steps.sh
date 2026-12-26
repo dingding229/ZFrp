@@ -397,7 +397,8 @@ check_backend() {
 }
 
 check_web() {
-  in_node 'cd web; pnpm install --frozen-lockfile --store-dir /cache/pnpm; npm run type-check; npm run build'
+  in_node 'cd web; pnpm install --frozen-lockfile --store-dir /cache/pnpm; npm run type-check; npm run build
+    node --test src/views/tunnels/tunnelMerge.test.mjs'
 }
 
 check_all() { # 接口校验先行；后端与前端在同一次持锁内并行，各用一半资源
