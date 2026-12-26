@@ -55,7 +55,11 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 	}
 
 	got := collector{}
-	_, _, modules := build(config.Server{}, slog.New(slog.DiscardHandler), nil, nil, func() {})
+	hooks, err := restoreHooks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, modules := build(config.Server{}, slog.New(slog.DiscardHandler), nil, nil, hooks, func() {})
 	for _, m := range modules {
 		m.Routes(got)
 	}

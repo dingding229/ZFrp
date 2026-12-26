@@ -145,6 +145,11 @@ func New(d Deps) *Module {
 func (m *Module) RegisterRenderer(kind protocol.Kind, r Renderer) { m.renderers[kind] = r }
 func (m *Module) RegisterAssets(a AssetResolver)                  { m.assets = a }
 
+// CheckUpgrade is a side-effect-free readiness check for the release module.
+func (m *Module) CheckUpgrade(context.Context) error {
+	return apierr.NotImplemented("instance.upgrade")
+}
+
 func (m *Module) Upgrade(context.Context, store.Querier, string, string, string) (string, error) {
 	return "", apierr.NotImplemented("instance.upgrade")
 }

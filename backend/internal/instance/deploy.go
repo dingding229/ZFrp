@@ -31,8 +31,9 @@ const (
 
 // content 是 config_revisions.content_enc 解密后的内容。
 type content struct {
-	Config    string `json:"config"`
-	AuthToken string `json:"auth_token"`
+	Config      string `json:"config"`
+	AuthToken   string `json:"auth_token"`
+	AssetSHA256 string `json:"asset_sha256,omitempty"`
 }
 
 func contentContext(instanceID string, rev int64) string {
@@ -125,7 +126,7 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 	if !slices.Contains(n.Capabilities, string(r.Kind)) {
 		return apierr.Conflict("unsupported", "该节点的 agent 不支持运行 "+string(r.Kind))
 	}
-	asset, err := m.resolve(ctx, r.DesiredVersion, n) // 可能访问网络，不能放在事务中
+	asset, pinned, err := m.resolveDeployment(ctx, r, n)
 	if err != nil {
 		return err
 	}
@@ -139,6 +140,9 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 		}
 		if !cur.requested || cur.Deleting || cur.last.open() || cur.DesiredVersion != asset.Version {
 			return nil // 情况已变化，下一轮再处理
+		}
+		if pinned && (!cur.canReuseAsset() || cur.AppliedRevision != r.AppliedRevision) {
+			return nil // 运行状态或已应用的修订已变化，需要重新分辨安装路径。
 		}
 		out, err := m.renderers[cur.Kind].Render(ctx, tx, cur.ID)
 		if err != nil {
@@ -175,7 +179,7 @@ func (s Sync) applied(last revision) bool {
 
 func (m *Module) createRevision(ctx context.Context, tx store.Querier, cur row, asset protocol.Asset, out Rendered, digest string) (int64, error) {
 	rev := cur.LatestRevision + 1
-	raw, err := json.Marshal(content{Config: out.Config, AuthToken: out.AuthToken})
+	raw, err := json.Marshal(content{Config: out.Config, AuthToken: out.AuthToken, AssetSHA256: asset.SHA256})
 	if err != nil {
 		return 0, err
 	}
@@ -256,6 +260,40 @@ func (m *Module) revisionContent(ctx context.Context, q store.Querier, id string
 		return c, err
 	}
 	return c, json.Unmarshal(raw, &c)
+}
+
+type currentAssetResolver interface {
+	ResolveForCurrent(ctx context.Context, version, os, arch string) (protocol.Asset, error)
+}
+
+func (r row) canReuseAsset() bool {
+	return !r.restored && r.control == "" && r.DesiredState == protocol.DesiredRunning &&
+		r.ActualState == string(protocol.StateRunning) && r.ActualVersion == r.DesiredVersion && r.AppliedRevision > 0
+}
+
+func (m *Module) resolveDeployment(ctx context.Context, r row, n node.Node) (protocol.Asset, bool, error) {
+	if resolver, ok := m.assets.(currentAssetResolver); ok && r.canReuseAsset() {
+		c, err := m.revisionContent(ctx, m.DB, r.ID, r.AppliedRevision)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return protocol.Asset{}, false, err
+		}
+		if err == nil && c.AssetSHA256 == "" {
+			// 旧面板的基准版本使用编入程序的固定校验值。
+			if a, ok := frpbin.Baseline(r.ActualVersion, n.OS, n.Arch); ok {
+				c.AssetSHA256 = a.SHA256
+			}
+		}
+		if c.AssetSHA256 != "" {
+			a, err := resolver.ResolveForCurrent(ctx, r.DesiredVersion, n.OS, n.Arch)
+			if err == nil && a.SHA256 != c.AssetSHA256 {
+				err = apierr.Conflict("release_checksum_changed", "官方校验值与当前修订不一致")
+			}
+			return a, true, err
+		}
+	}
+	// 新安装、切换版本或无已知校验值时，仍须通过严格检查。
+	a, err := m.resolve(ctx, r.DesiredVersion, n)
+	return a, false, err
 }
 
 // resolve 取得下载地址与官方校验值。版本管理尚未实现时，使用内置的基准版本。

@@ -14,7 +14,6 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/agent"
 	"github.com/dingding229/ZFrp/backend/internal/agent/link"
 	"github.com/dingding229/ZFrp/backend/internal/app"
-	"github.com/dingding229/ZFrp/backend/internal/backup"
 	"github.com/dingding229/ZFrp/backend/internal/config"
 	"github.com/dingding229/ZFrp/backend/internal/logging"
 	"github.com/dingding229/ZFrp/backend/internal/version"
@@ -84,10 +83,6 @@ func runServer(ctx context.Context) error {
 	}
 }
 
-// The app integration owner supplies the same instance, release and alert
-// callbacks as online recovery. Until then the command fails closed.
-var offlineRestoreHooks backup.RestoreHooks
-
 func runOfflineRestore(ctx context.Context, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
 		return errors.New("用法：zfrp restore-offline <归档> [口令文件]")
@@ -123,7 +118,7 @@ func runOfflineRestore(ctx context.Context, args []string) error {
 		defer f.Close()
 		input = f
 	}
-	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input, offlineRestoreHooks); err != nil {
+	if err := app.RestoreOffline(ctx, cfg.DataDir, args[0], input); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stdout, "已离线恢复。启动面板后重新登录并检查设备凭证及进行中的操作；若原库无法读取，节点需要重新注册。确认后可停机清理数据目录中的 restore-previous-*。")

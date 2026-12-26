@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/alert"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
@@ -48,6 +49,10 @@ type Runner interface {
 
 // Run 运行面板直到 ctx 取消。
 func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
+	hooks, err := restoreHooks()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("创建数据目录: %w", err)
 	}
@@ -68,7 +73,10 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	applied, err := migrate(ctx, log, db, nil) // 备份模块合并后在此传入它的迁移前备份函数
+	applied, err := migrate(ctx, log, db, func(ctx context.Context) error {
+		_, err := backup.BeforeMigration(ctx, db, cfg.DataDir)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -85,7 +93,7 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	adminAuth, agentAuth, modules := build(cfg, log, db, box, func() { cancel(ErrRestart) })
+	adminAuth, agentAuth, modules := build(cfg, log, db, box, hooks, func() { cancel(ErrRestart) })
 	handler, err := httpapi.New(httpapi.Options{
 		Log: log, AdminAuth: adminAuth, AgentAuth: agentAuth, TrustedProxies: cfg.TrustedProxies, PublicURL: cfg.PublicURL,
 		WebDir: cfg.WebDir, Ready: db.PingContext, Modules: modules,
@@ -105,7 +113,7 @@ func migrate(ctx context.Context, log *slog.Logger, db *store.DB, backup func(co
 	switch {
 	case !upgrade:
 	case backup == nil:
-		log.Warn("数据库即将升级，但当前版本尚不支持迁移前自动备份")
+		return 0, errors.New("数据库需要升级，但未配置迁移前备份")
 	default:
 		log.Info("数据库需要升级，先备份")
 		if err := backup(ctx); err != nil {
@@ -135,7 +143,7 @@ var (
 )
 
 // build 按依赖顺序创建模块。依赖方向见 docs/architecture.md。
-func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module) {
+func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, hooks backup.RestoreHooks, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module) {
 	bus := events.NewBus()
 	l := func(name string) *slog.Logger { return log.With("module", name) }
 
@@ -148,10 +156,13 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 	tu := tunnel.New(tunnel.Deps{Log: l("tunnel"), DB: db, Secrets: box, Bus: bus, Audit: au, Servers: fs, Clients: fc, Instances: in, Gateway: no})
 	lo := logs.New(logs.Deps{Log: l("logs"), Instances: in, Gateway: no})
 	st := stats.New(stats.Deps{Log: l("stats"), DB: db, Bus: bus, Settings: se, Tunnels: tu, Gateway: no})
-	re := release.New(release.Deps{Log: l("release"), DB: db, Bus: bus, Audit: au, Settings: se, Instances: in, Gateway: no})
-	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st, Settings: se})
+	re := release.New(release.Deps{Log: l("release"), DB: db, Bus: bus, Audit: au, Settings: se, Instances: in, Gateway: no, Baseline: frpbin.Baseline, Upgrades: in})
 	ba := backup.New(backup.Deps{Log: l("backup"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se,
-		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart})
+		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart, SensitiveOperationConfirmer: au, RestoreHooks: hooks})
+	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Settings: se,
+		Orphans:     mapSource(in.OrphanInstances, func(v instance.OrphanRef) alert.OrphanRef { return alert.OrphanRef(v) }),
+		Deployments: mapSource(in.LatestDeployments, deploymentAlert), Backups: backupAlertSource(ba.LatestOutcome),
+		Upgrades: mapSource(re.UpgradeOutcomes, upgradeAlert)})
 	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, PublicURL: cfg.PublicURL})
 	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al})
 
@@ -202,8 +213,11 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	}
 	cancelRequests()
 	wg.Wait()
+	if shutdownErr != nil {
+		return shutdownErr
+	}
 	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
 		return cause
 	}
-	return shutdownErr
+	return nil
 }
