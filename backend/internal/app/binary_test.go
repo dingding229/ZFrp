@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -371,6 +373,23 @@ func waitAlertW3(s *binarySite, ruleType string, timeout time.Duration, generate
 	s.t.Errorf("真实输入未触发告警 %s", ruleType)
 }
 
+func (s *binarySite) holdSlowRequest() *bufio.Reader {
+	s.t.Helper()
+	conn, err := net.DialTimeout("tcp", s.addr, 5*time.Second)
+	mustW3(s.t, err)
+	s.t.Cleanup(func() { _ = conn.Close() })
+	mustW3(s.t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+	_, err = fmt.Fprintf(conn, "POST /api/v1/auth/login HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n", s.addr)
+	mustW3(s.t, err)
+	reader := bufio.NewReader(conn)
+	response, err := http.ReadResponse(reader, nil)
+	mustW3(s.t, err)
+	if response.StatusCode != http.StatusContinue {
+		s.t.Fatalf("未观测到慢请求开始读入请求体: HTTP %d", response.StatusCode)
+	}
+	return reader
+}
+
 func TestE2EStage3Restore(t *testing.T) {
 	s := binaryW3(t)
 	panel := s.panel()
@@ -461,9 +480,17 @@ func TestE2EStage3Restore(t *testing.T) {
 	_, err = part.Write(archive)
 	mustW3(t, err)
 	mustW3(t, form.Close())
+	// Keep an unrelated HTTP request in flight until the forced close at the
+	// end of the production drain window. The CLI must still restart in-process.
+	slow := s.holdSlowRequest()
 	status, raw := s.request("POST", "/api/v1/backups/restore", form.FormDataContentType(), &payload)
 	if status != 202 {
 		t.Fatalf("在线恢复 HTTP %d: %s", status, raw)
+	}
+	if _, err := slow.ReadByte(); err == nil {
+		t.Fatal("慢请求意外成功结束，而非停机超时后断开")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("停机超时后没有关闭慢请求")
 	}
 	frptest.Eventually(t, "在线恢复使旧会话失效并重启", func() bool { return s.status("/auth/me") == 401 })
 	s.login()
@@ -521,6 +548,10 @@ func TestE2EStage3Logs(t *testing.T) {
 	v := s.provision(oldToken)
 	frpsLogs := filepath.Join(v.frpsDir, "instances", v.frpsID, "logs", "frp.log")
 	frpcLogs := filepath.Join(v.frpcDir, "instances", v.frpcID, "logs", "frp.log")
+	adminBytes, err := os.ReadFile(filepath.Join(v.frpsDir, "instances", v.frpsID, "admin-password"))
+	mustW3(t, err)
+	if len(adminBytes) == 0 { t.Fatal("没有持久化管理口令") }
+
 	getLogs := func(id, marker string) []byte {
 		t.Helper()
 		var found []byte
@@ -532,7 +563,7 @@ func TestE2EStage3Logs(t *testing.T) {
 			}
 			return false
 		})
-		if bytes.Contains(found, []byte(oldToken)) || bytes.Contains(found, []byte(newToken)) {
+		if bytes.Contains(found, []byte(oldToken)) || bytes.Contains(found, []byte(newToken)) || bytes.Contains(found, adminBytes) {
 			t.Fatal("历史接口泄露轮换前后的 token")
 		}
 		return found
@@ -561,13 +592,16 @@ func TestE2EStage3Logs(t *testing.T) {
 	assertLive := func(ws *websocket.Conn, id, marker string) {
 		t.Helper()
 		raw := s.expectWS(ws, "event", "logs:"+id, marker)
-		if !bytes.Contains(raw, []byte("[REDACTED]")) || bytes.Contains(raw, []byte(oldToken)) || bytes.Contains(raw, []byte(newToken)) {
+		if !bytes.Contains(raw, []byte("[REDACTED]")) || bytes.Contains(raw, []byte(oldToken)) || bytes.Contains(raw, []byte(newToken)) || bytes.Contains(raw, adminBytes) {
 			t.Fatal("实时日志没有正确遮盖 token")
 		}
 	}
 	serverWS := live(v.frpsID)
 	appendLogs(frpsLogs, "w3-live-before-rotate", oldToken)
 	assertLive(serverWS, v.frpsID, "w3-live-before-rotate")
+	appendLogs(frpsLogs, "w3-admin-secret", string(adminBytes))
+	assertLive(serverWS, v.frpsID, "w3-admin-secret")
+	getLogs(v.frpsID, "w3-admin-secret")
 	beforeServer, beforeClient := s.synced(v.frpsID, 0), s.synced(v.frpcID, 0)
 	s.call("POST", "/frps/"+v.frpsID+"/rotate-token", obj{"auth_token": newToken}, 202)
 	s.synced(v.frpsID, beforeServer)
@@ -586,7 +620,7 @@ func TestE2EStage3Logs(t *testing.T) {
 	v.device.stop(t)
 	s.online(v.client.NodeID, false)
 	mustW3(t, os.Rename(frpcLogs, filepath.Join(filepath.Dir(frpcLogs), "frp.20260108-010203.log")))
-	s.launchAgent(v.frpcDir, "")
+	device := s.launchAgent(v.frpcDir, "")
 	s.online(v.client.NodeID, true)
 	s.expectWS(clientWS, "subscribed", "logs:"+v.frpcID, "")
 	s.traffic(v.trafficURL)
@@ -603,6 +637,42 @@ func TestE2EStage3Logs(t *testing.T) {
 	appendLogs(frpcLogs, "w3-frpc-old-value-after-restarts", oldToken)
 	assertLive(clientWS, v.frpcID, "w3-frpc-old-value-after-restarts")
 	s.traffic(v.trafficURL)
+	// Corrupt only the client registry, then restart the real agent. The old
+	// unredacted fixture is still on disk, so rebuilding from current token
+	// would be unsafe; the client can still serve traffic and frps still logs.
+	_ = clientWS.CloseNow()
+	device.stop(t)
+	s.online(v.client.NodeID, false)
+	secretsPath := filepath.Join(filepath.Dir(filepath.Dir(frpcLogs)), "log-secrets.json")
+	marker := []byte("{damaged log credential registry")
+	mustW3(t, os.WriteFile(secretsPath, marker, 0600))
+	s.launchAgent(v.frpcDir, "")
+	s.online(v.client.NodeID, true)
+	s.traffic(v.trafficURL)
+	failure := s.call("GET", "/instances/"+v.frpcID+"/logs", nil, 502)
+	if failure["error"].(map[string]any)["code"] != "log_secrets_unavailable" {
+		t.Fatalf("损坏后日志接口未报告凭据不可用: %v", failure)
+	}
+	ws := s.websocket()
+	s.expectWS(ws, "ready", "", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	topic := "logs:" + v.frpcID
+	mustW3(t, wsjson.Write(ctx, ws, obj{"type": "subscribe", "request_id": "w3-corrupt", "topics": []string{topic}}))
+	var reply struct {
+		Type, Topic string
+		Error       struct{ Code string }
+	}
+	mustW3(t, wsjson.Read(ctx, ws, &reply))
+	if reply.Type != "error" || reply.Topic != topic || reply.Error.Code != "log_secrets_unavailable" {
+		t.Fatalf("损坏后实时日志未拒绝订阅: %+v", reply)
+	}
+	got, err := os.ReadFile(secretsPath)
+	mustW3(t, err)
+	if !bytes.Equal(got, marker) {
+		t.Fatal("损坏的历史文件被当前凭据覆盖")
+	}
+	getLogs(v.frpsID, "w3-old-value-after-rotate")
 }
 
 func TestE2EStage3BeforeMigration(t *testing.T) {

@@ -2,7 +2,6 @@ package supervisor
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -45,7 +44,7 @@ type instance struct {
 	notes   []protocol.Event
 	wake    chan struct{}
 
-	logSecrets atomic.Pointer[[]string] // immutable snapshots for log readers
+	logSecrets atomic.Pointer[logSecretsState] // immutable snapshots for log readers
 
 	// mu 只保护快照，绝不在持有时做耗时操作。
 	mu       sync.Mutex
@@ -137,9 +136,7 @@ func (i *instance) load() error {
 	if err := readJSON(i.path("state.json"), &i.st); err != nil {
 		return err
 	}
-	if err := i.rememberLogSecrets(source{}, endpoint{}); err != nil {
-		i.s.Log.Warn("无法登记历史日志凭据", "instance", i.id, "error", err)
-	}
+	i.recordLogSecrets(source{}, endpoint{})
 	for _, d := range []string{"candidate", trashPrefix + "current", trashPrefix + "previous"} {
 		if err := os.RemoveAll(i.path(d)); err != nil {
 			i.s.Log.Warn("残留目录无法删除", "instance", i.id, "path", d, "error", err)
@@ -479,7 +476,7 @@ func (i *instance) running(ctx context.Context) {
 	i.publish(protocol.StateRunning, "")
 	if i.st.Kind == protocol.KindFRPC {
 		if p, err := i.proc.admin.proxies(ctx); err == nil {
-			clean := i.cur.cleaner()
+			clean := i.cur.cleaner(i.proc.admin.secrets()...)
 			for n := range p {
 				p[n].Error = clean(p[n].Error)
 			}
@@ -511,7 +508,7 @@ func (i *instance) failed(msg string) {
 
 func (i *instance) exitReason() string {
 	msg := i.proc.exit
-	if out := i.cur.clean(i.proc.out.String()); out != "" {
+	if out := i.cur.cleaner(i.proc.admin.secrets()...)(i.proc.out.String()); out != "" {
 		msg += "：" + out
 	}
 	return msg
@@ -519,13 +516,20 @@ func (i *instance) exitReason() string {
 
 // ---------- 进程 ----------
 
-// startProcess 用 current 中的配置启动进程，每次使用新的本地端口与口令。
+// startProcess 使用每次启动分配的本地端口、实例持久口令和 current 中的配置。
 func (i *instance) startProcess() error {
 	port, err := i.s.pickPort(i.cur.usedPorts())
 	if err != nil {
 		return err
 	}
-	admin := endpoint{Port: port, User: "zfrp", Password: rand.Text()}
+	if i.logSecrets.Load() == nil {
+		i.recordLogSecrets(source{}, endpoint{})
+	}
+	password, err := i.loadAdminPassword()
+	if err != nil {
+		return err
+	}
+	admin := endpoint{Port: port, User: localAdminUser, Password: password}
 	if err := i.writeConfig("current", "current", *i.cur, admin); err != nil {
 		return err
 	}
@@ -587,9 +591,7 @@ func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint)
 	if dir == "candidate" {
 		admin = endpoint{} // verify 使用占位口令，从不用于已启动的进程。
 	}
-	if err := i.rememberLogSecrets(src, admin); err != nil {
-		return err
-	}
+	i.recordLogSecrets(src, admin)
 	return writeFile(i.path(dir, "config.json"), raw)
 }
 

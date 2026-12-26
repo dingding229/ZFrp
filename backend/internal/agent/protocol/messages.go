@@ -255,8 +255,9 @@ const TypeLogsEnded Type = "logs.ended"
 const LogsReadFailed = "log_read_failed"
 
 type LogsEnded struct {
-	SubscriptionID string `json:"subscription_id"`
-	Code           string `json:"code"`
+	SubscriptionID string    `json:"subscription_id"`
+	Code           string    `json:"code"`
+	Reason         ErrorCode `json:"reason,omitempty"` // 可选的已知原因；旧面板仍按 code 停止订阅
 }
 
 type CredentialRotate struct{}

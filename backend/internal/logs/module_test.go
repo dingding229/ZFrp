@@ -536,3 +536,29 @@ func TestBufferedCoverageLossAndReconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestLogSecretsUnavailableTerminatesWithSafeReason(t *testing.T) {
+	m, g := fixture(t)
+	notices := make(chan realtime.LogNotice, 2)
+	stop, err := m.StreamLogs(t.Context(), "ins", func(n realtime.LogNotice) { notices <- n })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	sub := take(t, g.calls)
+	sub.reply <- answer{}
+	if !take(t, notices).Ready {
+		t.Fatal("subscription not ready")
+	}
+	ended := protocol.LogsEnded{SubscriptionID: sub.data.(protocol.LogsSubscribe).SubscriptionID, Code: protocol.LogsReadFailed, Reason: protocol.ErrLogSecretsUnavailable}
+	e, err := protocol.NewEnvelope("ended", protocol.TypeLogsEnded, "", ended)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ended(t.Context(), "node-one", e); err != nil {
+		t.Fatal(err)
+	}
+	if got := apierr.From(take(t, notices).Err); got.Code != string(protocol.ErrLogSecretsUnavailable) || !strings.Contains(got.Message, "历史日志凭据") {
+		t.Fatal(got)
+	}
+}

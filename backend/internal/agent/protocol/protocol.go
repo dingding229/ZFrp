@@ -145,6 +145,8 @@ const (
 	ErrExpired ErrorCode = "expired"
 )
 
+const ErrLogSecretsUnavailable ErrorCode = "log_secrets_unavailable"
+
 type Error struct {
 	Code    ErrorCode `json:"code"`
 	Message string    `json:"message"` // 已脱敏
