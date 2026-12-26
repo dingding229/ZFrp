@@ -205,7 +205,11 @@ watch(
       @expand="collapsed = false"
     >
       <div class="brand-box" :class="{ 'brand-box-collapsed': collapsed }">
-        <RouterLink to="/" class="brand-link" aria-label="ZFrp 管理面板 首页">
+        <RouterLink
+          to="/"
+          class="brand-link"
+          :aria-label="collapsed ? 'ZFrp 管理面板 首页' : undefined"
+        >
           <span class="brand-mark" aria-hidden="true">ZF</span>
           <span v-if="!collapsed" class="brand-text">
             <strong>ZFrp</strong>

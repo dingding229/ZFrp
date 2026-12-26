@@ -319,13 +319,13 @@ onMounted(() => {
               :disabled="!hasChanges"
             >
               <template #icon>
-                <NIcon :component="Save" />
+                <NIcon :component="Save" aria-hidden="true" />
               </template>
               保存设置
             </NButton>
             <NButton :disabled="!hasChanges || saving" @click="resetForm">
               <template #icon>
-                <NIcon :component="RotateCcw" />
+                <NIcon :component="RotateCcw" aria-hidden="true" />
               </template>
               重置更改
             </NButton>

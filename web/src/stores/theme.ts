@@ -57,6 +57,7 @@ export const useThemeStore = defineStore('theme', () => {
         inputColor: dark ? '#0f172a' : '#ffffff',
         borderColor: dark ? '#1f2937' : '#e2e8f0',
         dividerColor: dark ? '#1f2937' : '#e2e8f0',
+        textColor3: dark ? '#94a3b8' : '#575d66',
         borderRadius: '6px',
         borderRadiusSmall: '4px',
         fontFamily:
@@ -89,6 +90,12 @@ export const useThemeStore = defineStore('theme', () => {
         tabTextColorActiveLine: dark ? '#60a5fa' : '#2563eb',
         tabTextColorHoverLine: dark ? '#93c5fd' : '#1d4ed8',
         barColor: dark ? '#60a5fa' : '#2563eb',
+      },
+      Tag: {
+        textColorSuccess: dark ? '#4ade80' : '#14532d',
+      },
+      Empty: {
+        textColor: dark ? '#94a3b8' : '#575d66',
       },
       Button: {
         colorPrimary: '#2563eb',

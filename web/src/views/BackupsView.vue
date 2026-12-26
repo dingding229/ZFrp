@@ -130,7 +130,7 @@ onUnmounted(() => {
       <template #actions>
         <NButton type="primary" @click="openCreateBackupModal">
           <template #icon>
-            <NIcon :component="Plus" />
+            <NIcon :component="Plus" aria-hidden="true" />
           </template>
           立即备份
         </NButton>
@@ -144,7 +144,7 @@ onUnmounted(() => {
       class="restore-uncertain-banner"
     >
       <template #icon>
-        <NIcon :component="HelpCircle" />
+        <NIcon :component="HelpCircle" aria-hidden="true" />
       </template>
       <div class="restore-uncertain-banner-body">
         <span>

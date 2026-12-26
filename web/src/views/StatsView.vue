@@ -400,7 +400,7 @@ onUnmounted(() => {
       <template #actions>
         <NButton size="small" :loading="loading" @click="refreshAll">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           刷新
         </NButton>
@@ -409,7 +409,7 @@ onUnmounted(() => {
 
     <NAlert v-if="settingsLoadFailed && granularity === 'day'" type="warning" class="tz-banner">
       <template #icon>
-        <NIcon :component="Clock" />
+        <NIcon :component="Clock" aria-hidden="true" />
       </template>
       <span>
         未能读取面板设置中的时区，按天统计暂按浏览器本地时区（<strong class="mono">{{ tzInfo.timeZone }}</strong>）对齐，可能与服务端按面板时区切分的自然日存在偏差。
@@ -418,7 +418,7 @@ onUnmounted(() => {
 
     <NAlert v-else type="info" class="tz-banner">
       <template #icon>
-        <NIcon :component="Clock" />
+        <NIcon :component="Clock" aria-hidden="true" />
       </template>
       <span>
         统计时区说明：当前图表按
@@ -430,7 +430,7 @@ onUnmounted(() => {
 
     <NAlert type="default" class="tz-banner">
       <template #icon>
-        <NIcon :component="Info" />
+        <NIcon :component="Info" aria-hidden="true" />
       </template>
       <div class="method-note">
         <div class="method-note-head">
@@ -444,7 +444,7 @@ onUnmounted(() => {
           >
             {{ showTrafficMethodNote ? '收起说明' : '查看详情' }}
             <template #icon>
-              <NIcon :component="showTrafficMethodNote ? ChevronUp : ChevronDown" />
+              <NIcon :component="showTrafficMethodNote ? ChevronUp : ChevronDown" aria-hidden="true" />
             </template>
           </NButton>
         </div>
