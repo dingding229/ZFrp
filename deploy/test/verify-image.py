@@ -1,0 +1,63 @@
+"""Verify the two Linux OCI images without starting either of them."""
+import json
+import struct
+import sys
+import tarfile
+
+MACHINE = {"amd64": 62, "arm64": 183, "arm": 40}
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+with tarfile.open(sys.argv[1]) as archive:
+    def blob(descriptor):
+        return archive.extractfile("blobs/" + descriptor["digest"].replace(":", "/"))
+
+    def read_json(descriptor):
+        with blob(descriptor) as stream:
+            return json.load(stream)
+
+    index = json.load(archive.extractfile("index.json"))
+    manifests = {m["platform"]["architecture"]: m for m in index["manifests"]
+                 if m.get("platform", {}).get("os") == "linux"}
+    check(manifests.keys() == {"amd64", "arm64"}, "expected linux/amd64 and linux/arm64")
+    for arch, descriptor in sorted(manifests.items()):
+        manifest = read_json(descriptor)
+        config = read_json(manifest["config"])
+        check((config["os"], config["architecture"], config["config"]["User"]) ==
+              ("linux", arch, "10001:10001"), "incorrect platform or user")
+        files = {}
+        for layer in manifest["layers"]:
+            with blob(layer) as stream, tarfile.open(fileobj=stream, mode="r|*") as fs:
+                for info in fs:
+                    name = info.name.removeprefix("./")
+                    if name.startswith("app/web/assets/") and name.endswith(".js") and info.size:
+                        files["frontend javascript"] = True
+                    if name.startswith("app/agents/") or name == "usr/local/bin/zfrp":
+                        if info.issym():
+                            files[name] = info.linkname
+                        else:
+                            data = fs.extractfile(info).read(20)
+                            check(data[:4] == b"\x7fELF" and data[5] == 1 and info.mode & 0o111,
+                                  f"{name} isn't a little-endian executable ELF")
+                            files[name] = struct.unpack_from("<H", data, 18)[0]
+                    if name in ("data", "var/lib/zfrp-agent"):
+                        files[name] = (info.uid, info.gid, info.mode)
+                    if info.size and name in ("app/web/index.html", "etc/ssl/certs/ca-certificates.crt",
+                                              "usr/share/zoneinfo/America/New_York"):
+                        files[name] = True
+        check(files["usr/local/bin/zfrp"] == MACHINE[arch], "incorrect panel executable architecture")
+        for agent, machine in MACHINE.items():
+            value = files[f"app/agents/zfrp-linux-{agent}"]
+            if value == "/usr/local/bin/zfrp":
+                value = files["usr/local/bin/zfrp"]
+            check(value == machine, f"incorrect {agent} agent architecture")
+        for directory in ("data", "var/lib/zfrp-agent"):
+            check(files[directory] == (10001, 10001, 0o700), f"incorrect permissions: {directory}")
+        for asset in ("app/web/index.html", "frontend javascript", "etc/ssl/certs/ca-certificates.crt",
+                      "usr/share/zoneinfo/America/New_York"):
+            check(files.get(asset), f"missing image resource: {asset}")
+        print(f"linux/{arch}: OCI manifest, executable architectures (amd64/arm64/arm), assets and permissions verified")

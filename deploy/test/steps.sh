@@ -398,9 +398,12 @@ down() {
 clean() {
   local name
   down
+  remove_owned container "$prefix-agent-1"
+  remove_owned volume "${prefix}_agent"
   for name in go node version; do remove_owned container "$prefix-$name"; done
   remove_owned volume "$prefix-web"
   remove_owned image "$image"
+  remove_owned image "$prefix:old"
   remove_builder
   check_task # 删除前再确认一次
   rm -rf --one-file-system -- "${dir:?}"
@@ -416,7 +419,8 @@ check_api() {
 }
 
 check_backend() {
-  in_go 'test -z "$(gofmt -l .)" || { echo "以下文件未格式化："; gofmt -l .; exit 1; }
+  in_go 'apk add --no-cache curl wget
+    test -z "$(gofmt -l .)" || { echo "以下文件未格式化："; gofmt -l .; exit 1; }
     go mod tidy -diff
     go vet ./...
     go build ./...
@@ -437,6 +441,9 @@ check_backend() {
       printf "%s\n%s\n" "失败：以下 Go 二进制联调用例被跳过：" "$skipped"
       exit 1
     fi
+    for test in TestInstallScript TestInstallCommandRefusesDowngrade TestInstallScriptRejectsDownload; do
+      grep -qE "^--- PASS: $test \\(" "$e2e_dir/tests.log" || { echo "失败：$test 未通过或没有运行" >&2; exit 1; }
+    done
     test "$rc" -eq 0 && test "$count" -gt 0'
 }
 
@@ -689,10 +696,51 @@ main() {
       require_own image "$image"
       ensure_builder
       lock_build
-      docker buildx build --builder "$builder" --load "${labels[@]}" -t "$image" -f "$src/deploy/Dockerfile" "$src"
+      timeout "$check_timeout" docker buildx build --builder "$builder" --load "${labels[@]}" -t "$image" -f "$src/deploy/Dockerfile" "$src"
       unlock_build
       docker image inspect -f '镜像大小：{{.Size}} 字节' "$image"
-      run_temp version "$image" version
+      run_temp version --cpus 0.5 --memory 128m "$image" version
+      ;;
+    image-platforms)
+      ensure_builder
+      lock_build
+      timeout "$check_timeout" docker buildx build --builder "$builder" --platform linux/amd64,linux/arm64 \
+        --provenance=false --output "type=oci,dest=$src/platforms.tar" -f "$src/deploy/Dockerfile" "$src"
+      timeout 120 python3 "$src/deploy/test/verify-image.py" "$src/platforms.tar"
+      rm -f -- "$src/platforms.tar"
+      unlock_build
+      ;;
+    install-smoke)
+      require_own image "$image"
+      old="$prefix:old"
+      if [ -f "$src/deploy/test/o5-baseline.tar" ]; then
+        require_own image "$old"
+        ensure_builder
+        lock_build
+        mkdir "$src/old"
+        tar --no-same-owner -xf "$src/deploy/test/o5-baseline.tar" -C "$src/old"
+        rm -f -- "$src/deploy/test/o5-baseline.tar"
+        timeout "$check_timeout" docker buildx build --builder "$builder" --load "${labels[@]}" \
+          -t "$old" -f "$src/deploy/Dockerfile" "$src/old"
+        unlock_build
+      else
+        old=
+      fi
+      require_own container "$prefix-panel-1"
+      require_own network "${prefix}_default"
+      require_own volume "${prefix}_data"
+      require_own container "$prefix-agent-1"
+      require_own volume "${prefix}_agent"
+      assign_port
+      # 复用当前任务的资源名，但不能覆盖已有的测试数据。
+      for name in "$prefix-panel-1" "$prefix-agent-1"; do
+        ! docker container inspect "$name" >/dev/null 2>&1 || fail "请先清理本任务已有的容器：$name"
+      done
+      for name in "${prefix}_data" "${prefix}_agent"; do
+        ! docker volume inspect "$name" >/dev/null 2>&1 || fail "请先清理本任务已有的数据卷：$name"
+      done
+      timeout 240 bash "$src/deploy/test/install-smoke.sh" "$src" "$prefix" "$ident" \
+        "$(cat "$dir/port")" "$image" "$old"
       ;;
     up)
       require_own container "$prefix-panel-1"
