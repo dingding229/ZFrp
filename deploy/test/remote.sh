@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest"
+steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-quick o6-short o6-soak o6-status o6-wait o6-report o6-stop"
 
 usage() {
   cat >&2 <<EOF
@@ -29,6 +29,15 @@ usage() {
   down     停止面板与测试设备并删除测试数据
   clean    删除本任务在服务器上的全部内容
   selftest 检查清理的边界：不会影响名称相近的其他任务
+  o6-fmt / o6-build   服务器格式化 / 构建规模测试专用程序
+  o6-scale           运行规模测试并输出结果；先执行 image、o6-build
+  o6-profile         分析本次规模测试的面板空闲 CPU 剖析（在服务器执行）
+  o6-quick           运行 3 分钟混合冒烟；先执行 image、o6-build
+  o6-short / o6-soak  启动 30 分钟 / 24 小时混合连续运行；先执行 image、o6-build
+  o6-status          查看运行状态与最近采样
+  o6-wait            等待容器自然结束并输出报告，不取消正在运行的测试
+  o6-report          下载报告（不含数据库与凭证）至 tests/load/results/
+  o6-stop            删除本次负载测试容器和数据；请先下载报告
 EOF
   exit 2
 }
@@ -131,9 +140,13 @@ sync_up() {
 
 if [ "$1" = init ]; then on_server init; shift; fi
 [ $# -gt 0 ] || exit 0
+# Read-only status/wait remain available while check or image holds the task lock.
+if [ "$#" = 1 ]; then
+  case $1 in o6-status | o6-wait) on_server "$1"; exit ;; esac
+fi
 case $1 in
   claim) on_server claim; shift ;;
-  down | clean | logs) on_server verify ;; # 没有任务标记就退出，不会新建
+  down | clean | logs | o6-status | o6-wait | o6-report | o6-stop) on_server verify ;; # 没有任务标记就退出，不会新建
   *) on_server open ;;
 esac
 [ $# -gt 0 ] || exit 0
@@ -143,12 +156,20 @@ synced=
 for step in "$@"; do
   case $step in
     init | claim) echo "$step 只能放在最前面" >&2; exit 2 ;;
-    clean | down | logs) ;;
+    clean | down | logs | o6-status | o6-wait | o6-report | o6-stop) ;;
     *) if [ -z "$synced" ]; then sync_up; synced=1; fi ;;
   esac
   echo "== $step ($task)"
-  on_server "$step"
   case $step in
+    o6-report)
+      mkdir -p tests/load/results
+      remote "bash -s -- o6-report '$root' '$task' '$owner' '$run' ''" <deploy/test/steps.sh |
+        tar -C tests/load/results -xzf -
+      continue ;;
+    *) on_server "$step" ;;
+  esac
+  case $step in
+    o6-fmt) remote "cd '$dir/src.$run' && tar -czf - tests/load/*.go" | tar -xzf - ;;
     gen) remote "tar -C '$dir/src.$run' -czf - backend/go.mod backend/go.sum web/pnpm-lock.yaml web/src/api/schema.d.ts" | tar -xzf - ;;
     fmt) remote "tar -C '$dir/src.$run' -czf - -T '$dir/src.$run/.fmt.list'" | tar -xzf - ;; # 列表为空时得到空归档
     clean)

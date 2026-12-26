@@ -81,6 +81,10 @@ func (m *Module) lookupInstance(ctx context.Context, q store.Querier, id string)
 	return source.Lookup(ctx, q, id)
 }
 
+type statusClients interface {
+	StatusClientIDs(context.Context, store.Querier, string) ([]string, error)
+}
+
 func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.InstanceStatus) error {
 	reports := map[string]protocol.InstanceReport{}
 	for _, r := range s.Instances {
@@ -88,24 +92,26 @@ func (m *Module) applyStatus(ctx context.Context, nodeID string, s protocol.Inst
 			reports[r.InstanceID] = r
 		}
 	}
-	if s.Full {
-		clients, err := m.Clients.List(ctx)
-		if err != nil {
-			if apierr.From(err).Status == 501 {
-				return nil
-			}
-			return err
-		}
-		for _, c := range clients {
-			if c.NodeID == nodeID {
-				if _, ok := reports[c.ID]; !ok {
-					reports[c.ID] = protocol.InstanceReport{InstanceID: c.ID, State: protocol.StateStopped}
-				}
-			}
-		}
+	clients, scoped := m.Clients.(statusClients)
+	if s.Full && !scoped {
+		return nil // The interfaces-only frpc implementation cannot list real instances.
 	}
 	changed := map[string]bool{}
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if s.Full {
+			ids, err := clients.StatusClientIDs(ctx, tx, nodeID)
+			if err != nil {
+				if apierr.From(err).Status == 501 {
+					return nil
+				}
+				return err
+			}
+			for _, id := range ids {
+				if _, ok := reports[id]; !ok {
+					reports[id] = protocol.InstanceReport{InstanceID: id, State: protocol.StateStopped}
+				}
+			}
+		}
 		for clientID, report := range reports {
 			client, err := m.Clients.Get(ctx, tx, clientID)
 			if err != nil {

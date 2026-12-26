@@ -400,10 +400,22 @@ down() {
 clean() {
   local name
   down
+  if [ "$task" = o6 ]; then
+    remove_owned container "$prefix-load"
+    remove_owned container "$prefix-image-audit"
+  fi
   for name in go node version; do remove_owned container "$prefix-$name"; done
   remove_owned volume "$prefix-web"
   remove_owned image "$image"
   remove_owned image "$prefix:old"
+  if [ "$task" = o6 ]; then
+    # Rebuilding :test can leave the previous image untagged. Remove only the
+    # image IDs carrying both this task and this worktree's ownership label.
+    local previous
+    previous=$(timeout 20 docker image ls --quiet --no-trunc --filter dangling=true \
+      --filter "label=zfrp.task=$task" --filter "label=zfrp.owner=$ident")
+    for name in $previous; do remove_owned image "$name"; done
+  fi
   remove_builder
   check_task # 删除前再确认一次
   rm -rf --one-file-system -- "${dir:?}"
@@ -468,9 +480,15 @@ check_all() { # 接口校验先行；后端与前端在同一次持锁内并行�
   web=$!
   wait "$backend" || { echo "失败：backend" >&2; rc=1; }
   wait "$web" || { echo "失败：web" >&2; rc=1; }
+  rm -f -- "$dir/o6-check.log"
+  if [ "$rc" = 0 ]; then
+    set_limits 2 3g
+    in_go 'sh /src/tests/load/build.sh check' >"$dir/o6-check.log" 2>&1 || rc=1
+  fi
   unlock_build
   echo "-- backend"; cat "$dir/backend.log"
   echo "-- web"; cat "$dir/web.log"
+  if [ -f "$dir/o6-check.log" ]; then echo '-- O6 simulator'; cat "$dir/o6-check.log"; fi
   return "$rc"
 }
 
@@ -652,6 +670,36 @@ selftest() {
 
 # ---------- 入口 ----------
 
+o6_status_readonly() {
+  [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+  check_task
+  [ ! -L "$dir/o6-run" ] || fail 'unexpected O6 data directory symlink'
+  local found cid file path
+  found=$(inspect_owned container "$prefix-load") || { echo 'No O6 load container'; return; }
+  [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
+  cid=${found%% *}
+  timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} user={{.Config.User}} nano_cpus={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}' "$cid"
+  timeout 10 docker logs --tail 12 "$cid" 2>&1
+  for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
+    path="$dir/o6-run/$file"
+    [ ! -L "$path" ] || fail 'unexpected report symlink'
+    if [ -f "$path" ]; then
+      if [ "$file" = samples.jsonl ]; then tail -n 1 "$path"; else cat "$path"; fi
+    fi
+  done
+}
+
+o6_wait_readonly() {
+  [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+  check_task
+  local found status
+  found=$(inspect_owned container "$prefix-load") || fail 'no O6 load container'
+  [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
+  status=$(timeout 25h docker wait "${found%% *}") || fail 'O6 wait failed or timed out'
+  o6_status_readonly
+  [ "$status" = 0 ] || fail "O6 exited with status $status"
+}
+
 main() {
   step=$1 root=$2 task=$3 owner=$4 run=$5 want_port=${6:-}
   check_args
@@ -667,6 +715,8 @@ main() {
     open) open_task; return ;;
     claim) claim_task; return ;;
     verify) check_task; return ;; # 清理类步骤使用：只核对，不建立任务
+    o6-status) o6_status_readonly; return ;;
+    o6-wait) o6_wait_readonly; return ;;
   esac
   # 连接中断会让写输出失败。忽略 SIGPIPE，使脚本走正常的退出流程，在仍持有各把锁时停掉未结束的临时容器。
   trap '' PIPE
@@ -676,6 +726,34 @@ main() {
   trap 'stop_temp || true' EXIT
 
   case $step in
+    o6-build | o6-profile | o6-scale | o6-quick | o6-short | o6-soak)
+      . "$src/tests/load/runner.sh" ;;
+  esac
+  case $step in
+    o6-fmt)
+      [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+      lock_light
+      in_go 'gofmt -w /src/tests/load/*.go' ;;
+    o6-build) o6_build ;;
+    o6-profile) o6_profile ;;
+    o6-scale) o6_start scale 30m; o6_wait_scale ;;
+    o6-quick) o6_start soak 3m ;;
+    o6-short) o6_start soak 30m ;;
+    o6-soak) o6_start soak 24h ;;
+    o6-report | o6-stop)
+      [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+      case $step in
+        o6-report)
+          [ ! -L "$dir/o6-run" ] && cd "$dir/o6-run"
+          reports=()
+          for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
+            if [ -f "$file" ] && [ ! -L "$file" ]; then reports+=("$file"); fi
+          done
+          [ "${#reports[@]}" -gt 0 ] || fail 'no O6 reports yet'
+          tar -czf - "${reports[@]}" ;;
+        o6-stop) remove_owned container "$prefix-load"; remove_tree o6-run ;;
+      esac ;;
+
     sync-begin) mkdir "$dir/stage.$run" ;;
     sync-commit) sync_commit ;;
     gen)
