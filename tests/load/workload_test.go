@@ -1,0 +1,54 @@
+package main
+
+import (
+	"testing"
+
+	p "github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+)
+
+func TestGrowthRejectsSparseAndSteadyIncrease(t *testing.T) {
+	rows := make([]map[string]uint64, 1380)
+	for i := range rows {
+		rows[i] = map[string]uint64{"metric": uint64(i / 230)}
+	}
+	if sustainedGrowth(rows, "metric", 5) {
+		t.Fatal("rise within tolerance counted as a leak")
+	}
+	if !sustainedGrowth(rows, "metric", 3) {
+		t.Fatal("sustained rise missed")
+	}
+	if !sustainedGrowth(rows[:1300], "metric", 5) {
+		t.Fatal("incomplete sample set passed")
+	}
+	for i := range rows {
+		rows[i]["metric"] = 1
+		if i >= 460 && i < 690 {
+			rows[i]["metric"] = 1000
+		}
+	}
+	if sustainedGrowth(rows, "metric", 3) {
+		t.Fatal("transient peak counted as a leak")
+	}
+}
+
+func TestSimulatorApplyRetryDoesNotExecuteTwice(t *testing.T) {
+	s := simulator{instances: map[string]p.InstanceReport{}, results: map[string]p.Envelope{}}
+	cfg := p.InstanceApply{InstanceID: "load-i", Kind: p.KindFRPC, Revision: 1, Seq: 1, DesiredState: p.DesiredRunning, Asset: p.Asset{Version: "0.72.1"}, Config: `{"proxies":[{"name":"load-t","type":"tcp","remotePort":20000}]}`, AuthToken: "test-only"}
+	cfg.Digest = p.ConfigDigest(cfg.Kind, cfg.Asset.Version, cfg.Config, cfg.AuthToken)
+	command, err := p.NewEnvelope("test-command", p.TypeInstanceApply, "", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.command(command, nil)
+	if err != nil || first.Error != nil {
+		t.Fatalf("first apply: %v, %v", err, first.Error)
+	}
+	second, err := s.command(command, nil)
+	if err != nil || second.ID != first.ID || s.applies.Load() != 1 {
+		t.Fatalf("duplicate command executed: %v, %v", second.ID, err)
+	}
+	v, err := p.Decode[p.ApplyResult](first)
+	if err != nil || v.Report.State != p.StateRunning || len(v.Report.Proxies) != 1 || v.Report.Proxies[0].Name != "load-t" {
+		t.Fatalf("bad report: %+v, %v", v, err)
+	}
+}

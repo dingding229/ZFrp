@@ -398,6 +398,10 @@ down() {
 clean() {
   local name
   down
+  if [ "$task" = o6 ]; then
+    remove_owned container "$prefix-load"
+    remove_owned container "$prefix-image-audit"
+  fi
   for name in go node version; do remove_owned container "$prefix-$name"; done
   remove_owned volume "$prefix-web"
   remove_owned image "$image"
@@ -420,6 +424,7 @@ check_backend() {
     go mod tidy -diff
     go vet ./...
     go build ./...
+    sh /src/tests/load/build.sh check
     # TestE2E 前缀为真实二进制联调，模块可在自己的目录添加。临时路径每次不同，
     # 读取该变量的包不复用联调结果缓存，未读取的普通测试仍可复用缓存。
     e2e_dir=$(mktemp -d)
@@ -669,6 +674,43 @@ main() {
   trap 'stop_temp || true' EXIT
 
   case $step in
+    o6-build | o6-scale | o6-short | o6-soak)
+      . "$src/tests/load/runner.sh" ;;
+  esac
+  case $step in
+    o6-fmt)
+      [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+      lock_light
+      in_go 'gofmt -w /src/tests/load/*.go' ;;
+    o6-build) o6_build ;;
+    o6-scale) o6_start scale 30m; o6_wait_scale ;;
+    o6-short) o6_start soak 30m ;;
+    o6-soak) o6_start soak 24h ;;
+    o6-status | o6-report | o6-stop)
+      [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+      case $step in
+        o6-status)
+          require_own container "$prefix-load"
+          timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$prefix-load"
+          timeout 10 docker logs --tail 12 "$prefix-load" 2>&1
+          for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
+            path="$dir/o6-run/$file"
+            [ ! -L "$path" ] || fail 'unexpected report symlink'
+            if [ -f "$path" ]; then
+              if [ "$file" = samples.jsonl ]; then tail -n 1 "$path"; else cat "$path"; fi
+            fi
+          done ;;
+        o6-report)
+          [ ! -L "$dir/o6-run" ] && cd "$dir/o6-run"
+          reports=()
+          for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
+            if [ -f "$file" ] && [ ! -L "$file" ]; then reports+=("$file"); fi
+          done
+          [ "${#reports[@]}" -gt 0 ] || fail 'no O6 reports yet'
+          tar -czf - "${reports[@]}" ;;
+        o6-stop) remove_owned container "$prefix-load"; remove_tree o6-run ;;
+      esac ;;
+
     sync-begin) mkdir "$dir/stage.$run" ;;
     sync-commit) sync_commit ;;
     gen)
