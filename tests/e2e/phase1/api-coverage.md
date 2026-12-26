@@ -9,13 +9,13 @@
 | POST | `/auth/login` | 200；`api_success.py` 的 `login()`（真实面板） |
 | POST | `/auth/logout` | 204；`api-success`（真实面板/agent） |
 | GET | `/auth/me` | 200；`api-success`（真实面板/agent） |
-| POST | `/auth/password` | 204；`auth.TestPasswordChangeRevokesOthersAndRequiresOldPassword`（模块 HTTP） |
+| POST | `/auth/password` | 204；`api-success`（真实面板） |
 | GET | `/auth/sessions` | 200；`api-success`（真实面板/agent） |
 | DELETE | `/auth/sessions` | 204；`api-success`（真实面板/agent） |
 | DELETE | `/auth/sessions/{id}` | 204；`api-success`（真实面板/agent） |
-| POST | `/auth/totp/setup` | 200；`auth.TestTOTPAndRecoverySingleUseWithEncryptedStorage`（模块 HTTP） |
-| POST | `/auth/totp/enable` | 200；同上（模块 HTTP） |
-| POST | `/auth/totp/disable` | 204；同上（模块 HTTP） |
+| POST | `/auth/totp/setup` | 200；`api-success`（真实面板） |
+| POST | `/auth/totp/enable` | 200；`api-success`（真实面板） |
+| POST | `/auth/totp/disable` | 204；`api-success`（真实面板） |
 | GET | `/audit-logs` | 200；`api-success`（真实面板/agent） |
 | GET | `/settings` | 200；`api-success`（真实面板/agent） |
 | PATCH | `/settings` | 200；`api-success`（真实面板/agent） |
