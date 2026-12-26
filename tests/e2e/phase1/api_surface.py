@@ -1,0 +1,41 @@
+"""Bounded, non-destructive stage-one API smoke probes, not full coverage."""
+from agents import login
+from auth import request
+
+c = login()
+missing = 't1-nonexistent'
+# No known live resources are deleted or mutated. Negative writes use an
+# invalid JSON shape or a nonexistent ID; /ws and instance logs belong to a
+# later phase and are deliberately excluded.
+probes = [
+    ('GET', '/auth/setup', None), ('GET', '/auth/me', None),
+    ('GET', '/auth/sessions', None), ('GET', '/audit-logs', None),
+    ('GET', '/settings', None), ('GET', '/overview', None), ('GET', '/system/info', None),
+    ('GET', '/nodes', None), ('GET', '/enrollments', None), ('GET', '/events', None),
+    ('GET', '/instances', None), ('GET', '/frps', None), ('GET', '/frpc', None),
+    ('GET', '/tunnels', None), ('GET', '/visitors', None),
+    ('GET', '/nodes/' + missing, None), ('GET', '/nodes/' + missing + '/orphans', None),
+    ('GET', '/instances/' + missing, None), ('GET', '/instances/' + missing + '/revisions', None),
+    ('GET', '/frps/' + missing, None), ('GET', '/frpc/' + missing, None),
+    ('GET', '/tunnels/' + missing, None), ('GET', '/visitors/' + missing, None),
+    ('POST', '/frps', {}), ('POST', '/frpc', {}), ('POST', '/enrollments', {}),
+    ('POST', '/tunnels', {}), ('POST', '/tunnels/check', {}),
+    ('POST', '/tunnels/batch', {}), ('POST', '/visitors', {}),
+    ('POST', '/instances/' + missing + '/control', {}),
+    ('POST', '/instances/' + missing + '/redeploy', {}),
+    ('POST', '/nodes/' + missing + '/credential/revoke', {}),
+    ('POST', '/nodes/' + missing + '/credential/rotate', {}),
+    ('POST', '/nodes/' + missing + '/detach', {}),
+    ('POST', '/frps/' + missing + '/rotate-token', {}),
+    ('PATCH', '/settings', {}), ('PATCH', '/frps/' + missing, {}),
+    ('PATCH', '/frpc/' + missing, {}), ('PATCH', '/tunnels/' + missing, {}),
+    ('PATCH', '/visitors/' + missing, {}),
+    ('DELETE', '/frps/' + missing, None), ('DELETE', '/frpc/' + missing, None),
+    ('DELETE', '/tunnels/' + missing, None), ('DELETE', '/visitors/' + missing, None),
+    ('DELETE', '/nodes/' + missing, None), ('DELETE', '/enrollments/' + missing, None),
+]
+for method, path, data in probes:
+    status, _ = request(c, method, path, data)
+    if status == 501 or status >= 500:
+        raise AssertionError(f'{method} {path} returned {status}')
+print(f'PASS: {len(probes)} non-destructive API success/negative probes returned no 5xx')
