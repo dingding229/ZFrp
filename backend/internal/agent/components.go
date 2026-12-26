@@ -53,6 +53,7 @@ func (c *frpComponent) Register(l *link.Link) {
 	c.link = l
 	l.Capability(string(protocol.KindFRPS), string(protocol.KindFRPC))
 	l.Reports(c.supervisor.Reports)
+	registerLogs(l, c.supervisor)
 	for _, typ := range []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove} {
 		l.Handle(typ, func(ctx context.Context, cmd protocol.Envelope, progress func(string)) (any, error) {
 			select {

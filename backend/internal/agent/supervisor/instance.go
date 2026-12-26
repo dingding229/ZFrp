@@ -45,6 +45,10 @@ type instance struct {
 	wake    chan struct{}
 
 	// mu 只保护快照，绝不在持有时做耗时操作。
+	logSecretsMu     sync.Mutex
+	logSecrets       []string
+	logSecretsLoaded bool
+
 	mu     sync.Mutex
 	report protocol.InstanceReport
 	admin  endpoint
@@ -132,6 +136,9 @@ func (i *instance) create(t tombstone) error {
 func (i *instance) load() error {
 	if err := readJSON(i.path("state.json"), &i.st); err != nil {
 		return err
+	}
+	if err := i.rememberLogSecrets(source{}, endpoint{}); err != nil {
+		i.s.Log.Warn("无法登记历史日志凭据", "instance", i.id, "error", err)
 	}
 	for _, d := range []string{"candidate", trashPrefix + "current", trashPrefix + "previous"} {
 		if err := os.RemoveAll(i.path(d)); err != nil {
@@ -566,6 +573,9 @@ func (i *instance) leave() error {
 func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint) error {
 	raw, err := src.render(admin, i.path(tokenDir, "token"), i.logPath())
 	if err != nil {
+		return err
+	}
+	if err := i.rememberLogSecrets(src, admin); err != nil {
 		return err
 	}
 	return writeFile(i.path(dir, "config.json"), raw)

@@ -93,7 +93,10 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	adminAuth, agentAuth, modules := build(cfg, log, db, box, hooks, func() { cancel(ErrRestart) })
+	adminAuth, agentAuth, modules, err := build(cfg, log, db, box, hooks, func() { cancel(ErrRestart) })
+	if err != nil {
+		return err
+	}
 	handler, err := httpapi.New(httpapi.Options{
 		Log: log, AdminAuth: adminAuth, AgentAuth: agentAuth, TrustedProxies: cfg.TrustedProxies, PublicURL: cfg.PublicURL,
 		WebDir: cfg.WebDir, Ready: db.PingContext, Modules: modules,
@@ -143,7 +146,7 @@ var (
 )
 
 // build 按依赖顺序创建模块。依赖方向见 docs/architecture.md。
-func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, hooks backup.RestoreHooks, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module) {
+func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, hooks backup.RestoreHooks, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module, error) {
 	bus := events.NewBus()
 	l := func(name string) *slog.Logger { return log.With("module", name) }
 
@@ -163,15 +166,18 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, h
 		Orphans:     mapSource(in.OrphanInstances, func(v instance.OrphanRef) alert.OrphanRef { return alert.OrphanRef(v) }),
 		Deployments: mapSource(in.LatestDeployments, deploymentAlert), Backups: backupAlertSource(ba.LatestOutcome),
 		Upgrades: mapSource(re.UpgradeOutcomes, upgradeAlert)})
-	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, PublicURL: cfg.PublicURL})
+	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, Sessions: au, PublicURL: cfg.PublicURL})
 	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al})
 
 	in.RegisterRenderer(protocol.KindFRPS, fs)
 	in.RegisterRenderer(protocol.KindFRPC, fc)
 	in.RegisterAssets(re)
 	fc.RegisterProxies(tu)
+	if err := lo.WireGateway(); err != nil {
+		return nil, nil, nil, err
+	}
 
-	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov}
+	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov}, nil
 }
 
 func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h http.Handler, modules []httpapi.Module, log *slog.Logger) error {

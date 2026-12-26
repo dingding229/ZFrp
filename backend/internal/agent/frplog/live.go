@@ -33,8 +33,9 @@ type live struct {
 }
 
 type liveLine struct {
-	line protocol.LogLine
-	end  string
+	line   protocol.LogLine
+	end    string
+	hidden bool
 }
 
 // Prepare fixes a read position and starts buffering before returning success.
@@ -328,7 +329,10 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 		}
 		l.gen, l.rank, l.scan, l.state, l.epoch, l.skipPartial = 0, 0, scanner{}, lineState{}, snap.epoch, false
 	}
-	scrub := newScrubber(src.Secrets)
+	scrub, err := src.scrubber(ctx)
+	if err != nil {
+		return err
+	}
 	budget := int64(1 << 20)
 	start := 0
 	found := false
@@ -364,7 +368,7 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 		if !matches(l.keep, l.keep.generation) {
 			l.drop(1)
 		} else {
-			if err = l.consume(ctx, snap.epoch, l.keep, scrub, &budget); err != nil {
+			if err = l.consume(ctx, snap.epoch, l.keep, scrub, src.Suppress, &budget); err != nil {
 				return err
 			}
 			if l.scan.off < l.keep.size {
@@ -377,7 +381,7 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 		if f.Number != l.gen {
 			l.gen, l.rank, l.scan, l.skipPartial = f.Number, f.rank, scanner{}, false
 		}
-		if err := l.consume(ctx, snap.epoch, f, scrub, &budget); err != nil {
+		if err := l.consume(ctx, snap.epoch, f, scrub, src.Suppress, &budget); err != nil {
 			return err
 		}
 		if f.current {
@@ -394,9 +398,13 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 	return nil
 }
 
-func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubber, budget *int64) error {
+func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubber, suppress func([]byte) bool, budget *int64) error {
 	oldScan := l.scan
 	oldScan.raw = append([]byte(nil), oldScan.raw...)
+	var oldEnd string
+	if len(l.queued) != 0 {
+		oldEnd = l.queued[len(l.queued)-1].end
+	}
 	oldState, n, dropped, skip := l.state, len(l.queued), l.dropped, l.skipPartial
 	limit := min(f.size, l.scan.off+*budget)
 	err := l.scan.scan(ctx, f, limit, func(off int64, b []byte, long bool) error {
@@ -406,6 +414,16 @@ func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubbe
 			return nil
 		}
 		row := rawLine{pos: position{f.Number, off}, raw: b, long: long, size: l.scan.off - off}
+		if suppress != nil && !long && suppress(b) {
+			l.state.observe(row)
+			end := logPos(f.rank, l.scan.off)
+			if len(l.queued) == 0 {
+				l.queued = append(l.queued, liveLine{hidden: true, end: end})
+			} else {
+				l.queued[len(l.queued)-1].end = end
+			}
+			return nil
+		}
 		if len(l.queued) >= rate {
 			l.drop(1)
 			l.state.observe(row)
@@ -420,6 +438,9 @@ func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubbe
 		l.scan, l.state, l.dropped, l.skipPartial = oldScan, oldState, dropped, skip
 		clear(l.queued[n:])
 		l.queued = l.queued[:n]
+		if n != 0 {
+			l.queued[n-1].end = oldEnd
+		}
 		if err == nil {
 			err = errSnapshotChanged
 		}
@@ -463,7 +484,9 @@ func (l *live) flush(id string, send Sender) error {
 		batch := make([]protocol.LogLine, 0, n)
 		end := ""
 		for _, row := range l.queued[:n] {
-			if l.allow(time.Now()) {
+			if row.hidden {
+				end = row.end
+			} else if l.allow(time.Now()) {
 				batch = append(batch, row.line)
 				end = row.end
 			} else {
@@ -473,9 +496,9 @@ func (l *live) flush(id string, send Sender) error {
 		}
 		clear(l.queued[:n])
 		l.queued = l.queued[n:]
-		if len(batch) > 0 || len(l.queued) == 0 && (l.dropped > 0 || l.epochChanged) {
+		if end != "" || len(l.queued) == 0 && (l.dropped > 0 || l.epochChanged) {
 			chunk := protocol.LogChunk{SubscriptionID: id, Lines: batch, Dropped: l.dropped, PosEpoch: l.posEpoch}
-			if !uncertain && len(batch) > 0 {
+			if !uncertain && end != "" && (l.boundary != "" || len(batch) > 0) {
 				start := l.boundary
 				if start == "" {
 					start = batch[0].Pos
@@ -486,7 +509,7 @@ func (l *live) flush(id string, send Sender) error {
 			err := send(ctx, protocol.TypeLogChunk, chunk)
 			cancel()
 			if err != nil {
-				l.drop(len(batch))
+				l.drop(max(1, len(batch)))
 				l.boundary = ""
 				return err
 			}

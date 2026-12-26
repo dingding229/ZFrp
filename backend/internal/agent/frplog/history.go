@@ -349,7 +349,10 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 		r.emptyCurrentRank = snap.files[r.i].rank
 	}
 	filter := strings.ToLower(q.Contains)
-	scrub := newScrubber(src.Secrets)
+	scrub, err := src.scrubber(ctx)
+	if err != nil {
+		return protocol.LogsResult{}, err
+	}
 	used := 0
 	lower := ""
 	finish := func() (protocol.LogsResult, error) {
@@ -406,7 +409,8 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 				decoded[i].Pos = logPos(row.rank, row.pos.off)
 			}
 			for i, line := range decoded {
-				if q.Level != "" && severity[line.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(line.Text), filter) {
+				if src.Suppress != nil && !rows[i].long && src.Suppress(rows[i].raw) ||
+					q.Level != "" && severity[line.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(line.Text), filter) {
 					lower = line.Pos
 					continue
 				}

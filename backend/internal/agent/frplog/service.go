@@ -38,7 +38,26 @@ type Source struct {
 	Path    string
 	Secrets []string
 	Rotated func() ([]string, error)
+	// ReadSecrets runs after pinning file sizes, so concurrent credential
+	// changes cannot put a newer credential in the scanned bytes.
+	ReadSecrets func(context.Context) ([]string, error)
+	// Suppress may hide lines conclusively attributable to the local collector.
+	// It does not change offsets, context parsing, or coverage.
+	Suppress func([]byte) bool
 }
+
+func (s Source) scrubber(ctx context.Context) (scrubber, error) {
+	secrets := s.Secrets
+	if s.ReadSecrets != nil {
+		current, err := s.ReadSecrets(ctx)
+		if err != nil {
+			return scrubber{}, err
+		}
+		secrets = append(append([]string(nil), secrets...), current...)
+	}
+	return newScrubber(secrets), nil
+}
+
 type Resolver func(ctx context.Context, instanceID string) (Source, error)
 
 // Sender must use the session that received the subscription command.
