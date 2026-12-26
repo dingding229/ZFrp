@@ -176,8 +176,8 @@ const statsDisplay = computed(() => {
     }
   }
   const prefix = snap.saturated ? '≥ ' : ''
-  const bytesIn = snap.data.total.bytes_in
-  const bytesOut = snap.data.total.bytes_out
+  const bytesIn = snap.data.total?.bytes_in ?? 0
+  const bytesOut = snap.data.total?.bytes_out ?? 0
   let max = 0
   for (const b of buckets.value) {
     if (b.maxConns !== null && b.maxConns > max) max = b.maxConns

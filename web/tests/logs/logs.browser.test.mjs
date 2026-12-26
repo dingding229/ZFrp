@@ -416,24 +416,27 @@ function createMockServer() {
           items: [
             {
               version: '0.73.0',
-              tag: 'v0.73.0',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
-              published_at: '2026-12-20T00:00:00Z',
               support: 'blocked',
+              prerelease: false,
+              published_at: '2026-12-20T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
+              platforms: ['linux/amd64'],
             },
             {
               version: '0.72.1',
-              tag: 'v0.72.1',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
-              published_at: '2026-12-10T00:00:00Z',
               support: 'baseline',
+              prerelease: false,
+              published_at: '2026-12-10T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
+              platforms: ['linux/amd64'],
             },
             {
               version: '0.71.0',
-              tag: 'v0.71.0',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
-              published_at: '2026-11-01T00:00:00Z',
               support: 'blocked',
+              prerelease: false,
+              published_at: '2026-11-01T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
+              platforms: ['linux/amd64'],
             },
           ],
         })
@@ -447,24 +450,27 @@ function createMockServer() {
           items: [
             {
               version: '0.73.0',
-              tag: 'v0.73.0',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
-              published_at: '2026-12-20T00:00:00Z',
               support: 'blocked',
+              prerelease: false,
+              published_at: '2026-12-20T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
+              platforms: ['linux/amd64'],
             },
             {
               version: '0.72.1',
-              tag: 'v0.72.1',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
-              published_at: '2026-12-10T00:00:00Z',
               support: 'baseline',
+              prerelease: false,
+              published_at: '2026-12-10T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
+              platforms: ['linux/amd64'],
             },
             {
               version: '0.71.0',
-              tag: 'v0.71.0',
-              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
-              published_at: '2026-11-01T00:00:00Z',
               support: 'blocked',
+              prerelease: false,
+              published_at: '2026-11-01T00:00:00Z',
+              notes_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
+              platforms: ['linux/amd64'],
             },
           ],
         })
@@ -486,11 +492,10 @@ function createMockServer() {
                 {
                   instance_id: 'ins_1',
                   instance_name: 'main-frps',
+                  node_name: 'node-1',
                   kind: 'frps',
                   from_version: '0.72.1',
                   status: 'succeeded',
-                  step: 'completed',
-                  error: '',
                 },
               ],
             },
@@ -506,6 +511,7 @@ function createMockServer() {
           effective_to: effTo,
           granularity: 'day',
           saturated: true,
+          total: { bytes_in: 1024, bytes_out: 2048 },
           points: [
             { at: effFrom, bytes_in: 1024, bytes_out: 2048, max_conns: 4 },
           ],
@@ -829,37 +835,45 @@ async function run() {
     await page.getByRole('button', { name: '取消' }).click()
 
     await page.locator('tr', { hasText: 'smtp-no-pwd' }).getByRole('button', { name: '测试' }).click()
-    await page.getByText('SMTP auth timeout').waitFor({ timeout: 3000 })
+    await page.locator('tr', { hasText: 'smtp-no-pwd' }).getByText('SMTP auth timeout', { exact: true }).waitFor({ timeout: 3000 })
 
     await page.goto(`${baseUrl}/alerts?tab=rules`, { waitUntil: 'domcontentloaded' })
-    await page.getByText('当前不会触发').waitFor({ timeout: 3000 })
-    await page.getByText('未配置可用节点，当前不会触发').waitFor({ timeout: 3000 })
+    await page.locator('tr', { hasText: 'node-offline-check' }).getByText('当前不会触发', { exact: true }).waitFor({ timeout: 3000 })
+    await page.locator('tr', { hasText: 'node-offline-check' }).getByText('未配置可用节点，当前不会触发', { exact: true }).waitFor({ timeout: 3000 })
     await page.locator('tr', { hasText: 'node-offline-check' }).locator('.n-switch').click()
-    await page.getByText('静默恢复').waitFor({ timeout: 2000 })
+    await page.getByText(/静默结束/).waitFor({ timeout: 2000 })
     await page.getByRole('button', { name: '确认停用' }).click()
     await page.waitForTimeout(150)
     assert.equal(state.rulePatches[0]?.body?.enabled, false)
 
     await page.getByRole('button', { name: '新建规则' }).click()
-    await page.getByText('含应处于运行状态的计划实例和孤立实例').waitFor({ timeout: 2000 })
+    await page.locator('.n-modal .n-select').first().click()
+    await page.getByText('实例停止或异常', { exact: true }).click()
+    await page.getByText(/监控期望运行的 frps \/ frpc 实例以及未记录实例/).waitFor({ timeout: 2000 })
+    await page.locator('.n-modal .n-select').first().click()
+    await page.getByText('流量超过阈值', { exact: true }).click()
+    await page.getByText(/节点、服务端（frps）或隧道/).waitFor({ timeout: 2000 })
+    await page.locator('.n-modal .n-select').nth(2).click()
+    await page.getByText(/服务端 \(frps\)：main-frps-svc/).waitFor({ timeout: 2000 })
     await page.getByRole('button', { name: '取消' }).click()
 
     // 9. 版本管理：cache_status/last_success_at/error_reason、partial_refresh 非成功提示、blocked 原因区分与同版本无需切换
     await page.goto(`${baseUrl}/releases`, { waitUntil: 'domcontentloaded' })
-    await page.getByText('缓存已过期或需注意').waitFor({ timeout: 3000 })
-    await page.getByText(/上游仓库触发限流/).waitFor({ timeout: 3000 })
-    await page.getByText(/低于最低支持版本/).waitFor({ timeout: 3000 })
-    await page.getByText(/存在已知严重问题或校验异常/).waitFor({ timeout: 3000 })
-    await page.getByRole('button', { name: '从官方同步' }).click()
-    await page.getByText(/部分版本附件或校验清单同步失败/).waitFor({ timeout: 3000 })
+    await page.getByText('缓存已过期或需注意', { exact: true }).first().waitFor({ timeout: 3000 })
+    await page.getByText(/上游仓库触发限流/).first().waitFor({ timeout: 3000 })
+    await page.getByText(/低于最低支持版本/).first().waitFor({ timeout: 3000 })
+    await page.getByText(/存在已知严重问题或校验异常/).first().waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '从官方仓库同步' }).click()
+    await page.getByText(/仅部分版本同步成功/).first().waitFor({ timeout: 3000 })
 
-    await page.getByText('切换任务与进度').click()
-    await page.getByText('当前已是目标版本，无需切换').waitFor({ timeout: 3000 })
+    await page.locator('.n-tabs-tab', { hasText: '切换任务与进度' }).click()
+    await page.getByText('当前已是目标版本，无需切换', { exact: true }).first().waitFor({ timeout: 3000 })
 
     // 10. 流量统计：粒度/范围不匹配提示、下限 (≥)、口径可展开详情
     await page.goto(`${baseUrl}/stats`, { waitUntil: 'domcontentloaded' })
-    await page.getByText(/实际按「按天」粒度统计/).waitFor({ timeout: 3000 })
-    await page.getByText(/所示数值为下限（≥）/).waitFor({ timeout: 3000 })
+    await page.getByText(/实际按「按天」粒度统计/).first().waitFor({ timeout: 3000 })
+    await page.getByText(/所示数值为下限（≥）/).first().waitFor({ timeout: 3000 })
+    await page.getByText(/≥ 1/).first().waitFor({ timeout: 3000 })
     await page.getByRole('button', { name: '查看详情' }).click()
     await page.getByText(/XTCP 隧道在两端之间直接打洞传输/).waitFor({ timeout: 2000 })
 
@@ -874,7 +888,7 @@ async function run() {
       )
     }
     await page.goto(`${baseUrl}/releases`, { waitUntil: 'networkidle' })
-    await page.getByText(/低于最低支持版本/).waitFor({ timeout: 3000 })
+    await page.getByText(/低于最低支持版本/).first().waitFor({ timeout: 3000 })
 
     await context.close()
   } finally {

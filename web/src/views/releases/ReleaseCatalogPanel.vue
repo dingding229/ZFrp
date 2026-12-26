@@ -135,12 +135,13 @@ const columns: DataTableColumns<FrpRelease> = [
     key: 'platforms',
     minWidth: 200,
     render: (row) => {
-      if (row.platforms.length === 0) return '—'
+      const platforms = row.platforms ?? []
+      if (platforms.length === 0) return '—'
       return h(
         NSpace,
         { size: 4 },
         () =>
-          row.platforms.map((p) =>
+          platforms.map((p) =>
             h(NTag, { size: 'small', bordered: false, class: 'mono' }, { default: () => p }),
           ),
       )
@@ -295,7 +296,7 @@ const columns: DataTableColumns<FrpRelease> = [
               <NIcon :component="ExternalLink" :size="13" />
             </a>
           </div>
-          <div v-if="item.platforms.length > 0" class="release-card-platforms">
+          <div v-if="(item.platforms?.length ?? 0) > 0" class="release-card-platforms">
             <NTag
               v-for="p in item.platforms"
               :key="p"

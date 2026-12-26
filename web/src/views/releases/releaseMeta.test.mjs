@@ -7,7 +7,7 @@ test('describeReleaseSupportHint 区分低于最低版本、校验异常与已�
   const baseline = '0.72.1'
 
   const belowMin = describeReleaseSupportHint(
-    { version: '0.71.0', tag: 'v0.71.0', release_url: 'https://example.com', published_at: '2026-01-01T00:00:00Z', support: 'blocked' },
+    { version: '0.71.0', support: 'blocked', prerelease: false, published_at: '2026-01-01T00:00:00Z', notes_url: 'https://example.com', platforms: ['linux/amd64'] },
     baseline,
     null,
   )
@@ -15,14 +15,14 @@ test('describeReleaseSupportHint 区分低于最低版本、校验异常与已�
   assert.ok(belowMin.includes('v0.72.1'))
 
   const checksumMismatch = describeReleaseSupportHint(
-    { version: '0.72.2', tag: 'v0.72.2', release_url: 'https://example.com', published_at: '2026-01-02T00:00:00Z', support: 'blocked' },
+    { version: '0.72.2', support: 'blocked', prerelease: false, published_at: '2026-01-02T00:00:00Z', notes_url: 'https://example.com', platforms: ['linux/amd64'] },
     baseline,
     'checksum_changed',
   )
   assert.ok(checksumMismatch.includes('SHA-256 校验值发生变化'))
 
   const knownIssue = describeReleaseSupportHint(
-    { version: '0.73.0', tag: 'v0.73.0', release_url: 'https://example.com', published_at: '2026-01-03T00:00:00Z', support: 'blocked' },
+    { version: '0.73.0', support: 'blocked', prerelease: false, published_at: '2026-01-03T00:00:00Z', notes_url: 'https://example.com', platforms: ['linux/amd64'] },
     baseline,
     null,
   )
