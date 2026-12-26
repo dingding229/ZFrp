@@ -44,6 +44,8 @@ type row struct {
 	reason    string
 	note      string
 	failed    bool      // 登记的改动没能生成修订
+	request   int64     // 登记的序号
+	restored  bool      // 曾经恢复备份，记录可能比设备旧
 	since     time.Time // 登记时间
 	resultAt  time.Time // 最近一次没有生成修订就得出结论的时间
 	removeCmd string
@@ -70,7 +72,7 @@ const selectRow = `
 SELECT i.id, i.node_id, i.kind, i.name, i.desired_state, i.desired_version, i.actual_state, i.actual_version,
        i.latest_revision, i.applied_revision, i.last_error, i.status_at, i.deleting_at,
        i.deploy_requested_at IS NOT NULL, i.deploy_reason, i.deploy_note,
-       i.deploy_failed, COALESCE(i.deploy_requested_at, 0), COALESCE(i.deploy_result_at, 0), i.remove_command_id, i.control_command_id, i.observed_seq,
+       i.deploy_failed, i.deploy_request, i.restored, COALESCE(i.deploy_requested_at, 0), COALESCE(i.deploy_result_at, 0), i.remove_command_id, i.control_command_id, i.observed_seq,
        COALESCE(r.revision, 0), COALESCE(r.content_sha256, ''), COALESCE(r.status, ''), COALESCE(r.reason, ''), COALESCE(r.command_id, ''),
        COALESCE(r.link_key, ''), COALESCE(r.error_message, ''), COALESCE(r.created_at, 0), COALESCE(r.finished_at, 0)
 FROM instances i
@@ -90,7 +92,7 @@ func queryRows(ctx context.Context, q store.Querier, where string, args ...any) 
 		var created, ended, since, resultAt int64
 		if err := rows.Scan(&r.ID, &r.NodeID, &r.Kind, &r.Name, &r.DesiredState, &r.DesiredVersion, &r.ActualState, &r.ActualVersion,
 			&r.LatestRevision, &r.AppliedRevision, &r.LastError, &statusAt, &deletingAt,
-			&r.requested, &r.reason, &r.note, &r.failed, &since, &resultAt, &r.removeCmd, &r.control, &r.observed,
+			&r.requested, &r.reason, &r.note, &r.failed, &r.request, &r.restored, &since, &resultAt, &r.removeCmd, &r.control, &r.observed,
 			&r.last.Revision, &r.last.Digest, &r.last.Status, &r.last.Reason, &r.last.CommandID, &r.last.LinkKey, &r.last.Error, &created, &ended); err != nil {
 			return nil, err
 		}
@@ -209,7 +211,8 @@ func nameConflict(err error) error {
 func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error {
 	res, err := q.ExecContext(ctx, `UPDATE instances SET
 		deploy_reason = CASE WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
-		deploy_requested_at = COALESCE(deploy_requested_at, ?4), deploy_note = '', deploy_failed = 0
+		deploy_requested_at = COALESCE(deploy_requested_at, ?4), deploy_note = '', deploy_failed = 0,
+		deploy_request = deploy_request + 1
 		WHERE id = ?5 AND deleting_at IS NULL`, reasonRedeploy, reasonResync, reason, store.Millis(time.Now()), instanceID)
 	if err != nil {
 		return err
@@ -230,7 +233,7 @@ func (m *Module) Delete(ctx context.Context, q store.Querier, id string) error {
 	if r.Deleting {
 		return m.ensureRemove(ctx, q, r) // 上次移除失败时，再次删除即重试
 	}
-	if r.LatestRevision == 0 { // 从未下发，agent 上没有它
+	if r.LatestRevision == 0 && !r.restored { // 从未下发，agent 上没有它
 		return deleteRow(ctx, q, id)
 	}
 	now := store.Millis(time.Now())
@@ -259,6 +262,7 @@ func (m *Module) ensureRemove(ctx context.Context, q store.Querier, r row) error
 
 // ResetAfterRestore 在恢复备份的事务中调用。备份时刻未结束的命令已全部作废且不会再有结果，
 // 因此结束进行中的修订并登记重新下发；正在移除的在节点重新连接后重新下发移除命令，不会重新下发配置。
+// 备份可能早于首次下发，此后删除任何实例都要等设备确认。
 // 新的序号与修订号在节点连接时按设备见过的最大值提高。只改动本模块的表，可以重复调用。
 func ResetAfterRestore(ctx context.Context, q store.Querier) error {
 	now := store.Millis(time.Now())
@@ -267,9 +271,10 @@ func ResetAfterRestore(ctx context.Context, q store.Querier) error {
 		args  []any
 	}{
 		{`UPDATE config_revisions SET status = 'superseded', error_code = 'restored', finished_at = ? WHERE status IN ('pending', 'applying')`, []any{now}},
-		{`UPDATE instances SET remove_command_id = '', control_command_id = ''`, nil},
+		{`UPDATE instances SET remove_command_id = '', control_command_id = '', restored = 1`, nil},
 		{`UPDATE orphan_instances SET remove_command_id = ''`, nil},
-		{`UPDATE instances SET deploy_requested_at = COALESCE(deploy_requested_at, ?), deploy_reason = ?, deploy_note = '', deploy_failed = 0 WHERE deleting_at IS NULL`,
+		{`UPDATE instances SET deploy_requested_at = COALESCE(deploy_requested_at, ?), deploy_reason = ?, deploy_note = '', deploy_failed = 0,
+			deploy_request = deploy_request + 1 WHERE deleting_at IS NULL`,
 			[]any{now, reasonResync}},
 	} {
 		if _, err := q.ExecContext(ctx, s.query, s.args...); err != nil {

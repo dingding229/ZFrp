@@ -100,7 +100,10 @@ type Service interface {
 	// RequestDeploy 在事务中登记“需要下发”。短时间内的多次请求合并为一个修订。
 	RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error
 	// Upgrade 切换 frp 版本，进度通过 events.UpgradeChanged 与 node.Gateway 上报。
-	// 在调用方的事务中写入设备命令并返回其 ID，供升级任务对应命令结果。
+	// 在调用方的事务中写入设备命令并返回其 ID，供升级任务对应命令结果。命令有效期 1 小时。
+	//
+	// desired_version 由本模块维护：写入成功的升级结果时在同一事务中更新，失败、回退或过期时不变。
+	// 调用方不得自行修改它，否则之后的普通下发会使用没有验证过的版本。
 	Upgrade(ctx context.Context, q store.Querier, jobID, instanceID, version string) (commandID string, err error)
 
 	// 以下仅在启动阶段调用。

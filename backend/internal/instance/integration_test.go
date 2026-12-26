@@ -503,7 +503,12 @@ type site struct {
 
 func newSite(t *testing.T) *site {
 	t.Helper()
-	p := newPanel(t, fixedAsset(frptest.Asset(t)))
+	return newSiteWith(t, fixedAsset(frptest.Asset(t)))
+}
+
+func newSiteWith(t *testing.T, assets instance.AssetResolver) *site {
+	t.Helper()
+	p := newPanel(t, assets)
 	s := &site{panel: p, server: p.gw.add("公网", "frps"), device: p.gw.add("家里", "frpc"), bind: frptest.Port(t), remote: frptest.Port(t)}
 	p.gw.start(s.server)
 	p.gw.start(s.device)

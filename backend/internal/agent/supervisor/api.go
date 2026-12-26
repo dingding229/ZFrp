@@ -4,11 +4,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -65,13 +65,21 @@ func (e endpoint) loggedIn(ctx context.Context) bool {
 	return err == nil && code == http.StatusOK
 }
 
+// 重新加载失败只用这两种固定说法，不转述响应内容。
+var (
+	errReloadRejected = errors.New("frpc 拒绝重新加载配置")
+	errReloadUnknown  = errors.New("frpc 没有答复重新加载请求，不能确定它在使用哪份配置")
+)
+
+// reload 通知 frpc 重新加载。只有收到答复才说明请求已处理完：frpc 不会因请求断开而取消，
+// 它可能已经读入配置、稍后才应用。
 func (e endpoint) reload(ctx context.Context) error {
-	code, body, err := e.get(ctx, "/api/reload?strictConfig=true")
-	if err != nil {
-		return err
-	}
-	if code != http.StatusOK {
-		return fmt.Errorf("frpc 拒绝重新加载（%d）: %s", code, strings.TrimSpace(string(body)))
+	code, _, err := e.get(ctx, "/api/reload?strictConfig=true")
+	switch {
+	case err != nil:
+		return errReloadUnknown
+	case code != http.StatusOK:
+		return fmt.Errorf("%w（HTTP %d）", errReloadRejected, code)
 	}
 	return nil
 }

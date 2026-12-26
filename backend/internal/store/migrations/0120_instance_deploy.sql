@@ -4,7 +4,9 @@ ALTER TABLE instances ADD COLUMN deploy_requested_at INTEGER;                 --
 ALTER TABLE instances ADD COLUMN deploy_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE instances ADD COLUMN deploy_note TEXT NOT NULL DEFAULT '';        -- 暂时不能下发的原因
 ALTER TABLE instances ADD COLUMN deploy_failed INTEGER NOT NULL DEFAULT 0;      -- 登记的改动没能生成修订（渲染失败、取不到安装包等），区别于等待
-ALTER TABLE instances ADD COLUMN deploy_result_at INTEGER;                    -- 最近一次没有生成修订就得出结论（失败，或内容未变）的时间
+ALTER TABLE instances ADD COLUMN deploy_result_at INTEGER;                    -- 最近一次没有生成修订就改变结论（失败、转为等待，或内容未变）的时间
+ALTER TABLE instances ADD COLUMN deploy_request INTEGER NOT NULL DEFAULT 0;     -- 每次登记加一；较早的登记得出的结论不能用于后来的
+ALTER TABLE instances ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;           -- 曾经恢复备份：没有修订也不能说明设备上没有它
 ALTER TABLE instances ADD COLUMN remove_command_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE instances ADD COLUMN control_command_id TEXT NOT NULL DEFAULT ''; -- 最近一条还没有结果的启停命令
 ALTER TABLE instances ADD COLUMN observed_seq INTEGER NOT NULL DEFAULT 0;     -- 已采用的状态上报对应的命令序号，更旧的上报不再采用

@@ -63,7 +63,20 @@ type recovery struct {
 	last  lastResult // 恢复完成后记为该命令的结果
 	files bool       // 文件已恢复，只差写入状态
 	mark  bool       // 磁盘上的切换标记可能已被清除，移动文件前须重新写入
+	reach reach
 }
+
+// reach 是切换对进程的影响到了哪一步，决定恢复时能否保留原进程。
+type reach int
+
+const (
+	untouched      reach = iota // 没有通知也没有停止原进程，它仍在使用旧配置
+	reloadAnswered              // frpc 已答复 reload，不会再有变化，可以再次 reload 换回旧配置
+	reloadUnknown               // reload 没有答复，新配置可能稍后才被应用，只能结束该进程
+	replaced                    // 已开始停止原进程
+)
+
+func (p *process) usable() bool { return p != nil && !p.exited() && !p.killed }
 
 func interrupted(cmdID string) lastResult {
 	return lastResult{CommandID: cmdID, Error: &protocol.Error{
@@ -194,9 +207,14 @@ func (i *instance) resume() error {
 	if i.pending == nil {
 		return nil
 	}
-	hadFiles := i.pending.files
+	r := i.pending
+	hadFiles := r.files
 	err := i.recover()
-	if !hadFiles && (i.pending == nil || i.pending.files) {
+	if !hadFiles && r.files {
+		if r.reach == untouched && i.proc.usable() {
+			i.note(protocol.LevelInfo, "config.restored", "已恢复切换前的配置文件，frp 没有受影响")
+			return err
+		}
 		// 文件恢复之前留下的进程可能仍在使用别的配置，由看护按恢复后的配置重新启动。
 		if err := i.stopProcess(); err != nil {
 			i.s.Log.Warn("恢复配置后无法停止旧进程", "instance", i.id, "error", err)
@@ -422,7 +440,7 @@ func (i *instance) alive(ctx context.Context) bool {
 	if i.proc.proven {
 		return i.proc.admin.healthy(ctx)
 	}
-	i.proc.proven = i.proc.admin.ready(ctx, i.cur.Kind)
+	i.proc.proven = i.s.ready(ctx, i.proc.admin, i.cur.Kind)
 	return i.proc.proven
 }
 
@@ -537,38 +555,42 @@ func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint)
 }
 
 // check 确认进程稳定运行且本地接口可用；needLogin 时还要求 frpc 登录成功。
-// 稳定期满后重新确认一次，不沿用之前的结论。
+// 稳定期满后重新确认一次，不沿用之前的结论。全部步骤共用一个截止时间，反复波动也会在期限内得出结论。
 func (i *instance) check(ctx context.Context, needLogin bool) error {
-	started := time.Now()
-	ready := false
+	limit := i.s.time.ready
+	if needLogin {
+		limit = i.s.time.login
+	}
+	life := ctx
+	ctx, cancel := context.WithTimeout(life, limit)
+	defer cancel()
+	ready, reason := false, "frp 本地接口在期限内没有正确响应"
 	for {
 		if i.proc.exited() {
 			return errors.New("frp 启动后退出：" + i.exitReason())
 		}
-		if err := ctx.Err(); err != nil {
+		if err := life.Err(); err != nil {
 			return err
 		}
-		elapsed := time.Since(started)
+		if ctx.Err() != nil {
+			return errors.New(reason)
+		}
 		if !ready {
-			if ready = i.proc.admin.ready(ctx, i.cur.Kind); ready {
+			if ready = i.s.ready(ctx, i.proc.admin, i.cur.Kind); ready {
 				i.s.fault("ready")
 			}
 		}
 		switch {
 		case !ready:
-			if elapsed > i.s.time.ready {
-				return errors.New("frp 本地接口在期限内没有正确响应")
-			}
 		case needLogin && !i.proc.admin.loggedIn(ctx):
-			if elapsed > i.s.time.login {
-				return errors.New("frpc 在期限内未能登录 frps，请检查地址、端口、协议与 token")
-			}
+			reason = "frpc 在期限内未能登录 frps，请检查地址、端口、协议与 token"
 		case time.Since(i.proc.started) >= i.s.time.stable:
-			if ready = i.proc.admin.ready(ctx, i.cur.Kind); ready && !i.proc.exited() {
+			if ready = i.s.ready(ctx, i.proc.admin, i.cur.Kind); ready && !i.proc.exited() {
 				i.proc.proven = true
-				i.running(ctx)
+				i.running(life)
 				return nil
 			}
+			reason = "frp 本地接口在期限内没有持续正常响应"
 		}
 		select {
 		case <-time.After(100 * time.Millisecond):
@@ -803,7 +825,7 @@ func (i *instance) swap(ctx context.Context, cmdID string, desired protocol.Desi
 	if err == nil {
 		i.cur = &next
 		i.s.fault("promoted")
-		err = i.activate(ctx, desired, method, needLogin, progress)
+		err = i.activate(ctx, desired, method, needLogin, progress) // 从这里开始才可能影响原进程
 	}
 	if err == nil {
 		i.s.fault("activated")
@@ -828,6 +850,9 @@ func (i *instance) swap(ctx context.Context, cmdID string, desired protocol.Desi
 
 // promote 将 current 改名为 previous，candidate 改名为 current。
 func (i *instance) promote(hadCurrent bool) error {
+	if err := i.s.fault("promote"); err != nil {
+		return err
+	}
 	if err := i.trash("previous"); err != nil {
 		return err
 	}
@@ -844,11 +869,15 @@ func (i *instance) promote(hadCurrent bool) error {
 	if err := os.Rename(i.path("candidate"), i.path("current")); err != nil {
 		return err
 	}
+	if err := i.s.fault("promote-sync"); err != nil {
+		return err
+	}
 	return syncDir(i.dir)
 }
 
 func (i *instance) activate(ctx context.Context, desired protocol.DesiredState, method string, needLogin bool, progress func(string)) error {
 	if desired == protocol.DesiredStopped {
+		i.pending.reach = replaced
 		if err := i.stopProcess(); err != nil {
 			return err
 		}
@@ -859,15 +888,25 @@ func (i *instance) activate(ctx context.Context, desired protocol.DesiredState, 
 	if method == "reload" {
 		return i.reload(ctx)
 	}
+	i.pending.reach = replaced
 	return i.startChecked(ctx, needLogin)
 }
 
 // reload 沿用运行中进程的本地端口与口令写入新配置，再通知 frpc 重新加载。
 func (i *instance) reload(ctx context.Context) error {
-	if err := i.writeConfig("current", "current", *i.cur, i.proc.admin); err != nil {
+	err := i.s.fault("reload-config")
+	if err == nil {
+		err = i.writeConfig("current", "current", *i.cur, i.proc.admin)
+	}
+	if err != nil {
 		return err
 	}
-	if err := i.proc.admin.reload(ctx); err != nil {
+	i.pending.reach = reloadUnknown
+	err = i.s.reload(ctx, i.proc.admin)
+	if err == nil || errors.Is(err, errReloadRejected) {
+		i.pending.reach = reloadAnswered
+	}
+	if err != nil {
 		return err
 	}
 	return i.check(ctx, false)
@@ -875,6 +914,7 @@ func (i *instance) reload(ctx context.Context) error {
 
 // rollback 恢复旧文件，再使旧配置重新生效。两步的失败分开处理：
 // 文件没有恢复时保留切换标记与两份文件并停止其他操作；只是旧进程没起来，则由看护按退避继续启动。
+// 原进程没有受影响时只恢复文件；不能确定它在用哪份配置时，先结束它再用旧配置启动。
 func (i *instance) rollback(ctx context.Context, method string, old *source, next source, cause error) *protocol.Error {
 	reason := next.clean(cause.Error())
 	if old != nil {
@@ -884,7 +924,7 @@ func (i *instance) rollback(ctx context.Context, method string, old *source, nex
 	i.s.fault("rollback")
 	last := &i.pending.last
 	last.Method = method
-	if old == nil {
+	if old == nil || i.pending.reach == reloadUnknown {
 		if err := i.stopProcess(); err != nil {
 			reason += "；" + err.Error()
 		}
@@ -901,7 +941,9 @@ func (i *instance) rollback(ctx context.Context, method string, old *source, nex
 	if old == nil {
 		last.Error = &protocol.Error{Code: protocol.ErrRolledBack, Message: "首次启动失败，已停止：" + reason}
 		i.publish(protocol.StateFailed, reason)
-	} else if err := i.revive(ctx, method); err != nil {
+	} else if i.pending.reach == untouched && i.proc.usable() {
+		last.Error = &protocol.Error{Code: protocol.ErrRolledBack, Message: "没有切换到新配置，frp 未受影响。原因：" + reason}
+	} else if err := i.revive(ctx); err != nil {
 		if ctx.Err() != nil {
 			return internal("切换中断", ctx.Err())
 		}
@@ -921,7 +963,7 @@ func (i *instance) rollback(ctx context.Context, method string, old *source, nex
 }
 
 // revive 使恢复后的配置重新生效。
-func (i *instance) revive(ctx context.Context, method string) error {
+func (i *instance) revive(ctx context.Context) error {
 	if i.st.DesiredState == protocol.DesiredStopped {
 		if err := i.stopProcess(); err != nil {
 			return err
@@ -929,7 +971,7 @@ func (i *instance) revive(ctx context.Context, method string) error {
 		i.publish(protocol.StateStopped, "")
 		return nil
 	}
-	if method == "reload" && !i.proc.exited() && i.reload(ctx) == nil {
+	if i.pending.reach == reloadAnswered && i.proc.usable() && i.reload(ctx) == nil {
 		return nil
 	}
 	return i.startChecked(ctx, false)

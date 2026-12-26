@@ -127,6 +127,16 @@ func (a *agentUnderTest) pid(id string) int {
 	return i.proc.pid
 }
 
+// op 在没有命令执行时访问实例的内部状态。
+func (a *agentUnderTest) op(id string, f func(*instance)) {
+	a.Supervisor.mu.Lock()
+	i := a.instances[id]
+	a.Supervisor.mu.Unlock()
+	i.op.Lock()
+	defer i.op.Unlock()
+	f(i)
+}
+
 func (a *agentUnderTest) report(id string) protocol.InstanceReport {
 	for _, r := range a.Reports() {
 		if r.InstanceID == id {

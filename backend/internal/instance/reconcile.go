@@ -40,7 +40,8 @@ type nodeEvent struct {
 	protocol.Event
 }
 
-// update 在写事务中执行 fn，成功后发布事件并唤醒下发。
+// update 在写事务中执行 fn，成功后发布事件并唤醒下发。网关的处理函数只能经由它、用收到的 ctx 写库：
+// 节点凭证失效时网关取消 ctx，旧连接的内容才不会落地。
 func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) error) error {
 	c := change{instances: map[string]bool{}}
 	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error { return fn(tx, &c) }); err != nil {

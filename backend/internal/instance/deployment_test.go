@@ -16,9 +16,15 @@ import (
 type flakyAsset struct {
 	instance.AssetResolver
 	down atomic.Bool
+	hook atomic.Pointer[func() error]
 }
 
 func (a *flakyAsset) Resolve(ctx context.Context, version, os, arch string) (protocol.Asset, error) {
+	if f := a.hook.Load(); f != nil {
+		if err := (*f)(); err != nil {
+			return protocol.Asset{}, err
+		}
+	}
 	if a.down.Load() {
 		return protocol.Asset{}, apierr.Conflict("asset_unavailable", "取不到安装包")
 	}
@@ -97,4 +103,54 @@ func TestLatestDeployments(t *testing.T) {
 	defer busy.Close()
 	p.call("PATCH", "/frps/"+id, obj{"bind_port": busy.Addr().(*net.TCPAddr).Port}, 200)
 	p.waitDeployment(id, instance.DeploymentFailed, 3)
+}
+
+// 失败之后转为等待其他实例：不再算失败，时间也不能回到登记时。
+func TestDeploymentTimeNeverGoesBack(t *testing.T) {
+	t.Parallel()
+	assets := &flakyAsset{AssetResolver: fixedAsset(frptest.Asset(t))}
+	s := newSiteWith(t, assets)
+	s.call("POST", "/instances/"+s.frps+"/control", obj{"action": "stop"}, 202)
+	frptest.Eventually(t, "frps 停止", func() bool { return s.get(s.frps).ActualState == "stopped" })
+	rev := s.get(s.frpc).LatestRevision + 1
+	assets.down.Store(true)
+	s.call("POST", "/frps/"+s.frps+"/rotate-token", obj{}, 202)
+	failed := s.waitDeployment(s.frpc, instance.DeploymentFailed, rev)
+	assets.down.Store(false)
+	waiting := s.waitDeployment(s.frpc, instance.DeploymentPending, rev)
+	if waiting.At.Before(failed.At) {
+		t.Fatalf("转为等待后时间倒退: %v < %v", waiting.At, failed.At)
+	}
+	s.call("POST", "/instances/"+s.frps+"/control", obj{"action": "start"}, 202)
+	if done := s.waitDeployment(s.frpc, instance.DeploymentSucceeded, rev); done.At.Before(waiting.At) {
+		t.Fatalf("成功的时间早于等待: %v < %v", done.At, waiting.At)
+	}
+}
+
+// 处理期间又有新的改动：旧目标的失败不能记到新目标上。
+func TestOutdatedFailureIsDropped(t *testing.T) {
+	t.Parallel()
+	assets := &flakyAsset{AssetResolver: fixedAsset(frptest.Asset(t))}
+	p := newPanel(t, assets)
+	node := p.gw.add("公网", "frps")
+	id := p.call("POST", "/frps", obj{"node_id": node, "name": "主服务器", "public_host": "127.0.0.1", "bind_addr": "127.0.0.1",
+		"bind_port": frptest.Port(t), "auth_token": fullToken}, 201)["id"].(string)
+	p.gw.start(node)
+	p.waitDeployment(id, instance.DeploymentSucceeded, 1)
+
+	entered, result := make(chan struct{}), make(chan error)
+	hook := func() error { entered <- struct{}{}; return <-result }
+	assets.hook.Store(&hook)
+	p.call("POST", "/instances/"+id+"/redeploy", nil, 202)
+	<-entered
+	p.call("POST", "/instances/"+id+"/redeploy", nil, 202)
+	result <- apierr.Conflict("asset_unavailable", "旧目标的失败")
+	<-entered // 已在处理新的登记，上一轮的结论写入完毕
+	d, sync := p.deployment(id), p.get(id).Sync
+	assets.hook.Store(nil)
+	result <- nil
+	if d.State != instance.DeploymentPending || sync.Error != "" {
+		t.Fatalf("旧目标的失败覆盖了新目标: %+v %+v", d, sync)
+	}
+	p.waitDeployment(id, instance.DeploymentSucceeded, 2)
 }

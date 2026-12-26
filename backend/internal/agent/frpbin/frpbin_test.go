@@ -164,6 +164,40 @@ func TestInterruptedPublishKeepsOldRelease(t *testing.T) {
 	}
 }
 
+// 新目录改名失败，旧目录也没能放回：再次安装仍失败时，不能丢掉仅存的旧程序。
+func TestRepeatedPublishFailureKeepsOldRelease(t *testing.T) {
+	a, _ := serve(t, archive(t, good...))
+	s := newStore(t)
+	if err := s.Ensure(t.Context(), a, nil); err != nil {
+		t.Fatal(err)
+	}
+	damage(t, s, a)
+	dst := s.release(a.Version, a.SHA256)
+	s.rename = func(from, to string) error {
+		if to == dst {
+			return errors.New("注入的错误")
+		}
+		return os.Rename(from, to)
+	}
+	for range 3 {
+		wantCode(t, s.Ensure(t.Context(), a, nil), protocol.ErrInternal)
+	}
+	again, err := New(s.dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := content(again, a); got != "旧的" {
+		t.Fatalf("仅存的旧程序丢失：%q", got)
+	}
+	s.rename = os.Rename
+	if err := s.Ensure(t.Context(), a, nil); err != nil || content(s, a) != "S" {
+		t.Fatalf("之后应能重新安装：%v", err)
+	}
+	if left, _ := os.ReadDir(s.dir); len(left) != 1 {
+		t.Fatalf("留下了多余的目录：%v", left)
+	}
+}
+
 // 同一版本号的不同安装包各自存放，先校验过的程序不会被换掉。
 func TestSameVersionDifferentArchive(t *testing.T) {
 	a, _ := serve(t, archive(t, good...))

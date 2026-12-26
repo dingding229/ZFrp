@@ -25,7 +25,7 @@ type DeploymentStatus struct {
 	// Revision 是对应的修订号。尚未生成修订（等待下发，或渲染失败、取不到安装包）时为将要使用的修订号，
 	// 该修订还不存在，之后重试成功会使用同一个号。
 	Revision int64
-	// At 是得出结果的时间；进行中时为开始时间。同一实例的结果改变时，新结果的时间不早于旧结果。
+	// At 是得出结果的时间；进行中时为开始时间，或由失败转为等待的时间。同一实例的时间不会倒退。
 	At time.Time
 }
 
@@ -53,11 +53,11 @@ func (r row) deployment() DeploymentStatus {
 		d.Revision, d.At = r.LatestRevision+1, r.since
 	case r.last.Status == revApplied:
 		d.State, d.At = DeploymentSucceeded, r.last.EndedAt
-		if r.resultAt.After(d.At) { // 失败的改动被撤回，重新确认了原有配置
-			d.At = r.resultAt
-		}
 	case r.last.Status == revFailed, r.last.Status == revRolledBack:
 		d.State, d.At = DeploymentFailed, r.last.EndedAt
+	}
+	if r.resultAt.After(d.At) { // 例如失败后转为等待，或失败的改动被撤回
+		d.At = r.resultAt
 	}
 	return d
 }

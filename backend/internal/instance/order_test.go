@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -419,4 +422,75 @@ func TestRestoreWithPendingRemoval(t *testing.T) {
 		sent, _ := s.commands(s.frpc)
 		onlyRemoved(s, len(sent))
 	})
+}
+
+// 备份早于首次下发：面板没有任何修订，设备上却在运行。离线时删除也必须等设备移除并留下墓碑。
+func TestDeleteAfterRestoringOlderBackup(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	n := s.gw.nodes[s.device]
+	n.stop()
+	s.exec(`DELETE FROM config_revisions WHERE instance_id = ?`, s.frpc)
+	s.exec(`UPDATE instances SET latest_revision = 0, applied_revision = 0, latest_seq = 0, observed_seq = 0, actual_state = 'unknown', status_at = NULL WHERE id = ?`, s.frpc)
+	s.restored()
+	s.dropTunnels()
+	s.call("DELETE", "/frpc/"+s.frpc, nil, 202)
+	if i := s.get(s.frpc); !i.Deleting {
+		t.Fatalf("应等待设备确认: %+v", i)
+	}
+	s.gw.start(s.device)
+	frptest.Eventually(t, "设备移除", func() bool {
+		return len(s.call("GET", "/frpc", nil, 200)["items"].([]any)) == 0 && s.gw.report(s.device, s.frpc).InstanceID == "" && frptest.Read(s.remote) == ""
+	})
+	raw, err := os.ReadFile(filepath.Join(n.dir, "tombstones.json"))
+	if err != nil || !strings.Contains(string(raw), s.frpc) || len(s.orphans()) != 0 {
+		t.Fatalf("没有留下墓碑: %s %v", raw, err)
+	}
+}
+
+// 凭证失效时网关取消处理函数的 ctx，此后旧连接送来的内容都不能写入。
+func TestCancelledHandlerWritesNothing(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	s.gw.holdResults(applyOf(s.frpc))
+	s.call("POST", "/instances/"+s.frpc+"/redeploy", nil, 202)
+	frptest.Eventually(t, "结果被扣住，状态已上报", func() bool {
+		i := s.get(s.frpc)
+		return s.gw.heldCount() == 1 && i.AppliedRevision == i.LatestRevision
+	})
+	s.gw.nodes[s.device].stop()
+	var cmd string
+	if err := s.db.QueryRow(`SELECT command_id FROM config_revisions WHERE instance_id = ? ORDER BY revision DESC LIMIT 1`, s.frpc).Scan(&cmd); err != nil {
+		t.Fatal(err)
+	}
+	rep := s.gw.report(s.device, s.frpc)
+	rep.HighestSeq, rep.HighestRevision, rep.LastError = rep.HighestSeq+10, rep.HighestRevision+10, "旧连接"
+	extra := rep
+	extra.InstanceID = "ins_unknown"
+	before, revisions := s.get(s.frpc), s.revisions(s.frpc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for typ, payload := range map[protocol.Type]any{
+		protocol.TypeInstanceStatus: protocol.InstanceStatus{Instances: []protocol.InstanceReport{rep}, Full: true},
+		protocol.TypeProgress:       protocol.Progress{Stage: "checking"},
+		protocol.TypeResult:         protocol.ApplyResult{Report: rep},
+	} {
+		env, err := protocol.NewEnvelope("msg_late", typ, cmd, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range s.gw.handlers[typ] {
+			if err := h(ctx, s.device, env); !errors.Is(err, context.Canceled) {
+				t.Errorf("%s 应返回取消错误，否则网关会当作已处理: %v", typ, err)
+			}
+		}
+	}
+	for _, h := range s.gw.connect {
+		if err := h(ctx, s.device, protocol.Hello{Instances: []protocol.InstanceReport{rep, extra}}); !errors.Is(err, context.Canceled) {
+			t.Errorf("hello 应返回取消错误: %v", err)
+		}
+	}
+	if now := s.get(s.frpc); !reflect.DeepEqual(now, before) || !slices.Equal(s.revisions(s.frpc), revisions) || len(s.orphans()) != 0 {
+		t.Fatalf("取消之后仍写入了内容: %+v -> %+v", before, now)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -506,5 +507,246 @@ func TestProxyErrorsAreCleaned(t *testing.T) {
 	i.running(t.Context())
 	if p := i.snapshot().Proxies; len(p) != 1 || p[0].Error != "拒绝 ***" {
 		t.Fatalf("隧道错误没有脱敏: %+v", p)
+	}
+}
+
+// reload 没有答复时，不能靠再次 reload 撤销：frpc 可能已读入新配置、稍后才应用。
+func TestUnansweredReload(t *testing.T) {
+	t.Parallel()
+	b := frptest.Echo(t, "B")
+	replace := func(remote int) func(obj) {
+		return func(c obj) { c["proxies"] = []any{tcpProxy("tun_b", b, remote)} }
+	}
+	check := func(l *lab, pid, remoteB int) {
+		l.t.Helper()
+		r, e := l.apply(l.frpc(2, replace(remoteB)))
+		wantCode(l.t, e, protocol.ErrRolledBack)
+		if r.Report.AppliedRevision != 1 || l.pid("ins_c") == pid {
+			l.t.Fatalf("应结束原进程并用旧配置启动: %+v", r.Report)
+		}
+		l.tunnelWorks("A", l.remoteA)
+	}
+	t.Run("新配置迟到生效", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		pid, remoteB := l.pid("ins_c"), frptest.Port(t)
+		file := filepath.Join(l.Dir, "instances", "ins_c", "current", "config.json")
+		var late func()
+		l.reload = func(ctx context.Context, e endpoint) error {
+			if late != nil {
+				return e.reload(ctx)
+			}
+			loaded, err := os.ReadFile(file)
+			if err != nil {
+				t.Error(err)
+			}
+			late = func() { // 向原进程补上它已读入、但还没有应用的内容
+				now, err := os.ReadFile(file)
+				if err := errors.Join(err, os.WriteFile(file, loaded, 0o600)); err != nil {
+					t.Error(err)
+				}
+				e.reload(context.Background())
+				if err := os.WriteFile(file, now, 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+			return errReloadUnknown
+		}
+		check(l, pid, remoteB)
+		late()
+		time.Sleep(time.Second)
+		if got := frptest.Read(remoteB); got != "" {
+			t.Fatalf("已回滚的配置随后又生效了: %q", got)
+		}
+		l.tunnelWorks("A", l.remoteA)
+	})
+	t.Run("进程失去响应", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		l.time.term = 300 * time.Millisecond
+		pid := l.pid("ins_c")
+		l.reload = func(ctx context.Context, e endpoint) error {
+			if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+				t.Error(err)
+			}
+			return e.reload(ctx)
+		}
+		check(l, pid, frptest.Port(t))
+	})
+	t.Run("明确拒绝", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		pid, calls := l.pid("ins_c"), 0
+		l.reload = func(ctx context.Context, e endpoint) error {
+			if calls++; calls == 1 {
+				return fmt.Errorf("%w（HTTP 400）", errReloadRejected)
+			}
+			return e.reload(ctx)
+		}
+		_, e := l.apply(l.frpc(2, replace(frptest.Port(t))))
+		wantCode(t, e, protocol.ErrRolledBack)
+		if l.pid("ins_c") != pid || calls != 2 {
+			t.Fatalf("得到明确答复后不必重启进程，reload %d 次", calls)
+		}
+		l.tunnelWorks("A", l.remoteA)
+	})
+}
+
+func TestReloadErrorHidesResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "响应中的口令 hush", http.StatusBadRequest)
+	}))
+	e := endpoint{Port: srv.Listener.Addr().(*net.TCPAddr).Port}
+	if err := e.reload(t.Context()); !errors.Is(err, errReloadRejected) || strings.Contains(err.Error(), "hush") {
+		t.Fatalf("%v", err)
+	}
+	srv.Close()
+	if err := e.reload(t.Context()); err != errReloadUnknown {
+		t.Fatalf("%v", err)
+	}
+}
+
+// 还没有通知或停止原进程就失败：只恢复文件，进程不受影响。
+func TestFailureBeforeActivationKeepsProcess(t *testing.T) {
+	t.Parallel()
+	for _, point := range []string{"promote", "renamed", "promote-sync"} {
+		for _, stuck := range []bool{false, true} { // 文件是否需要稍后才能恢复
+			t.Run(fmt.Sprintf("%s/稍后恢复=%v", point, stuck), func(t *testing.T) {
+				t.Parallel()
+				s := newSolo(t)
+				epoch, pid := s.report("ins_s").Epoch, s.pid("ins_s")
+				s.inject.set(point, 1)
+				want := protocol.ErrRolledBack
+				if stuck {
+					s.inject.set("restore-sync", -1)
+					want = protocol.ErrRollbackFailed
+				}
+				_, e := s.apply(s.config(2, s.portB))
+				wantCode(t, e, want)
+				if !open(s.portA) || s.pid("ins_s") != pid {
+					t.Fatal("新配置没有启用过，却影响了原进程")
+				}
+				s.inject.set("restore-sync", 0)
+				s.onFirst("文件恢复")
+				if s.report("ins_s").Epoch != epoch || s.pid("ins_s") != pid {
+					t.Fatal("恢复文件时重启了原进程")
+				}
+				s.mustApply(s.config(3, s.portB))
+			})
+		}
+	}
+	t.Run("写入 reload 配置失败", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		pid := l.pid("ins_c")
+		l.reload = func(context.Context, endpoint) error { t.Error("不应通知 frpc"); return nil }
+		l.inject.set("reload-config", 1)
+		_, e := l.apply(l.frpc(2, func(c obj) { c["proxies"] = []any{} }))
+		wantCode(t, e, protocol.ErrRolledBack)
+		if l.pid("ins_c") != pid {
+			t.Fatal("原进程被重启")
+		}
+		l.tunnelWorks("A", l.remoteA)
+	})
+}
+
+// 墓碑已改名但同步失败：确认之前隔离该实例，之后更新的实例不能在重启时被旧墓碑删除。
+func TestUncertainTombstone(t *testing.T) {
+	t.Parallel()
+	fail := func(t *testing.T, s *solo, point string) protocol.InstanceRemove {
+		t.Helper()
+		s.inject.set(point, -1)
+		rm := protocol.InstanceRemove{InstanceID: "ins_s", Seq: lastSeq.Add(1)}
+		_, e := s.exec("cmd_rm", protocol.TypeInstanceRemove, rm)
+		wantCode(t, e, protocol.ErrInternal)
+		return rm
+	}
+	t.Run("其实已写入", func(t *testing.T) {
+		t.Parallel()
+		s := newSolo(t)
+		pid := s.pid("ins_s")
+		rm := fail(t, s, "bury-sync")
+		_, e := s.apply(s.config(2, s.portB))
+		wantCode(t, e, protocol.ErrInternal)
+		if s.pid("ins_s") != pid || !open(s.portA) || s.report("ins_s").HighestRevision != 1 {
+			t.Fatal("墓碑确认之前执行了新的下发")
+		}
+		s.inject.set("bury-sync", 0)
+		s.mustApply(s.config(2, s.portB))
+		for range 2 {
+			frptest.Eventually(t, "新实例运行", func() bool {
+				return s.report("ins_s").State == protocol.StateRunning && open(s.portB) && !open(s.portA)
+			})
+			_, e = s.exec("cmd_rm", protocol.TypeInstanceRemove, rm)
+			wantCode(t, e, protocol.ErrStaleRevision)
+			s.reopen()
+		}
+	})
+	t.Run("没有写入", func(t *testing.T) {
+		t.Parallel()
+		s := newSolo(t)
+		pid := s.pid("ins_s")
+		fail(t, s, "bury")
+		s.mustApply(s.config(2, s.portA))
+		if s.pid("ins_s") != pid {
+			t.Fatal("墓碑没有写入，原实例不应受影响")
+		}
+	})
+	t.Run("一次出错后确认成功", func(t *testing.T) {
+		t.Parallel()
+		s := newSolo(t)
+		s.inject.set("bury-sync", 1)
+		if _, e := s.exec("cmd_rm", protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "ins_s", Seq: lastSeq.Add(1)}); e != nil || open(s.portA) {
+			t.Fatalf("应完成移除: %v", e)
+		}
+	})
+	// 磁盘上留有较旧的 removing 墓碑，无论它是怎么来的。
+	t.Run("启动时先比较序号", func(t *testing.T) {
+		t.Parallel()
+		s := newSolo(t)
+		s.stop()
+		old := tombstone{Stage: stageRemoving, Kind: protocol.KindFRPS, Seq: s.report("ins_s").HighestSeq - 1, CommandID: "cmd_old"}
+		if err := writeJSON(s.gravesPath(), map[string]tombstone{"ins_s": old}); err != nil {
+			t.Fatal(err)
+		}
+		s.agentUnderTest = startAgent(t, s.Dir)
+		s.onFirst("较新的实例没有被删除")
+	})
+}
+
+// 本地接口时好时坏：在同一期限内得出结论，不能一直占住实例，使排队的停止无法执行。
+func TestFlappingReadinessIsBounded(t *testing.T) {
+	t.Parallel()
+	var bad atomic.Int64 // 时好时坏的那个进程的端口
+	var good atomic.Bool
+	s := newSolo(t)
+	s.time.ready = 2 * time.Second
+	first := int64(0)
+	s.op("ins_s", func(i *instance) { first = int64(i.proc.admin.Port) })
+	s.ready = func(ctx context.Context, e endpoint, k protocol.Kind) bool {
+		if p := int64(e.Port); p != first && bad.CompareAndSwap(0, p) || p == bad.Load() {
+			ok := good.Load()
+			good.Store(!ok)
+			return !ok && e.ready(ctx, k)
+		}
+		return e.ready(ctx, k)
+	}
+	begun, done := make(chan struct{}), make(chan *protocol.Error, 1)
+	s.inject.once("ready", func() { close(begun) })
+	start := time.Now()
+	go func() { _, e := s.apply(s.config(2, s.portB)); done <- e }()
+	<-begun
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); s.control("ins_s", protocol.ActionStop) }()
+	select {
+	case e := <-done:
+		wantCode(t, e, protocol.ErrRolledBack)
+	case <-time.After(20 * time.Second):
+		bad.Store(-1) // 让它恢复正常，否则清理时会一直等待
+		t.Fatalf("检查 %v 仍没有结束", time.Since(start))
+	}
+	<-stopped
+	if r := s.report("ins_s"); r.State != protocol.StateStopped || r.AppliedRevision != 1 || open(s.portA) || open(s.portB) {
+		t.Fatalf("排队的停止没有执行: %+v", r)
 	}
 }

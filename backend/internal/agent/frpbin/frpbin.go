@@ -201,14 +201,21 @@ func (s *Store) publish(src, dst string) error {
 		return err
 	}
 	old := dst + oldSuffix
-	if err := os.RemoveAll(old); err != nil {
+	replacing := true
+	if _, err := os.Lstat(dst); err == nil {
+		if err := os.RemoveAll(old); err != nil {
+			return err
+		}
+		if err := s.rename(dst, old); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-	err := s.rename(dst, old)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if _, err := os.Lstat(old); errors.Is(err, os.ErrNotExist) {
+		replacing = false
+	} else if err != nil {
 		return err
-	}
-	replacing := err == nil
+	} // 否则上次替换失败后没能放回，old 是仅存的一份，发布成功前不能删除
 	if err := s.rename(src, dst); err != nil {
 		if replacing {
 			err = errors.Join(err, s.rename(old, dst))

@@ -62,6 +62,7 @@ type Supervisor struct {
 	mu        sync.Mutex
 	instances map[string]*instance
 	graves    map[string]tombstone // tombstones.json 的内容
+	doubt     map[string]bool      // 这些实例的墓碑写入出错，磁盘上可能是新内容也可能是旧内容
 	runCtx    context.Context      // Run 开始后非空
 	wg        sync.WaitGroup
 
@@ -69,6 +70,8 @@ type Supervisor struct {
 	fault    func(point string) error // 在切换的各个位置模拟断电或读写失败
 	signal   func(*process, syscall.Signal)
 	pickPort func(used func(int) bool) (int, error)
+	ready    func(context.Context, endpoint, protocol.Kind) bool
+	reload   func(context.Context, endpoint) error
 }
 
 // New 读取本地状态，并把上次中断的切换恢复到一致。不启动任何进程。
@@ -84,10 +87,12 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
-		instances: map[string]*instance{}, graves: map[string]tombstone{},
+		instances: map[string]*instance{}, graves: map[string]tombstone{}, doubt: map[string]bool{},
 		fault:    func(string) error { return nil },
 		signal:   func(p *process, sig syscall.Signal) { _ = p.cmd.Process.Signal(sig) },
-		pickPort: freePort}
+		pickPort: freePort,
+		ready:    func(ctx context.Context, e endpoint, k protocol.Kind) bool { return e.ready(ctx, k) },
+		reload:   func(ctx context.Context, e endpoint) error { return e.reload(ctx) }}
 	if err := readJSON(s.gravesPath(), &s.graves); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("读取墓碑: %w", err)
 	}
@@ -96,6 +101,10 @@ func New(o Options) (*Supervisor, error) {
 	}
 	for id, t := range s.graves { // 先补完上次没有做完的移除
 		if t.Stage != stageRemoving {
+			continue
+		}
+		// 墓碑可能比实例旧：写入时出错没有被采用，实例之后又接受了更新的命令。
+		if newer, err := s.outlives(id, t); newer || err != nil {
 			continue
 		}
 		if err := s.purge(id); err != nil {
@@ -118,8 +127,7 @@ func New(o Options) (*Supervisor, error) {
 		}
 		i := s.newInstance(e.Name())
 		if t, ok := s.graves[i.id]; ok {
-			var st state
-			if err := readJSON(i.path("state.json"), &st); err != nil || st.HighestSeq <= t.Seq { // 只是残留
+			if newer, err := s.outlives(i.id, t); err == nil && !newer { // 只是残留
 				if err := os.RemoveAll(i.dir); err != nil {
 					o.Log.Warn("残留目录无法删除", "instance", i.id, "error", err)
 				}
@@ -138,10 +146,23 @@ func New(o Options) (*Supervisor, error) {
 
 func (s *Supervisor) gravesPath() string { return filepath.Join(s.Dir, "tombstones.json") }
 
-// setGrave 写入墓碑，成功后才更新内存。
+// outlives 判断本地的实例是否比墓碑更新。state.json 损坏时返回错误：无从判断，不能删除。
+func (s *Supervisor) outlives(id string, t tombstone) (bool, error) {
+	var st state
+	err := readJSON(filepath.Join(s.root(), id, "state.json"), &st)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && st.HighestSeq > t.Seq, err
+}
+
+// setGrave 写入墓碑，确认落盘后才更新内存。返回错误时墓碑没有写入，或者还不能确定（见 confirm）。
 func (s *Supervisor) setGrave(id string, t tombstone) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.confirmLocked(); err != nil {
+		return err
+	}
 	next := maps.Clone(s.graves)
 	next[id] = t
 	err := s.fault("bury")
@@ -149,9 +170,48 @@ func (s *Supervisor) setGrave(id string, t tombstone) error {
 		err = writeJSON(s.gravesPath(), next)
 	}
 	if err == nil {
+		err = s.fault("bury-sync")
+	}
+	if err == nil {
 		s.graves = next
+		return nil
+	}
+	s.doubt[id] = true
+	if s.confirmLocked() == nil && s.graves[id] == t {
+		return nil
 	}
 	return err
+}
+
+// confirm 在该实例的墓碑写入结果不确定时，以磁盘上的内容为准重新确认。
+// 失败时不得对该实例执行任何命令：墓碑若其实已写入，重启后会据此删除实例。
+func (s *Supervisor) confirm(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.doubt[id] {
+		return nil
+	}
+	return s.confirmLocked()
+}
+
+func (s *Supervisor) confirmLocked() error {
+	if len(s.doubt) == 0 {
+		return nil
+	}
+	graves := map[string]tombstone{}
+	err := s.fault("bury-sync")
+	if err == nil {
+		err = readJSON(s.gravesPath(), &graves)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := syncDir(s.Dir); err != nil {
+		return err
+	}
+	s.graves = graves
+	clear(s.doubt)
+	return nil
 }
 
 func (s *Supervisor) grave(id string) tombstone {
@@ -201,12 +261,16 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 		i.op.Unlock()
 	}
 
+	unsure := s.confirm(id)
 	t := s.grave(id)
 	highest := t.Seq
 	report := func() protocol.InstanceReport { return t.report(id) }
 	if i != nil {
 		highest = max(highest, i.st.HighestSeq)
 		report = i.snapshot
+	}
+	if unsure != nil {
+		return report(), internal("无法确认墓碑是否已写入", unsure)
 	}
 	// 墓碑中的命令再次到达：实例若在那之后重新建立过，这条命令已经过期，不能再删除。
 	resumed := t.CommandID == cmdID && t.Seq == seq && seq == highest
@@ -370,6 +434,13 @@ func (s *Supervisor) withInstance(id string, seq int64, create *protocol.Instanc
 		s.mu.Lock()
 		i := s.instances[id]
 		if i == nil {
+			if s.doubt[id] {
+				if err := s.confirmLocked(); err != nil {
+					t := s.graves[id]
+					s.mu.Unlock()
+					return reply(t.report(id), internal("无法确认墓碑是否已写入", err))
+				}
+			}
 			t := s.graves[id]
 			if t.Stage == stageRemoving && seq > t.Seq { // 先补完移除
 				s.mu.Unlock()
@@ -404,6 +475,13 @@ func (s *Supervisor) withInstance(id string, seq int64, create *protocol.Instanc
 		if i.removed { // 等锁期间被删除，重新取得
 			i.op.Unlock()
 			continue
+		}
+		if err := s.confirm(id); err != nil {
+			i.op.Unlock()
+			return reply(i.snapshot(), internal("无法确认墓碑是否已写入", err))
+		}
+		if t := s.grave(id); !i.leaving && t.Stage == stageRemoving && t.Seq > i.st.HighestSeq {
+			i.leaving, i.st.HighestSeq = true, t.Seq // 上次写入墓碑时报错，但其实已写入：继续移除
 		}
 		if i.leaving {
 			var e *protocol.Error
