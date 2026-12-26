@@ -29,6 +29,8 @@ cleanup() {
   done
   timeout 60s docker buildx rm -f "$builder" >/dev/null 2>&1 || true
   if (( rc != 0 )); then
+    image_owner=$(timeout 10s docker image inspect -f '{{index .Config.Labels "zfrp.t1.owner"}}' "$image" 2>/dev/null || true)
+    if [[ $image_owner == "$commit" ]]; then timeout 30s docker image rm "$image" >/dev/null || rc=1; fi
     [[ $(cat "$artifact/.zfrp-t1-owner") == "$commit" ]] && rm -rf -- "$artifact"
   fi
   exit "$rc"
@@ -65,6 +67,6 @@ printf '%s\n' "$commit" > "$artifact/COMPLETE"
 BUILD
 rc=$?
 set -e
-flock -u 8; flock -u 9
 ((rc == 0)) || exit "$rc"
+flock -u 8; flock -u 9
 echo "PASS: built image $image and agent/test executables for $commit"
