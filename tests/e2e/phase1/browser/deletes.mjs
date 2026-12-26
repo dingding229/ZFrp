@@ -7,8 +7,11 @@ export async function deletes(page, context, get) {
   await page.goto(url('/frps'))
   await row('ui-frps-server').getByRole('button', { name: '删除', exact: true }).click()
   await expect(page.getByText(/若仍有 frpc 连接到它.*删除会被拒绝/)).toBeVisible()
+  const rejected = page.waitForResponse(r => r.url().includes('/frps/') && r.request().method() === 'DELETE')
   await page.getByRole('button', { name: '确认删除', exact: true }).click()
-  await expect(page.getByText(/仍有 frpc 连接到它/).last()).toBeVisible()
+  const response = await rejected
+  expect(response.status()).toBe(409)
+  expect((await response.json()).error.code).toBe('frps_in_use')
   expect((await get('/frps')).items.some(x => x.name === 'ui-frps-server')).toBe(true)
   await page.getByRole('button', { name: '取消', exact: true }).last().click()
   console.log('browser: deleting in-use frps was rejected as warned')
