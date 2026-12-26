@@ -45,7 +45,15 @@ type Deps struct {
 	Gateway   node.Gateway // 订阅 instance.status 更新隧道运行状态
 }
 
-type Module struct{ Deps }
+type Module struct {
+	Deps
+	trafficToday func(context.Context, []string) (map[string]*TrafficAmount, error)
+}
+
+// RegisterTrafficToday supplies the optional, batched traffic lookup before serving requests.
+func (m *Module) RegisterTrafficToday(lookup func(context.Context, []string) (map[string]*TrafficAmount, error)) {
+	m.trafficToday = lookup
+}
 
 var (
 	_ Service            = (*Module)(nil)
@@ -55,7 +63,7 @@ var (
 )
 
 func New(d Deps) *Module {
-	m := &Module{d}
+	m := &Module{Deps: d}
 	if d.Servers != nil {
 		d.Servers.RegisterTunnelChecker(m)
 	}

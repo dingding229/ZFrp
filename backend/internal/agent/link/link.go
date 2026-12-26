@@ -135,12 +135,18 @@ func (l *Link) Send(t protocol.Type, payload any) error {
 
 // Emit 可靠上报一个事件：先写盘，收到确认前会一直重发。
 func (l *Link) Emit(e protocol.Event) {
+	if err := l.PersistEvent(e); err != nil {
+		l.log.Error("保存事件失败", "type", e.Type, "error", err)
+	}
+}
+
+// PersistEvent provides the outbox write result to consumers with their own
+// durable notification counter. A nil error means the event is in the outbox.
+func (l *Link) PersistEvent(e protocol.Event) error {
 	if e.OccurredAt.IsZero() {
 		e.OccurredAt = time.Now().UTC()
 	}
-	if err := l.outbox.putEvent(e); err != nil {
-		l.log.Error("保存事件失败", "type", e.Type, "error", err)
-	}
+	return l.outbox.putEvent(e)
 }
 
 // Run 保持连接直到 ctx 取消。只有无法接入时才返回错误。

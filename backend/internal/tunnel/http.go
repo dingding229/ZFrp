@@ -159,6 +159,20 @@ func (m *Module) listTunnels(w http.ResponseWriter, r *http.Request) error {
 		}
 		out.Items = append(out.Items, v)
 	}
+	if m.trafficToday != nil && len(out.Items) != 0 {
+		ids := make([]string, len(out.Items))
+		for i, item := range out.Items {
+			ids[i] = item.ID
+		}
+		amounts, err := m.trafficToday(ctx, ids)
+		if err == nil {
+			for i, id := range ids {
+				out.Items[i].TrafficToday = amounts[id]
+			}
+		} else if m.Log != nil && ctx.Err() == nil {
+			m.Log.Warn("读取隧道今日流量失败", "error", err)
+		}
+	}
 	return httpapi.WriteJSON(w, http.StatusOK, out)
 }
 func (m *Module) getTunnel(w http.ResponseWriter, r *http.Request) error {

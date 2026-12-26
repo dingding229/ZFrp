@@ -20,21 +20,22 @@ const tailBytes = 4 << 10
 
 // process 是一次 frp 进程的运行。
 type process struct {
-	epoch   string
-	started time.Time
-	pid     int
-	admin   endpoint
-	version string
-	cmd     *exec.Cmd
-	out     *tail
-	done    chan struct{} // 进程退出后关闭
-	exit    string        // done 关闭后可读
-	proven  bool          // 已确认本地接口属于本进程
-	killed  bool          // 已发出强制结束但尚未退出，此时不得启动替代进程
+	epoch    string
+	started  time.Time
+	pid      int
+	admin    endpoint
+	location *time.Location
+	version  string
+	cmd      *exec.Cmd
+	out      *tail
+	done     chan struct{} // 进程退出后关闭
+	exit     string        // done 关闭后可读
+	proven   bool          // 已确认本地接口属于本进程
+	killed   bool          // 已发出强制结束但尚未退出，此时不得启动替代进程
 }
 
 // startProcess 启动 frp。onExit 在进程退出后调用一次。
-func startProcess(bin, config, dir string, onExit func()) (*process, error) {
+func startProcess(bin, config, dir, tz string, onExit func()) (*process, error) {
 	attr, err := sysProcAttr()
 	if err != nil {
 		return nil, err
@@ -42,6 +43,10 @@ func startProcess(bin, config, dir string, onExit func()) (*process, error) {
 	cmd := exec.Command(bin, "-c", config)
 	cmd.Dir = dir
 	cmd.Env = childEnv()
+	if tz != "" {
+		// exec passes the last value in Env for duplicate keys.
+		cmd.Env = append(cmd.Env, "TZ="+tz)
+	}
 	cmd.SysProcAttr = attr
 	cmd.WaitDelay = 2 * time.Second
 	p := &process{epoch: id.New("run"), cmd: cmd, out: &tail{}, done: make(chan struct{})}

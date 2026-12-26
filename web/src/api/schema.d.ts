@@ -2005,8 +2005,23 @@ export interface components {
             bytes_out: number;
         };
         TrafficSeries: {
-            /** @enum {string} */
+            /**
+             * @description 实际统计粒度；取决于小时与日保留期，按小时查询可返回 day，按日查询也可返回 hour
+             * @enum {string}
+             */
             granularity: "hour" | "day";
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计起点（含）
+             */
+            effective_from: string;
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计终点（不含）
+             */
+            effective_to: string;
+            /** @description 汇总超出 int64 表示范围时为 true，数值钳到最大值 */
+            saturated?: boolean;
             total: components["schemas"]["TrafficAmount"];
             points: {
                 /** Format: date-time */
@@ -2019,6 +2034,23 @@ export interface components {
             }[];
         };
         TrafficTop: {
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计起点（含）
+             */
+            effective_from: string;
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计终点（不含）
+             */
+            effective_to: string;
+            /**
+             * @description 实际统计粒度；取决于小时与日保留期，整日范围也可能按 hour 汇总
+             * @enum {string}
+             */
+            effective_bucket: "hour" | "day";
+            /** @description 返回条目中有汇总超出 int64 表示范围时为 true，数值钳到最大值 */
+            saturated?: boolean;
             items: {
                 id: string;
                 name: string;

@@ -158,11 +158,24 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, h
 	fc := frpc.New(frpc.Deps{Log: l("frpc"), DB: db, Audit: au, Nodes: no, Instances: in, Servers: fs})
 	tu := tunnel.New(tunnel.Deps{Log: l("tunnel"), DB: db, Secrets: box, Bus: bus, Audit: au, Servers: fs, Clients: fc, Instances: in, Gateway: no})
 	lo := logs.New(logs.Deps{Log: l("logs"), Instances: in, Gateway: no})
-	st := stats.New(stats.Deps{Log: l("stats"), DB: db, Bus: bus, Settings: se, Tunnels: tu, Gateway: no})
+	st := stats.New(stats.Deps{Log: l("stats"), DB: db, Bus: bus, Settings: se, Tunnels: tu, Gateway: no, Servers: fs, Nodes: no})
+	tu.RegisterTrafficToday(func(ctx context.Context, ids []string) (map[string]*tunnel.TrafficAmount, error) {
+		amounts, err := st.TunnelTrafficToday(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]*tunnel.TrafficAmount, len(amounts))
+		for id, v := range amounts {
+			if v != nil {
+				out[id] = &tunnel.TrafficAmount{In: v.BytesIn, Out: v.BytesOut}
+			}
+		}
+		return out, nil
+	})
 	re := release.New(release.Deps{Log: l("release"), DB: db, Bus: bus, Audit: au, Settings: se, Instances: in, Gateway: no, Baseline: frpbin.Baseline, Upgrades: in})
 	ba := backup.New(backup.Deps{Log: l("backup"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se,
 		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart, SensitiveOperationConfirmer: au, RestoreHooks: hooks})
-	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Settings: se,
+	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st, Settings: se,
 		Orphans:     mapSource(in.OrphanInstances, func(v instance.OrphanRef) alert.OrphanRef { return alert.OrphanRef(v) }),
 		Deployments: mapSource(in.LatestDeployments, deploymentAlert), Backups: backupAlertSource(ba.LatestOutcome),
 		Upgrades: mapSource(re.UpgradeOutcomes, upgradeAlert)})
