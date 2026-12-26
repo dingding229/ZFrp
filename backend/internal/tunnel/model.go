@@ -203,7 +203,8 @@ type synchronization struct {
 	AppliedRevision int64  `json:"applied_revision"`
 	Error           string `json:"error,omitempty"`
 }
-type trafficAmount struct {
+// TrafficAmount is the optional daily traffic shown on the tunnel list.
+type TrafficAmount struct {
 	In  int64 `json:"bytes_in"`
 	Out int64 `json:"bytes_out"`
 }
@@ -234,7 +235,7 @@ type tunnelView struct {
 	Status          string          `json:"status"`
 	StatusError     string          `json:"status_error"`
 	Sync            synchronization `json:"sync"`
-	TrafficToday    *trafficAmount  `json:"traffic_today"`
+	TrafficToday    *TrafficAmount  `json:"traffic_today"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 }

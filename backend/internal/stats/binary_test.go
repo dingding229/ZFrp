@@ -31,12 +31,12 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
-// Run with the production ./cmd/zfrp binary and a checkout containing S2:
+// Run with the production ./cmd/zfrp binary:
 // ZFRP_E2E_BINARY=/absolute/path/to/zfrp go test -count=1 -run '^TestE2ES3Traffic$' ./internal/stats
 func TestE2ES3Traffic(t *testing.T) {
 	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
-		t.Skip("需要包含 S2 隧道模块的正式面板和 agent 二进制")
+		t.Skip("需要正式面板和 agent 二进制")
 	}
 	b := &trafficSite{t: t, bin: bin, panelDir: t.TempDir(), agentDir: t.TempDir(), setup: rand.Text()}
 	b.base = fmt.Sprintf("http://127.0.0.1:%d", frptest.Port(t))
@@ -44,17 +44,7 @@ func TestE2ES3Traffic(t *testing.T) {
 	b.client = &http.Client{Jar: jar, Timeout: 4 * time.Second}
 	panel := b.panel()
 	b.call("POST", "/auth/setup", trafficJSON{"setup_token": b.setup, "username": "s3-test", "password": rand.Text()}, 201)
-	tunnels, err := b.client.Get(b.base + "/api/v1/tunnels")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tunnels.Body.Close()
-	if tunnels.StatusCode == http.StatusNotImplemented {
-		t.Skip("PR #6 尚未合入；没有可用于真实统计的隧道元数据")
-	}
-	if tunnels.StatusCode != http.StatusOK {
-		t.Fatalf("隧道 API 返回了 %d", tunnels.StatusCode)
-	}
+	b.call("GET", "/tunnels", nil, 200)
 	// Seed the production agent version store with the verified official
 	// archive from the shared test cache; the real agent still verifies it.
 	asset := frptest.Asset(t)
@@ -117,6 +107,15 @@ func TestE2ES3Traffic(t *testing.T) {
 	b.awaitTotal(s2, tcp1, Traffic{})
 	b.awaitTotal(s1, http2, Traffic{})
 	b.awaitTotal(s1, "", want1)
+	listed := b.call("GET", "/tunnels?frps_id="+s1, nil, 200)["items"].([]any)
+	if len(listed) != 1 {
+		t.Fatalf("隧道列表应只含本 frps 的一条隧道: %+v", listed)
+	}
+	item := listed[0].(map[string]any)
+	amount, ok := item["traffic_today"].(map[string]any)
+	if item["id"] != tcp1 || !ok || amount["bytes_in"] != float64(want1.BytesIn) || amount["bytes_out"] != float64(want1.BytesOut) {
+		t.Fatalf("隧道列表今日流量与实测不同: %+v", item["traffic_today"])
+	}
 	t.Logf("第二台 frps 新建后入账，HTTP 本地传输字节精确一致，两台 frps 不串数据，关闭后约 %s 入账", time.Since(closedHTTP).Round(time.Second))
 
 	if !time.Now().Before(oldMidnight) {
