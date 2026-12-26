@@ -498,6 +498,47 @@ paths:
       responses:
         '202':
           description: 已受理，后台执行
+        '409':
+          description: '已解除管理，设备重新接入后才能移除（`detached`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /nodes/{id}/detach:
+    post:
+      tags: [instances]
+      operationId: detachNode
+      summary: 解除对失联设备的管理
+      description: |
+        用于永久退役、无法再连上的设备，使等待它确认的删除得以结束。
+        只是面板不再管理：**不会停止设备上的 frp，它可能仍在运行**，也不表示设备已清理；
+        界面须明确说明，并提示更换相关 frps 的 token，否则该设备上的 frpc 仍能连接。
+
+        吊销节点凭证，作废未执行的命令，把正在删除的实例转为“未记录的实例”并保留其 ID 与序号。
+        设备以后重新接入时，它们需要管理员确认后才移除，不会自动恢复或删除。操作写入审计。
+      x-access: admin
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm_name]
+              additionalProperties: false
+              properties:
+                confirm_name: {type: string, description: 二次确认，须与节点名称完全相同}
+      responses:
+        '204':
+          description: 成功，无内容
+        '409':
+          description: |
+            - `node_online`：节点在线，应直接删除实例
+            - `instances_active`：仍有没有删除的 frps 或 frpc，`error.fields` 的 `field` 是实例 ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         default: {$ref: '#/components/responses/Error'}
   /enrollments:
     get:
@@ -2046,17 +2087,20 @@ components:
         version: {type: string, description: 实际运行的 frp 版本，未知时为空}
         sync: {$ref: '#/components/schemas/Sync'}
         last_error: {type: string}
-        deleting: {type: boolean, description: 正在等待节点确认移除}
+        deleting: {type: boolean, description: 正在等待节点确认移除；移除失败的原因见 last_error，再次删除即重试}
+        deleting_at: {type: [string, 'null'], format: date-time, description: 开始删除的时间。长时间没有结束时应提示“设备尚未确认”，设备上的 frp 可能仍在运行}
         status_at: {type: [string, 'null'], format: date-time}
     OrphanInstance:
       type: object
-      required: [instance_id, kind, state, version, removing, first_seen_at, last_seen_at]
+      required: [instance_id, name, kind, state, version, removing, detached_at, first_seen_at, last_seen_at]
       properties:
         instance_id: {type: string}
+        name: {type: string, description: 解除管理前的名称，其他来源为空}
         kind: {type: string, enum: [frps, frpc]}
         state: {$ref: '#/components/schemas/InstanceState'}
         version: {type: string}
         removing: {type: boolean, description: 已确认移除，等待节点执行}
+        detached_at: {type: [string, 'null'], format: date-time, description: 非空表示已解除管理且设备没有再出现，设备上的 frp 可能仍在运行}
         first_seen_at: {type: string, format: date-time}
         last_seen_at: {type: string, format: date-time}
     InstanceControl:
