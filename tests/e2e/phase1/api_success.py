@@ -100,6 +100,8 @@ ok('DELETE', '/frps/' + sid, 202, template='/frps/{id}')
 wait('frps deleted', lambda: request(c, 'GET', '/frps/' + sid)[0] == 404)
 secret = ok('POST', '/auth/totp/setup', 200, {'password':'Initial-password-34!'})['secret']
 key = base64.b32decode(secret.upper() + '=' * (-len(secret) % 8))
+if time.time() % 30 > 25:
+    time.sleep(6)
 digest = hmac.new(key, struct.pack('>Q', int(time.time()) // 30), hashlib.sha1).digest()
 offset = digest[-1] & 15
 code = str((struct.unpack('>I', digest[offset:offset+4])[0] & 0x7fffffff) % 1000000).zfill(6)
