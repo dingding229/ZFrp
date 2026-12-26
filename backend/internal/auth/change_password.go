@@ -35,6 +35,7 @@ func (m *Module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	hash := hashPassword(body.New)
 	m.releasePassword()
+	var revoked []string
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := confirmedAdmin(ctx, tx, a); err != nil {
 			return err
@@ -44,14 +45,17 @@ func (m *Module) changePassword(w http.ResponseWriter, r *http.Request) error {
 			totp_pending_enc = NULL, totp_pending_session_id = NULL, totp_pending_until = NULL WHERE id = 1`, hash, now, now); err != nil {
 			return err
 		}
-		if err := revokeOtherRows(ctx, tx); err != nil {
+		if ids, err := revokeOtherRows(ctx, tx); err != nil {
 			return err
+		} else {
+			revoked = ids
 		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.password_change", TargetType: "admin"})
 	})
 	if err != nil {
 		return err
 	}
+	m.notifyRevoked(revoked)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

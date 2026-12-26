@@ -324,6 +324,7 @@ func simpleMailFixture(t *testing.T, m *Module, users []string, rcpt func(string
 	t.Cleanup(tlsHTTP.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(tlsHTTP.Certificate())
+	m.sender.smtpDial = (&net.Dialer{}).DialContext // local SMTP fixture only
 	m.sender.smtpTLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

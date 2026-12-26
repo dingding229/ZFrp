@@ -30,12 +30,14 @@ type Auditor interface {
 }
 
 type Deps struct {
-	Log        *slog.Logger
-	DB         *store.DB
-	Secrets    *secret.Box
-	Bus        *events.Bus
-	SetupToken string
-	PublicURL  *url.URL // 为 nil 时按直接连接判断；规则见 docs/architecture.md 的“对外地址”
+	Log     *slog.Logger
+	DB      *store.DB
+	Secrets *secret.Box
+	Bus     *events.Bus
+	// SessionsRevoked receives only committed deletions and must not block.
+	SessionsRevoked func([]string)
+	SetupToken      string
+	PublicURL       *url.URL // 为 nil 时按直接连接判断；规则见 docs/architecture.md 的“对外地址”
 }
 
 type Module struct {

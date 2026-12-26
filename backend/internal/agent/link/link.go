@@ -162,6 +162,7 @@ func (l *Link) Run(ctx context.Context) error {
 		return err
 	}
 	var wait backoff
+	var rejected retryRejected
 	for {
 		online, err := l.connect(ctx)
 		if ctx.Err() != nil {
@@ -170,6 +171,9 @@ func (l *Link) Run(ctx context.Context) error {
 		if online >= l.timing.stable {
 			wait = backoff{}
 		}
+		if online > 0 {
+			rejected = retryRejected{}
+		}
 		var d time.Duration
 		var level = slog.LevelWarn
 		switch {
@@ -177,6 +181,8 @@ func (l *Link) Run(ctx context.Context) error {
 			level = slog.LevelInfo
 		case errors.Is(err, errReconnect):
 			d, level = wait.next(l.timing), slog.LevelInfo
+		case errors.Is(err, errHandshakeUnauthorized):
+			d, level = rejected.next(l.timing), slog.LevelError
 		case errors.Is(err, errRevoked), errors.Is(err, errVersion):
 			d, level = l.timing.rejected, slog.LevelError
 		case errors.Is(err, errReplaced):

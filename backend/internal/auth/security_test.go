@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -189,6 +190,27 @@ func TestTOTPAndRecoverySingleUseWithEncryptedStorage(t *testing.T) {
 	w = f.request("POST", "/auth/login", loginRequest, nil, nil)
 	expectStatus(t, w, http.StatusOK)
 	other := findCookie(t, w)
+	sessionID := func(cookie *http.Cookie) string {
+		t.Helper()
+		hash := sha256.Sum256([]byte(cookie.Value))
+		var id string
+		if err := f.DB.QueryRowContext(t.Context(), `SELECT id FROM sessions WHERE token_hash=?`, hash[:]).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	ownerID, otherID := sessionID(cookie), sessionID(other)
+	var notified []string
+	f.SessionsRevoked = func(ids []string) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		for _, id := range ids {
+			if valid, err := f.SessionValid(ctx, id); err != nil || valid || id == ownerID {
+				t.Errorf("unexpected revoked session valid=%v error=%v", valid, err)
+			}
+		}
+		notified = append(notified, ids...)
+	}
 	w = f.request("POST", "/auth/totp/setup", `{"password":"wrong password"}`, cookie, nil)
 	requireField(t, w, "password", "invalid_credentials")
 	w = f.request("POST", "/auth/totp/setup", fmt.Sprintf(`{"password":%q}`, pass), cookie, nil)
@@ -218,8 +240,15 @@ func TestTOTPAndRecoverySingleUseWithEncryptedStorage(t *testing.T) {
 	code := totpAt(raw, step)
 	w = f.request("POST", "/auth/totp/enable", fmt.Sprintf(`{"code":%q}`, code), other, nil)
 	expectStatus(t, w, http.StatusConflict)
+	if len(notified) != 0 {
+		t.Fatal("failed enable notified revocation")
+	}
 	w = f.request("POST", "/auth/totp/enable", fmt.Sprintf(`{"code":%q}`, code), cookie, nil)
 	expectStatus(t, w, http.StatusOK)
+	if len(notified) != 1 || notified[0] != otherID {
+		t.Fatalf("enable notified %v, want only the other session", notified)
+	}
+	notified = nil
 	checkEncrypted("totp_secret_enc", totpAAD)
 	codes := readReply[struct{ Codes []string }](t, w.Body.Bytes()).Codes
 	if len(codes) != recoveryCount {
@@ -261,8 +290,15 @@ func TestTOTPAndRecoverySingleUseWithEncryptedStorage(t *testing.T) {
 	if counts[200] != 1 || counts[401] != 1 {
 		t.Fatal(counts)
 	}
+	var beforeDisable int
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT count(*) FROM sessions WHERE id <> ?`, ownerID).Scan(&beforeDisable); err != nil || beforeDisable == 0 {
+		t.Fatalf("disable fixture has no other sessions: %d %v", beforeDisable, err)
+	}
 	w = f.request("POST", "/auth/totp/disable", fmt.Sprintf(`{"password":%q,"code":%q}`, pass, codes[1]), cookie, remote("192.0.2.22"))
 	expectStatus(t, w, http.StatusNoContent)
+	if len(notified) != beforeDisable {
+		t.Fatalf("disable notified %d sessions, want %d", len(notified), beforeDisable)
+	}
 	expectStatus(t, f.request("POST", "/auth/login", loginRequest, nil, remote("192.0.2.22")), http.StatusOK)
 	w = f.request("GET", "/audit-logs", "", cookie, nil)
 	expectStatus(t, w, http.StatusOK)

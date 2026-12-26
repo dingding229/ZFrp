@@ -67,12 +67,13 @@ type Module struct {
 	mu       sync.Mutex
 	total    int
 	sessions map[string]usage
+	watchers map[string]map[chan struct{}]struct{}
 	interval time.Duration
 	queued   atomic.Int64
 }
 
 func New(d Deps) *Module {
-	return &Module{Deps: d, sessions: make(map[string]usage), interval: 30 * time.Second}
+	return &Module{Deps: d, sessions: make(map[string]usage), watchers: make(map[string]map[chan struct{}]struct{}), interval: 30 * time.Second}
 }
 func (m *Module) Routes(r httpapi.Router) { r.Handle("GET /ws", httpapi.Admin, m.connect) }
 
@@ -132,6 +133,37 @@ func (m *Module) changeTopics(sid string, delta int) bool {
 	return true
 }
 
+// RevokeSessions notifies only affected connections. This path is separate
+// from the browser event bus and cannot drop a notification on overflow.
+func (m *Module) RevokeSessions(ids []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sid := range ids {
+		for ch := range m.watchers[sid] {
+			close(ch)
+		}
+		delete(m.watchers, sid)
+	}
+}
+
+func (m *Module) watchSession(sid string) (chan struct{}, func()) {
+	ch := make(chan struct{})
+	m.mu.Lock()
+	if m.watchers[sid] == nil {
+		m.watchers[sid] = make(map[chan struct{}]struct{})
+	}
+	m.watchers[sid][ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.watchers[sid], ch)
+		if len(m.watchers[sid]) == 0 {
+			delete(m.watchers, sid)
+		}
+	}
+}
+
 func (m *Module) sessionValid(ctx context.Context, sid string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
@@ -153,6 +185,9 @@ func (m *Module) connect(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(429, "rate_limited", "WebSocket 连接过多")
 	}
 	defer m.release(sid)
+	// Register before checking persisted validity to cover a concurrent commit.
+	revoked, unwatch := m.watchSession(sid)
+	defer unwatch()
 	if ok, err := m.sessionValid(r.Context(), sid); err != nil {
 		return apierr.From(err)
 	} else if !ok {
@@ -167,7 +202,7 @@ func (m *Module) connect(w http.ResponseWriter, r *http.Request) error {
 	defer ws.CloseNow()
 	ws.SetReadLimit(maxMessage)
 	c := &client{module: m, sid: sid, out: make(chan outgoing, outboundLength), slow: make(chan struct{}, 1), topics: make(map[string]*subscription)}
-	c.serve(r.Context(), ws)
+	c.serve(r.Context(), ws, revoked)
 	return nil
 }
 
@@ -295,13 +330,25 @@ func write(ctx context.Context, ws *websocket.Conn, m message) error {
 	return ws.Write(ctx, websocket.MessageText, data)
 }
 
-func (c *client) serve(parent context.Context, ws *websocket.Conn) {
+func (c *client) serve(parent context.Context, ws *websocket.Conn, revoked <-chan struct{}) {
+	closeRevoked := func() bool {
+		select {
+		case <-revoked:
+			ws.Close(4401, "session expired or revoked")
+			return true
+		default:
+			return false
+		}
+	}
+	if closeRevoked() {
+		return
+	}
 	if write(parent, ws, message{Type: "ready"}) != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	go func() { defer close(done); defer c.clear(); c.read(ctx, ws) }()
+	go func() { defer close(done); defer c.clear(); c.read(ctx, ws, revoked) }()
 	defer func() {
 		cancel()
 		ws.CloseNow()
@@ -328,6 +375,9 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 	pingDone := make(chan error, 1)
 	pingRunning := false
 	for {
+		if closeRevoked() {
+			return
+		}
 		// Never let an always-ready outbound queue starve a detected overload.
 		select {
 		case <-c.slow:
@@ -336,7 +386,11 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 		default:
 		}
 		select {
+		case <-revoked:
+			closeRevoked()
+			return
 		case <-done:
+			closeRevoked()
 			return
 		case <-ctx.Done():
 			return
@@ -344,6 +398,10 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 			ws.Close(websocket.StatusTryAgainLater, "slow consumer")
 			return
 		case q := <-c.out:
+			if closeRevoked() {
+				c.release(q)
+				return
+			}
 			if q.guard != nil && !q.guard.active.Load() {
 				c.release(q)
 				continue
@@ -357,6 +415,9 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 				q.guard.delivered.Store(true)
 			}
 		case e := <-bus:
+			if closeRevoked() {
+				return
+			}
 			if n := sub.Dropped(); n != dropped {
 				dropped = n
 				if write(ctx, ws, message{Type: "resync"}) != nil {
@@ -411,11 +472,16 @@ func validID(s string) bool {
 	}
 	return true
 }
-func (c *client) read(ctx context.Context, ws *websocket.Conn) {
+func (c *client) read(ctx context.Context, ws *websocket.Conn, revoked <-chan struct{}) {
 	for {
 		typ, b, err := ws.Read(ctx)
 		if err != nil {
 			return
+		}
+		select {
+		case <-revoked:
+			return
+		default:
 		}
 		c.reap()
 		var req request
