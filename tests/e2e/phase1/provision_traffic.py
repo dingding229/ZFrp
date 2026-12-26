@@ -64,6 +64,14 @@ visitor = expect(c, 'POST', '/visitors', 201, {
 eventually(lambda: probe_tcp('frpc1', 19001), seconds=120)
 result = expect(c, 'POST', '/tunnels/batch', 200, {'action': 'disable', 'ids': [https['id'], stcp['id']]})
 assert set(result['succeeded']) == {https['id'], stcp['id']} and not result['failed']
+def assert_unavailable(check):
+    try:
+        check()
+    except (OSError, AssertionError):
+        return
+    raise AssertionError('disabled tunnel still forwarded traffic')
+eventually(lambda: assert_unavailable(https_traffic), seconds=120)
+eventually(lambda: assert_unavailable(lambda: probe_tcp('frpc1', 19001)), seconds=120)
 result = expect(c, 'POST', '/tunnels/batch', 200, {'action': 'enable', 'ids': [https['id'], stcp['id']]})
 assert set(result['succeeded']) == {https['id'], stcp['id']} and not result['failed']
 eventually(https_traffic, seconds=120)
