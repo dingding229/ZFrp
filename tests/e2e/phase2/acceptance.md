@@ -4,18 +4,18 @@
 
 | 范围 | 状态 | 实际证据和剩余 |
 |---|---|---|
-| 原始完整 check | 未验证 | `ceff320` 的 OpenAPI 验证成功，但原始 check 在锁内同时跑测试且容器限额合计 2 核/3 GiB，不符合本任务；已中止，`422fcb3` 的 `build-check` 完成 Go 格式、模块一致性、vet 和 build，`typecheck` 与前端 62 项单测通过，`backend-known` 除上游已知失败测试外完成并退出 0。标准 check 尚未原样完成，最新 OpenAPI 校验待补；`TestInstallScript` 与 `TestInstallCommandRefusesDowngrade` 因容器无 curl/GNU wget 跳过。 |
+| 原始完整 check | 未验证 | `ceff320` 的 OpenAPI 验证成功，但原始 check 在锁内同时跑测试且容器限额合计 2 核/3 GiB，不符合本任务；已中止，`422fcb3` 的 `build-check` 完成 Go 格式、模块一致性、vet 和 build，`typecheck` 与前端 62 项单测通过，`backend-known` 除上游已知失败测试外完成并退出 0。最新 OpenAPI 校验及类型生成一致性检查通过；原回归容器缺少 curl/GNU wget 而跳过的 `TestInstallScript` 和 `TestInstallCommandRefusesDowngrade` 已在安装依赖的受限容器单独运行且均 PASS。标准 check 原样命令未通过，等价步骤分拆执行；已知的 `TestE2EO4Upgrade` 仍跳过。 |
 | 阶段一从零登录、设备、隧道与真实流量 | 通过 | `browser-full` 在 `ceff320` 的 1440、360 两种尺寸通过；`browser-import` 在 `422fcb3` 从零执行同一流程及真实流量，1440px 通过，退出码 0。 |
 | O3 翻页、轮转、泄密、吞吐与会话失效 | 通过（模块及真实程序） | `backend-known` 在 `422fcb3` 的 `TestE2EStage3Logs`、`TestPositionOracleRandomAppendRotationRestartAndPagedFilters`、`TestCredentialIntervalsHistoryLiveAndSearch`、`TestPanelHeapUnderSustainedIngress`、`TestS1SessionLifecycle` 均 PASS；高吞吐为模块模拟 2400 行/秒而非真实 frp 压测。 |
 | O4 升级校验、失败回滚、中断、批量 | 部分通过 | `422fcb3` 的 `TestE2EO4PanelUpgrade` 和 `TestUpgradeRecoversAfterSIGKILL` 通过；协调者告知当前 main 上 `TestE2EO4Upgrade` 已知失败，正由 Sol 排查，本次全量测试显式跳过它，待修复回归。 |
 | S3 流量与跨日 | 通过（真实程序及模块） | `422fcb3` 的 `TestE2ES3Traffic` 实际 TCP/HTTP 字节比对、跨日、断线补报、面板重启及 agent 强杀输出 PASS；累计与乱序等另由 stats 模块测试覆盖。 |
 | S4a 三种通知、重试、抖动、恢复与 SSRF | 通过（模块集成） | `422fcb3` 的 `TestRealTransportsAndPersistentRetry` 用本地 SMTP/Telegram/Webhook 模拟接收端，`TestDebounceRecoveryRestart` 与 `TestPrivateTargets` 输出 PASS。 |
-| G3 新页面操作及实时更新 | 未验证 | `browser-phase2` 在 `422fcb3` 的 1440/768/360 实测页面及选项卡鼠标点击、无横向溢出通过；日志、告警与版本页 tab 缺少无障碍语义，详见 issues。更完整操作及实时更新未验证。 |
+| G3 新页面操作及实时更新 | 未验证 | `browser-phase2` 在 `422fcb3` 的 1440/768/360 实测页面及选项卡鼠标点击、无横向溢出通过；日志、告警与版本页 tab 缺少无障碍语义，详见 issues。`browser-monitor`（`422fcb3`）在三种宽度实际操作日志暂停/继续、过滤/历史、流量维度、告警规则弹窗、版本任务及页面发起备份；升级进度与回退原因的页面实场展示仍未验证。 |
 | S4b 错误备份、崩溃恢复和新面板接管 | 部分通过 | `422fcb3` 的 `TestE2EStage3Restore`、`TestRestoreCrashRecovery` 等 PASS，测试层级为真实面板/agent 程序及模块；`migration` 在真实 `d3f1553` 初始化数据库并写入设置后替换成 `422fcb3` 面板，校验账号、设置和成功登记的自动迁移前备份，退出码 0；恢复至全新面板后持续管理设备还需单独验证。 |
 | G4 多宽度、无障碍 | 未通过 | `browser-phase2` 发现日志、告警与版本页标签没有角色或焦点属性，见 issues；主导航全部页面鼠标操作在 1440/768/360 无横向溢出（`browser-phase2`，驱动 `1f441c3`）；完整辅助技术检查未完成。 |
-| 总览、系统信息与实时更新 | 部分通过（旧基线） | `TestE2EStage3Restore` 在 `422fcb3` 核对真实实例、隧道和总览；`browser-phase2` 在真实面板上验证 WebSocket 人为断开后重连、API 创建备份后页面无需刷新出现、注销后连接关闭。独立五 agent 总览计数目前仅旧基线运行，新基线待补。 |
+| 总览、系统信息与实时更新 | 部分通过（旧基线） | `TestE2EStage3Restore` 在 `422fcb3` 核对真实实例、隧道和总览；`browser-phase2` 在真实面板上验证 WebSocket 人为断开后重连、API 创建备份后页面无需刷新出现、注销后连接关闭。`overview` 在 `422fcb3` 的独立五 agent 环境核对节点计数、空实例和系统信息，退出码 0。 |
 | 配置导入 | 通过 | `browser-import`（`422fcb3`，驱动 `d9a1c48`）真实 frps/frpc 预览、默认停止、手动启动、TCP 流量及预览页端口冲突提示均通过，退出码 0，项目资源清理完成；桌面 1440px。 |
 
-补充：旧基线 `backend-all` 因容器缺少 curl/GNU wget 跳过 `TestInstallScript` 和 `TestInstallCommandRefusesDowngrade`，不应宣称无遗漏的全量回归。未完成项不能算通过。
+补充：`backend-known` 明确跳过协调者已报告的 `TestE2EO4Upgrade`，因此不宣称无遗漏的全量回归；其余原先因缺工具跳过的两个安装用例已单独通过。未完成项不能算通过。
 
 **结论：本轮未完成，不能判定通过。**
