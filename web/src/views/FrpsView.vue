@@ -17,7 +17,7 @@ import {
 import { useConfirm } from '@/composables/useConfirm'
 import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
 import FrpsFormModal from './frps/FrpsFormModal.vue'
-import { formatDeletingWait, getDeletingAt } from './devices/instanceMeta'
+import { formatDeletingWait } from './devices/instanceMeta'
 
 type Frps = Schemas['Frps']
 type NodeItem = Schemas['Node']
@@ -255,7 +255,7 @@ const columns = computed<DataTableColumns<Frps>>(() => [
     minWidth: 230,
     render: (row) => {
       const deletingInfo = row.instance.deleting
-        ? formatDeletingWait(getDeletingAt(row.instance), nowTick.value)
+        ? formatDeletingWait(row.instance.deleting_at, nowTick.value)
         : null
       return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
@@ -493,11 +493,11 @@ onUnmounted(() => {
 
           <NAlert
             v-if="item.instance.deleting"
-            :type="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut ? 'warning' : 'info'"
+            :type="formatDeletingWait(item.instance.deleting_at, nowTick).timedOut ? 'warning' : 'info'"
             class="mobile-sync-err"
-            :title="`正在等待移除（${formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText}）`"
+            :title="`正在等待移除（${formatDeletingWait(item.instance.deleting_at, nowTick).elapsedText}）`"
           >
-            <span v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+            <span v-if="formatDeletingWait(item.instance.deleting_at, nowTick).timedOut">
               设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情执行「解除管理」。
             </span>
             <span v-else>等待节点确认停止并删除实例。</span>

@@ -1,13 +1,4 @@
-import { api, ApiError, unwrap, type Schemas } from '@/api/client'
-
-export type InstanceWithDeleting = Schemas['Instance'] & {
-  deleting_at?: string | null
-}
-
-export type OrphanWithDetach = Schemas['OrphanInstance'] & {
-  name?: string
-  detached_at?: string | null
-}
+import { api, ApiError, unwrap } from '@/api/client'
 
 export interface InstanceNameLookup {
   id: string
@@ -16,11 +7,6 @@ export interface InstanceNameLookup {
 }
 
 export const DELETING_TIMEOUT_SECONDS = 120
-
-export function getDeletingAt(inst: Schemas['Instance']): string | null {
-  const ext: InstanceWithDeleting = inst
-  return ext.deleting_at ?? null
-}
 
 export function formatDeletingWait(
   deletingAt: string | null | undefined,
@@ -50,16 +36,6 @@ export function formatDeletingWait(
   }
 }
 
-export function getOrphanName(orphan: Schemas['OrphanInstance']): string {
-  const ext: OrphanWithDetach = orphan
-  return ext.name?.trim() ?? ''
-}
-
-export function getOrphanDetachedAt(orphan: Schemas['OrphanInstance']): string | null {
-  const ext: OrphanWithDetach = orphan
-  return ext.detached_at ?? null
-}
-
 export function formatOrphanRemoveError(err: unknown): unknown {
   if (err instanceof ApiError && err.status === 409 && err.code === 'detached') {
     return new ApiError(err.status, {
@@ -73,25 +49,12 @@ export function formatOrphanRemoveError(err: unknown): unknown {
 }
 
 export async function detachNodeApi(nodeId: string, confirmName: string): Promise<void> {
-  const doRequest = async (): Promise<{ data?: void; error?: unknown; response: Response }> => {
-    const response = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/detach`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm_name: confirmName }),
-    })
-    if (response.ok) {
-      return { data: undefined, response }
-    }
-    let errorBody: unknown
-    try {
-      errorBody = await response.json()
-    } catch {
-      errorBody = undefined
-    }
-    return { error: errorBody, response }
-  }
-  await unwrap(doRequest())
+  await unwrap(
+    api.POST('/nodes/{id}/detach', {
+      params: { path: { id: nodeId } },
+      body: { confirm_name: confirmName },
+    }),
+  )
 }
 
 export function formatDetachError(
@@ -125,6 +88,3 @@ export function formatDetachError(
   }
   return err
 }
-
-// Re-export api untouched only where typed endpoints are missing in schema.d.ts
-export { api }

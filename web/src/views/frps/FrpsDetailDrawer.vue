@@ -30,7 +30,7 @@ import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
-import { formatDeletingWait, getDeletingAt } from '../devices/instanceMeta'
+import { formatDeletingWait } from '../devices/instanceMeta'
 
 type Frps = Schemas['Frps']
 type Revision = Schemas['Revision']
@@ -366,12 +366,12 @@ async function viewRevisionConfig(rev: number) {
 
           <NAlert
             v-if="frps.instance.deleting"
-            :type="formatDeletingWait(getDeletingAt(frps.instance), nowTick).timedOut ? 'warning' : 'info'"
-            :title="`正在删除实例（${formatDeletingWait(getDeletingAt(frps.instance), nowTick).elapsedText}）`"
+            :type="formatDeletingWait(frps.instance.deleting_at, nowTick).timedOut ? 'warning' : 'info'"
+            :title="`正在删除实例（${formatDeletingWait(frps.instance.deleting_at, nowTick).elapsedText}）`"
             class="sync-alert"
           >
             <div class="sync-error-box">
-              <p v-if="formatDeletingWait(getDeletingAt(frps.instance), nowTick).timedOut" class="err-hint">
+              <p v-if="formatDeletingWait(frps.instance.deleting_at, nowTick).timedOut" class="err-hint">
                 设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情的危险操作区执行「解除管理」。
               </p>
               <p v-else class="err-hint">已通知节点停止并移除该 frps 实例，正在等待设备确认。</p>

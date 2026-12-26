@@ -21,9 +21,6 @@ import { api, getFieldErrors, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert } from '@/components'
 
 type EnrollmentCreated = Schemas['EnrollmentCreated']
-type EnrollmentCreateWithInsecure = Schemas['EnrollmentCreate'] & {
-  allow_insecure?: boolean
-}
 type NodeRole = Schemas['NodeRole']
 type NodeItem = Schemas['Node']
 
@@ -157,11 +154,9 @@ async function handleCreate() {
 
   submitting.value = true
   try {
-    const body: EnrollmentCreateWithInsecure = {
+    const body: Schemas['EnrollmentCreate'] = {
       expires_in_minutes: form.expires_in_minutes ?? 30,
-    }
-    if (isHttpPanelUrl.value && form.allow_insecure) {
-      body.allow_insecure = true
+      allow_insecure: isHttpPanelUrl.value ? form.allow_insecure : false,
     }
     if (props.targetNode) {
       body.node_id = props.targetNode.id
@@ -169,9 +164,7 @@ async function handleCreate() {
       body.node_name = form.node_name.trim()
       body.role = form.role
     }
-    const created = await unwrap(
-      api.POST('/enrollments', { body: body as Schemas['EnrollmentCreate'] }),
-    )
+    const created = await unwrap(api.POST('/enrollments', { body }))
     revokeOldError.value = null
     result.value = created
     emit('created', created)

@@ -45,9 +45,6 @@ import FrpcFormModal from './devices/FrpcFormModal.vue'
 import {
   formatDeletingWait,
   formatOrphanRemoveError,
-  getDeletingAt,
-  getOrphanDetachedAt,
-  getOrphanName,
 } from './devices/instanceMeta'
 
 type NodeItem = Schemas['Node']
@@ -721,7 +718,7 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
     minWidth: 230,
     render: (row) => {
       const deletingInfo = row.instance.deleting
-        ? formatDeletingWait(getDeletingAt(row.instance), nowTick.value)
+        ? formatDeletingWait(row.instance.deleting_at, nowTick.value)
         : null
       return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
@@ -896,7 +893,7 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
     key: 'instance_id',
     minWidth: 230,
     render: (row) => {
-      const name = getOrphanName(row)
+      const name = row.name.trim()
       return h('div', { class: 'cell-stack' }, [
         name
           ? h('span', { class: 'cell-primary' }, name)
@@ -918,7 +915,7 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
     key: 'state',
     minWidth: 200,
     render: (row) => {
-      const detachedAt = getOrphanDetachedAt(row)
+      const detachedAt = row.detached_at
       return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.state }),
@@ -967,7 +964,7 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
           size: 'small',
           type: 'error',
           secondary: true,
-          disabled: row.removing || Boolean(getOrphanDetachedAt(row)),
+          disabled: row.removing || Boolean(row.detached_at),
           onClick: (e: MouseEvent) => {
             e.stopPropagation()
             deleteOrphanError.value = null
@@ -976,7 +973,7 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
         },
         {
           default: () =>
-            getOrphanDetachedAt(row)
+            row.detached_at
               ? '等待设备重连'
               : row.removing
                 ? '等待移除'
@@ -1294,10 +1291,10 @@ onUnmounted(() => {
               </dl>
               <NAlert
                 v-if="item.instance.deleting"
-                :type="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut ? 'warning' : 'info'"
-                :title="`正在等待移除（${formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText}）`"
+                :type="formatDeletingWait(item.instance.deleting_at, nowTick).timedOut ? 'warning' : 'info'"
+                :title="`正在等待移除（${formatDeletingWait(item.instance.deleting_at, nowTick).elapsedText}）`"
               >
-                <span v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+                <span v-if="formatDeletingWait(item.instance.deleting_at, nowTick).timedOut">
                   设备尚未确认，frp 可能仍在运行。若设备永久失联，可在设备详情执行「解除管理」。
                 </span>
                 <span v-else>等待节点确认停止并删除实例。</span>
@@ -1493,16 +1490,16 @@ onUnmounted(() => {
               <div class="mobile-card-head">
                 <div>
                   <strong class="mobile-card-title">
-                    {{ getOrphanName(item) || item.instance_id }}
+                    {{ item.name.trim() || item.instance_id }}
                   </strong>
                   <div class="cell-sub mono">
                     {{ item.node_name }} · {{ item.kind }}
-                    <template v-if="getOrphanName(item)"> · {{ item.instance_id }}</template>
+                    <template v-if="item.name.trim()"> · {{ item.instance_id }}</template>
                   </div>
                 </div>
                 <div class="cell-badges">
                   <StatusBadge kind="instance" :value="item.state" />
-                  <NTag v-if="getOrphanDetachedAt(item)" size="small" type="info" :bordered="false">
+                  <NTag v-if="item.detached_at" size="small" type="info" :bordered="false">
                     已解除管理
                   </NTag>
                   <NTag v-if="item.removing" size="small" type="warning" :bordered="false">
@@ -1510,8 +1507,8 @@ onUnmounted(() => {
                   </NTag>
                 </div>
               </div>
-              <NAlert v-if="getOrphanDetachedAt(item)" type="info" title="设备已解除管理且尚未重新接入">
-                已于 {{ formatRelativeTime(getOrphanDetachedAt(item)) }} 解除管理（设备上的 frp 可能仍在运行），重新接入后才能移除。
+              <NAlert v-if="item.detached_at" type="info" title="设备已解除管理且尚未重新接入">
+                已于 {{ formatRelativeTime(item.detached_at) }} 解除管理（设备上的 frp 可能仍在运行），重新接入后才能移除。
               </NAlert>
               <dl class="mobile-dl">
                 <div class="mobile-dl-row">
@@ -1535,12 +1532,12 @@ onUnmounted(() => {
               size="small"
               type="error"
               secondary
-              :disabled="item.removing || Boolean(getOrphanDetachedAt(item))"
+              :disabled="item.removing || Boolean(item.detached_at)"
               @click="(deleteOrphanError = null), (deleteOrphanTarget = item)"
             >
               <template #icon><NIcon :component="Trash2" /></template>
               {{
-                getOrphanDetachedAt(item)
+                item.detached_at
                   ? '等待设备重连'
                   : item.removing
                     ? '等待节点移除'

@@ -26,9 +26,6 @@ import {
   formatDeletingWait,
   formatDetachError,
   formatOrphanRemoveError,
-  getDeletingAt,
-  getOrphanDetachedAt,
-  getOrphanName,
   type InstanceNameLookup,
 } from './instanceMeta'
 
@@ -555,11 +552,11 @@ async function handleRevokeCredential() {
               </div>
               <NAlert
                 v-if="c.instance.deleting"
-                :type="formatDeletingWait(getDeletingAt(c.instance), nowTick).timedOut ? 'warning' : 'info'"
+                :type="formatDeletingWait(c.instance.deleting_at, nowTick).timedOut ? 'warning' : 'info'"
                 class="deleting-mini-alert"
-                :title="`正在等待移除（${formatDeletingWait(getDeletingAt(c.instance), nowTick).elapsedText}）`"
+                :title="`正在等待移除（${formatDeletingWait(c.instance.deleting_at, nowTick).elapsedText}）`"
               >
-                <span v-if="formatDeletingWait(getDeletingAt(c.instance), nowTick).timedOut">
+                <span v-if="formatDeletingWait(c.instance.deleting_at, nowTick).timedOut">
                   设备尚未确认，frp 可能仍在运行。若设备永久失联，可在下方危险操作区执行「解除管理」。
                 </span>
                 <span v-else>等待节点确认停止进程并清理配置文件。</span>
@@ -591,8 +588,8 @@ async function handleRevokeCredential() {
               <div v-if="s.instance.deleting" class="frpc-mini-bottom">
                 <div class="muted">
                   <div>
-                    {{ formatDeletingWait(getDeletingAt(s.instance), nowTick).elapsedText }}
-                    <template v-if="formatDeletingWait(getDeletingAt(s.instance), nowTick).timedOut">
+                    {{ formatDeletingWait(s.instance.deleting_at, nowTick).elapsedText }}
+                    <template v-if="formatDeletingWait(s.instance.deleting_at, nowTick).timedOut">
                       · 设备尚未确认，frp 可能仍在运行
                     </template>
                   </div>
@@ -637,12 +634,12 @@ async function handleRevokeCredential() {
                 <div class="orphan-top">
                   <div class="orphan-title">
                     <NTag size="small" :bordered="false">{{ o.kind }}</NTag>
-                    <strong v-if="getOrphanName(o)">{{ getOrphanName(o) }}</strong>
+                    <strong v-if="o.name.trim()">{{ o.name.trim() }}</strong>
                     <span class="mono orphan-id">{{ o.instance_id }}</span>
                   </div>
                   <div class="orphan-badges">
                     <StatusBadge kind="instance" :value="o.state" />
-                    <NTag v-if="getOrphanDetachedAt(o)" size="small" type="info" :bordered="false">
+                    <NTag v-if="o.detached_at" size="small" type="info" :bordered="false">
                       已解除管理
                     </NTag>
                     <NTag v-if="o.removing" size="small" type="warning" :bordered="false">
@@ -650,8 +647,8 @@ async function handleRevokeCredential() {
                     </NTag>
                   </div>
                 </div>
-                <div v-if="getOrphanDetachedAt(o)" class="orphan-detached-note">
-                  已于 {{ formatRelativeTime(getOrphanDetachedAt(o)) }} 解除管理，设备尚未重新接入（设备上的 frp 可能仍在运行）；需用注册码重新接入设备后才能确认移除。
+                <div v-if="o.detached_at" class="orphan-detached-note">
+                  已于 {{ formatRelativeTime(o.detached_at) }} 解除管理，设备尚未重新接入（设备上的 frp 可能仍在运行）；需用注册码重新接入设备后才能确认移除。
                 </div>
                 <div class="orphan-meta">
                   <span class="mono muted">
@@ -661,13 +658,13 @@ async function handleRevokeCredential() {
                     size="small"
                     type="error"
                     secondary
-                    :disabled="o.removing || Boolean(getOrphanDetachedAt(o))"
+                    :disabled="o.removing || Boolean(o.detached_at)"
                     :loading="removingOrphanId === o.instance_id"
                     @click="handleRemoveOrphan(o)"
                   >
                     <template #icon><NIcon :component="Trash2" /></template>
                     {{
-                      getOrphanDetachedAt(o)
+                      o.detached_at
                         ? '等待设备重连'
                         : o.removing
                           ? '等待节点移除'
@@ -702,8 +699,8 @@ async function handleRevokeCredential() {
                   <span class="mono muted">（{{ item.instance.id }}）</span>
                 </span>
                 <span class="muted">
-                  {{ formatDeletingWait(getDeletingAt(item.instance), nowTick).elapsedText }}
-                  <template v-if="formatDeletingWait(getDeletingAt(item.instance), nowTick).timedOut">
+                  {{ formatDeletingWait(item.instance.deleting_at, nowTick).elapsedText }}
+                  <template v-if="formatDeletingWait(item.instance.deleting_at, nowTick).timedOut">
                     · 设备尚未确认，frp 可能仍在运行
                   </template>
                 </span>
@@ -711,7 +708,7 @@ async function handleRevokeCredential() {
               <div v-for="o in removingOrphans" :key="o.instance_id" class="deleting-summary-row">
                 <span>
                   <NTag size="small" :bordered="false">{{ o.kind }}</NTag>
-                  <strong>{{ getOrphanName(o) || o.instance_id }}</strong>
+                  <strong>{{ o.name.trim() || o.instance_id }}</strong>
                   <span class="mono muted">（未记录实例移除中）</span>
                 </span>
                 <span class="muted">等待设备确认</span>

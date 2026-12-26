@@ -19,7 +19,7 @@ import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
-import { formatDeletingWait, getDeletingAt } from './instanceMeta'
+import { formatDeletingWait } from './instanceMeta'
 
 type Frpc = Schemas['Frpc']
 type Revision = Schemas['Revision']
@@ -302,12 +302,12 @@ function goTunnels() {
 
           <NAlert
             v-if="frpc.instance.deleting"
-            :type="formatDeletingWait(getDeletingAt(frpc.instance), nowTick).timedOut ? 'warning' : 'info'"
-            :title="`正在删除实例（${formatDeletingWait(getDeletingAt(frpc.instance), nowTick).elapsedText}）`"
+            :type="formatDeletingWait(frpc.instance.deleting_at, nowTick).timedOut ? 'warning' : 'info'"
+            :title="`正在删除实例（${formatDeletingWait(frpc.instance.deleting_at, nowTick).elapsedText}）`"
             class="sync-alert"
           >
             <div class="sync-error-box">
-              <p v-if="formatDeletingWait(getDeletingAt(frpc.instance), nowTick).timedOut" class="err-hint">
+              <p v-if="formatDeletingWait(frpc.instance.deleting_at, nowTick).timedOut" class="err-hint">
                 设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情的危险操作区执行「解除管理」。
               </p>
               <p v-else class="err-hint">已通知节点停止并移除该 frpc 实例，正在等待设备确认。</p>

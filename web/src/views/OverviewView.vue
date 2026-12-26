@@ -158,7 +158,7 @@ const guideCounts = computed(() => {
  */
 const trafficToday = computed<TrafficAmount | null>(() => {
   if (!overview.value) return null
-  const val = overview.value.traffic_today as TrafficAmount | null | undefined
+  const val: TrafficAmount | null | undefined = overview.value.traffic_today
   if (!val || typeof val !== 'object') return null
   return val
 })
