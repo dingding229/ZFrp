@@ -105,21 +105,22 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops ]]; then
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
-  export E2E_FULL=0 E2E_OPERATIONS=0
-  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops ]]; then
+  export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline ]]; then
     E2E_FULL=1
     if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
+    if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
   fi
   for E2E_WIDTH in 1440 360; do
     export E2E_WIDTH
-    rm -f "$E2E_WORK/ui-codes.env"
+    rm -f "$E2E_WORK/"*.request "$E2E_WORK/"*.ack "$E2E_WORK/ui-codes.env"
     run_bounded 90s "${B[@]}" up -d panel
     if [[ $E2E_FULL == 0 ]]; then
       run_bounded 900s "${B[@]}" run --rm browser
@@ -138,6 +139,28 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
       set -a; . "$E2E_WORK/ui-codes.env"; set +a
       run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
+      if [[ $E2E_OFFLINE == 1 ]]; then
+        agent=$(timeout 10s "${B[@]}" ps -q frpc1)
+        network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
+        [[ -n $agent && -n $network && $network != *$'\n'* ]]
+        [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+        [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+        deadline=$((SECONDS + 900))
+        while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
+          ((SECONDS < deadline)) || { echo 'Browser offline suite timed out' >&2; exit 124; }
+          for name in offline1 online1 offline2 process-check; do
+            if [[ -f $E2E_WORK/$name.request && ! -f $E2E_WORK/$name.ack ]]; then
+              case "$name" in
+                offline*) run_bounded 30s docker network disconnect "$network" "$agent" ;;
+                online*) run_bounded 30s docker network connect "$network" "$agent" ;;
+                process-check) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
+              esac
+              echo ok > "$E2E_WORK/$name.ack"
+            fi
+          done
+          sleep 2
+        done
+      fi
       result=$(run_bounded 900s docker wait "$id")
       timeout 30s docker logs "$id" || true
       [[ $result == 0 ]] || { echo "Browser exited $result" >&2; exit 1; }
@@ -146,7 +169,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
@@ -197,6 +220,10 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     run_bounded 30s docker network connect "$network" "$id"
     probe wait
     run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
+    exit 0
+  fi
+  if [[ $E2E_SUITE == api-surface ]]; then
+    run_bounded 120s "${A[@]}" run --rm probe python -u /tests/api_surface.py
     exit 0
   fi
   if [[ $E2E_SUITE == xtcp ]]; then
