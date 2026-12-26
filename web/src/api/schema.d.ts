@@ -396,7 +396,12 @@ export interface paths {
          *     只是面板不再管理：**不会停止设备上的 frp，它可能仍在运行**，也不表示设备已清理；
          *     界面须明确说明，并提示更换相关 frps 的 token，否则该设备上的 frpc 仍能连接。
          *
-         *     吊销节点凭证，作废未执行的命令，把正在删除的实例转为“未记录的实例”并保留其 ID 与序号。
+         *     通常须先将本节点仍有记录的实例标为等待删除。若一台 frps 尚未标记删除，但至少有一个 frpc，且所有连接它的 frpc
+         *     都在本节点并已等待删除，这台 frps 可一并解除管理。没有 frpc 的 frps 仍须先正常删除。
+         *     若本节点的 frps 仍有其他节点上的 frpc 连接，或本节点仍有未标记删除的 frpc，则拒绝整个操作。
+         *     有隧道或访问端引用本次要解除管理的 frpc 时同样拒绝，须先删除对应的隧道或访问端。
+         *
+         *     吊销节点凭证，作废未执行的命令，把本次解除管理的实例转为“未记录的实例”并保留其 ID 与序号。
          *     设备以后重新接入时，它们需要管理员确认后才移除，不会自动恢复或删除。操作写入审计。
          */
         post: operations["detachNode"];
@@ -2992,7 +2997,7 @@ export interface operations {
             };
             /**
              * @description - `node_online`：节点在线，应直接删除实例
-             *     - `instances_active`：仍有没有删除的 frps 或 frpc，`error.fields` 的 `field` 是实例 ID
+             *     - `instances_active`：仍有实例、隧道或访问端阻止解除管理，`error.fields` 的 `field` 是相关实例 ID；有依赖时同时指出需先删除的对象
              */
             409: {
                 headers: {

@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/link"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -69,20 +71,40 @@ func (c *frpComponent) Run(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-c.changed:
-				// 不在看护的操作锁内等待网络。重连后的 hello 与定期全量上报会补齐状态。
-				if err := c.link.Send(protocol.TypeInstanceStatus, protocol.InstanceStatus{Instances: c.supervisor.Reports()}); err != nil {
-					c.log.Debug("上报实例状态失败", "error", err)
-				}
-			}
-		}
+		c.reportChanges(ctx)
 	}()
 	err := c.supervisor.Run(ctx)
 	cancel()
 	<-done
 	return err
+}
+
+const reportRetry = 200 * time.Millisecond
+
+func (c *frpComponent) reportChanges(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.changed:
+		}
+		// hello 已取快照但尚未收到 welcome 时，Send 会返回 ErrOffline。
+		// 保留这次待发送的变化；每次重试取最新快照，离线期间不积累旧状态。
+		for ctx.Err() == nil {
+			err := c.link.Send(protocol.TypeInstanceStatus, protocol.InstanceStatus{Instances: c.supervisor.Reports()})
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, link.ErrOffline) && ctx.Err() == nil {
+				c.log.Debug("上报实例状态失败，将重试", "error", err)
+			}
+			timer := time.NewTimer(reportRetry)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
 }
