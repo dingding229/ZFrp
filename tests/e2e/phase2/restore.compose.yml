@@ -4,7 +4,9 @@ services:
     command: [server]
     environment:
       ZFRP_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
-    volumes: [new-panel-data:/data]
+    volumes:
+      - new-panel-data:/data
+      - ${E2E_WORK:?}:/work:ro
     networks:
       isolated:
         aliases: [panel]
