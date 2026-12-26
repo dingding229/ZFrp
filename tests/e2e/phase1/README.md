@@ -1,3 +1,20 @@
+# 阶段 1 端到端测试
+
+当前验收状态与真实运行记录见 [acceptance.md](acceptance.md)，问题和复现见 [issues.md](issues.md)。产品构建与测试夹具可独立版本化；以下命令假设已配置未提交的测试服务器环境，并且根目录已按部署约定初始化。
+
+```sh
+tests/e2e/phase1/remote-build.sh <产品提交>
+tests/e2e/phase1/remote-run.sh <同一产品提交> auth
+# 随后依次运行 enrollment、agents、lifecycle、lifecycle-real、traffic、
+# traffic-real、xtcp、cross、secrets、api-surface、browser、browser-full、browser-ops、browser-offline
+```
+
+`remote-build.sh` 从指定提交制作一个可复用镜像、agent 和预编译 Go 测试程序，使用根构建锁及主机构建锁，单次等待上限三小时且超时重新排队，持锁内总构建上限 30 分钟，编译容器限 2 核/3 GiB。`remote-run.sh` 不获取构建锁；它用 T1 独占运行锁串行测试，等待主机可用内存达到 2.5 GiB，套件有超时，测试容器合计不超过 1.5 核/2 GiB。所有项目网络均不发布宿主机端口；浏览器、真实 frp 下载所需容器可连接专属出网网络。
+
+每个测试使用新项目和数据卷，退出时按完整项目标签检查并清理容器、网络和卷；共享产品镜像和预编译产物留供后续套件复用，全部测试结束后应仅按 T1 所有权清理。测试源来自当前工作区，因此不要在入口正在运行时修改入口脚本。浏览器套件暂时需要在受限容器内安装固定版本的 Playwright 包；该安装不持构建锁。历史版本的结果不能视为当前提交回归通过。
+
+## 历史记录（仅作溯源，下面的环境和状态描述已过时）
+
 # 阶段 1 端到端测试（开发中）
 
 在独立测试服务器使用已填写、未提交的 `deploy/test/.env`，先用 `deploy/test/remote.sh init` 初始化，再运行 `tests/e2e/phase1/remote-run.sh <git-ref>`。被测代码取指定已提交的 ref，测试脚本取本工作区。测试项目使用内部网络、不发布端口、每次全新数据卷，独立 builder 限 2 核 3 GiB；按部署测试脚本顺序获取根目录兼容锁及主机级锁，各锁等待时间单独计时，最长 30 分钟，每分钟打印状态，取得锁后才开始构建和测试超时。退出时只清理由该次 Compose 项目和 builder 创建的资源，并检查项目标签对应的容器、网络、卷和 builder；每次运行结果以实际输出为准。
