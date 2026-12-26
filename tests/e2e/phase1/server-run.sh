@@ -95,6 +95,15 @@ setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t1.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
+if [[ $E2E_SUITE == typecheck ]]; then
+  run_bounded 900s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src/web:/source:ro" node:24-alpine sh -euc '
+      mkdir /tmp/web; cp -R /source/. /tmp/web/; cd /tmp/web
+      npx -y pnpm@12.30.1 install --frozen-lockfile
+      npm run type-check
+    '
+  exit 0
+fi
 if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security ]]; then
   # The test process runs inside one named, label-checked, resource-limited
   # container; a timeout cannot leave children running on the host.

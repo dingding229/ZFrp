@@ -11,7 +11,7 @@ ref=${1:-HEAD}
 suite=${2:-auth}
 commit=$(git rev-parse "$ref^{commit}")
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == api-surface || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == secrets ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, api-surface, cross, security, secrets, browser, browser-full, browser-ops, browser-offline or browser-controls' >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == api-surface || $suite == typecheck || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == secrets ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, lifecycle-real, traffic, traffic-real, xtcp, api-surface, typecheck, cross, security, secrets, browser, browser-full, browser-ops, browser-offline or browser-controls' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
