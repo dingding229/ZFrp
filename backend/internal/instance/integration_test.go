@@ -227,6 +227,7 @@ type gateway struct {
 	handlers map[protocol.Type][]node.MessageHandler
 	connect  []node.ConnectHandler
 	events   []protocol.Event
+	revoked  int
 	// intercept 非空时先于 agent 决定命令结果，用于模拟难以按时触发的故障。
 	intercept func(t protocol.Type) *protocol.Error
 	replay    map[string]any // 按命令 ID 直接返回保存的成功结果，相当于 agent 的命令记录
@@ -260,6 +261,12 @@ func (g *gateway) heldCount() int {
 }
 
 func (g *gateway) RevokeNode(ctx context.Context, q store.Querier, nodeID string) (func(), error) {
+	g.mu.Lock()
+	g.revoked++
+	g.mu.Unlock()
+	if _, err := q.ExecContext(ctx, `UPDATE node_credentials SET status = 'revoked' WHERE node_id = ?`, nodeID); err != nil {
+		return nil, err
+	}
 	_, err := q.ExecContext(ctx, `UPDATE node_commands SET status = 'expired' WHERE node_id = ? AND status IN ('pending', 'sent')`, nodeID)
 	return func() {}, err
 }
