@@ -573,6 +573,43 @@ func TestUnansweredReload(t *testing.T) {
 		}
 		check(l, pid, frptest.Port(t))
 	})
+	t.Run("暂时无法确认原进程退出", func(t *testing.T) {
+		t.Parallel()
+		var blocked atomic.Bool
+		defer blocked.Store(false)
+		l := newLab(t, func(a *agentUnderTest) {
+			a.time.term, a.time.kill = 20*time.Millisecond, 20*time.Millisecond
+			a.signal = func(p *process, sig syscall.Signal) {
+				if !blocked.Load() {
+					_ = p.cmd.Process.Signal(sig)
+				}
+			}
+			a.reload = func(context.Context, endpoint) error {
+				blocked.Store(true)
+				return errReloadUnknown
+			}
+		})
+		pid := l.pid("ins_c")
+		_, e := l.apply(l.frpc(2, replace(frptest.Port(t))))
+		wantCode(t, e, protocol.ErrRollbackFailed)
+		l.op("ins_c", func(i *instance) {
+			if i.proc == nil || i.proc.exited() || i.proc.pid != pid || i.pending == nil || i.pending.files || i.st.Switching == nil {
+				t.Fatal("原进程尚未退出，不能恢复文件或清除切换标记")
+			}
+			for dir, want := range map[string]int64{"current": 2, "previous": 1} {
+				var src source
+				if err := readJSON(i.path(dir, "source.json"), &src); err != nil || src.Revision != want {
+					t.Errorf("%s 应保留修订 %d，实际修订 %d：%v", dir, want, src.Revision, err)
+				}
+			}
+		})
+		blocked.Store(false)
+		frptest.Eventually(t, "看护确认原进程退出后恢复旧配置", func() bool {
+			r := l.report("ins_c")
+			return r.State == protocol.StateRunning && r.AppliedRevision == 1 && l.pid("ins_c") != pid
+		})
+		l.tunnelWorks("A", l.remoteA)
+	})
 	t.Run("明确拒绝", func(t *testing.T) {
 		t.Parallel()
 		l := newLab(t)

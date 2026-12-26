@@ -52,6 +52,10 @@ var defaultTiming = timing{
 	term: 5 * time.Second, kill: 5 * time.Second,
 }
 
+const quarantinePrefix = ".quarantine-"
+
+const unknownSequence = "无法确定本地实例的命令序号，已保留旧目录；只能重新下发或移除"
+
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type Supervisor struct {
@@ -62,6 +66,7 @@ type Supervisor struct {
 	mu        sync.Mutex
 	instances map[string]*instance
 	graves    map[string]tombstone // tombstones.json 的内容
+	unknown   map[string]bool      // 有墓碑，但磁盘目录的序号无法验证
 	doubt     map[string]bool      // 这些实例的墓碑写入出错，磁盘上可能是新内容也可能是旧内容
 	runCtx    context.Context      // Run 开始后非空
 	wg        sync.WaitGroup
@@ -87,7 +92,7 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
-		instances: map[string]*instance{}, graves: map[string]tombstone{}, doubt: map[string]bool{},
+		instances: map[string]*instance{}, graves: map[string]tombstone{}, unknown: map[string]bool{}, doubt: map[string]bool{},
 		fault:    func(string) error { return nil },
 		signal:   func(p *process, sig syscall.Signal) { _ = p.cmd.Process.Signal(sig) },
 		pickPort: freePort,
@@ -99,16 +104,30 @@ func New(o Options) (*Supervisor, error) {
 	if err := os.MkdirAll(s.root(), 0o700); err != nil {
 		return nil, err
 	}
-	for id, t := range s.graves { // 先补完上次没有做完的移除
-		if t.Stage != stageRemoving {
+	// 所有墓碑（含已经 done 的）用相同规则判断目录能否清理、启动。
+	skip := map[string]bool{}
+	for id, t := range s.graves {
+		if !idPattern.MatchString(id) {
 			continue
 		}
-		// 墓碑可能比实例旧：写入时出错没有被采用，实例之后又接受了更新的命令。
-		if newer, err := s.outlives(id, t); newer || err != nil {
+		seq, present, err := s.diskSeq(id)
+		if err != nil {
+			skip[id], s.unknown[id] = true, true
+			o.Log.Error(unknownSequence, "instance", id, "error", err)
 			continue
 		}
-		if err := s.purge(id); err != nil {
-			o.Log.Error("移除实例没有完成，该实例不会启动", "instance", id, "error", err)
+		if present && seq > t.Seq {
+			continue
+		}
+		skip[id] = true // 即使清理遇到错误，也不能启动残留目录。
+		if t.Stage == stageRemoving {
+			if err := s.purge(id); err != nil {
+				o.Log.Error("移除实例没有完成，该实例不会启动", "instance", id, "error", err)
+			}
+		} else if present {
+			if err := os.RemoveAll(filepath.Join(s.root(), id)); err != nil {
+				o.Log.Warn("残留目录无法删除", "instance", id, "error", err)
+			}
 		}
 	}
 	entries, err := os.ReadDir(s.root())
@@ -116,7 +135,7 @@ func New(o Options) (*Supervisor, error) {
 		return nil, err
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), trashPrefix) { // 删除到一半的实例
+		if strings.HasPrefix(e.Name(), trashPrefix) || strings.HasPrefix(e.Name(), createPrefix) {
 			if err := os.RemoveAll(filepath.Join(s.root(), e.Name())); err != nil {
 				o.Log.Warn("残留目录无法删除", "path", e.Name(), "error", err)
 			}
@@ -125,15 +144,10 @@ func New(o Options) (*Supervisor, error) {
 		if !e.IsDir() || !idPattern.MatchString(e.Name()) {
 			continue
 		}
-		i := s.newInstance(e.Name())
-		if t, ok := s.graves[i.id]; ok {
-			if newer, err := s.outlives(i.id, t); err == nil && !newer { // 只是残留
-				if err := os.RemoveAll(i.dir); err != nil {
-					o.Log.Warn("残留目录无法删除", "instance", i.id, "error", err)
-				}
-				continue
-			}
+		if skip[e.Name()] {
+			continue
 		}
+		i := s.newInstance(e.Name())
 		if err := i.load(); err != nil {
 			// 序号未知，无法安全地继续使用。单个实例损坏不影响其他实例；面板发现缺少它后会重新下发。
 			o.Log.Error("本地状态无法读取，已跳过该实例", "instance", e.Name(), "error", err)
@@ -146,14 +160,60 @@ func New(o Options) (*Supervisor, error) {
 
 func (s *Supervisor) gravesPath() string { return filepath.Join(s.Dir, "tombstones.json") }
 
-// outlives 判断本地的实例是否比墓碑更新。state.json 损坏时返回错误：无从判断，不能删除。
-func (s *Supervisor) outlives(id string, t tombstone) (bool, error) {
-	var st state
-	err := readJSON(filepath.Join(s.root(), id, "state.json"), &st)
+// diskSeq 区分目录不存在、序号可比较和序号未知。显式的 0 是新建实例的合法水位，缺字段和 null 不是。
+func (s *Supervisor) diskSeq(id string) (seq int64, present bool, err error) {
+	dir := filepath.Join(s.root(), id)
+	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return 0, false, nil
 	}
-	return err == nil && st.HighestSeq > t.Seq, err
+	if err != nil {
+		return 0, true, err
+	}
+	if !info.IsDir() {
+		return 0, true, errors.New("实例路径不是目录")
+	}
+	var disk struct {
+		state
+		Seq *int64 `json:"highest_seq"`
+	}
+	if err := readJSON(filepath.Join(dir, "state.json"), &disk); err != nil {
+		return 0, true, err
+	}
+	if disk.Seq == nil || *disk.Seq < 0 {
+		return 0, true, errors.New("state.json 没有有效的 highest_seq")
+	}
+	return *disk.Seq, true, nil
+}
+
+func unknownReport(id string, t tombstone) protocol.InstanceReport {
+	r := t.report(id) // 仅上报已知的墓碑水位，不猜测目录对应的水位。
+	r.State, r.LastError = protocol.StateFailed, unknownSequence
+	return r
+}
+
+// quarantineLocked 将未知目录原子移出活动路径。新旧路径在同一个父目录；新建用独立的临时目录，
+// 中断留下的半成品不会在下次接管时挤掉这份隔离目录。调用方持有 mu。
+func (s *Supervisor) quarantineLocked(id string) error {
+	from, to := filepath.Join(s.root(), id), filepath.Join(s.root(), quarantinePrefix+id)
+	if _, err := os.Lstat(from); err == nil {
+		if err := os.RemoveAll(to); err != nil {
+			return err
+		}
+		if err := os.Rename(from, to); err != nil {
+			return err
+		}
+		s.Log.Warn("已隔离序号未知的实例目录", "instance", id, "path", to)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// 上一次可能已改名但未能同步；不要删除已经隔离的目录。
+	if err := syncDir(s.root()); err != nil {
+		return err
+	}
+	s.fault("quarantined")
+	delete(s.unknown, id)
+	return nil
 }
 
 // setGrave 写入墓碑，确认落盘后才更新内存。返回错误时墓碑没有写入，或者还不能确定（见 confirm）。
@@ -271,6 +331,21 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 	}
 	if unsure != nil {
 		return report(), internal("无法确认墓碑是否已写入", unsure)
+	}
+	if i == nil {
+		s.mu.Lock()
+		if s.unknown[id] {
+			r := unknownReport(id, t)
+			if seq <= t.Seq {
+				s.mu.Unlock()
+				return r, stale("命令序号", seq, t.Seq)
+			}
+			if err := s.quarantineLocked(id); err != nil {
+				s.mu.Unlock()
+				return r, internal("隔离实例目录", err)
+			}
+		}
+		s.mu.Unlock()
 	}
 	// 墓碑中的命令再次到达：实例若在那之后重新建立过，这条命令已经过期，不能再删除。
 	resumed := t.CommandID == cmdID && t.Seq == seq && seq == highest
@@ -442,25 +517,38 @@ func (s *Supervisor) withInstance(id string, seq int64, create *protocol.Instanc
 				}
 			}
 			t := s.graves[id]
-			if t.Stage == stageRemoving && seq > t.Seq { // 先补完移除
-				s.mu.Unlock()
-				if err := s.purge(id); err != nil {
-					return reply(t.report(id), internal("实例的上一次移除没有完成", err))
-				}
-				continue
+			r := t.report(id)
+			unknown := s.unknown[id]
+			if unknown {
+				r = unknownReport(id, t)
 			}
 			var e *protocol.Error
 			switch {
 			case seq <= t.Seq:
 				e = stale("命令序号", seq, t.Seq)
-			case create == nil:
+			case create == nil && unknown:
+				e = &protocol.Error{Code: protocol.ErrInternal, Message: unknownSequence}
+			case create == nil && t.Stage != stageRemoving:
 				e = &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例不存在"}
-			case create.Revision <= t.Revision:
+			case create != nil && create.Revision <= t.Revision:
 				e = stale("修订号", create.Revision, t.Revision)
 			}
 			if e != nil {
 				s.mu.Unlock()
-				return reply(t.report(id), e)
+				return reply(r, e)
+			}
+			if unknown {
+				if err := s.quarantineLocked(id); err != nil {
+					s.mu.Unlock()
+					return reply(r, internal("隔离实例目录", err))
+				}
+			}
+			if t.Stage == stageRemoving { // 先补完移除；未知目录已移出活动路径
+				s.mu.Unlock()
+				if err := s.purge(id); err != nil {
+					return reply(r, internal("实例的上一次移除没有完成", err))
+				}
+				continue
 			}
 			i = s.newInstance(id)
 			if err := i.create(t); err != nil {
@@ -508,8 +596,11 @@ func (s *Supervisor) Reports() []protocol.InstanceReport {
 	for _, i := range s.instances {
 		list = append(list, i)
 	}
+	out := make([]protocol.InstanceReport, 0, len(list)+len(s.unknown))
+	for id := range s.unknown {
+		out = append(out, unknownReport(id, s.graves[id]))
+	}
 	s.mu.Unlock()
-	out := make([]protocol.InstanceReport, 0, len(list))
 	for _, i := range list {
 		out = append(out, i.snapshot())
 	}

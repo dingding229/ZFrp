@@ -168,10 +168,10 @@ type lab struct {
 	frpc, frps func(rev int64, change func(obj)) protocol.InstanceApply
 }
 
-func newLab(t *testing.T) *lab {
+func newLab(t *testing.T, setup ...func(*agentUnderTest)) *lab {
 	t.Helper()
 	l := &lab{asset: frptest.Asset(t), bind: frptest.Port(t), localA: frptest.Echo(t, "A"), remoteA: frptest.Port(t)}
-	l.agentUnderTest = startAgent(t, t.TempDir())
+	l.agentUnderTest = startAgent(t, t.TempDir(), setup...)
 	build := func(id string, kind protocol.Kind, base func() obj) func(int64, func(obj)) protocol.InstanceApply {
 		return func(rev int64, change func(obj)) protocol.InstanceApply {
 			cfg := base()

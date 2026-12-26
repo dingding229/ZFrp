@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	trashPrefix = ".trash-"
-	maxBackoff  = 60 * time.Second
-	stableReset = 60 * time.Second // 稳定运行这么久后重新计算重启间隔
+	trashPrefix  = ".trash-"
+	createPrefix = ".create-"
+	maxBackoff   = 60 * time.Second
+	stableReset  = 60 * time.Second // 稳定运行这么久后重新计算重启间隔
 )
 
 // instance 是一个 frps 或 frpc 实例。
@@ -101,16 +102,26 @@ func (i *instance) commit(change func(*state)) error {
 	return err
 }
 
-// create 建立全新的目录，清除同名的残留。曾被移除的实例沿用墓碑中的最大序号与修订号。
+// create 建立全新的目录，清除同名的残留。先在临时目录写入完整状态，再整体发布。
+// 曾被移除的实例沿用墓碑中的最大序号与修订号。
 func (i *instance) create(t tombstone) error {
-	if err := os.RemoveAll(i.dir); err != nil {
+	stage := filepath.Join(i.s.root(), createPrefix+i.id)
+	if err := os.RemoveAll(stage); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(i.path("logs"), 0o700); err != nil {
+	defer os.RemoveAll(stage)
+	if err := os.MkdirAll(filepath.Join(stage, "logs"), 0o700); err != nil {
 		return err
 	}
 	i.st = state{DesiredState: protocol.DesiredStopped, HighestSeq: t.Seq, HighestRevision: t.Revision}
-	if err := i.commit(func(*state) {}); err != nil {
+	if err := writeJSON(filepath.Join(stage, "state.json"), i.st); err != nil {
+		return err
+	}
+	i.s.fault("create-staged")
+	if err := os.RemoveAll(i.dir); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, i.dir); err != nil {
 		return err
 	}
 	i.update(protocol.StateStopped, "")
@@ -172,6 +183,12 @@ func (i *instance) restore() error {
 	r := i.pending
 	if r.files {
 		return nil
+	}
+	if r.reach == reloadUnknown {
+		// 请求可能已读入新配置。在确认原进程退出前，保留切换标记及两份配置。
+		if err := i.stopProcess(); err != nil {
+			return err
+		}
 	}
 	if r.mark {
 		if err := i.commit(func(*state) {}); err != nil {
@@ -924,7 +941,7 @@ func (i *instance) rollback(ctx context.Context, method string, old *source, nex
 	i.s.fault("rollback")
 	last := &i.pending.last
 	last.Method = method
-	if old == nil || i.pending.reach == reloadUnknown {
+	if old == nil {
 		if err := i.stopProcess(); err != nil {
 			reason += "；" + err.Error()
 		}
