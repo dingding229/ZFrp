@@ -7,8 +7,8 @@ import { lookup } from 'node:dns/promises'
 export async function fullFlow(page, context, secrets) {
   const base = process.env.E2E_BASE_URL
   const url = path => new URL(path, base).href
-  const choice = async (placeholder, text) => {
-    await page.getByText(placeholder, { exact: true }).click()
+  const choice = async (label, text) => {
+    await page.locator('.n-form-item').filter({ hasText: label }).locator('.n-base-selection').click()
     await page.locator('.n-base-select-option').filter({ hasText: text }).first().click()
   }
   const enroll = async (name, role) => {
@@ -43,7 +43,7 @@ export async function fullFlow(page, context, secrets) {
   console.log('browser: creating frps')
   await page.goto(url('/frps'))
   await page.getByRole('button', { name: '新建 frps', exact: true }).first().click()
-  await choice('选择角色为 frps 或 hybrid 的节点', 'ui-frps')
+  await choice('部署节点', 'ui-frps')
   await page.getByPlaceholder('例如：香港公网节点').fill('ui-frps-server')
   await page.getByPlaceholder('例如：frp.example.com 或 1.2.3.4').fill('frps1')
   await page.getByPlaceholder('如 80').fill('18080')
@@ -55,15 +55,15 @@ export async function fullFlow(page, context, secrets) {
   console.log('browser: creating frpc')
   await page.goto(url('/devices'))
   await page.getByRole('button', { name: '连接 frps', exact: true }).first().click()
-  await choice('选择要连接的设备', 'ui-frpc')
-  await choice('选择服务端', 'ui-frps-server')
+  await choice('目标设备（frpc / hybrid）', 'ui-frpc')
+  await choice('连接的服务端（frps）', 'ui-frps-server')
   await page.getByPlaceholder('例如：公司内网 → 香港 frps').fill('ui-frpc-connection')
   await page.getByRole('button', { name: '建立连接', exact: true }).click()
   await expect.poll(async () => (await get('/frpc'))?.items?.find(x => x.name === 'ui-frpc-connection')?.id, { timeout: 30000 }).toBeTruthy()
   console.log('browser: creating HTTP tunnel')
   await page.goto(url('/tunnels'))
   await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
-  await choice('选择设备连接', 'ui-frpc-connection')
+  await choice('所属设备连接（frpc）', 'ui-frpc-connection')
   const typeItem = page.locator('.n-form-item').filter({ hasText: '隧道类型（type）' })
   await typeItem.locator('.n-base-selection').click()
   await page.locator('.n-base-select-option').filter({ hasText: 'HTTP' }).first().click()
