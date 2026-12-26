@@ -904,6 +904,7 @@ function captureMineSnapshot(base: Tunnel): TunnelMergeSnapshot {
             mode: 'direct',
             local_ip: form.local_ip.trim() || '127.0.0.1',
             local_port: form.local_port,
+            health_check: opts.health_check ?? null,
           },
     remote_port: caps.supportsRemotePort ? form.remote_port : null,
     custom_domains: caps.supportsDomain ? normalizedDomainList(form.custom_domains) : [],
@@ -920,7 +921,6 @@ function captureMineSnapshot(base: Tunnel): TunnelMergeSnapshot {
       ? `${form.bandwidth_limit.trim()} (${form.bandwidth_limit_mode})`
       : '',
     proxy_protocol_version: form.proxy_protocol_version,
-    health_check: usePlug ? null : (opts.health_check ?? null),
     secrets_set: (base.secrets_set ?? []).filter(
       (k): k is TunnelSecretKey =>
         k === 'secret_key' ||
@@ -1001,7 +1001,7 @@ function applyMergedSnapshotToForm(snap: TunnelMergeSnapshot) {
   }
   form.proxy_protocol_version = snap.proxy_protocol_version
 
-  const hc = snap.health_check
+  const hc = snap.localTarget.mode === 'direct' ? snap.localTarget.health_check : null
   form.health_check_type = hc?.type ?? ''
   form.health_check_timeout = hc?.timeout_seconds ?? null
   form.health_check_max_failed = hc?.max_failed ?? null

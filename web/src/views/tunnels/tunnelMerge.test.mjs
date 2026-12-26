@@ -103,7 +103,7 @@ describe('computeTunnelThreeWayMerge', () => {
       }),
     )
     const mine = cloneMergeSnapshot(orig)
-    mine.localTarget = { mode: 'direct', local_ip: '127.0.0.1', local_port: 3333 }
+    mine.localTarget = { mode: 'direct', local_ip: '127.0.0.1', local_port: 3333, health_check: null }
 
     const res = computeTunnelThreeWayMerge(orig, latest, mine)
     assert.equal(res.conflicts.length, 1)
@@ -117,6 +117,7 @@ describe('computeTunnelThreeWayMerge', () => {
       mode: 'direct',
       local_ip: '127.0.0.1',
       local_port: 3333,
+      health_check: null,
     })
 
     const pickedDefault = applyMergeChoices(res, {})
@@ -181,18 +182,19 @@ describe('computeTunnelThreeWayMerge', () => {
     const res = computeTunnelThreeWayMerge(orig, latest, mine)
     assert.equal(res.conflicts.length, 0)
     const keys = res.autoAdopted.map((x) => x.key).sort()
-    assert.deepEqual(keys, ['bandwidth_limit', 'health_check'])
+    assert.deepEqual(keys, ['bandwidth_limit', 'localTarget'])
 
     const applied = applyMergeChoices(res, {})
     assert.equal(applied.snapshot.use_encryption, true)
     assert.equal(applied.snapshot.bandwidth_limit, '2MB (client)')
-    assert.deepEqual(applied.snapshot.health_check, {
+    assert.equal(applied.snapshot.localTarget.mode, 'direct')
+    assert.deepEqual(applied.snapshot.localTarget.health_check, {
       type: 'tcp',
       interval_seconds: 15,
       timeout_seconds: 3,
     })
-    assert.match(formatHealthCheck(applied.snapshot.health_check), /TCP 端口探测/)
-    assert.equal(formatHealthCheck(applied.snapshot.health_check).includes('{'), false)
+    assert.match(formatHealthCheck(applied.snapshot.localTarget.health_check), /TCP 端口探测/)
+    assert.equal(formatHealthCheck(applied.snapshot.localTarget.health_check).includes('{'), false)
   })
 
   it('4. 双方改同一字段（远程端口）且对方另改停用状态：默认采用最新，可选保留我的输入', () => {
@@ -266,12 +268,10 @@ describe('computeTunnelThreeWayMerge', () => {
     mine1.remote_port = 6001
 
     const res1 = computeTunnelThreeWayMerge(orig1, latest1, mine1)
-    // 甲选择保留自己的端口 6001，同时接受了乙的 enabled=false
     const merged1 = applyMergeChoices(res1, { remote_port: 'mine' }).snapshot
     assert.equal(merged1.enabled, false)
     assert.equal(merged1.remote_port, 6001)
 
-    // 甲点保存前，丙又提交了 v3（开启压缩并把端口改为 6009，新增请求头 X-C）
     const v3 = makeTunnel({
       type: 'http',
       updated_at: '2026-01-01T00:02:00Z',
@@ -302,7 +302,195 @@ describe('computeTunnelThreeWayMerge', () => {
     assert.equal(final2.headerStates.request_headers.existing['X-C']?.action, 'keep')
   })
 
-  it('7. 不可读口令与请求头提示、输入不变性校验与可读格式化', () => {
+  it('7. 原隧道有健康检查，甲改用插件、乙改本地端口：默认采用最新值时保留健康检查，且支持再次冲突', () => {
+    const v1 = makeTunnel({
+      local_ip: '127.0.0.1',
+      local_port: 22,
+      options: {
+        health_check: { type: 'tcp', timeout_seconds: 3, interval_seconds: 10 },
+      },
+    })
+    const v2 = makeTunnel({
+      updated_at: '2026-01-01T00:01:00Z',
+      local_ip: '127.0.0.1',
+      local_port: 23,
+      options: {
+        health_check: { type: 'tcp', timeout_seconds: 3, interval_seconds: 10 },
+      },
+    })
+
+    const orig1 = snapshotFromTunnel(v1)
+    const latest1 = snapshotFromTunnel(v2)
+    const mine1 = cloneMergeSnapshot(orig1)
+    mine1.localTarget = {
+      mode: 'plugin',
+      plugin: { type: 'unix_domain_socket', unix_path: '/var/run/ssh.sock' },
+    }
+
+    const res1 = computeTunnelThreeWayMerge(orig1, latest1, mine1)
+    assert.equal(res1.conflicts.length, 1)
+    assert.equal(res1.conflicts[0].key, 'localTarget')
+    assert.match(res1.conflicts[0].latestDisplay, /127\.0\.0\.1:23/)
+    assert.match(res1.conflicts[0].latestDisplay, /TCP 端口探测/)
+    assert.match(res1.conflicts[0].mineDisplay, /unix_domain_socket/)
+
+    // 默认“采用最新值”：必须完整保留 23 与原健康检查，绝不无提示丢失
+    const adoptedLatest = applyMergeChoices(res1, {})
+    assert.deepEqual(adoptedLatest.snapshot.localTarget, {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 23,
+      health_check: { type: 'tcp', timeout_seconds: 3, interval_seconds: 10 },
+    })
+
+    // 若第一轮甲选择了“保留我的插件”，随后再次遇到 stale_object（丙改为 24 + 健康检查并改备注）
+    const keptPlugin = applyMergeChoices(res1, { localTarget: 'mine' }).snapshot
+    assert.equal(keptPlugin.localTarget.mode, 'plugin')
+
+    const v3 = makeTunnel({
+      updated_at: '2026-01-01T00:02:00Z',
+      local_ip: '127.0.0.1',
+      local_port: 24,
+      remark: '丙改备注',
+      options: {
+        health_check: { type: 'tcp', timeout_seconds: 5, interval_seconds: 10 },
+      },
+    })
+    const res2 = computeTunnelThreeWayMerge(snapshotFromTunnel(v2), snapshotFromTunnel(v3), keptPlugin)
+    assert.equal(res2.conflicts.length, 1)
+    assert.equal(res2.conflicts[0].key, 'localTarget')
+    assert.match(res2.conflicts[0].latestDisplay, /127\.0\.0\.1:24/)
+    assert.match(res2.conflicts[0].latestDisplay, /超时=5s/)
+
+    // 第二轮再按默认选最新值时，仍能完整恢复 v3 的 24 与健康检查
+    const round2Adopted = applyMergeChoices(res2, {})
+    assert.equal(round2Adopted.snapshot.remark, '丙改备注')
+    assert.deepEqual(round2Adopted.snapshot.localTarget, {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 24,
+      health_check: { type: 'tcp', timeout_seconds: 5, interval_seconds: 10 },
+    })
+  })
+
+  it('8. 反向场景：原隧道有健康检查，甲改本地端口、乙改为插件：选哪一边就完整采用哪一边', () => {
+    const orig = snapshotFromTunnel(
+      makeTunnel({
+        local_ip: '127.0.0.1',
+        local_port: 22,
+        options: { health_check: { type: 'tcp', interval_seconds: 10 } },
+      }),
+    )
+    const latest = snapshotFromTunnel(
+      makeTunnel({
+        updated_at: '2026-01-01T00:01:00Z',
+        local_ip: '',
+        local_port: null,
+        options: { plugin: { type: 'unix_domain_socket', unix_path: '/tmp/app.sock' } },
+      }),
+    )
+    const mine = cloneMergeSnapshot(orig)
+    mine.localTarget = {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 23,
+      health_check: { type: 'tcp', interval_seconds: 10 },
+    }
+
+    const res = computeTunnelThreeWayMerge(orig, latest, mine)
+    assert.equal(res.conflicts.length, 1)
+    assert.equal(res.conflicts[0].key, 'localTarget')
+    assert.match(res.conflicts[0].latestDisplay, /不支持健康检查/)
+    assert.match(res.conflicts[0].mineDisplay, /127\.0\.0\.1:23/)
+    assert.match(res.conflicts[0].mineDisplay, /TCP 端口探测/)
+
+    const chooseLatest = applyMergeChoices(res, { localTarget: 'latest' })
+    assert.deepEqual(chooseLatest.snapshot.localTarget, {
+      mode: 'plugin',
+      plugin: { type: 'unix_domain_socket', unix_path: '/tmp/app.sock' },
+    })
+
+    const chooseMine = applyMergeChoices(res, { localTarget: 'mine' })
+    assert.deepEqual(chooseMine.snapshot.localTarget, {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 23,
+      health_check: { type: 'tcp', interval_seconds: 10 },
+    })
+  })
+
+  it('9. 只有一方改健康检查（合并在 localTarget 整体中）：自动采用修改且不影响另改的字段', () => {
+    const orig = snapshotFromTunnel(
+      makeTunnel({
+        type: 'http',
+        remote_port: null,
+        custom_domains: ['app.example.com'],
+      }),
+    )
+    const latest = snapshotFromTunnel(
+      makeTunnel({
+        type: 'http',
+        updated_at: '2026-01-01T00:01:00Z',
+        remote_port: null,
+        custom_domains: ['app.example.com'],
+        options: {
+          health_check: { type: 'http', path: '/healthz', interval_seconds: 10 },
+        },
+      }),
+    )
+    const mine = cloneMergeSnapshot(orig)
+    mine.remark = '只改了备注'
+
+    const res = computeTunnelThreeWayMerge(orig, latest, mine)
+    assert.equal(res.conflicts.length, 0)
+    assert.equal(res.autoAdopted.length, 1)
+    assert.equal(res.autoAdopted[0].key, 'localTarget')
+    assert.match(res.autoAdopted[0].to, /HTTP 状态探测.*\/healthz/)
+
+    const applied = applyMergeChoices(res, {})
+    assert.equal(applied.snapshot.remark, '只改了备注')
+    assert.equal(applied.snapshot.localTarget.mode, 'direct')
+    assert.deepEqual(applied.snapshot.localTarget.health_check, {
+      type: 'http',
+      path: '/healthz',
+      interval_seconds: 10,
+    })
+  })
+
+  it('10. 双方改成相同的本地目标与健康检查：不报冲突、不标为自动采用并完整保留一致结果', () => {
+    const orig = snapshotFromTunnel(makeTunnel({ local_ip: '127.0.0.1', local_port: 22 }))
+    const latest = snapshotFromTunnel(
+      makeTunnel({
+        updated_at: '2026-01-01T00:01:00Z',
+        local_ip: '127.0.0.1',
+        local_port: 8080,
+        options: {
+          health_check: { type: 'tcp', interval_seconds: 12, timeout_seconds: 2 },
+        },
+      }),
+    )
+    const mine = cloneMergeSnapshot(orig)
+    mine.localTarget = {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 8080,
+      health_check: { type: 'tcp', interval_seconds: 12, timeout_seconds: 2 },
+    }
+
+    const res = computeTunnelThreeWayMerge(orig, latest, mine)
+    assert.equal(res.conflicts.length, 0)
+    assert.equal(res.autoAdopted.length, 0)
+
+    const applied = applyMergeChoices(res, {})
+    assert.deepEqual(applied.snapshot.localTarget, {
+      mode: 'direct',
+      local_ip: '127.0.0.1',
+      local_port: 8080,
+      health_check: { type: 'tcp', interval_seconds: 12, timeout_seconds: 2 },
+    })
+  })
+
+  it('11. 不可读口令与请求头提示、插件请求头丢弃/切换提示、输入不变性校验', () => {
     const orig = snapshotFromTunnel(
       makeTunnel({
         type: 'http',
@@ -338,17 +526,66 @@ describe('computeTunnelThreeWayMerge', () => {
     mine.headerStates.request_headers.added.push({ key: 'X-New', value: 'v1', allowEmpty: false })
 
     const res = computeTunnelThreeWayMerge(orig, latest, mine)
-    // 验证快照不可变：修改 mine 不影响 res.mine
     mine.remark = 'mutated-after'
     assert.equal(res.mine.remark, '')
 
-    // 验证口令与已有请求头均有“对方可能也修改过”明确警告
     assert.equal(res.hasUnreadableNotice, true)
     assert.ok(res.warnings.some((w) => w.includes('HTTP 认证密码')))
     assert.ok(res.warnings.some((w) => w.includes('X-Trace')))
-    // 同名新增头冲突
     assert.equal(res.conflicts.length, 1)
     assert.equal(res.conflicts[0].kind, 'header_added')
+
+    // 甲新增了插件请求头、乙停用插件：明确给出 notice 并清除不适用头
+    const pOrig = snapshotFromTunnel(
+      makeTunnel({
+        type: 'http',
+        remote_port: null,
+        custom_domains: ['p.example.com'],
+        local_ip: '',
+        local_port: null,
+        options: { plugin: { type: 'http2http', local_addr: '127.0.0.1:8080' } },
+      }),
+    )
+    const pLatestDirect = snapshotFromTunnel(
+      makeTunnel({
+        type: 'http',
+        updated_at: '2026-01-01T00:01:00Z',
+        remote_port: null,
+        custom_domains: ['p.example.com'],
+        local_ip: '127.0.0.1',
+        local_port: 8080,
+        options: {},
+      }),
+    )
+    const pMineHeaders = cloneMergeSnapshot(pOrig)
+    pMineHeaders.headerStates.plugin_request_headers.added.push({
+      key: 'X-Plugin-Hdr',
+      value: 'abc',
+      allowEmpty: false,
+    })
+
+    const pResDirect = computeTunnelThreeWayMerge(pOrig, pLatestDirect, pMineHeaders)
+    assert.ok(pResDirect.warnings.some((w) => w.includes('插件请求头')))
+    const pAppliedDirect = applyMergeChoices(pResDirect, {})
+    assert.ok(pAppliedDirect.notices.some((n) => n.includes('插件请求头')))
+    assert.equal(pAppliedDirect.snapshot.headerStates.plugin_request_headers.added.length, 0)
+
+    // 乙换成另一种也支持请求头的插件：给出核对提示
+    const pLatestHttps2Http = snapshotFromTunnel(
+      makeTunnel({
+        type: 'http',
+        updated_at: '2026-01-01T00:01:00Z',
+        remote_port: null,
+        custom_domains: ['p.example.com'],
+        local_ip: '',
+        local_port: null,
+        options: { plugin: { type: 'https2http', local_addr: '127.0.0.1:8443' } },
+      }),
+    )
+    const pResSwitch = computeTunnelThreeWayMerge(pOrig, pLatestHttps2Http, pMineHeaders)
+    assert.ok(pResSwitch.warnings.some((w) => w.includes('https2http')))
+    const pAppliedSwitch = applyMergeChoices(pResSwitch, {})
+    assert.ok(pAppliedSwitch.notices.some((n) => n.includes('https2http')))
 
     const localStr = formatLocalTarget({
       mode: 'plugin',

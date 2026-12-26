@@ -106,6 +106,7 @@ export interface LocalTargetDirect {
   mode: 'direct'
   local_ip: string
   local_port: number | null
+  health_check: TunnelHealthCheck | null
 }
 
 export interface LocalTargetPlugin {
@@ -151,7 +152,6 @@ export interface TunnelMergeSnapshot {
   use_compression: boolean
   bandwidth_limit: string
   proxy_protocol_version: '' | 'v1' | 'v2'
-  health_check: TunnelHealthCheck | null
   secrets_set: TunnelSecretKey[]
   header_names: HeaderNamesSnapshot
   secretInputs: TunnelSecretInputs
@@ -301,6 +301,10 @@ export function cloneMergeSnapshot(s: TunnelMergeSnapshot): TunnelMergeSnapshot 
           mode: 'direct',
           local_ip: s.localTarget.mode === 'direct' ? s.localTarget.local_ip.trim() || '127.0.0.1' : '127.0.0.1',
           local_port: s.localTarget.mode === 'direct' ? (s.localTarget.local_port ?? null) : null,
+          health_check:
+            s.localTarget.mode === 'direct'
+              ? canonicalHealthCheck(s.localTarget.health_check)
+              : null,
         }
 
   return {
@@ -321,7 +325,6 @@ export function cloneMergeSnapshot(s: TunnelMergeSnapshot): TunnelMergeSnapshot 
     use_compression: Boolean(s.use_compression),
     bandwidth_limit: s.bandwidth_limit.trim(),
     proxy_protocol_version: s.proxy_protocol_version,
-    health_check: canonicalHealthCheck(s.health_check),
     secrets_set: [...s.secrets_set],
     header_names: {
       request_headers: [...s.header_names.request_headers],
@@ -351,6 +354,7 @@ export function snapshotFromTunnel(t: Tunnel): TunnelMergeSnapshot {
           mode: 'direct',
           local_ip: (t.local_ip ?? '').trim() || '127.0.0.1',
           local_port: t.local_port ?? null,
+          health_check: canonicalHealthCheck(opts.health_check),
         }
 
   return cloneMergeSnapshot({
@@ -373,7 +377,6 @@ export function snapshotFromTunnel(t: Tunnel): TunnelMergeSnapshot {
       ? `${opts.bandwidth_limit.trim()} (${opts.bandwidth_limit_mode || 'client'})`
       : '',
     proxy_protocol_version: opts.proxy_protocol_version ?? '',
-    health_check: opts.plugin ? null : canonicalHealthCheck(opts.health_check),
     secrets_set: (t.secrets_set ?? []).filter(
       (k): k is TunnelSecretKey =>
         k === 'secret_key' ||
@@ -411,7 +414,7 @@ export function formatLocalTarget(target: LocalTargetSnapshot): string {
   if (target.mode === 'direct') {
     const ip = target.local_ip.trim() || '127.0.0.1'
     const port = target.local_port !== null ? String(target.local_port) : '未填'
-    return `直连本地端口 ${ip}:${port}`
+    return `直连本地端口 ${ip}:${port}（健康检查：${formatHealthCheck(target.health_check)}）`
   }
   const p = target.plugin
   const parts: string[] = []
@@ -426,7 +429,7 @@ export function formatLocalTarget(target: LocalTargetSnapshot): string {
     parts.push(`证书=${p.crt_path || '未填'} / 私钥=${p.key_path || '未填'}`)
   }
   const title = PLUGIN_LABELS[p.type] ?? p.type
-  return parts.length > 0 ? `插件 ${title}（${parts.join('，')}）` : `插件 ${title}`
+  return parts.length > 0 ? `插件 ${title}（${parts.join('，')}，不支持健康检查）` : `插件 ${title}（不支持健康检查）`
 }
 
 export function formatHealthCheck(hc: TunnelHealthCheck | null): string {
@@ -531,6 +534,23 @@ const HEADER_GROUPS: Array<{ field: TunnelHeaderField; label: string }> = [
   { field: 'response_headers', label: '自定义响应头' },
   { field: 'plugin_request_headers', label: '插件请求头' },
 ]
+
+const PLUGIN_TYPES_WITH_PASSWORD = new Set<TunnelPluginType>([
+  'http_proxy',
+  'socks5',
+  'static_file',
+])
+
+const PLUGIN_TYPES_WITH_HEADERS = new Set<TunnelPluginType>([
+  'http2https',
+  'http2http',
+  'https2http',
+  'https2https',
+])
+
+function hasHeaderStateModifications(hs: HeaderEditorState): boolean {
+  return hs.added.length > 0 || Object.values(hs.existing).some((entry) => entry.action !== 'keep')
+}
 
 export function computeTunnelThreeWayMerge(
   origInput: TunnelMergeSnapshot,
@@ -701,31 +721,25 @@ export function computeTunnelThreeWayMerge(
   mergeField({ key: 'use_compression', label: '传输压缩' }, orig, latest, mine, baseMerged, autoAdopted, conflicts, caps)
   mergeField({ key: 'bandwidth_limit', label: '带宽限制' }, orig, latest, mine, baseMerged, autoAdopted, conflicts, caps)
   mergeField({ key: 'proxy_protocol_version', label: 'Proxy Protocol' }, orig, latest, mine, baseMerged, autoAdopted, conflicts, caps)
-  mergeField(
-    {
-      key: 'health_check',
-      label: '健康检查',
-      format: formatHealthCheck,
-    },
-    orig,
-    latest,
-    mine,
-    baseMerged,
-    autoAdopted,
-    conflicts,
-    caps,
-  )
 
-  // 插件与健康检查互斥：若对方改为插件，而用户修改了健康检查，不能无提示丢失
-  if (
-    latest.localTarget.mode === 'plugin' &&
-    !canonicalEq(orig.health_check, mine.health_check) &&
-    mine.health_check !== null &&
-    !conflicts.some((c) => c.key === 'health_check')
-  ) {
-    warnings.push(
-      '对方已启用客户端插件（frp 不支持插件与健康检查同时启用）；若最终保留插件，您修改的健康检查将无法生效。',
-    )
+  const mineEditedPluginHeaders = hasHeaderStateModifications(mine.headerStates.plugin_request_headers)
+  if (mineEditedPluginHeaders) {
+    if (latest.localTarget.mode === 'direct') {
+      warnings.push(
+        '对方已停用客户端插件；若采用直连本地端口，您对插件请求头的修改将不会保留。',
+      )
+    } else if (!PLUGIN_TYPES_WITH_HEADERS.has(latest.localTarget.plugin.type)) {
+      warnings.push(
+        `对方已将插件切换为不支持请求头的「${latest.localTarget.plugin.type}」；若采用该插件，您对插件请求头的修改将不会保留。`,
+      )
+    } else if (
+      orig.localTarget.mode === 'plugin' &&
+      latest.localTarget.plugin.type !== orig.localTarget.plugin.type
+    ) {
+      warnings.push(
+        `对方已将插件切换为「${latest.localTarget.plugin.type}」，若采用新插件，请核对您编辑的插件请求头是否仍适用。`,
+      )
+    }
   }
 
   for (const s of SECRET_META) {
@@ -929,14 +943,6 @@ export function applyMergeChoices(
     }
   }
 
-  // 不允许插件与健康检查并存
-  if (out.localTarget.mode === 'plugin' && out.health_check !== null) {
-    out.health_check = null
-    if (!canonicalEq(result.orig.health_check, result.mine.health_check)) {
-      notices.push('已采用客户端插件，您修改的健康检查设置已清除（两者不可同时启用）。')
-    }
-  }
-
   // 若最终离开了负载均衡组，清除组密钥输入标记并告知用户
   if (
     !out.lb_group &&
@@ -947,14 +953,39 @@ export function applyMergeChoices(
     notices.push('当前已退出负载均衡组，您对组密钥的输入/清除操作未保留。')
   }
 
-  // 若选择了 latest 的另一插件或停用插件，重置不冲突时可能残留的密码输入提示
-  if (
-    out.localTarget.mode === 'direct' &&
-    (out.secretInputs.plugin_password_entered || out.secretInputs.plugin_password_cleared)
-  ) {
-    out.secretInputs.plugin_password_entered = false
-    out.secretInputs.plugin_password_cleared = false
-    notices.push('当前为直连本地端口，原插件口令输入已忽略。')
+  // 插件口令与插件请求头按最终选定的本地目标清理并明确提示
+  const pluginPwTouched =
+    out.secretInputs.plugin_password_entered || out.secretInputs.plugin_password_cleared
+  const pluginHeadersTouched = hasHeaderStateModifications(out.headerStates.plugin_request_headers)
+
+  if (out.localTarget.mode === 'direct') {
+    if (pluginPwTouched) {
+      out.secretInputs.plugin_password_entered = false
+      out.secretInputs.plugin_password_cleared = false
+      notices.push('当前为直连本地端口，原插件口令修改未保留。')
+    }
+    if (pluginHeadersTouched) {
+      out.headerStates.plugin_request_headers = { existing: {}, added: [] }
+      notices.push('当前为直连本地端口，您对插件请求头的修改未保留。')
+    }
+  } else {
+    const finalPluginType = out.localTarget.plugin.type
+    if (pluginPwTouched && !PLUGIN_TYPES_WITH_PASSWORD.has(finalPluginType)) {
+      out.secretInputs.plugin_password_entered = false
+      out.secretInputs.plugin_password_cleared = false
+      notices.push(`当前插件（${finalPluginType}）不支持插件口令，原口令修改未保留。`)
+    }
+    if (pluginHeadersTouched) {
+      if (!PLUGIN_TYPES_WITH_HEADERS.has(finalPluginType)) {
+        out.headerStates.plugin_request_headers = { existing: {}, added: [] }
+        notices.push(`当前插件（${finalPluginType}）不支持插件请求头，您对插件请求头的修改未保留。`)
+      } else if (
+        result.orig.localTarget.mode === 'plugin' &&
+        result.orig.localTarget.plugin.type !== finalPluginType
+      ) {
+        notices.push(`插件已切换为「${finalPluginType}」，已保留您编辑的插件请求头，请确认是否适用。`)
+      }
+    }
   }
 
   return {
