@@ -138,7 +138,7 @@ func (i *instance) load() error {
 	if err := readJSON(i.path("state.json"), &i.st); err != nil {
 		return err
 	}
-	i.recordLogSecrets(source{}, endpoint{})
+	_ = i.recordLogSecrets(source{}, endpoint{}) // 启动/下发前会再次确认持久标记。
 	for _, d := range []string{"candidate", trashPrefix + "current", trashPrefix + "previous"} {
 		if err := os.RemoveAll(i.path(d)); err != nil {
 			i.s.Log.Warn("残留目录无法删除", "instance", i.id, "path", d, "error", err)
@@ -543,8 +543,8 @@ func (i *instance) startProcess() error {
 	if err != nil {
 		return err
 	}
-	if i.logSecrets.Load() == nil {
-		i.recordLogSecrets(source{}, endpoint{})
+	if err := i.recordLogSecrets(source{}, endpoint{}); err != nil {
+		return err
 	}
 	password, err := i.loadAdminPassword()
 	if err != nil {
@@ -612,7 +612,9 @@ func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint)
 	if dir == "candidate" {
 		admin = endpoint{} // verify 使用占位口令，从不用于已启动的进程。
 	}
-	i.recordLogSecrets(src, admin)
+	if err := i.recordLogSecrets(src, admin); err != nil {
+		return err
+	}
 	return writeFile(i.path(dir, "config.json"), raw)
 }
 

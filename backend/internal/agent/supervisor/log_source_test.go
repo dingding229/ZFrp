@@ -92,3 +92,116 @@ func TestLocalAdminPasswordSurvivesRestartsWithoutGrowingLogSecrets(t *testing.T
 		t.Fatal("移除实例没有清除口令", err)
 	}
 }
+
+func TestDisabledLogsStayClosedAcrossCredentialChangesAndRestart(t *testing.T) {
+	l := newLab(t)
+	const id = "ins_s"
+	dir := filepath.Join(l.Dir, "instances", id)
+	registry := filepath.Join(dir, logSecretsFile)
+	if err := os.Chmod(registry, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var latest string
+	for rev := 2; rev <= 5; rev++ {
+		a := l.frps(int64(rev), nil)
+		latest = strings.Repeat(string(rune('a'+rev)), 32)
+		a.AuthToken = latest
+		a.Digest = protocol.ConfigDigest(a.Kind, a.Asset.Version, a.Config, a.AuthToken)
+		if r := l.mustApply(a); r.Report.State != protocol.StateRunning {
+			t.Fatal(r.Report.State)
+		}
+	}
+	denied := func() {
+		t.Helper()
+		_, err := l.LogSource(t.Context(), id)
+		var e *protocol.Error
+		if !errors.As(err, &e) || e.Code != protocol.ErrLogSecretsUnavailable {
+			t.Fatalf("expected closed history, got %v", err)
+		}
+	}
+	denied()
+	if _, err := os.Stat(filepath.Join(dir, logDisabledFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(registry, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l.stop()
+	l.agentUnderTest = startAgent(t, l.Dir)
+	denied()
+	frptest.Eventually(t, "frps still running despite unavailable logs", func() bool { return l.report(id).State == protocol.StateRunning })
+	// Offline operator recovery discards all logs before explicitly allowing a fresh registry.
+	l.stop()
+	if err := os.RemoveAll(filepath.Join(dir, "logs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "logs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(registry, []string{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, logDisabledFile)); err != nil {
+		t.Fatal(err)
+	}
+	l.agentUnderTest = startAgent(t, l.Dir)
+	src, err := l.LogSource(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := src.ReadSecrets(t.Context())
+	if err != nil || !slices.Contains(values, latest) {
+		t.Fatal("new registry did not register active token", err)
+	}
+}
+
+func TestInvalidAdminPasswordIsRepairedAndBothValuesRedacted(t *testing.T) {
+	for _, mode := range []string{"empty", "wrong permissions"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newLab(t)
+			const id = "ins_s"
+			path := filepath.Join(l.Dir, "instances", id, adminPasswordFile)
+			old, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := []byte(nil)
+			perm := os.FileMode(0600)
+			if mode == "wrong permissions" {
+				input = []byte(strings.Repeat("Q", 32))
+				perm = 0644
+			}
+			if err := os.WriteFile(path, input, perm); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, perm); err != nil {
+				t.Fatal(err)
+			}
+			l.control(id, protocol.ActionRestart)
+			l.tunnelWorks("A", l.remoteA)
+			raw, err := os.ReadFile(path)
+			if err != nil || !validAdminPassword(raw) || string(raw) == string(old) || string(raw) == string(input) {
+				t.Fatal("password was not regenerated", err)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatal("wrong mode on repaired credential", err)
+			}
+			src, err := l.LogSource(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values, err := src.ReadSecrets(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, password := range []string{string(old), string(input), string(raw)} {
+				for _, form := range (endpoint{User: localAdminUser, Password: password}).secrets() {
+					if !slices.Contains(values, form) {
+						t.Fatal("credential form is not registered for masking")
+					}
+				}
+			}
+		})
+	}
+}

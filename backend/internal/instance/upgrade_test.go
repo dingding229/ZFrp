@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -242,5 +243,113 @@ func TestDeployWaitsForReconciliationBeforeAndAfterAssetResolution(t *testing.T)
 	g.ready = true
 	if err := m.deployAll(t.Context()); err != nil || len(g.installed) != 1 || g.installed[0] != "0.73.0" {
 		t.Fatal("did not deploy the version adopted by hello", g.installed, err)
+	}
+}
+
+func seedCompletedUpgrade(t *testing.T, m *Module, status string) protocol.InstanceReport {
+	t.Helper()
+	m.seedUpgradeRevision(t, 2, "0.73.0", reasonUpgrade, status, "upgrade", content{AssetSHA256: testUpgradePin, Seq: 2, PreviousVersion: "0.72.1"})
+	m.execUpgradeTest(t, "UPDATE instances SET latest_revision=2,latest_seq=2")
+	return protocol.InstanceReport{InstanceID: "i", Kind: protocol.KindFRPS, State: protocol.StateRunning, DesiredState: protocol.DesiredRunning, FRPVersion: "0.73.0", AppliedRevision: 2, HighestRevision: 2, HighestSeq: 2, AppliedDigest: "digest"}
+}
+
+func TestLateCompletedUpgradeDoesNotDowngradeStoppedOrStartingInstance(t *testing.T) {
+	for _, state := range []protocol.State{protocol.StateStopped, protocol.StateStarting} {
+		t.Run(string(state), func(t *testing.T) {
+			m := upgradeStore(t)
+			rep := seedCompletedUpgrade(t, m, revSuperseded)
+			rep.State = state
+			if state == protocol.StateStopped {
+				rep.DesiredState = protocol.DesiredStopped
+				m.execUpgradeTest(t, "UPDATE instances SET desired_state='stopped'")
+			}
+			m.execUpgradeTest(t, "UPDATE config_revisions SET error_code='expired' WHERE revision=2")
+			m.execUpgradeTest(t, "UPDATE instances SET deploy_requested_at=1,deploy_reason=?", reasonRedeploy)
+			if err := m.reconcile(t.Context(), "n", []protocol.InstanceReport{rep}, true, fromHello); err != nil {
+				t.Fatal(err)
+			}
+			r, err := getRow(t.Context(), m.DB, "i")
+			if err != nil || r.DesiredVersion != rep.FRPVersion || !r.requested {
+				t.Fatal(r.DesiredVersion, r.requested, err)
+			}
+		})
+	}
+}
+
+func TestReplayedUpgradeSuccessAfterAgentRestartUsesCommittedRevision(t *testing.T) {
+	for _, state := range []protocol.State{protocol.StateStarting, protocol.StateFailed} {
+		t.Run(string(state), func(t *testing.T) {
+			m := upgradeStore(t)
+			rep := seedCompletedUpgrade(t, m, revPending)
+			rep.State = state
+			e, err := protocol.NewEnvelope("result", protocol.TypeResult, "upgrade", protocol.ApplyResult{Report: rep, Method: "restart"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.DB.Tx(t.Context(), func(tx *sql.Tx) error { _, err := m.onUpgradeResult(t.Context(), tx, "n", e); return err }); err != nil {
+				t.Fatal(err)
+			}
+			r, err := getRow(t.Context(), m.DB, "i")
+			if err != nil || r.DesiredVersion != rep.FRPVersion || r.last.Status != revApplied {
+				t.Fatal(r, err)
+			}
+		})
+	}
+}
+
+func TestTerminalServerUpgradeSchedulesDependencyRecoveryOnce(t *testing.T) {
+	for _, code := range []protocol.ErrorCode{protocol.ErrRolledBack, protocol.ErrConfigInvalid, protocol.ErrExpired} {
+		t.Run(string(code), func(t *testing.T) {
+			m := upgradeStore(t)
+			m.Gateway = &deployReadinessGateway{ready: true}
+			m.Nodes = &deployReadinessNodes{}
+			m.assets = deployReadinessAssets{}
+			m.renderers = map[protocol.Kind]Renderer{protocol.KindFRPS: deployReadinessRenderer{}}
+			rep := seedCompletedUpgrade(t, m, revPending)
+			rep.FRPVersion = "0.72.1"
+			rep.AppliedRevision = 1
+			if code == protocol.ErrExpired {
+				m.execUpgradeTest(t, "UPDATE instances SET observed_seq=3")
+				rep.HighestSeq = 3
+			}
+			e, err := protocol.NewEnvelope("result", protocol.TypeResult, "upgrade", protocol.ApplyResult{Report: rep})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Error = &protocol.Error{Code: code}
+			apply := func() {
+				t.Helper()
+				if err := m.DB.Tx(t.Context(), func(tx *sql.Tx) error { _, err := m.onUpgradeResult(t.Context(), tx, "n", e); return err }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply()
+			r, err := getRow(t.Context(), m.DB, "i")
+			if err != nil || !r.requested {
+				t.Fatalf("healthy old frps not scheduled for dependency recovery: %+v %v", r, err)
+			}
+			apply()
+			after, err := getRow(t.Context(), m.DB, "i")
+			if err != nil || after.request != r.request {
+				t.Fatal("duplicate scheduled another recovery", after.request, err)
+			}
+			if err := m.deployAll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			applied, err := getRow(t.Context(), m.DB, "i")
+			if err != nil || applied.LatestRevision != 3 || applied.last.Reason == reasonUpgrade {
+				t.Fatal(applied, err)
+			}
+			// The ordinary apply succeeds on the already-running version. Dependency no longer waits.
+			m.execUpgradeTest(t, "UPDATE config_revisions SET status='applied' WHERE revision=3")
+			m.execUpgradeTest(t, "UPDATE instances SET applied_revision=3,control_command_id='' WHERE id='i'")
+			if err := m.awaitDependency(t.Context(), m.DB, row{}, Rendered{DependsOn: "i"}); err != nil {
+				t.Fatal(err)
+			}
+			apply()
+			if got, err := getRow(t.Context(), m.DB, "i"); err != nil || got.requested || got.LatestRevision != 3 {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }
