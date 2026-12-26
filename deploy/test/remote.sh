@@ -124,6 +124,8 @@ sync_up() {
 
 if [ "$1" = init ]; then on_server init; shift; fi
 [ $# -gt 0 ] || exit 0
+# Read-only status is available even while check or image holds the task lock.
+if [ "$#" = 1 ] && [ "$1" = o6-status ]; then on_server o6-status; exit; fi
 case $1 in
   claim) on_server claim; shift ;;
   down | clean | logs | o6-status | o6-report | o6-stop) on_server verify ;; # 没有任务标记就退出，不会新建

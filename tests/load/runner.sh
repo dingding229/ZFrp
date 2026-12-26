@@ -43,20 +43,6 @@ o6_wait_scale() {
     timeout 20 docker stop -t 8 "$o6_name" >/dev/null || true
     fail 'scale wait failed or timed out'
   fi
-  o6_status
+  o6_status_readonly
   [ "$rc" = 0 ] || fail "scale exited with status $rc"
-}
-o6_status() {
-  o6_base
-  local found name
-  found=$(inspect_owned container "$o6_name") || { echo 'No O6 load container'; return; }
-  [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
-  name=${found%% *}
-  timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$name"
-  timeout 10 docker logs --tail 12 "$name" 2>&1
-  if [ -f "$o6_run/samples.jsonl" ]; then tail -n 1 "$o6_run/samples.jsonl"; fi
-  local report
-  for report in fixture.json scale.json soak.json failure.json; do
-    if [ -f "$o6_run/$report" ]; then cat "$o6_run/$report"; fi
-  done
 }

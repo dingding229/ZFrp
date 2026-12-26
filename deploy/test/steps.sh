@@ -655,6 +655,25 @@ selftest() {
 
 # ---------- 入口 ----------
 
+o6_status_readonly() {
+  [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+  check_task
+  [ ! -L "$dir/o6-run" ] || fail 'unexpected O6 data directory symlink'
+  local found cid file path
+  found=$(inspect_owned container "$prefix-load") || { echo 'No O6 load container'; return; }
+  [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
+  cid=${found%% *}
+  timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} nano_cpus={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}' "$cid"
+  timeout 10 docker logs --tail 12 "$cid" 2>&1
+  for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
+    path="$dir/o6-run/$file"
+    [ ! -L "$path" ] || fail 'unexpected report symlink'
+    if [ -f "$path" ]; then
+      if [ "$file" = samples.jsonl ]; then tail -n 1 "$path"; else cat "$path"; fi
+    fi
+  done
+}
+
 main() {
   step=$1 root=$2 task=$3 owner=$4 run=$5 want_port=${6:-}
   check_args
@@ -670,6 +689,7 @@ main() {
     open) open_task; return ;;
     claim) claim_task; return ;;
     verify) check_task; return ;; # 清理类步骤使用：只核对，不建立任务
+    o6-status) o6_status_readonly; return ;;
   esac
   # 连接中断会让写输出失败。忽略 SIGPIPE，使脚本走正常的退出流程，在仍持有各把锁时停掉未结束的临时容器。
   trap '' PIPE
@@ -691,20 +711,9 @@ main() {
     o6-scale) o6_start scale 30m; o6_wait_scale ;;
     o6-short) o6_start soak 30m ;;
     o6-soak) o6_start soak 24h ;;
-    o6-status | o6-report | o6-stop)
+    o6-report | o6-stop)
       [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
       case $step in
-        o6-status)
-          require_own container "$prefix-load"
-          timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$prefix-load"
-          timeout 10 docker logs --tail 12 "$prefix-load" 2>&1
-          for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
-            path="$dir/o6-run/$file"
-            [ ! -L "$path" ] || fail 'unexpected report symlink'
-            if [ -f "$path" ]; then
-              if [ "$file" = samples.jsonl ]; then tail -n 1 "$path"; else cat "$path"; fi
-            fi
-          done ;;
         o6-report)
           [ ! -L "$dir/o6-run" ] && cd "$dir/o6-run"
           reports=()
