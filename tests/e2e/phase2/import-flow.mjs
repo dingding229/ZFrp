@@ -69,6 +69,7 @@ export async function importFlow(page, context, get) {
   await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
   await select('#import-node-select', 'ui-frps')
   await page.locator('#import-public-host').fill('frps1')
+  await preview()
   await expect(page.locator('.n-drawer').getByText(/冲突|占用/).first()).toBeVisible({ timeout: 30000 })
   console.log('PASS: import reports conflicting listening port')
 }

@@ -144,7 +144,7 @@ if [[ $E2E_SUITE == build-check ]]; then
   flock -u 8; flock -u 9
   exit 0
 fi
-if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security || $E2E_SUITE == backend-all ]]; then
+if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security || $E2E_SUITE == backend-all || $E2E_SUITE == backend-known ]]; then
   # The test process runs inside one named, label-checked, resource-limited
   # container; a timeout cannot leave children running on the host.
   run_bounded 1500s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
