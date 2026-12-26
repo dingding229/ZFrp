@@ -217,6 +217,13 @@ func unknownReport(id string, t tombstone) protocol.InstanceReport {
 func (s *Supervisor) quarantineLocked(id string) error {
 	from, to := filepath.Join(s.root(), id), filepath.Join(s.root(), quarantinePrefix+id)
 	if _, err := os.Lstat(from); err == nil {
+		// 旧移除的授权不能用于接管时产生的新副本。先持久化取消授权，即使改名后崩溃也安全。
+		if prior := s.graves[id]; prior.CleanQuarantine {
+			prior.CleanQuarantine = false
+			if err := s.setGraveLocked(id, prior); err != nil {
+				return err
+			}
+		}
 		if err := os.RemoveAll(to); err != nil {
 			return err
 		}
@@ -240,6 +247,10 @@ func (s *Supervisor) quarantineLocked(id string) error {
 func (s *Supervisor) setGrave(id string, t tombstone) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.setGraveLocked(id, t)
+}
+
+func (s *Supervisor) setGraveLocked(id string, t tombstone) error {
 	if err := s.confirmLocked(); err != nil {
 		return err
 	}
@@ -324,7 +335,12 @@ func (s *Supervisor) purge(id string) error {
 		return err
 	}
 	t := s.grave(id)
-	t.Stage = stageDone
+	if t.CleanQuarantine {
+		if err := s.discardInstanceDir(quarantinePrefix + id); err != nil {
+			return fmt.Errorf("清理隔离目录: %w", err)
+		}
+	}
+	t.Stage, t.CleanQuarantine = stageDone, false
 	return s.setGrave(id, t)
 }
 
@@ -379,7 +395,7 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 		if seq <= highest {
 			return report(), stale("命令序号", seq, highest)
 		}
-		next := tombstone{Stage: stageRemoving, Kind: t.Kind, Seq: seq, Revision: t.Revision, CommandID: cmdID}
+		next := tombstone{Stage: stageRemoving, Kind: t.Kind, Seq: seq, Revision: t.Revision, CommandID: cmdID, CleanQuarantine: true}
 		if i != nil {
 			next.Revision = max(next.Revision, i.st.HighestRevision)
 			if i.st.Kind != "" {
@@ -401,12 +417,6 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 	}
 	if err != nil {
 		return report(), internal("移除没有完成", err)
-	}
-	if t.Stage != stageDone { // 旧的已完成命令重放时，不清理可能后来生成的隔离目录。
-		path := filepath.Join(s.root(), quarantinePrefix+id)
-		if err := s.discardInstanceDir(quarantinePrefix + id); err != nil {
-			s.Log.Warn("实例已移除，但隔离目录清理失败", "instance", id, "path", path, "error", err)
-		}
 	}
 	return t.report(id), nil
 }
