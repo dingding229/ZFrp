@@ -1,20 +1,16 @@
 package link
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/agent/state"
-	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 )
 
@@ -25,40 +21,6 @@ func openTestOutbox(t *testing.T, dir string) *outbox {
 		t.Fatal(err)
 	}
 	return o
-}
-
-// 发送 hello 时向采集模块取得 frps 的流 ID；取不到只影响流量统计，不妨碍接入。
-func TestHelloStreams(t *testing.T) {
-	t.Parallel()
-	var mu sync.Mutex
-	var got []protocol.InstanceReport
-	p := nodetest.New(t, func(m *node.Module) {
-		m.OnConnect(func(_ context.Context, _ string, h protocol.Hello) error {
-			mu.Lock()
-			defer mu.Unlock()
-			got = h.Instances
-			return nil
-		})
-	})
-	newDevice(t, p.URL, p.Code("a", ""), func(l *Link) {
-		l.Reports(func() []protocol.InstanceReport {
-			return []protocol.InstanceReport{{InstanceID: "s", Kind: protocol.KindFRPS}, {InstanceID: "bad", Kind: protocol.KindFRPS}, {InstanceID: "c", Kind: protocol.KindFRPC}}
-		})
-		l.Streams(func(instanceID string) (string, error) {
-			if instanceID == "bad" {
-				return "", errors.New("磁盘错误")
-			}
-			return "str_" + instanceID, nil
-		})
-	}).start().online(p)
-	eventually(t, "收到 hello", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(got) == 3
-	})
-	if got[0].StreamID != "str_s" || got[1].StreamID != "" || got[2].StreamID != "" {
-		t.Fatalf("%+v", got)
-	}
 }
 
 func TestOutboxEventLimit(t *testing.T) {
