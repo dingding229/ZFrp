@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"log/slog"
 
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -40,6 +39,14 @@ type ProxySource interface {
 	ProxiesFor(ctx context.Context, q store.Querier, frpcID string) (Proxies, error)
 }
 
+// TunnelCount 是一个 frpc 上的隧道与访问端数量，含已停用的。
+type TunnelCount struct{ Tunnels, Visitors int }
+
+// TunnelCounter 可由 ProxySource 的实现者一并实现，RegisterProxies 时自动识别。键为 frpc ID，没有的可省略。
+type TunnelCounter interface {
+	CountByFrpc(ctx context.Context, q store.Querier) (map[string]TunnelCount, error)
+}
+
 type Deps struct {
 	Log       *slog.Logger
 	DB        *store.DB
@@ -49,30 +56,33 @@ type Deps struct {
 	Servers   frps.Service
 }
 
-type Module struct{ Deps }
+type Module struct {
+	Deps
+	source  ProxySource
+	counter TunnelCounter
+}
 
 var (
 	_ Service           = (*Module)(nil)
 	_ instance.Renderer = (*Module)(nil)
+	_ frps.Clients      = (*Module)(nil)
 )
 
-func New(d Deps) *Module { return &Module{d} }
+func New(d Deps) *Module {
+	m := &Module{Deps: d}
+	d.Servers.RegisterClients(m)
+	return m
+}
 
-func (m *Module) Get(context.Context, store.Querier, string) (Client, error) {
-	return Client{}, apierr.NotImplemented("frpc.get")
-}
-func (m *Module) List(context.Context) ([]Client, error) {
-	return nil, apierr.NotImplemented("frpc.list")
-}
-func (m *Module) RegisterProxies(ProxySource) {}
-func (m *Module) Render(context.Context, store.Querier, string) (instance.Rendered, error) {
-	return instance.Rendered{}, apierr.NotImplemented("frpc.render")
+func (m *Module) RegisterProxies(s ProxySource) {
+	m.source = s
+	m.counter, _ = s.(TunnelCounter)
 }
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /frpc", httpapi.Admin, httpapi.Todo("frpc.list"))
-	r.Handle("POST /frpc", httpapi.Admin, httpapi.Todo("frpc.create"))
-	r.Handle("GET /frpc/{id}", httpapi.Admin, httpapi.Todo("frpc.get"))
-	r.Handle("PATCH /frpc/{id}", httpapi.Admin, httpapi.Todo("frpc.update"))
-	r.Handle("DELETE /frpc/{id}", httpapi.Admin, httpapi.Todo("frpc.delete"))
+	r.Handle("GET /frpc", httpapi.Admin, m.handleList)
+	r.Handle("POST /frpc", httpapi.Admin, m.handleCreate)
+	r.Handle("GET /frpc/{id}", httpapi.Admin, m.handleGet)
+	r.Handle("PATCH /frpc/{id}", httpapi.Admin, m.handleUpdate)
+	r.Handle("DELETE /frpc/{id}", httpapi.Admin, m.handleDelete)
 }

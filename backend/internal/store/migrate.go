@@ -51,6 +51,29 @@ func (db *DB) migrateFS(ctx context.Context, fsys fs.FS) (int, error) {
 	}
 }
 
+// NeedsUpgrade 判断这是否是一个已有数据、且还有迁移要执行的数据库；全新的数据库返回 false。只读，不创建任何表。
+// 迁移记录与程序不符时返回与 Migrate 相同的错误。
+func (db *DB) NeedsUpgrade(ctx context.Context) (bool, error) {
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')`).Scan(&exists); err != nil || !exists {
+		return false, err
+	}
+	sub, err := fs.Sub(embedded, "migrations")
+	if err != nil {
+		return false, err
+	}
+	all, err := loadMigrations(sub)
+	if err != nil {
+		return false, err
+	}
+	applied, err := appliedMigrations(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	next, err := nextMigration(all, applied)
+	return len(applied) > 0 && next != nil, err
+}
+
 // migrateNext 在一个写事务内读取已执行记录、校验，并执行下一个迁移；没有需要执行的则 done 为真。
 // 记录必须在取得写锁之后读取，否则并发启动的进程会按过期的记录重复执行。
 func (db *DB) migrateNext(ctx context.Context, all []migration) (done bool, err error) {
