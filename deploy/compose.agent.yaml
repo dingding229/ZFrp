@@ -11,11 +11,22 @@ services:
     image: ${ZFRP_IMAGE:-zfrp:local}
     command: [agent]
     restart: unless-stopped
+    stop_grace_period: 45s
     # frps 需要直接监听公网端口，frpc 需要访问本机服务，因此使用宿主机网络。
     network_mode: host
-    # frps 可能监听 80、443 等低位端口。
-    user: "0:0"
+    # 默认不授予低位端口能力。需要时使用 systemd 安装，见 docs/install.md。
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # 只检查已持久化的接入凭证；实时在线状态以面板为准。
+    healthcheck:
+      test: [CMD, test, -s, /var/lib/zfrp-agent/identity.json]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     environment:
       ZFRP_PANEL_URL: ${ZFRP_PANEL_URL:?请填写面板地址}
       ZFRP_ENROLL_CODE: ${ZFRP_ENROLL_CODE:-}

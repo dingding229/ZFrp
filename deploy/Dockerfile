@@ -24,18 +24,26 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     build "$TARGETOS" "$TARGETARCH" /out/zfrp; \
     # 供其他架构的设备用安装脚本下载；与镜像相同的架构直接使用 /out/zfrp。
     for arch in amd64 arm64 arm; do \
-      [ "$arch" = "$TARGETARCH" ] || build linux "$arch" "/out/agents/zfrp-linux-$arch"; \
+      if [ "$arch" = "$TARGETARCH" ]; then ln -s /usr/local/bin/zfrp "/out/agents/zfrp-linux-$arch"; \
+      else build linux "$arch" "/out/agents/zfrp-linux-$arch"; fi; \
     done
 
-FROM alpine:3.24
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS runtime-files
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 zfrp && adduser -S -u 10001 -G zfrp -h /data zfrp \
     && install -d -o zfrp -g zfrp -m 0700 /data /var/lib/zfrp-agent
+# 不在目标平台执行命令；跨架构构建不需要模拟器。
+FROM alpine:3.24
+COPY --from=runtime-files /etc/passwd /etc/group /etc/
+COPY --from=runtime-files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=runtime-files /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=runtime-files --chown=10001:10001 --chmod=0700 /data /data
+COPY --from=runtime-files --chown=10001:10001 --chmod=0700 /var/lib/zfrp-agent /var/lib/zfrp-agent
 COPY --from=backend /out/zfrp /usr/local/bin/zfrp
 COPY --from=backend /out/agents /app/agents
 COPY --from=web /src/web/dist /app/web
 ENV ZFRP_DATA_DIR=/data ZFRP_WEB_DIR=/app/web ZFRP_AGENT_BIN_DIR=/app/agents
-USER zfrp
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["zfrp"]
 CMD ["server"]

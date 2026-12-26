@@ -59,9 +59,9 @@ func installCommand(panel string, allowInsecure bool) string {
 	switch {
 	case !isPlain(panel):
 		// 限制跳转后的协议，避免以 root 执行的脚本改走明文传输。
-		return "curl --proto '=https' --proto-redir '=https' -fsSL " + url + " | sudo sh -s -- --enroll --panel " + shellQuote(panel)
+		return "script=$(curl --connect-timeout 10 --max-time 120 --proto '=https' --proto-redir '=https' -fsSL " + url + ") && printf '%s\\n' \"$script\" | sudo sh -s -- --enroll --panel " + shellQuote(panel)
 	case allowInsecure:
-		return "curl --proto '=http' -fsS " + url + " | sudo sh -s -- --enroll --panel " + shellQuote(panel) + " --allow-insecure"
+		return "script=$(curl --connect-timeout 10 --max-time 120 --proto '=http' -fsS " + url + ") && printf '%s\\n' \"$script\" | sudo sh -s -- --enroll --panel " + shellQuote(panel) + " --allow-insecure"
 	default:
 		return "# 面板地址使用 http://，安装程序与凭证会明文传输。请为面板配置 HTTPS，或确认网络可信后选择允许明文连接"
 	}
@@ -88,9 +88,20 @@ services:
     image: ${ZFRP_IMAGE:-zfrp:local}
     command: [agent]
     restart: unless-stopped
+    stop_grace_period: 45s
     network_mode: host
-    user: "0:0"
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # 只检查已持久化的接入凭证；实时在线状态以面板为准。
+    healthcheck:
+      test: [CMD, test, -s, /var/lib/zfrp-agent/identity.json]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     environment:
       ZFRP_PANEL_URL: ` + yamlQuote(panel) + `
       ZFRP_ENROLL_CODE: "${ZFRP_ENROLL_CODE:-}"` + insecure + `
