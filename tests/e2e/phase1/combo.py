@@ -52,6 +52,8 @@ elif action == 'finish':
     wait('panel command result', complete)
     journal = json.loads(Path('/agent-frpc1/commands.json').read_text())
     assert sum(x['id'] == cid for x in journal) == 1
+    # Give any unintended replay time to execute before the host compares PIDs.
+    time.sleep(10)
     print('PASS: panel received the original command result after restart and reconnect')
 else:
     raise SystemExit('unknown action')
