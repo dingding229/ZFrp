@@ -22,9 +22,17 @@ func (s *Supervisor) LogSource(ctx context.Context, id string) (frplog.Source, e
 	i := s.instances[id]
 	s.mu.Unlock()
 	if i == nil {
-		return frplog.Source{}, &protocol.Error{Code: protocol.ErrInvalid, Message: "实例不存在"}
+		return frplog.Source{}, &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例不存在"}
 	}
-	return frplog.Source{Path: i.logPath(), ReadSecrets: i.readLogSecrets}, nil
+	return frplog.Source{Path: i.logPath(), ReadSecrets: func(ctx context.Context) ([]string, error) {
+		s.mu.Lock()
+		current := s.instances[id]
+		s.mu.Unlock()
+		if current != i {
+			return nil, &protocol.Error{Code: protocol.ErrInstanceNotFound, Message: "实例已移除"}
+		}
+		return i.readLogSecrets(ctx)
+	}}, nil
 }
 
 const logSecretsFile = "log-secrets.json"
@@ -33,22 +41,22 @@ func (i *instance) readLogSecrets(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	i.logSecretsMu.Lock()
-	defer i.logSecretsMu.Unlock()
-	if !i.logSecretsLoaded {
+	snapshot := i.logSecrets.Load()
+	if snapshot == nil {
 		return nil, errors.New("历史日志凭据不可用")
 	}
-	return slices.Clone(i.logSecrets), ctx.Err()
+	return *snapshot, nil
 }
 
 // Called with the instance operation serialized, before any process can log a
 // new configuration or local admin password. The file stays private and spans
 // agent restarts. Values remain until the instance and its retained logs go away.
 func (i *instance) rememberLogSecrets(src source, admin endpoint) error {
-	i.logSecretsMu.Lock()
-	defer i.logSecretsMu.Unlock()
-	old := i.logSecrets
-	if !i.logSecretsLoaded {
+	snapshot := i.logSecrets.Load()
+	var old []string
+	if snapshot != nil {
+		old = *snapshot
+	} else {
 		if err := readJSON(i.path(logSecretsFile), &old); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errors.New("无法读取历史日志凭据")
 		}
@@ -77,7 +85,7 @@ func (i *instance) rememberLogSecrets(src source, admin endpoint) error {
 	for _, value := range old {
 		add(value)
 	}
-	if !i.logSecretsLoaded {
+	if snapshot == nil {
 		for _, dir := range []string{"current", "previous", "candidate", trashPrefix + "current", trashPrefix + "previous"} {
 			var previous source
 			if err := readJSON(i.path(dir, "source.json"), &previous); err == nil {
@@ -118,6 +126,6 @@ func (i *instance) rememberLogSecrets(src source, admin endpoint) error {
 			return errors.New("无法保存历史日志凭据")
 		}
 	}
-	i.logSecrets, i.logSecretsLoaded = next, true
+	i.logSecrets.Store(&next)
 	return nil
 }

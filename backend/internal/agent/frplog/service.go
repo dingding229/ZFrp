@@ -40,8 +40,8 @@ type Source struct {
 	Rotated func() ([]string, error)
 	// ReadSecrets runs after pinning file sizes, so concurrent credential
 	// changes cannot put a newer credential in the scanned bytes.
+	// The returned slice is treated as immutable.
 	ReadSecrets func(context.Context) ([]string, error)
-
 }
 
 func (s Source) scrubber(ctx context.Context) (scrubber, error) {

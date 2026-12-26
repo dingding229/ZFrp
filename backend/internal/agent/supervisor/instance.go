@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,9 +45,7 @@ type instance struct {
 	notes   []protocol.Event
 	wake    chan struct{}
 
-	logSecretsMu     sync.Mutex
-	logSecrets       []string
-	logSecretsLoaded bool
+	logSecrets atomic.Pointer[[]string] // immutable snapshots for log readers
 
 	// mu 只保护快照，绝不在持有时做耗时操作。
 	mu       sync.Mutex
@@ -584,6 +583,9 @@ func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint)
 	raw, err := src.render(admin, i.path(tokenDir, "token"), i.logPath())
 	if err != nil {
 		return err
+	}
+	if dir == "candidate" {
+		admin = endpoint{} // verify 使用占位口令，从不用于已启动的进程。
 	}
 	if err := i.rememberLogSecrets(src, admin); err != nil {
 		return err
