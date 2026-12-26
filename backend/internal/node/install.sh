@@ -79,6 +79,9 @@ migrate_systemd_235() {
       cp -a "$old_file" "$tmp/old-${old_file##*/}"
     fi
   done
+  enabled_state=$(systemctl is-enabled zfrp-agent.service 2>/dev/null) || true
+  if [ -z "$enabled_state" ] && [ -f "$unit" ]; then die "无法确定旧服务的开机启用状态，未迁移状态目录"; fi
+  if [ "$enabled_state" = enabled ]; then was_enabled=true; fi
   if [ -f "$unit" ] && systemctl is-active --quiet zfrp-agent.service; then
     was_active=true
     # DynamicUser + StateDirectory 在 235 中已能使用正确的链接；旧的静态服务不能穿过 root-only private。
@@ -133,6 +136,11 @@ restore_install_file() {
 rollback_systemd_235() {
   # restart 可能已经把新进程拉起；先停止它，才可恢复文件和目录。
   if $restart_attempted; then systemctl stop zfrp-agent.service || return 1; fi
+  enable_restored=true
+  if $enable_attempted && ! $was_enabled; then
+    # 仅撤销本次 enable 写入的持久启用链接，不移除旧的 runtime 启用。
+    systemctl --no-reload disable zfrp-agent.service || enable_restored=false
+  fi
   if $bin_attempted; then restore_install_file "$bin" || return 1; fi
   if $env_attempted; then
     restore_install_file "$conf/agent.env" || return 1
@@ -144,6 +152,7 @@ rollback_systemd_235() {
   fi
   restore_state_235 || return 1
   if $was_active; then systemctl start zfrp-agent.service || return 1; fi
+  $enable_restored
 }
 
 cleanup_install() {
@@ -245,8 +254,8 @@ mkdir -p "$(dirname "$bin")" "$(dirname "$unit")"
 umask 077
 tmp=$(mktemp -d "$(dirname "$bin")/.zfrp-install.XXXXXX")
 unit_tmp=''
-rollback235=false was_active=false old_uses_private=false
-bin_attempted=false env_attempted=false unit_attempted=false restart_attempted=false
+rollback235=false was_enabled=false was_active=false old_uses_private=false
+bin_attempted=false env_attempted=false unit_attempted=false enable_attempted=false restart_attempted=false
 trap cleanup_install EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -345,6 +354,7 @@ mv -fT "$unit_tmp" "$unit" # 同一目录内原子替换
 
 if $systemd; then
   systemctl daemon-reload
+  enable_attempted=true
   systemctl enable zfrp-agent.service
   restart_attempted=true
   systemctl restart zfrp-agent.service
