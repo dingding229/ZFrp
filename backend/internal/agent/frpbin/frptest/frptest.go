@@ -34,6 +34,12 @@ func Asset(t testing.TB) protocol.Asset {
 	if !ok {
 		t.Skipf("没有 %s/%s 的基准版本", runtime.GOOS, runtime.GOARCH)
 	}
+	return ServeOfficial(t, a)
+}
+
+// ServeOfficial 校验测试指定的官方安装包，另以回环 URL 提供给 agent。
+func ServeOfficial(t testing.TB, a protocol.Asset) protocol.Asset {
+	t.Helper()
 	file, err := cached(a)
 	if err != nil {
 		t.Fatalf("获取官方 frp: %v", err)

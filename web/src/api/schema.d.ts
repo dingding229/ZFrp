@@ -666,7 +666,9 @@ export interface paths {
          * @description 日志保存在设备上，需要节点在线。
          *
          *     与实时推送衔接：先订阅 `logs:<实例 ID>` 并缓存收到的实时行，等收到 `subscribed` 后再取最新一页，按 `LogLine.id` 去重合并；
-         *     在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连），或 `LogChunk.dropped` 大于 0 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
+         *     在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连）、`LogChunk.dropped` 大于 0，或 `LogChunk.covered` 为 null 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
+         *     只在 `pos_epoch` 相同时按 `LogLine.pos` 排序、合并覆盖范围。收到新的 epoch 时实时窗口应清空并重新补齐；历史列表应停止追加并提示重新打开历史。
+         *     `covered: null` 的页不推进覆盖范围，若有 `next_cursor` 仍可继续。即使没有匹配行，扫描范围已知时仍返回 `covered`。
          */
         get: operations["getInstanceLogs"];
         put?: never;
@@ -2103,9 +2105,16 @@ export interface components {
             tunnel_id: string;
         };
         VisitorPatch: components["schemas"]["VisitorFields"] & Record<string, never>;
+        /** @description 半开区间 [start, end)；其中所有符合条件的完整行均已返回。null 表示覆盖范围不确定。 */
+        LogCoverage: {
+            start: string;
+            end: string;
+        } | null;
         LogLine: {
             /** @description 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小 */
             id: string;
+            /** @description 固定宽度的位置；仅在同一实例和 pos_epoch 内按字符串排序 */
+            pos: string;
             /** Format: date-time */
             time?: string | null;
             /** @description 该行的级别；没有级别的行（如堆栈续行）为从上一条有级别的行继承的级别，无从继承时为空 */
@@ -2114,15 +2123,21 @@ export interface components {
             text: string;
         };
         LogPage: {
-            /** @description 按时间升序 */
+            /** @description 按位置升序 */
             lines: components["schemas"]["LogLine"][];
             /** @description 继续读取更早日志；空表示没有更多 */
             next_cursor: string | null;
+            covered: components["schemas"]["LogCoverage"];
+            /** @description 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变 */
+            pos_epoch: string;
         };
         LogChunk: {
             lines: components["schemas"]["LogLine"][];
-            /** @description 因限速丢弃的行数 */
+            /** @description 限速、传输或缓冲溢出导致的丢行数；不精确时非零代表需要补齐 */
             dropped: number;
+            covered: components["schemas"]["LogCoverage"];
+            /** @description 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变 */
+            pos_epoch: string;
         };
         /** @description 方向以 frps 为准：in 为访问者发往内网服务，out 为内网服务返回 */
         TrafficAmount: {
@@ -2132,8 +2147,23 @@ export interface components {
             bytes_out: number;
         };
         TrafficSeries: {
-            /** @enum {string} */
+            /**
+             * @description 实际统计粒度；取决于小时与日保留期，按小时查询可返回 day，按日查询也可返回 hour
+             * @enum {string}
+             */
             granularity: "hour" | "day";
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计起点（含）
+             */
+            effective_from: string;
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计终点（不含）
+             */
+            effective_to: string;
+            /** @description 汇总超出 int64 表示范围时为 true，数值钳到最大值 */
+            saturated?: boolean;
             total: components["schemas"]["TrafficAmount"];
             points: {
                 /** Format: date-time */
@@ -2146,6 +2176,23 @@ export interface components {
             }[];
         };
         TrafficTop: {
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计起点（含）
+             */
+            effective_from: string;
+            /**
+             * Format: date-time
+             * @description 对齐到桶后的实际统计终点（不含）
+             */
+            effective_to: string;
+            /**
+             * @description 实际统计粒度；取决于小时与日保留期，整日范围也可能按 hour 汇总
+             * @enum {string}
+             */
+            effective_bucket: "hour" | "day";
+            /** @description 返回条目中有汇总超出 int64 表示范围时为 true，数值钳到最大值 */
+            saturated?: boolean;
             items: {
                 id: string;
                 name: string;
@@ -2203,6 +2250,13 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+            /** @description 最近一次未清除的渠道错误（脱敏原因） */
+            readonly last_error: string | null;
+            /**
+             * Format: date-time
+             * @description 渠道错误记录时间
+             */
+            readonly last_error_at: string | null;
         };
         AlertChannelCreate: components["schemas"]["AlertChannelFields"] & {
             type: components["schemas"]["AlertChannelType"];
@@ -2315,6 +2369,24 @@ export interface components {
             /** @description 首次启用必填，加密保存 */
             passphrase?: string;
         };
+        FrpReleaseList: {
+            items: components["schemas"]["FrpRelease"][];
+            /**
+             * @description empty 为没有成功读取过上游目录；内置基准仍可能可用。stale 包含过期、有部分失败或有隔离版本的缓存。
+             * @enum {string}
+             */
+            cache_status: "empty" | "fresh" | "stale";
+            /**
+             * Format: date-time
+             * @description 最近一次完整刷新或校验成功时间
+             */
+            last_success_at: string | null;
+            /**
+             * @description 最近的目录刷新错误优先显示；没有刷新错误时，checksum_changed 表示存在校验值变化的隔离版本。两者并存时，隔离版本仍显示 support=blocked。
+             * @enum {string|null}
+             */
+            error_reason: "rate_limited" | "unavailable" | "invalid_response" | "partial_refresh" | "checksum_changed" | null;
+        };
         FrpRelease: {
             /** @example 0.72.1 */
             version: string;
@@ -2352,6 +2424,7 @@ export interface components {
                 from_version: string;
                 /** @enum {string} */
                 status: "pending" | "downloading" | "verifying" | "switching" | "checking" | "succeeded" | "rolled_back" | "failed";
+                /** @description 失败原因，例如 `asset_unavailable`、`upgrade_asset_changed`、`release_checksum_changed`、`upgrade_unsupported`、 `node_credential_unavailable`、`node_offline`、`instance_deleting`、`instance_removed`、`expired`、 `waiting_dependency`、`port_occupied`、`upgrade_enqueue_failed`、`restored` 或 agent 错误码。 */
                 error_code: string;
                 error_message: string;
             }[];
@@ -4784,9 +4857,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        items: components["schemas"]["FrpRelease"][];
-                    };
+                    "application/json": components["schemas"]["FrpReleaseList"];
                 };
             };
             default: components["responses"]["Error"];
@@ -4807,9 +4878,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        items: components["schemas"]["FrpRelease"][];
-                    };
+                    "application/json": components["schemas"]["FrpReleaseList"];
+                };
+            };
+            /** @description 有另一次刷新正在执行（`release_refresh_in_progress`） */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description 无法访问官方仓库（`upstream_unavailable`） */
@@ -4872,8 +4950,26 @@ export interface operations {
                     "application/json": components["schemas"]["UpgradeJob"];
                 };
             };
-            /** @description 实例正在切换或节点离线（`upgrade_in_progress`、`node_offline`） */
+            /** @description 无法创建（`upgrade_in_progress`、`node_offline`、`instance_deleting`、`version_unavailable`、 `release_checksum_changed`、`untested_version`）。 */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 版本号或实例列表无效（`validation_failed`） */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 真实升级下发尚未装配（`not_implemented`） */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

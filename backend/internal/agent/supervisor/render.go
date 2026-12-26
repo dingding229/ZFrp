@@ -174,7 +174,7 @@ var (
 func (s source) clean(text string) string { return s.cleaner()(text) }
 
 // cleaner 返回 clean 所用的函数，处理多段文本时只需解析一次配置。
-func (s source) cleaner() func(string) string {
+func (s source) cleaner(extra ...string) func(string) string {
 	forms := map[string]bool{}
 	add := func(v string) {
 		for _, line := range append(strings.Split(v, "\n"), v) { // 多行内容可能只输出其中几行
@@ -186,6 +186,9 @@ func (s source) cleaner() func(string) string {
 		}
 	}
 	add(s.AuthToken)
+	for _, val := range extra {
+		add(val)
+	}
 	if cfg, err := parseConfig(s.Config); err == nil {
 		walkSecrets(cfg, false, add)
 	}

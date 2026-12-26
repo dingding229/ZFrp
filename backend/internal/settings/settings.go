@@ -77,7 +77,12 @@ func (m *Module) load(ctx context.Context, q store.Querier) (Settings, error) {
 
 // Get 返回生效设置；仅供服务调用的安装地址会回退到启动配置。
 func (m *Module) Get(ctx context.Context) (Settings, error) {
-	s, err := m.load(ctx, m.DB)
+	return m.GetFrom(ctx, m.DB)
+}
+
+// GetFrom 读取同一连接或事务中的生效设置，不另取数据库连接。
+func (m *Module) GetFrom(ctx context.Context, q store.Querier) (Settings, error) {
+	s, err := m.load(ctx, q)
 	if err == nil && s.PublicURL == "" && m.PublicURL != nil {
 		s.PublicURL = m.PublicURL.String()
 	}

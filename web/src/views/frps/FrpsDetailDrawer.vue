@@ -409,7 +409,7 @@ async function viewRevisionConfig(rev: number) {
             class="sync-alert"
           >
             <div class="sync-error-box">
-              <p v-if="frps.instance.sync.error" class="err-line">
+              <p v-if="frps.instance.sync.status === 'failed' && frps.instance.sync.error" class="err-line">
                 <strong>下发失败原因：</strong>{{ frps.instance.sync.error }}
               </p>
               <p v-if="frps.instance.last_error" class="err-line">

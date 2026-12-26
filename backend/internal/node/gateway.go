@@ -69,6 +69,22 @@ func (m *Module) Online(nodeID string) bool {
 	return m.conns[nodeID].active()
 }
 
+// ReadyForDeploy 区分已连接和已完成 hello 对账；普通配置只能在后者生成。
+func (m *Module) ReadyForDeploy(nodeID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.conns[nodeID]
+	if !c.active() {
+		return false
+	}
+	select {
+	case <-c.ready:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *conn) active() bool { return c != nil && !c.retired.Load() && c.ctx.Err() == nil }
 
 func (m *Module) isCurrent(c *conn) bool {
@@ -653,12 +669,6 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	if t == protocol.TypeCredentialRotate {
 		return c.handleRotateResult(e)
 	}
-	if _, err := c.invoke(e); err != nil {
-		return false, err
-	}
-	if m.beforeAccept != nil {
-		m.beforeAccept()
-	}
 	status := "succeeded"
 	if e.Error != nil {
 		status = "failed"
@@ -666,8 +676,28 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 			status = "expired"
 		}
 	}
-	if err := m.acceptResult(c.ctx, c.principal.CredentialID, e.ReplyTo, status, e.Error); err != nil {
-		return false, err
+	if t == protocol.TypeInstanceUpgrade && m.upgradeResult != nil {
+		ctx, leave := c.enter(string(e.Type))
+		defer leave()
+		if m.beforeAccept != nil {
+			m.beforeAccept()
+		}
+		if !m.isCurrent(c) || ctx.Err() != nil {
+			return false, nil
+		}
+		if err := m.finishUpgrade(ctx, c.principal.NodeID, c.principal.CredentialID, status, e); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := c.invoke(e); err != nil {
+			return false, err
+		}
+		if m.beforeAccept != nil {
+			m.beforeAccept()
+		}
+		if err := m.acceptResult(c.ctx, c.principal.CredentialID, e.ReplyTo, status, e.Error); err != nil {
+			return false, err
+		}
 	}
 	c.mu.Lock()
 	delete(c.sent, e.ReplyTo)

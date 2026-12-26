@@ -2,6 +2,7 @@ import { createPinia } from 'pinia'
 import { createApp } from 'vue'
 import { setUnauthorizedHandler } from './api/client'
 import { useRealtimeStore } from './api/realtime'
+import { isUnauthorizedRedirectSuspended } from './api/unauthorizedGuard'
 import App from './App.vue'
 import { router } from './router'
 import { useSessionStore } from './stores/session'
@@ -14,6 +15,7 @@ const session = useSessionStore(pinia)
 const realtime = useRealtimeStore(pinia)
 
 function handleUnauthorized() {
+  if (isUnauthorizedRedirectSuspended()) return
   session.clearSession()
   const current = router.currentRoute.value
   if (current.name === 'login' || current.name === 'setup') return

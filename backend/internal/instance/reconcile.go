@@ -8,6 +8,7 @@ import (
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/events"
+	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -17,16 +18,18 @@ const nudgeInterval = 15 * time.Second
 type origin int
 
 const (
-	fromHello  origin = iota // 握手：agent 的当前状态，数据丢失后序号可能变小，以它为准
-	fromStatus               // 同一连接内的主动上报
-	fromResult               // 命令结果附带的状态，可能是很久以前保存的
+	fromHello         origin = iota // 握手：agent 的当前状态，数据丢失后序号可能变小，以它为准
+	fromStatus                      // 同一连接内的主动上报
+	fromResult                      // 命令结果附带的状态，可能是很久以前保存的
+	fromControlResult               // 新序号的启停结果可证明过期升级已结束
 )
 
 // change 收集事务中的变化，提交后再发布事件。
 type change struct {
-	instances map[string]bool
-	revisions []revisionChange
-	events    []nodeEvent
+	instances       map[string]bool
+	revisions       []revisionChange
+	events          []nodeEvent
+	committedEvents []node.Event
 }
 
 type revisionChange struct {
@@ -47,11 +50,19 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error { return fn(tx, &c) }); err != nil {
 		return err
 	}
+	m.publishChanges(ctx, &c)
+	return nil
+}
+
+func (m *Module) publishChanges(ctx context.Context, c *change) {
 	for _, r := range c.revisions {
 		m.publishRevision(r.id, r.rev, r.status)
 	}
 	for id := range c.instances {
 		m.Bus.Publish(events.InstanceChanged, id, nil)
+	}
+	for _, e := range c.committedEvents {
+		m.Bus.Publish(events.NodeEvent, e.NodeID, e)
 	}
 	for _, e := range c.events {
 		m.recordEvent(ctx, e)
@@ -59,7 +70,6 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 	if len(c.instances)+len(c.revisions) > 0 {
 		m.poke() // 可能有实例在等待它
 	}
-	return nil
 }
 
 func (m *Module) recordEvent(ctx context.Context, e nodeEvent) {
@@ -178,16 +188,21 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 	if r.outdated(rep, from) {
 		return nil
 	}
-	applied := r.AppliedRevision
-	if rep.AppliedRevision != applied {
-		var digest string
-		err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(content_sha256), '') FROM config_revisions WHERE instance_id = ? AND revision = ?`,
-			r.ID, rep.AppliedRevision).Scan(&digest)
+	if from != fromResult {
+		if err := m.adoptLateUpgrade(ctx, tx, c, &r, rep); err != nil {
+			return err
+		}
+	}
+	var applied int64
+	if rep.AppliedRevision > 0 {
+		var recorded bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM config_revisions
+   WHERE instance_id=? AND revision=? AND frp_version=? AND content_sha256=? AND content_sha256<>'')`,
+			r.ID, rep.AppliedRevision, rep.FRPVersion, rep.AppliedDigest).Scan(&recorded)
 		if err != nil {
 			return err
 		}
-		applied = 0 // 不认识的修订（例如恢复备份后）按未生效处理
-		if digest != "" && digest == rep.AppliedDigest {
+		if recorded {
 			applied = rep.AppliedRevision
 		}
 	}
@@ -210,6 +225,15 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 			return err
 		}
 	}
+	if from != fromResult && !r.last.open() && !r.requested && rep.State == protocol.StateRunning && rep.FRPVersion != "" && rep.FRPVersion != r.DesiredVersion {
+		// 迟到的版本若不是当前版本意图，不采纳；按当前目标重新下发。
+		return m.RequestDeploy(ctx, tx, r.ID, reasonResync)
+	}
+	if r.Kind == protocol.KindFRPS && r.last.Reason == reasonUpgrade && !r.last.open() && r.last.Status != revApplied && rep.State == protocol.StateRunning {
+		if err := m.resumeServerDependencies(ctx, tx, r.ID); err != nil {
+			return err
+		}
+	}
 	return m.alignDesired(ctx, tx, r, rep)
 }
 
@@ -221,7 +245,7 @@ func (r row) outdated(rep protocol.InstanceReport, from origin) bool {
 	switch from {
 	case fromHello:
 		return false
-	case fromResult:
+	case fromResult, fromControlResult:
 		return rep.HighestSeq <= r.observed
 	default:
 		return rep.HighestSeq < r.observed || (rep.HighestSeq == r.observed && rep.AppliedRevision < r.AppliedRevision)
@@ -410,5 +434,5 @@ func (m *Module) controlResult(ctx context.Context, tx store.Querier, c *change,
 			return err
 		}
 	}
-	return m.report(ctx, tx, c, r, rep, false, fromResult)
+	return m.report(ctx, tx, c, r, rep, false, fromControlResult)
 }

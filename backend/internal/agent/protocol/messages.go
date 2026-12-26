@@ -213,12 +213,20 @@ type LogsQuery struct {
 	Contains   string `json:"contains,omitempty"` // 纯文本包含，不区分大小写
 }
 
+type LogCoverage struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
 type LogsResult struct {
-	Lines      []LogLine `json:"lines"` // 按时间升序
-	NextCursor string    `json:"next_cursor,omitempty"`
+	PosEpoch   string       `json:"pos_epoch"`
+	Covered    *LogCoverage `json:"covered"`
+	Lines      []LogLine    `json:"lines"` // 按时间升序
+	NextCursor string       `json:"next_cursor,omitempty"`
 }
 
 type LogLine struct {
+	Pos   string     `json:"pos"`
 	ID    string     `json:"id"`              // 不透明；同一实例内唯一且稳定，查询与订阅相同
 	Time  *time.Time `json:"time,omitempty"`  // 无法解析时为空
 	Level string     `json:"level,omitempty"` // 续行沿用上一条有级别的行
@@ -235,9 +243,21 @@ type LogsUnsubscribe struct {
 }
 
 type LogChunk struct {
+	PosEpoch       string       `json:"pos_epoch"`
+	Covered        *LogCoverage `json:"covered"`
+	SubscriptionID string       `json:"subscription_id"`
+	Lines          []LogLine    `json:"lines"`
+	Dropped        int          `json:"dropped,omitempty"` // 因限速丢弃的行数
+}
+
+// TypeLogsEnded is emitted by an agent when a confirmed log stream stops.
+const TypeLogsEnded Type = "logs.ended"
+const LogsReadFailed = "log_read_failed"
+
+type LogsEnded struct {
 	SubscriptionID string    `json:"subscription_id"`
-	Lines          []LogLine `json:"lines"`
-	Dropped        int       `json:"dropped,omitempty"` // 因限速丢弃的行数
+	Code           string    `json:"code"`
+	Reason         ErrorCode `json:"reason,omitempty"` // 可选的已知原因；旧面板仍按 code 停止订阅
 }
 
 type CredentialRotate struct{}

@@ -345,7 +345,7 @@ function goTunnels() {
             class="sync-alert"
           >
             <div class="sync-error-box">
-              <p v-if="frpc.instance.sync.error" class="err-line">
+              <p v-if="frpc.instance.sync.status === 'failed' && frpc.instance.sync.error" class="err-line">
                 <strong>失败原因：</strong>{{ frpc.instance.sync.error }}
               </p>
               <p v-if="frpc.instance.last_error" class="err-line">

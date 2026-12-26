@@ -2,7 +2,6 @@ package supervisor
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,10 +44,13 @@ type instance struct {
 	notes   []protocol.Event
 	wake    chan struct{}
 
+	logSecrets atomic.Pointer[logSecretsState] // immutable snapshots for log readers
+
 	// mu 只保护快照，绝不在持有时做耗时操作。
-	mu     sync.Mutex
-	report protocol.InstanceReport
-	admin  endpoint
+	mu       sync.Mutex
+	report   protocol.InstanceReport
+	admin    endpoint
+	location *time.Location
 }
 
 func (s *Supervisor) newInstance(id string) *instance {
@@ -61,10 +64,12 @@ func (i *instance) logPath() string { return i.path("logs", "frp.log") }
 
 // recovery 是一次没有得出结果的切换。它存在时，文件未必与 st 一致：不得启动进程，也不得执行新的下发。
 type recovery struct {
-	last  lastResult // 恢复完成后记为该命令的结果
-	files bool       // 文件已恢复，只差写入状态
-	mark  bool       // 磁盘上的切换标记可能已被清除，移动文件前须重新写入
-	reach reach
+	restart bool       // 断电恢复升级时，旧进程确认可运行后才保存结果
+	login   bool       // 升级前 frpc 已连接，回退必须重新登录
+	last    lastResult // 恢复完成后记为该命令的结果
+	files   bool       // 文件已恢复，只差写入状态
+	mark    bool       // 磁盘上的切换标记可能已被清除，移动文件前须重新写入
+	reach   reach
 }
 
 // reach 是切换对进程的影响到了哪一步，决定恢复时能否保留原进程。
@@ -133,16 +138,21 @@ func (i *instance) load() error {
 	if err := readJSON(i.path("state.json"), &i.st); err != nil {
 		return err
 	}
+	_ = i.recordLogSecrets(source{}, endpoint{}) // 启动/下发前会再次确认持久标记。
 	for _, d := range []string{"candidate", trashPrefix + "current", trashPrefix + "previous"} {
 		if err := os.RemoveAll(i.path(d)); err != nil {
 			i.s.Log.Warn("残留目录无法删除", "instance", i.id, "path", d, "error", err)
 		}
 	}
 	if sw := i.st.Switching; sw != nil {
-		i.pending = &recovery{last: interrupted(sw.CommandID)}
+		i.pending = &recovery{last: interrupted(sw.CommandID), restart: sw.Upgrade, login: sw.Login}
 		i.note(protocol.LevelWarning, "config.interrupted",
 			fmt.Sprintf("切换到修订 %d 时 agent 重启，将恢复到切换前的状态", sw.Revision))
-		if err := i.recover(); err != nil {
+		recover := i.recover
+		if sw.Upgrade {
+			recover = i.restore
+		}
+		if err := recover(); err != nil {
 			// 两份文件都还在，由看护继续重试，不能当作没有这个实例。
 			i.update(protocol.StateFailed, unrecovered(err).Message)
 			return nil
@@ -184,7 +194,7 @@ func (i *instance) restore() error {
 	if r.files {
 		return nil
 	}
-	if r.reach == reloadUnknown {
+	if r.reach == reloadUnknown || (i.st.Switching.Upgrade && r.reach == replaced) {
 		// 请求可能已读入新配置。在确认原进程退出前，保留切换标记及两份配置。
 		if err := i.stopProcess(); err != nil {
 			return err
@@ -220,11 +230,26 @@ func (i *instance) recover() error {
 }
 
 // resume 在看护和新命令之前补完没有做完的恢复。
-func (i *instance) resume() error {
+func (i *instance) resume(ctx context.Context) error {
 	if i.pending == nil {
 		return nil
 	}
 	r := i.pending
+	if r.restart {
+		if err := i.restore(); err != nil {
+			return err
+		}
+		if err := i.revive(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			i.failed(i.cur.clean(err.Error()))
+			i.note(protocol.LevelError, "config.rollback_failed", "已恢复旧配置，但 frp 未能启动，将继续重试")
+			r.last.Error = &protocol.Error{Code: protocol.ErrRollbackFailed, Message: "恢复旧配置后未能启动 frp，将继续重试"}
+		}
+		r.restart = false
+		return i.recover()
+	}
 	hadFiles := r.files
 	err := i.recover()
 	if !hadFiles && r.files {
@@ -323,16 +348,18 @@ func (i *instance) update(s protocol.State, lastError string) bool {
 		HighestRevision: i.st.HighestRevision, HighestSeq: i.st.HighestSeq, LastError: lastError,
 	}
 	var admin endpoint
+	var loc *time.Location
 	if i.proc != nil {
 		started := i.proc.started
 		r.Epoch, r.StartedAt, r.FRPVersion, admin = i.proc.epoch, &started, i.proc.version, i.proc.admin
+		loc = i.proc.location
 	}
 	i.mu.Lock()
 	if s == protocol.StateRunning && i.report.Epoch == r.Epoch {
 		r.Proxies = i.report.Proxies
 	}
 	changed := !reflect.DeepEqual(r, i.report)
-	i.report, i.admin = r, admin
+	i.report, i.admin, i.location = r, admin, loc
 	i.mu.Unlock()
 	return changed
 }
@@ -411,7 +438,7 @@ func (i *instance) tick(ctx context.Context) time.Duration {
 	if i.leaving || ctx.Err() != nil {
 		return time.Hour // 移除由命令继续
 	}
-	if err := i.resume(); err != nil && !i.pending.files {
+	if err := i.resume(ctx); err != nil && (i.pending.restart || !i.pending.files) {
 		i.publish(protocol.StateFailed, unrecovered(err).Message)
 		return i.s.time.poll
 	}
@@ -470,7 +497,7 @@ func (i *instance) running(ctx context.Context) {
 	i.publish(protocol.StateRunning, "")
 	if i.st.Kind == protocol.KindFRPC {
 		if p, err := i.proc.admin.proxies(ctx); err == nil {
-			clean := i.cur.cleaner()
+			clean := i.cur.cleaner(i.proc.admin.secrets()...)
 			for n := range p {
 				p[n].Error = clean(p[n].Error)
 			}
@@ -502,7 +529,7 @@ func (i *instance) failed(msg string) {
 
 func (i *instance) exitReason() string {
 	msg := i.proc.exit
-	if out := i.cur.clean(i.proc.out.String()); out != "" {
+	if out := i.cur.cleaner(i.proc.admin.secrets()...)(i.proc.out.String()); out != "" {
 		msg += "：" + out
 	}
 	return msg
@@ -510,21 +537,35 @@ func (i *instance) exitReason() string {
 
 // ---------- 进程 ----------
 
-// startProcess 用 current 中的配置启动进程，每次使用新的本地端口与口令。
+// startProcess 使用每次启动分配的本地端口、实例持久口令和 current 中的配置。
 func (i *instance) startProcess() error {
 	port, err := i.s.pickPort(i.cur.usedPorts())
 	if err != nil {
 		return err
 	}
-	admin := endpoint{Port: port, User: "zfrp", Password: rand.Text()}
-	if err := i.writeConfig("current", "current", *i.cur, admin); err != nil {
+	if err := i.recordLogSecrets(source{}, endpoint{}); err != nil {
 		return err
 	}
-	p, err := startProcess(i.s.versions.Path(i.cur.Version, i.cur.Asset, i.cur.Kind), i.path("current", "config.json"), i.dir, i.poke)
+	password, err := i.loadAdminPassword()
 	if err != nil {
 		return err
 	}
-	p.admin, p.version = admin, i.cur.Version
+	admin := endpoint{Port: port, User: localAdminUser, Password: password}
+	if err := i.writeConfig("current", "current", *i.cur, admin); err != nil {
+		return err
+	}
+	var tz string
+	var loc *time.Location
+	if i.cur.Kind == protocol.KindFRPS {
+		if tz, loc, err = i.s.frpsTimezone(i.dir); err != nil {
+			return err
+		}
+	}
+	p, err := startProcess(i.s.versions.Path(i.cur.Version, i.cur.Asset, i.cur.Kind), i.path("current", "config.json"), i.dir, tz, i.poke)
+	if err != nil {
+		return err
+	}
+	p.admin, p.version, p.location = admin, i.cur.Version, loc
 	i.proc = p
 	i.publish(protocol.StateStarting, "")
 	i.s.Log.Info("frp 已启动", "instance", i.id, "kind", i.cur.Kind, "version", p.version, "pid", p.pid)
@@ -568,12 +609,18 @@ func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint)
 	if err != nil {
 		return err
 	}
+	if dir == "candidate" {
+		admin = endpoint{} // verify 使用占位口令，从不用于已启动的进程。
+	}
+	if err := i.recordLogSecrets(src, admin); err != nil {
+		return err
+	}
 	return writeFile(i.path(dir, "config.json"), raw)
 }
 
 // check 确认进程稳定运行且本地接口可用；needLogin 时还要求 frpc 登录成功。
 // 稳定期满后重新确认一次，不沿用之前的结论。全部步骤共用一个截止时间，反复波动也会在期限内得出结论。
-func (i *instance) check(ctx context.Context, needLogin bool) error {
+func (i *instance) check(ctx context.Context, needLogin bool, stable time.Duration) error {
 	limit := i.s.time.ready
 	if needLogin {
 		limit = i.s.time.login
@@ -601,7 +648,7 @@ func (i *instance) check(ctx context.Context, needLogin bool) error {
 		case !ready:
 		case needLogin && !i.proc.admin.loggedIn(ctx):
 			reason = "frpc 在期限内未能登录 frps，请检查地址、端口、协议与 token"
-		case time.Since(i.proc.started) >= i.s.time.stable:
+		case time.Since(i.proc.started) >= stable:
 			if ready = i.s.ready(ctx, i.proc.admin, i.cur.Kind); ready && !i.proc.exited() {
 				i.proc.proven = true
 				i.running(life)
@@ -618,7 +665,7 @@ func (i *instance) check(ctx context.Context, needLogin bool) error {
 }
 
 // startChecked 停止旧进程、启动新进程并检查。随机选取的本地端口恰好被抢占时换端口重试。
-func (i *instance) startChecked(ctx context.Context, needLogin bool) error {
+func (i *instance) startChecked(ctx context.Context, needLogin bool, stable time.Duration) error {
 	for attempt := 0; ; attempt++ {
 		if err := i.stopProcess(); err != nil {
 			return err
@@ -629,7 +676,7 @@ func (i *instance) startChecked(ctx context.Context, needLogin bool) error {
 		if err := i.startProcess(); err != nil {
 			return err
 		}
-		err := i.check(ctx, needLogin)
+		err := i.check(ctx, needLogin, stable)
 		if err == nil || attempt == 2 || !i.proc.exited() ||
 			!strings.Contains(i.proc.out.String(), "127.0.0.1:"+strconv.Itoa(i.proc.admin.Port)) {
 			return err
@@ -664,9 +711,9 @@ func stale(what string, got, highest int64) *protocol.Error {
 	return &protocol.Error{Code: protocol.ErrStaleRevision, Message: fmt.Sprintf("%s %d 不大于已见过的 %d", what, got, highest)}
 }
 
-func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceApply, progress func(string)) (any, *protocol.Error) {
+func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceApply, progress func(string), upgrade bool) (any, *protocol.Error) {
 	defer i.flush()
-	if err := i.resume(); err != nil {
+	if err := i.resume(ctx); err != nil {
 		if last := i.pending.last; last.CommandID == cmdID {
 			return i.result(last.Method), last.Error
 		}
@@ -694,7 +741,10 @@ func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceA
 	if e != nil {
 		return i.result("none"), e
 	}
-	if i.cur != nil && a.Digest == i.st.Digest { // 内容相同，只更新修订号与期望状态
+	if upgrade && (i.cur == nil || i.cur.Config != a.Config || i.cur.AuthToken != a.AuthToken) {
+		return i.finish(ctx, cmdID, a, &protocol.Error{Code: protocol.ErrConfigInvalid, Message: "升级必须使用当前生效的配置"})
+	}
+	if i.cur != nil && a.Digest == i.st.Digest && strings.EqualFold(i.cur.Asset, a.Asset.SHA256) { // 内容相同，只更新修订号与期望状态
 		return i.unchanged(ctx, cmdID, a)
 	}
 
@@ -707,7 +757,7 @@ func (i *instance) apply(ctx context.Context, cmdID string, a protocol.InstanceA
 	if e := i.prepare(ctx, next); e != nil {
 		return i.finish(ctx, cmdID, a, e)
 	}
-	method, e := i.swap(ctx, cmdID, a.DesiredState, next, progress)
+	method, e := i.swap(ctx, cmdID, a.DesiredState, next, progress, upgrade)
 	if e != nil {
 		i.noteFailure(ctx, a.Revision, e)
 	} else {
@@ -813,14 +863,14 @@ func (i *instance) prepare(ctx context.Context, next source) *protocol.Error {
 }
 
 // swap 换入候选配置并使其生效，失败则恢复。成功时新的修订与命令结果在同一次写入中生效。
-func (i *instance) swap(ctx context.Context, cmdID string, desired protocol.DesiredState, next source, progress func(string)) (string, *protocol.Error) {
+func (i *instance) swap(ctx context.Context, cmdID string, desired protocol.DesiredState, next source, progress func(string), upgrade bool) (string, *protocol.Error) {
 	progress("switching")
 	old := i.cur
 	method := "restart"
 	switch {
 	case desired == protocol.DesiredStopped:
 		method = "none"
-	case old == nil || old.Version != next.Version:
+	case upgrade || old == nil || old.Version != next.Version || old.Asset != next.Asset:
 		method = "install"
 	case i.proc != nil && !i.proc.exited() && !i.proc.killed && next.Kind == protocol.KindFRPC && sameCommon(*old, next):
 		method = "reload"
@@ -828,21 +878,27 @@ func (i *instance) swap(ctx context.Context, cmdID string, desired protocol.Desi
 	// 连接参数变化后必须登录成功才算生效，即使旧连接此时也不通：否则改错了也无从发现。
 	// 首次安装没有可以退回的配置，允许 frps 稍后才可用。
 	needLogin := old != nil && next.Kind == protocol.KindFRPC && !sameLink(*old, next)
+	loginBefore := upgrade && next.Kind == protocol.KindFRPC && i.proc.usable() && i.proc.admin.loggedIn(ctx)
+	needLogin = needLogin || loginBefore
+	stable := i.s.time.stable
+	if upgrade {
+		stable = max(stable, i.s.time.upgradeStable)
+	}
 
 	err := i.commit(func(st *state) {
-		st.Switching = &switching{CommandID: cmdID, Revision: next.Revision, HadPrevious: old != nil}
+		st.Switching = &switching{CommandID: cmdID, Revision: next.Revision, HadPrevious: old != nil, Upgrade: upgrade, Login: loginBefore}
 	})
 	if err != nil {
 		return "none", internal("保存状态", err) // 文件还没有动，留下的标记在恢复时没有作用
 	}
-	i.pending = &recovery{last: interrupted(cmdID)}
+	i.pending = &recovery{last: interrupted(cmdID), login: loginBefore}
 	i.s.fault("marked")
 
 	err = i.promote(old != nil)
 	if err == nil {
 		i.cur = &next
 		i.s.fault("promoted")
-		err = i.activate(ctx, desired, method, needLogin, progress) // 从这里开始才可能影响原进程
+		err = i.activate(ctx, desired, method, needLogin, stable, progress, upgrade) // 从这里开始才可能影响原进程
 	}
 	if err == nil {
 		i.s.fault("activated")
@@ -892,7 +948,7 @@ func (i *instance) promote(hadCurrent bool) error {
 	return syncDir(i.dir)
 }
 
-func (i *instance) activate(ctx context.Context, desired protocol.DesiredState, method string, needLogin bool, progress func(string)) error {
+func (i *instance) activate(ctx context.Context, desired protocol.DesiredState, method string, needLogin bool, stable time.Duration, progress func(string), upgrade bool) error {
 	if desired == protocol.DesiredStopped {
 		i.pending.reach = replaced
 		if err := i.stopProcess(); err != nil {
@@ -906,7 +962,15 @@ func (i *instance) activate(ctx context.Context, desired protocol.DesiredState, 
 		return i.reload(ctx)
 	}
 	i.pending.reach = replaced
-	return i.startChecked(ctx, needLogin)
+	if upgrade {
+		if err := i.stopProcess(); err != nil {
+			return err
+		}
+		if err := i.s.fault("upgrade-stopped-old"); err != nil {
+			return err
+		}
+	}
+	return i.startChecked(ctx, needLogin, stable)
 }
 
 // reload 沿用运行中进程的本地端口与口令写入新配置，再通知 frpc 重新加载。
@@ -926,7 +990,7 @@ func (i *instance) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return i.check(ctx, false)
+	return i.check(ctx, false, i.s.time.stable)
 }
 
 // rollback 恢复旧文件，再使旧配置重新生效。两步的失败分开处理：
@@ -991,7 +1055,7 @@ func (i *instance) revive(ctx context.Context) error {
 	if i.pending.reach == reloadAnswered && i.proc.usable() && i.reload(ctx) == nil {
 		return nil
 	}
-	return i.startChecked(ctx, false)
+	return i.startChecked(ctx, i.pending.login, i.s.time.stable)
 }
 
 // settle 让进程符合已保存的期望状态，不改变配置。
@@ -1009,7 +1073,7 @@ func (i *instance) settle(ctx context.Context) *protocol.Error {
 		return nil
 	}
 	i.crashes, i.retryAt = 0, time.Time{}
-	if err := i.startChecked(ctx, false); err != nil {
+	if err := i.startChecked(ctx, false, i.s.time.stable); err != nil {
 		if ctx.Err() == nil && i.proc != nil && i.proc.exited() && !i.proc.killed {
 			i.crashed()
 		}
@@ -1028,7 +1092,7 @@ func (i *instance) control(ctx context.Context, cmdID string, c protocol.Instanc
 	default:
 		return i.snapshot(), invalid("不支持的操作")
 	}
-	if err := i.resume(); err != nil {
+	if err := i.resume(ctx); err != nil {
 		return i.snapshot(), unrecovered(err)
 	}
 	resumed, e := i.begin(cmdID, c.Seq, func(st *state) {
