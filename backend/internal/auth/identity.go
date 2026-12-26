@@ -74,7 +74,7 @@ func (m *Module) Run(ctx context.Context) error {
 }
 
 func (m *Module) announceSetup(ctx context.Context, out io.Writer) error {
-	initialized, err := m.initialized(ctx)
+	initialized, err := m.Initialized(ctx)
 	if err != nil || initialized {
 		return err
 	}
@@ -91,14 +91,15 @@ func (m *Module) validSetupCode() bool {
 	return utf8.RuneCountInString(m.setupCode) >= 16 && strings.TrimSpace(m.setupCode) == m.setupCode
 }
 
-func (m *Module) initialized(ctx context.Context) (bool, error) {
+// Initialized reports whether the panel has an administrator.
+func (m *Module) Initialized(ctx context.Context) (bool, error) {
 	var found bool
 	err := m.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM admin WHERE id = 1)`).Scan(&found)
 	return found, err
 }
 
 func (m *Module) setupStatus(w http.ResponseWriter, r *http.Request) error {
-	found, err := m.initialized(r.Context())
+	found, err := m.Initialized(r.Context())
 	if err != nil {
 		return err
 	}

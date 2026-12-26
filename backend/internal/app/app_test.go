@@ -4,39 +4,54 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/dingding229/ZFrp/backend/internal/config"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
-// 启动、停止、再次启动都应成功，密钥与数据库可重复使用。只有未设置对外地址时才告警。
+// 启动、停止、再次启动都应成功，密钥与数据库可重复使用。
 func TestRunTwice(t *testing.T) {
 	cfg := config.Server{Listen: "127.0.0.1:0", DataDir: t.TempDir()}
-	for _, public := range []*url.URL{nil, {Scheme: "https", Host: "panel.example.com"}} {
-		cfg.PublicURL = public
+	public := &url.URL{Scheme: "http", Host: "panel.example.com"}
+	for _, tc := range []struct {
+		public  *url.URL
+		proxies []netip.Prefix
+		warn    string
+	}{
+		{nil, nil, "未设置 ZFRP_PUBLIC_URL"},
+		{public, nil, "未配置 ZFRP_TRUSTED_PROXIES"},
+		{public, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}, ""},
+	} {
+		cfg.PublicURL, cfg.TrustedProxies = tc.public, tc.proxies
 		ctx, cancel := context.WithCancel(t.Context())
 		started := make(chan struct{})
-		var warned atomic.Bool
-		log := slog.New(notify{slog.DiscardHandler, started, &warned})
+		warned := make(chan string, 8)
+		log := slog.New(notify{slog.DiscardHandler, started, warned})
 		done := make(chan error, 1)
 		go func() { done <- Run(ctx, cfg, log) }()
 		select {
 		case <-started:
 		case err := <-done:
+			cancel()
 			t.Fatalf("启动失败: %v", err)
 		}
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if warned.Load() != (public == nil) {
-			t.Fatalf("对外地址为 %v 时告警: %v", public, warned.Load())
+		var got string
+		select {
+		case got = <-warned:
+		default:
+		}
+		if (tc.warn == "" && got != "") || !strings.Contains(got, tc.warn) {
+			t.Fatalf("启动告警 %q，应包含 %q", got, tc.warn)
 		}
 	}
 }
@@ -117,7 +132,7 @@ func TestBackupBeforeMigrate(t *testing.T) {
 type notify struct {
 	slog.Handler
 	ch     chan struct{}
-	warned *atomic.Bool
+	warned chan string
 }
 
 func (n notify) Enabled(context.Context, slog.Level) bool { return true }
@@ -126,7 +141,7 @@ func (n notify) Handle(_ context.Context, r slog.Record) error {
 		close(n.ch)
 	}
 	if r.Level == slog.LevelWarn && strings.Contains(r.Message, "ZFRP_PUBLIC_URL") {
-		n.warned.Store(true)
+		n.warned <- r.Message
 	}
 	return nil
 }

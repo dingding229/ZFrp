@@ -14,6 +14,23 @@ func (b *backoff) next(t timing) time.Duration {
 	return time.Duration(float64(b.cur) * (0.5 + rand.Float64()))
 }
 
+// A recently switched panel may already have an administrator but not the
+// restored credentials. Spend one bounded retry budget across transient errors;
+// only a successful session replenishes it.
+type retryRejected struct {
+	used int
+	wait backoff
+}
+
+func (r *retryRejected) next(t timing) time.Duration {
+	const shortRetries = 8
+	if r.used >= shortRetries {
+		return t.rejected
+	}
+	r.used++
+	return r.wait.next(t)
+}
+
 func sleep(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()

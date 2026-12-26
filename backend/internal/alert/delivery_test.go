@@ -160,6 +160,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	defer tlsHTTP.Close()
 	ca := x509.NewCertPool()
 	ca.AddCert(tlsHTTP.Certificate())
+	m.sender.smtpDial = (&net.Dialer{}).DialContext // local SMTP fixture only
 	m.sender.smtpTLS = &tls.Config{RootCAs: ca, MinVersion: tls.VersionTLS12}
 	smtpPort := smtpFixture(t, tlsHTTP.TLS.Certificates[0], false, &mailReceived, &mailAttempts)
 	implicitPort := smtpFixture(t, tlsHTTP.TLS.Certificates[0], true, &tlsReceived, &tlsAttempts)
@@ -477,6 +478,7 @@ func TestTemporarySMTPRecipientIsRetriedWithoutRedelivery(t *testing.T) {
 	defer tlsHTTP.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(tlsHTTP.Certificate())
+	m.sender.smtpDial = (&net.Dialer{}).DialContext // local SMTP fixture only
 	m.sender.smtpTLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	var stable, grey, received, requests atomic.Int32
 	port := smtpFixture(t, tlsHTTP.TLS.Certificates[0], true, &received, &requests, func(line string) {
@@ -574,4 +576,59 @@ func TestMessageRejectionStaysPendingAndConfigChangeClearsPause(t *testing.T) {
 
 func (m *Module) claimAt(ctx context.Context, at time.Time) (job, error) {
 	return m.claimWithClock(ctx, func() time.Time { return at })
+}
+
+func TestSMTPAddressPolicy(t *testing.T) {
+	if err := newSender().sendMail(t.Context(), emailConfig{Host: "::ffff:127.0.0.1", Port: 587}, notification{}); err == nil || err.class != deliveryConfig || err.message != errSMTPIP.Error() {
+		t.Fatalf("default sender didn't reject the address before dialing: %v", err)
+	}
+	local := func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("10.2.3.4"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	for _, raw := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", "169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "224.1.0.1", "ff02::1", "fd00:ec2::254", "100.100.100.200", "10.2.3.4", "::ffff:10.2.3.4"} {
+		t.Run(raw, func(t *testing.T) {
+			resolve := func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("10.2.3.9"), netip.MustParseAddr(raw)}, nil
+			}
+			connect := func(context.Context, string, string) (net.Conn, error) {
+				t.Fatal("blocked DNS answer must not dial any addresses")
+				return nil, nil
+			}
+			dial := filteredDial(resolve, connect, local, smtpIP, errSMTPIP, errSMTPDNS)
+			for _, address := range []string{net.JoinHostPort(raw, "587"), "mail.internal:587"} {
+				if _, err := dial(t.Context(), "tcp", address); !errors.Is(err, errSMTPIP) {
+					t.Fatalf("%s: %v", address, err)
+				}
+			}
+		})
+	}
+	var lookups, dials int
+	resolve := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		lookups++
+		if network != "ip" || host != "mail.internal" {
+			t.Fatalf("unexpected lookup: %s %s", network, host)
+		}
+		return []netip.Addr{netip.MustParseAddr("::ffff:10.2.3.9"), netip.MustParseAddr("fd00::1")}, nil
+	}
+	connect := func(_ context.Context, network, addr string) (net.Conn, error) {
+		dials++
+		if network != "tcp" || dials == 1 && addr != "10.2.3.9:587" || dials == 2 && addr != "[fd00::1]:587" {
+			t.Fatalf("unexpected dial: %s %s", network, addr)
+		}
+		if dials == 1 {
+			return nil, errors.New("unreachable")
+		}
+		c, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close() })
+		return c, nil
+	}
+	dial := filteredDial(resolve, connect, local, smtpIP, errSMTPIP, errSMTPDNS)
+	conn, err := dial(t.Context(), "tcp", "mail.internal:587")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if lookups != 1 || dials != 2 {
+		t.Fatalf("lookups=%d dials=%d", lookups, dials)
+	}
 }

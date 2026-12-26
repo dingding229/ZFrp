@@ -82,10 +82,14 @@ func TestStage3Assembly(t *testing.T) {
 	if any(b.SensitiveOperationConfirmer) != any(admin) || b.Restart == nil || b.RestoreHooks.Instance == nil || b.RestoreHooks.Release == nil || b.RestoreHooks.Alert == nil {
 		t.Fatal("incomplete restore wiring")
 	}
-	if l.Instances != i || any(l.Gateway) != any(agent) || rt.Logs != l || any(rt.Sessions) != any(admin) || a.Bus != rt.Bus {
+	guard, ok := agent.(agentAvailability)
+	if !ok || guard.initialized == nil || guard.restoring == nil {
+		t.Fatal("incomplete agent availability wiring")
+	}
+	if l.Instances != i || any(l.Gateway) != any(guard.AgentAuthenticator) || rt.Logs != l || any(rt.Sessions) != any(admin) || a.Bus != rt.Bus {
 		t.Fatal("incomplete realtime wiring")
 	}
-	if a.Stats != s || a.Settings == nil || a.Orphans == nil || a.Deployments == nil || a.Upgrades == nil || a.Backups == nil || any(s.Warnings) != any(agent) || any(s.Connections) != any(agent) {
+	if a.Stats != s || a.Settings == nil || a.Orphans == nil || a.Deployments == nil || a.Upgrades == nil || a.Backups == nil || any(s.Warnings) != any(guard.AgentAuthenticator) || any(s.Connections) != any(guard.AgentAuthenticator) {
 		t.Fatal("incomplete source wiring")
 	}
 	if _, err := s.Location(ctx); err != nil {

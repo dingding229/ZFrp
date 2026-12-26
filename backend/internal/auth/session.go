@@ -200,35 +200,60 @@ func (m *Module) revokeOtherSessions(w http.ResponseWriter, r *http.Request) err
 func (m *Module) revoke(w http.ResponseWriter, r *http.Request, target, action string, others bool) error {
 	ctx := r.Context()
 	current := httpapi.PrincipalFrom(ctx).SessionID
+	var revoked []string
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := sessionActive(ctx, tx); err != nil {
 			return err
 		}
+		var err error
 		if others {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id <> ?`, current); err != nil {
-				return err
-			}
+			revoked, err = revokeOtherRows(ctx, tx)
 		} else {
-			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ? AND expires_at > ?`, target, store.Millis(time.Now()))
-			if err != nil {
-				return err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return apierr.NotFound("会话")
-			}
+			revoked, err = deleteSessions(ctx, tx, `id = ? AND expires_at > ?`, target, store.Millis(time.Now()))
+		}
+		if err != nil {
+			return err
+		}
+		if !others && len(revoked) == 0 {
+			return apierr.NotFound("会话")
 		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: action, TargetType: "session", TargetID: target})
 	})
 	if err != nil {
 		return err
 	}
+	m.notifyRevoked(revoked)
 	if target == current {
 		m.writeCookie(w, r, "", time.Time{})
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// The predicate comes only from call sites, never from the request.
+func deleteSessions(ctx context.Context, q store.Querier, predicate string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `DELETE FROM sessions WHERE `+predicate+` RETURNING id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, sid)
+	}
+	return ids, rows.Err()
+}
+
+func revokeOtherRows(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	return deleteSessions(ctx, tx, `id <> ?`, httpapi.PrincipalFrom(ctx).SessionID)
+}
+
+func (m *Module) notifyRevoked(ids []string) {
+	if len(ids) != 0 && m.SessionsRevoked != nil {
+		m.SessionsRevoked(ids)
+	}
 }

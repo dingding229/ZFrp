@@ -730,3 +730,19 @@ func TestReplyLimit(t *testing.T) {
 		t.Fatal("回复堆积时应断开")
 	}
 }
+
+func TestHandshakeRejectionBackoffIsBounded(t *testing.T) {
+	var retry retryRejected
+	for _, seconds := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+		d := retry.next(defaultTiming)
+		base := time.Duration(seconds) * time.Second
+		if d < base/2 || d >= 3*base/2 {
+			t.Fatalf("retry %v outside jitter range for %v", d, base)
+		}
+	}
+	for range 3 {
+		if d := retry.next(defaultTiming); d != 15*time.Minute {
+			t.Fatalf("repeated rejection delay = %v", d)
+		}
+	}
+}

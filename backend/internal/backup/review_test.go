@@ -98,16 +98,19 @@ func TestPublishedRestoreReturnsAcceptedOnDirectorySyncFailure(t *testing.T) {
 	sqlExec(t, src.DB, `INSERT INTO settings VALUES ('new','1',1)`)
 	dst.SensitiveOperationConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string, string, string, string, string) error { return nil })
 	restarted := false
-	dst.Restart = func() { restarted = true }
+	dst.Restart = func() { restarted = dst.Restoring() }
 	injected := false
 	dst.publicationSync = func(path string) error {
 		if path == dst.DataDir {
-			injected = true
+			injected = dst.Restoring()
 			return syscall.EIO
 		}
 		return syncDir(path)
 	}
 	w := httptest.NewRecorder()
+	if err := dst.restore(w, upload(t, []byte("invalid backup"), "current-password", "")); err == nil || dst.Restoring() {
+		t.Fatalf("failed restore left availability gate stuck: %v", err)
+	}
 	must(t, dst.restore(w, upload(t, portable(t, src), "current-password", "")))
 	if !injected || !restarted || w.Code != 202 {
 		t.Fatalf("restore didn't commit/restart: injected %t restarted %t code %d", injected, restarted, w.Code)
