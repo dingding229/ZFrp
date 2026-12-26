@@ -12,6 +12,7 @@ services:
       E2E_OPERATIONS: ${E2E_OPERATIONS:-0}
       E2E_OFFLINE: ${E2E_OFFLINE:-0}
       E2E_CONTROLS: ${E2E_CONTROLS:-0}
+      E2E_DELETES: ${E2E_DELETES:-0}
     volumes:
       - .:/tests:ro
       - ${E2E_WORK:?}:/work
