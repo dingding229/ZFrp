@@ -36,7 +36,7 @@ trap interrupted HUP INT TERM
 cleanup() {
   local rc=$? failed=0
   trap - EXIT HUP INT TERM
-  if [[ -n $watchdog ]]; then kill "$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true; fi
+  if [[ -n $watchdog ]]; then kill -TERM -- "-$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true; fi
   # Enumerate only this invocation's projects and recheck each object's label
   # immediately before removing by ID. Never invoke a global prune.
   local project kind id label
@@ -91,7 +91,7 @@ until (( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) >= 2621440 )); do
   echo 'Waiting for 2.5 GiB available memory...'
   sleep 30 & child=$!; wait "$child" || true; child=''
 done
-( sleep 1800; echo "FAIL: suite timed out" >&2; kill -TERM $$ ) &
+setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t1.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
