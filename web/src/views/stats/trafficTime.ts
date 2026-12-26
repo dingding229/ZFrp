@@ -203,16 +203,22 @@ export function alignTrafficBounds(
 }
 
 /**
- * 根据对齐后的边界与响应自身粒度构建连续时间桶，缺失采样点保持为 null，
- * 以便图表断开显示而不是补画成 0。
+ * 根据对齐后的边界与响应自身粒度构建连续时间桶；
+ * 若跨度超过 MAX_TRAFFIC_BUCKETS，截断较早一端以保留最新 1000 个时间桶；
+ * 缺失采样点保持为 null，以便图表断开显示而不是补画成 0。
  */
-export function buildTrafficBuckets(
+export function buildTrafficBucketsWithMeta(
   points: RawTrafficPoint[],
   granularity: TrafficGranularity,
   fromMs: number,
   toMs: number,
   timeZone: string,
-): TrafficBucket[] {
+): {
+  buckets: TrafficBucket[]
+  truncated: boolean
+  effectiveFromMs: number
+  effectiveToMs: number
+} {
   if (granularity === 'hour') {
     const pointMap = new Map<number, RawTrafficPoint>()
     for (const pt of points) {
@@ -222,15 +228,18 @@ export function buildTrafficBuckets(
       pointMap.set(hourStart, pt)
     }
 
-    const startHour = startOfUtcHourMs(fromMs)
+    const rawStartHour = startOfUtcHourMs(fromMs)
     const endHour = startOfUtcHourMs(Math.max(fromMs, toMs - 1))
-    const buckets: TrafficBucket[] = []
+    const totalHours = Math.max(1, Math.floor((endHour - rawStartHour) / 3_600_000) + 1)
+    const truncated = totalHours > MAX_TRAFFIC_BUCKETS
+    const startHour = truncated
+      ? endHour - (MAX_TRAFFIC_BUCKETS - 1) * 3_600_000
+      : rawStartHour
 
+    const buckets: TrafficBucket[] = []
     let cursor = startHour
-    let guard = 0
-    while (cursor <= endHour && guard < MAX_TRAFFIC_BUCKETS) {
+    while (cursor <= endHour) {
       const pt = pointMap.get(cursor)
-      pointMap.delete(cursor)
       buckets.push({
         key: String(cursor),
         at: pt?.at ?? new Date(cursor).toISOString(),
@@ -242,13 +251,17 @@ export function buildTrafficBuckets(
         missing: !pt,
       })
       cursor += 3_600_000
-      guard += 1
     }
 
-    return buckets
+    return {
+      buckets,
+      truncated,
+      effectiveFromMs: startHour,
+      effectiveToMs: endHour + 3_600_000,
+    }
   }
 
-  // 按天统计：直接按目标时区日历天步进，跨过夏令时与 UTC+12/+13/+14 不错位
+  // 按天统计：直接按目标时区日历天步进，超限时保留最新 1000 天
   const pointMap = new Map<string, RawTrafficPoint>()
   for (const pt of points) {
     const ms = Date.parse(pt.at)
@@ -257,9 +270,33 @@ export function buildTrafficBuckets(
     pointMap.set(dayKey, pt)
   }
 
-  const startParts = getDatePartsInZone(fromMs, timeZone)
+  const rawStartMs = startOfDayInZoneMs(fromMs, timeZone)
+  const lastDayStart = startOfDayInZoneMs(Math.max(fromMs, toMs - 1), timeZone)
+  const rawParts = getDatePartsInZone(rawStartMs, timeZone)
+  const lastParts = getDatePartsInZone(lastDayStart, timeZone)
+  const daySpan =
+    Math.max(
+      1,
+      Math.round(
+        (Date.UTC(lastParts.year, lastParts.month - 1, lastParts.day) -
+          Date.UTC(rawParts.year, rawParts.month - 1, rawParts.day)) /
+          86_400_000,
+      ) + 1,
+    )
+  const truncated = daySpan > MAX_TRAFFIC_BUCKETS
+  const keptDays = Math.min(daySpan, MAX_TRAFFIC_BUCKETS)
+  const startDayMs = truncated
+    ? startOfCalendarDayInZoneMs(
+        lastParts.year,
+        lastParts.month,
+        lastParts.day - (MAX_TRAFFIC_BUCKETS - 1),
+        timeZone,
+      )
+    : rawStartMs
+  const startParts = getDatePartsInZone(startDayMs, timeZone)
+
   const buckets: TrafficBucket[] = []
-  for (let offset = 0; offset < MAX_TRAFFIC_BUCKETS; offset += 1) {
+  for (let offset = 0; offset < keptDays; offset += 1) {
     const dayStartMs = startOfCalendarDayInZoneMs(
       startParts.year,
       startParts.month,
@@ -281,5 +318,20 @@ export function buildTrafficBuckets(
     })
   }
 
-  return buckets
+  return {
+    buckets,
+    truncated,
+    effectiveFromMs: startDayMs,
+    effectiveToMs: addDaysInZoneMs(lastDayStart, 1, timeZone),
+  }
+}
+
+export function buildTrafficBuckets(
+  points: RawTrafficPoint[],
+  granularity: TrafficGranularity,
+  fromMs: number,
+  toMs: number,
+  timeZone: string,
+): TrafficBucket[] {
+  return buildTrafficBucketsWithMeta(points, granularity, fromMs, toMs, timeZone).buckets
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Pencil, Plus, RefreshCw, Send, Trash2 } from 'lucide-vue-next'
 import {
+  NAlert,
   NButton,
   NCheckbox,
   NDynamicTags,
@@ -24,12 +25,19 @@ import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { formatDateTime } from '@/utils/format'
 import {
+  buildAlertChannelPayload,
+  isEmailConnChanged,
+  isWebhookUrlChanged,
+  type AlertChannelFormState,
+  type AlertChannelWithError,
+} from './alertChannelPayload'
+import {
   CHANNEL_TYPE_LABELS,
   EMAIL_SECURITY_LABELS,
   type AlertChannelType,
 } from './alertMeta'
 
-type AlertChannel = Schemas['AlertChannel']
+type AlertChannel = AlertChannelWithError
 
 const emit = defineEmits<{
   changed: []
@@ -63,14 +71,13 @@ const editingChannel = ref<AlertChannel | null>(null)
 const modalError = ref<unknown>(null)
 const fieldErrors = ref<Record<string, string>>({})
 
-const form = reactive({
+const form = reactive<AlertChannelFormState>({
   name: '',
   type: 'telegram' as AlertChannelType,
   enabled: true,
   // Telegram
   tgChatId: '',
   tgBotToken: '',
-  tgClearToken: false,
   // Email
   emailHost: '',
   emailPort: 587 as number | null,
@@ -88,24 +95,13 @@ const form = reactive({
 
 const isEdit = computed(() => editingChannel.value !== null)
 
-const emailConnChanged = computed(() => {
-  const orig = editingChannel.value?.email
-  if (!isEdit.value || !orig) return false
-  return (
-    form.emailHost.trim() !== orig.host ||
-    form.emailPort !== orig.port ||
-    form.emailSecurity !== orig.security ||
-    form.emailUsername.trim() !== (orig.username ?? '')
-  )
-})
+const emailConnChanged = computed(() => isEmailConnChanged(form, editingChannel.value))
 
 const emailMustReenterPassword = computed(
   () => emailConnChanged.value && Boolean(editingChannel.value?.email?.has_password),
 )
 
-const webhookUrlChanged = computed(
-  () => isEdit.value && form.webhookUrl.trim().length > 0,
-)
+const webhookUrlChanged = computed(() => isWebhookUrlChanged(form, editingChannel.value))
 
 const webhookMustReenterSecret = computed(
   () => webhookUrlChanged.value && Boolean(editingChannel.value?.webhook?.has_signing_secret),
@@ -117,7 +113,6 @@ function resetForm() {
   form.enabled = true
   form.tgChatId = ''
   form.tgBotToken = ''
-  form.tgClearToken = false
   form.emailHost = ''
   form.emailPort = 587
   form.emailSecurity = 'starttls'
@@ -173,106 +168,12 @@ async function fetchChannels() {
 }
 
 function buildPayload(): Record<string, unknown> | null {
-  const name = form.name.trim()
-  if (!name) {
-    modalError.value = new Error('请输入渠道名称')
+  const { payload, errorMessage } = buildAlertChannelPayload(form, editingChannel.value)
+  if (errorMessage) {
+    modalError.value = new Error(errorMessage)
     return null
   }
-
-  const base: Record<string, unknown> = {
-    name,
-    enabled: form.enabled,
-  }
-  if (!isEdit.value) {
-    base.type = form.type
-  }
-
-  if (form.type === 'telegram') {
-    const chatId = form.tgChatId.trim()
-    if (!chatId) {
-      modalError.value = new Error('请输入 Telegram Chat ID')
-      return null
-    }
-    const tg: Record<string, unknown> = { chat_id: chatId }
-    if (!isEdit.value) {
-      if (!form.tgBotToken.trim()) {
-        modalError.value = new Error('新建 Telegram 渠道时必须填写 Bot Token')
-        return null
-      }
-      tg.bot_token = form.tgBotToken.trim()
-    } else if (form.tgClearToken) {
-      tg.bot_token = ''
-    } else if (form.tgBotToken.trim()) {
-      tg.bot_token = form.tgBotToken.trim()
-    }
-    base.telegram = tg
-    return base
-  }
-
-  if (form.type === 'email') {
-    const host = form.emailHost.trim()
-    const from = form.emailFrom.trim()
-    const to = form.emailTo.map((s) => s.trim()).filter(Boolean)
-    const port = form.emailPort
-    if (port === null || !Number.isInteger(port) || port < 1 || port > 65535) {
-      modalError.value = new Error('SMTP 端口必须为 1–65535 之间的整数')
-      return null
-    }
-    if (!host || !from || to.length === 0) {
-      modalError.value = new Error('请填写完整的 SMTP 主机、发件人地址和至少一个收件人邮箱')
-      return null
-    }
-    const email: Record<string, unknown> = {
-      host,
-      port,
-      security: form.emailSecurity,
-      from,
-      to,
-    }
-    if (form.emailUsername.trim() || isEdit.value) {
-      email.username = form.emailUsername.trim()
-    }
-    if (emailMustReenterPassword.value && !form.emailClearPassword && !form.emailPassword) {
-      modalError.value = new Error(
-        '已修改邮件主机、端口、加密方式或用户名，出于安全考虑必须重新输入 SMTP 密码或勾选清除已保存的密码',
-      )
-      return null
-    }
-    if (isEdit.value && form.emailClearPassword) {
-      email.password = ''
-    } else if (form.emailPassword) {
-      email.password = form.emailPassword
-    }
-    base.email = email
-    return base
-  }
-
-  // Webhook
-  const webhook: Record<string, unknown> = {}
-  if (!isEdit.value) {
-    if (!form.webhookUrl.trim()) {
-      modalError.value = new Error('新建 Webhook 渠道时必须填写回调 URL')
-      return null
-    }
-    webhook.url = form.webhookUrl.trim()
-  } else if (form.webhookUrl.trim()) {
-    webhook.url = form.webhookUrl.trim()
-  }
-
-  if (webhookMustReenterSecret.value && !form.webhookClearSecret && !form.webhookSecret.trim()) {
-    modalError.value = new Error(
-      '已修改 Webhook 地址，出于安全考虑必须重新输入签名密钥或勾选清除签名密钥',
-    )
-    return null
-  }
-
-  if (isEdit.value && form.webhookClearSecret) {
-    webhook.signing_secret = ''
-  } else if (form.webhookSecret.trim()) {
-    webhook.signing_secret = form.webhookSecret.trim()
-  }
-  base.webhook = webhook
-  return base
+  return payload ?? null
 }
 
 async function handleSave() {
@@ -316,18 +217,28 @@ async function handleTest(channel: AlertChannel) {
   if (testFailure.value?.channelName === chName) {
     testFailure.value = null
   }
+  let testSucceeded = false
   try {
     await unwrap(
       api.POST('/alert-channels/{id}/test', {
         params: { path: { id: channel.id } },
       }),
     )
-    message.success(`渠道「${chName}」测试通知发送成功`)
+    testSucceeded = true
   } catch (err) {
     testFailure.value = { channelName: chName, err }
     message.error(`渠道「${chName}」测试发送失败：${getErrorMessage(err)}`)
   } finally {
     delete testingIds[channel.id]
+  }
+  await fetchChannels()
+  if (testSucceeded) {
+    const refreshed = channels.value.find((c) => c.id === channel.id)
+    if (refreshed?.last_error) {
+      message.warning(`渠道「${chName}」测试投递存在异常：${refreshed.last_error}`)
+    } else {
+      message.success(`渠道「${chName}」测试通知发送成功`)
+    }
   }
 }
 
@@ -419,6 +330,22 @@ const columns: DataTableColumns<AlertChannel> = [
         { size: 'small', type: s.set ? 'success' : 'default', bordered: false },
         { default: () => s.label },
       )
+    },
+  },
+  {
+    title: '最近错误',
+    key: 'last_error',
+    minWidth: 200,
+    render: (row) => {
+      if (!row.last_error) {
+        return h('span', { class: 'channel-err-ok' }, '无错误')
+      }
+      return h('div', { class: 'channel-err-cell' }, [
+        h('span', { class: 'channel-err-text' }, row.last_error),
+        row.last_error_at
+          ? h('span', { class: 'mono channel-err-time' }, formatDateTime(row.last_error_at))
+          : null,
+      ])
     },
   },
   {
@@ -544,6 +471,12 @@ onMounted(() => {
             </NTag>
             <span class="mono">{{ formatDateTime(item.updated_at) }}</span>
           </div>
+          <NAlert v-if="item.last_error" type="warning" class="channel-card-err">
+            <div>{{ item.last_error }}</div>
+            <div v-if="item.last_error_at" class="mono channel-err-time">
+              记录时间：{{ formatDateTime(item.last_error_at) }}
+            </div>
+          </NAlert>
         </div>
       </template>
 
@@ -611,18 +544,11 @@ onMounted(() => {
                 >
                   {{ editingChannel?.telegram?.has_bot_token ? '已设置' : '未设置' }}
                 </NTag>
-                <NCheckbox
-                  v-if="editingChannel?.telegram?.has_bot_token"
-                  v-model:checked="form.tgClearToken"
-                >
-                  清除已保存的 Token
-                </NCheckbox>
               </div>
               <NInput
                 v-model:value="form.tgBotToken"
                 type="password"
                 show-password-on="click"
-                :disabled="form.tgClearToken"
                 :placeholder="isEdit ? '留空表示保持原有 Token 不变' : '输入 BotFather 提供的 Token'"
               />
             </div>
@@ -673,7 +599,7 @@ onMounted(() => {
               (emailMustReenterPassword
                 ? '已修改邮件主机、端口、加密方式或用户名，必须重新输入密码（或勾选清除密码）'
                 : emailConnChanged
-                  ? '已修改邮件连接参数；如需认证请重新输入密码'
+                  ? '已修改邮件连接参数；未启用密码时将提交空字符串，如需认证请填写密码'
                   : undefined)
             "
           >
@@ -701,7 +627,7 @@ onMounted(() => {
                   emailMustReenterPassword
                     ? '已修改邮件配置，请重新输入 SMTP 密码（或勾选清除）'
                     : emailConnChanged
-                      ? '输入 SMTP 密码（可选）'
+                      ? '输入 SMTP 密码（留空则显式提交空字符串，适用于无认证 SMTP）'
                       : isEdit
                         ? '留空表示保持原有密码不变'
                         : '输入 SMTP 密码或授权码'
@@ -771,7 +697,7 @@ onMounted(() => {
               (webhookMustReenterSecret
                 ? '已修改 Webhook 地址，必须重新输入签名密钥（或勾选清除签名密钥）'
                 : webhookUrlChanged
-                  ? '已修改 Webhook 地址；如需签名校验请输入签名密钥'
+                  ? '已修改 Webhook 地址；未启用签名时将提交空字符串，如需签名请填写密钥'
                   : undefined)
             "
           >
@@ -799,7 +725,7 @@ onMounted(() => {
                   webhookMustReenterSecret
                     ? '已修改 Webhook 地址，请重新输入签名密钥（或勾选清除）'
                     : webhookUrlChanged
-                      ? '设置后请求将附带 X-ZFrp-Signature 头（可选）'
+                      ? '留空将显式提交空字符串（不启用签名校验）'
                       : isEdit
                         ? '留空表示保持原有签名密钥不变'
                         : '设置后请求将附带 X-ZFrp-Signature 头'
@@ -837,6 +763,34 @@ onMounted(() => {
 :deep(.channel-summary) {
   overflow-wrap: anywhere;
   font-size: 13px;
+}
+
+:deep(.channel-err-ok) {
+  font-size: 12.5px;
+  color: var(--zfrp-text-muted);
+}
+
+:deep(.channel-err-cell) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+:deep(.channel-err-text) {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--zfrp-warning);
+  overflow-wrap: anywhere;
+}
+
+:deep(.channel-err-time),
+.channel-err-time {
+  font-size: 11.5px;
+  color: var(--zfrp-text-muted);
+}
+
+.channel-card-err {
+  margin-top: 2px;
 }
 
 .channel-card {

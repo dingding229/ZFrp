@@ -7,6 +7,11 @@ import { ErrorAlert, PageHeader } from '@/components'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
 import UpgradeConfirmModal from './releases/UpgradeConfirmModal.vue'
 import UpgradeJobsPanel from './releases/UpgradeJobsPanel.vue'
+import type {
+  FrpReleaseListPayload,
+  ReleaseCacheStatus,
+  ReleaseErrorReason,
+} from './releases/releaseMeta'
 
 type ReleaseTab = 'catalog' | 'jobs'
 
@@ -24,6 +29,9 @@ const releasesError = ref<unknown>(null)
 const loadingInstances = ref(false)
 const instancesError = ref<unknown>(null)
 const releases = ref<Schemas['FrpRelease'][]>([])
+const cacheStatus = ref<ReleaseCacheStatus | null>(null)
+const lastSuccessAt = ref<string | null>(null)
+const errorReason = ref<ReleaseErrorReason>(null)
 const instances = ref<Schemas['Instance'][]>([])
 const nodesMap = ref<Record<string, Schemas['Node']>>({})
 
@@ -50,12 +58,19 @@ function handleTabChange(next: string) {
   })
 }
 
+function applyCatalogPayload(res: FrpReleaseListPayload) {
+  releases.value = res.items
+  cacheStatus.value = res.cache_status ?? null
+  lastSuccessAt.value = res.last_success_at ?? null
+  errorReason.value = res.error_reason ?? null
+}
+
 async function fetchReleases() {
   loadingReleases.value = true
   releasesError.value = null
   try {
-    const res = await unwrap(api.GET('/frp-releases'))
-    releases.value = res.items
+    const res = (await unwrap(api.GET('/frp-releases'))) as FrpReleaseListPayload
+    applyCatalogPayload(res)
   } catch (err) {
     releasesError.value = err
   } finally {
@@ -133,10 +148,13 @@ onMounted(() => {
       <NTabPane name="catalog" tab="可用版本" display-directive="show:lazy">
         <ReleaseCatalogPanel
           :releases="releases"
+          :cache-status="cacheStatus"
+          :last-success-at="lastSuccessAt"
+          :error-reason="errorReason"
           :loading="loadingReleases"
           :error="releasesError"
           @refresh-list="fetchReleases"
-          @updated-releases="(items) => (releases = items)"
+          @updated-catalog="applyCatalogPayload"
           @select-release="openUpgradeModal"
         />
       </NTabPane>

@@ -30,11 +30,11 @@ export const RULE_TYPE_LABELS: Record<AlertRuleType, string> = {
 
 export const RULE_TYPE_DESCRIPTIONS: Record<AlertRuleType, string> = {
   node_offline: '节点与面板断开连接且持续超过设定时间时触发',
-  instance_down: 'frps / frpc 实例状态变为停止或异常时触发',
+  instance_down: '监控期望运行的 frps / frpc 实例以及未记录实例，包含异常停止或长时间卡在启动中的情况',
   tunnel_error: '隧道运行状态为 error 时触发',
   deploy_failed: '配置修订下发或回滚失败时触发',
   upgrade_failed: 'frp 版本升级或降级失败时触发',
-  traffic_threshold: '节点或隧道的按日/按月流量超过设定阈值时触发',
+  traffic_threshold: '节点、服务端（frps）或隧道的按日/按月流量超过设定阈值时触发',
   login_failed: '10 分钟内登录失败次数达到阈值时触发',
   backup_failed: '手动或定时备份任务失败时触发',
 }

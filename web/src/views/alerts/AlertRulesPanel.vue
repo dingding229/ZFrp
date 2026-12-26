@@ -66,6 +66,7 @@ const error = ref<unknown>(null)
 
 const rules = ref<AlertRule[]>([])
 const channels = ref<AlertChannel[]>([])
+const frpsList = ref<Schemas['Frps'][]>([])
 const nodes = ref<Schemas['Node'][]>([])
 const instances = ref<Schemas['Instance'][]>([])
 const tunnels = ref<Schemas['Tunnel'][]>([])
@@ -126,6 +127,7 @@ const targetOptions = computed<SelectOption[]>(() => {
     return [
       ...tunnels.value.map((t) => ({ label: `隧道：${t.name} (${t.id})`, value: t.id })),
       ...nodes.value.map((n) => ({ label: `节点：${n.name} (${n.id})`, value: n.id })),
+      ...frpsList.value.map((f) => ({ label: `服务端 (frps)：${f.name} (${f.id})`, value: f.id })),
     ]
   }
   return []
@@ -259,11 +261,13 @@ async function fetchData() {
 }
 
 async function fetchOptionalTargets() {
-  const [nodesRes, insRes, tunRes] = await Promise.all([
+  const [frpsRes, nodesRes, insRes, tunRes] = await Promise.all([
+    unwrap(api.GET('/frps')).catch(() => null),
     fetchAllNodes().catch(() => null),
     unwrap(api.GET('/instances')).catch(() => null),
     fetchAllTunnels().catch(() => null),
   ])
+  if (frpsRes) frpsList.value = frpsRes.items
   if (nodesRes) nodes.value = nodesRes
   if (insRes) instances.value = insRes.items
   if (tunRes) tunnels.value = tunRes
@@ -333,6 +337,16 @@ async function handleSave() {
     params.failure_count = form.failureCount
   }
 
+  if (editingRule.value?.enabled && !form.enabled) {
+    const ok = await confirm({
+      title: '停用告警规则',
+      content: `确定要停用告警规则「${name}」？停用后将会静默结束正在进行中的告警，并作废尚未发送的待发通知。`,
+      confirmText: '确认停用',
+      danger: true,
+    })
+    if (!ok) return
+  }
+
   saving.value = true
   try {
     if (editingRule.value) {
@@ -377,6 +391,15 @@ async function handleSave() {
 }
 
 async function toggleEnabled(rule: AlertRule, next: boolean) {
+  if (!next) {
+    const ok = await confirm({
+      title: '停用告警规则',
+      content: `确定要停用告警规则「${rule.name}」？停用后将会静默结束正在进行中的告警，并作废尚未发送的待发通知。`,
+      confirmText: '确认停用',
+      danger: true,
+    })
+    if (!ok) return
+  }
   togglingId.value = rule.id
   try {
     await unwrap(
@@ -397,7 +420,7 @@ async function toggleEnabled(rule: AlertRule, next: boolean) {
 async function handleDelete(rule: AlertRule) {
   const ok = await confirm({
     title: '删除告警规则',
-    content: `确定要删除告警规则「${rule.name}」？`,
+    content: `确定要删除告警规则「${rule.name}」？删除后将会静默结束正在进行中的告警，并作废尚未发送的待发通知。`,
     confirmText: '删除',
     danger: true,
   })

@@ -330,10 +330,8 @@ export function resolveEpochWithLatestSnapshot(
   w.lastStagedEpoch = null
   w.stagedOverflow = false
   if (stagedOverflowed) {
-    if (switched) {
-      // 切换 epoch 且暂存区发生过溢出：部分更早块已被丢弃且快照可能不覆盖它们，保持顶部提示直到重置或下次换代
-      w.windowReplacedNotice = true
-    }
+    // 只要暂存区发生过溢出，一律保留持久顶部提示（不区分是否换代或是否有左锚点），仅在清屏、新会话或再次换代时清除
+    w.windowReplacedNotice = true
     markLiveTailDirty(w, '代次确认期间暂存区已溢出，待补齐最新日志')
   }
   return { switched, stagedAdded, stagedOverflowed }

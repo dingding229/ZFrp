@@ -645,10 +645,22 @@ test('阻塞3（反例）：独立历史保存每页 covered，页间不相接�
     ['id_5', 'id_6', 'GAP:此处可能缺少日志', 'id_20', 'id_21'],
   )
 
-  // 设备离线再上线仍保留已加载历史与游标
-  s = dispatchLogSessionEvent(s, { type: 'node_status_changed', sessionId: 3, online: false }).session
+  // 设备离线再上线仍保留已加载历史与游标；遇到 409 node_offline（cursorInvalid=false）不得误清游标
+  const hOfflineReq = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 3 })
+  assert.equal(hOfflineReq.effects[0].type, 'fetch_history_page')
+  s = dispatchLogSessionEvent(hOfflineReq.session, { type: 'node_status_changed', sessionId: 3, online: false }).session
+  s = dispatchLogSessionEvent(s, {
+    type: 'history_page_failure',
+    sessionId: 3,
+    requestId: hOfflineReq.effects[0].requestId,
+    message: '节点离线',
+    isNodeOffline: true,
+    cursorInvalid: false,
+  }).session
   assert.equal(s.viewMode, 'history')
   assert.equal(s.history.nextCursor, 'cur_invalid')
+  assert.equal(s.history.cursorInvalidNotice, false)
+  assert.equal(s.history.errorOffline, true)
   s = dispatchLogSessionEvent(s, { type: 'node_status_changed', sessionId: 3, online: true }).session
 
   // 游标失效（422）保留已加载内容，清空游标并设置 cursorInvalidNotice
@@ -843,14 +855,134 @@ test('暂存区溢出（反例）：换代溢出持久提示 windowReplacedNotic
     { nowMs: () => now, throttleMap },
   )
   s2 = resS2.session
-  // 未切换 epoch 不设 windowReplacedNotice；而 [1,11) 与 [21,341) 之间明确出现缺口提示，状态与列表一致，并触发补齐
-  assert.equal(s2.live.windowReplacedNotice, false)
+  // 只要暂存区发生溢出（无论是否换代或有无左锚点），一律设置持久 windowReplacedNotice；同时 [1,11) 与 [21,341) 之间出现缺口并触发补齐
+  assert.equal(s2.live.windowReplacedNotice, true)
   assert.equal(isLiveIncomplete(s2), true)
   assert.equal(hasGapItem(s2), true)
   assert.ok(resS2.effects.some((e) => e.type === 'schedule_snapshot' || e.type === 'fetch_snapshot'))
   assert.equal('roundId' in (s2.sched.round ?? {}), false)
   assert.equal('cursorChain' in (s2.sched.round ?? {}), false)
   assert.equal('nextRoundSeq' in s2.sched, false)
+
+  // --- 场景 C：清屏后同 epoch 暂存溢出（无左锚点），分别验证「无后续游标」与「有后续游标 C/D 仅覆盖 L90..L130」两种情形 ---
+  for (const hasNextCursor of [false, true]) {
+    now += 3_000
+    const sid = hasNextCursor ? 34 : 33
+    const tClr = createLogSession({
+      sessionId: sid,
+      instanceId: `ins_clr_${sid}`,
+      nodeOnline: true,
+      levelFilter: 'all',
+      keyword: '',
+      maxLines: 1000,
+      alreadySubscribed: true,
+      nowMs: () => now,
+      throttleMap,
+    })
+    let sc = dispatchLogSessionEvent(
+      tClr.session,
+      {
+        type: 'snapshot_success',
+        sessionId: sid,
+        requestId: tClr.effects[0].requestId,
+        posEpoch: 'ep_same',
+        lines: [mkLine(1, 1)],
+        covered: { start: fmtPos(1), end: fmtPos(2) },
+        nextCursor: null,
+      },
+      { nowMs: () => now, throttleMap },
+    ).session
+    sc = dispatchLogSessionEvent(sc, { type: 'clear_display', sessionId: sid }, { nowMs: () => now, throttleMap }).session
+    assert.equal(sc.live.windowReplacedNotice, false)
+
+    // 落后旧 epoch 块开启暂存，随后 33 个同 epoch 块挤掉 L1..L10
+    now += 1_500
+    sc = dispatchLogSessionEvent(
+      sc,
+      {
+        type: 'realtime_chunk',
+        sessionId: sid,
+        chunk: { posEpoch: 'ep_old', lines: [mkLine(900, 1)], dropped: 0, covered: { start: fmtPos(1), end: fmtPos(2) } },
+      },
+      { nowMs: () => now, throttleMap },
+    ).session
+    for (let b = 0; b < 33; b += 1) {
+      now += 10
+      const startPos = b * 10 + 1
+      const lines = Array.from({ length: 10 }, (_, k) => mkLine(startPos + k, startPos + k))
+      sc = dispatchLogSessionEvent(
+        sc,
+        {
+          type: 'realtime_chunk',
+          sessionId: sid,
+          chunk: { posEpoch: 'ep_same', lines, dropped: 0, covered: { start: fmtPos(startPos), end: fmtPos(startPos + 10) } },
+        },
+        { nowMs: () => now, throttleMap },
+      ).session
+    }
+    now += 1_000
+    const tmC1 = dispatchLogSessionEvent(sc, { type: 'snapshot_timer_fired', sessionId: sid }, { nowMs: () => now, throttleMap })
+    sc = tmC1.session
+    const reqC1 = tmC1.effects.find((e) => e.type === 'fetch_snapshot')
+    assert.ok(reqC1)
+    now += 50
+    const resC1 = dispatchLogSessionEvent(
+      sc,
+      {
+        type: 'snapshot_success',
+        sessionId: sid,
+        requestId: reqC1.requestId,
+        posEpoch: 'ep_same',
+        lines: Array.from({ length: 200 }, (_, i) => mkLine(131 + i, 131 + i)),
+        covered: { start: fmtPos(131), end: fmtPos(331) },
+        nextCursor: hasNextCursor ? 'C_only_90' : null,
+      },
+      { nowMs: () => now, throttleMap },
+    )
+    sc = resC1.session
+    assert.equal(sc.live.windowReplacedNotice, true)
+
+    // 驱动后续翻页 / 补齐轮次直至收敛：cursor='C_only_90' 仅覆盖 L90..L130，最新页仍返回 L131..L330
+    let pendingEffects = resC1.effects
+    for (let step = 0; step < 6; step += 1) {
+      let req = pendingEffects.find((e) => e.type === 'fetch_snapshot')
+      if (!req) {
+        const tmEff = pendingEffects.find((e) => e.type === 'schedule_snapshot')
+        if (!tmEff) break
+        now += tmEff.delayMs
+        const tmRes = dispatchLogSessionEvent(
+          sc,
+          { type: 'snapshot_timer_fired', sessionId: sid },
+          { nowMs: () => now, throttleMap },
+        )
+        sc = tmRes.session
+        req = tmRes.effects.find((e) => e.type === 'fetch_snapshot')
+      }
+      if (!req) break
+      now += 50
+      const isCursorPage = req.cursor === 'C_only_90'
+      const nextRes = dispatchLogSessionEvent(
+        sc,
+        {
+          type: 'snapshot_success',
+          sessionId: sid,
+          requestId: req.requestId,
+          posEpoch: 'ep_same',
+          lines: isCursorPage
+            ? Array.from({ length: 41 }, (_, i) => mkLine(90 + i, 90 + i))
+            : Array.from({ length: 200 }, (_, i) => mkLine(131 + i, 131 + i)),
+          covered: isCursorPage ? { start: fmtPos(90), end: fmtPos(131) } : { start: fmtPos(131), end: fmtPos(331) },
+          nextCursor: isCursorPage ? null : hasNextCursor ? 'C_only_90' : null,
+        },
+        { nowMs: () => now, throttleMap },
+      )
+      sc = nextRes.session
+      pendingEffects = nextRes.effects
+    }
+    assert.equal(sc.live.tailDirty, false)
+    assert.equal(sc.live.windowReplacedNotice, true)
+    assert.equal(hasGapItem(sc), false)
+  }
 })
 
 test('阻塞4（反例）：Go strings.ToLower 实时筛选与接口结果不二次过滤（含 ΟΣ/σ、İ、中文、ASCII）', () => {

@@ -34,6 +34,13 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data))
 }
 
+async function readJsonBody(req) {
+  const chunks = []
+  for await (const c of req) chunks.push(c)
+  const raw = Buffer.concat(chunks).toString('utf8')
+  return raw ? JSON.parse(raw) : {}
+}
+
 function createMockServer() {
   const state = {
     nodeOnline: true,
@@ -41,7 +48,68 @@ function createMockServer() {
     ins1Mode: 'initial', // 'initial' | 'batch_recon'
     insTimeout15Calls: 0,
     eventsCalls: 0,
+    hist409Once: true,
     activeSockets: new Set(),
+    channelPatches: [],
+    rulePatches: [],
+    channels: [
+      {
+        id: 'ch_wh_nosec',
+        name: 'webhook-no-sec',
+        type: 'webhook',
+        enabled: true,
+        webhook: { url_masked: 'https://hooks.example.com/old', has_signing_secret: false },
+        last_error: null,
+        last_error_at: null,
+        created_at: nowIso(-3600_000),
+        updated_at: nowIso(-3600_000),
+      },
+      {
+        id: 'ch_smtp_nopwd',
+        name: 'smtp-no-pwd',
+        type: 'email',
+        enabled: true,
+        email: {
+          host: 'smtp.example.com',
+          port: 587,
+          security: 'starttls',
+          username: 'mailer@example.com',
+          has_password: false,
+          from: 'noreply@example.com',
+          to: ['ops@example.com'],
+        },
+        last_error: null,
+        last_error_at: null,
+        created_at: nowIso(-3600_000),
+        updated_at: nowIso(-3600_000),
+      },
+      {
+        id: 'ch_tg_1',
+        name: 'tg-chan',
+        type: 'telegram',
+        enabled: true,
+        telegram: { chat_id: '-1001234', has_bot_token: true },
+        last_error: null,
+        last_error_at: null,
+        created_at: nowIso(-3600_000),
+        updated_at: nowIso(-3600_000),
+      },
+    ],
+    rules: [
+      {
+        id: 'rule_unavail',
+        name: 'node-offline-check',
+        type: 'node_offline',
+        enabled: true,
+        target: {},
+        params: { for_seconds: 60 },
+        channel_ids: ['ch_wh_nosec'],
+        source_status: 'unavailable',
+        source_message: '未配置可用节点，当前不会触发',
+        created_at: nowIso(-3600_000),
+        updated_at: nowIso(-3600_000),
+      },
+    ],
   }
 
   const server = http.createServer(async (req, res) => {
@@ -131,6 +199,12 @@ function createMockServer() {
           })
         }
         if (cursor === 'cur_gap_old') {
+          if (state.hist409Once) {
+            state.hist409Once = false
+            return sendJson(res, 409, {
+              error: { code: 'node_offline', message: '节点当前离线', request_id: 'r409' },
+            })
+          }
           return sendJson(res, 200, {
             pos_epoch: 'ep_hg_1',
             lines: [mkLine('HG_OLD', 1, 'info', 'hist-gap-older')],
@@ -259,6 +333,200 @@ function createMockServer() {
           lines: [mkLine('T15_OK', 1, 'info', 'timeout15-recovered')],
           covered: { start: fmtPos(1), end: fmtPos(2) },
           next_cursor: null,
+        })
+      }
+
+      if (p === '/api/v1/frps') {
+        return sendJson(res, 200, {
+          items: [
+            {
+              id: 'frps_1',
+              name: 'main-frps-svc',
+              node_id: 'nod_1',
+              bind_port: 7000,
+              status: 'running',
+            },
+          ],
+        })
+      }
+
+      if (p === '/api/v1/tunnels') {
+        return sendJson(res, 200, {
+          page: 1,
+          page_size: 100,
+          total: 1,
+          items: [{ id: 'tun_1', name: 'ssh-tunnel', type: 'tcp' }],
+        })
+      }
+
+      if (p === '/api/v1/alert-events') {
+        return sendJson(res, 200, { page: 1, page_size: 20, total: 0, items: [] })
+      }
+
+      if (p === '/api/v1/alert-channels' && req.method === 'GET') {
+        return sendJson(res, 200, { items: state.channels })
+      }
+
+      const chPatchMatch = p.match(/^\/api\/v1\/alert-channels\/([^/]+)$/)
+      if (chPatchMatch && req.method === 'PATCH') {
+        const chId = chPatchMatch[1]
+        const body = await readJsonBody(req)
+        state.channelPatches.push({ id: chId, body })
+        const idx = state.channels.findIndex((c) => c.id === chId)
+        if (idx >= 0) {
+          state.channels[idx] = { ...state.channels[idx], ...body, updated_at: nowIso() }
+          return sendJson(res, 200, state.channels[idx])
+        }
+        return sendJson(res, 404, { error: { code: 'not_found', message: 'not found' } })
+      }
+
+      const chTestMatch = p.match(/^\/api\/v1\/alert-channels\/([^/]+)\/test$/)
+      if (chTestMatch && req.method === 'POST') {
+        const chId = chTestMatch[1]
+        const ch = state.channels.find((c) => c.id === chId)
+        if (ch) {
+          ch.last_error = 'SMTP auth timeout'
+          ch.last_error_at = nowIso()
+        }
+        return sendJson(res, 200, { ok: true })
+      }
+
+      if (p === '/api/v1/alert-rules' && req.method === 'GET') {
+        return sendJson(res, 200, { items: state.rules })
+      }
+
+      const rulePatchMatch = p.match(/^\/api\/v1\/alert-rules\/([^/]+)$/)
+      if (rulePatchMatch && req.method === 'PATCH') {
+        const ruleId = rulePatchMatch[1]
+        const body = await readJsonBody(req)
+        state.rulePatches.push({ id: ruleId, body })
+        const idx = state.rules.findIndex((r) => r.id === ruleId)
+        if (idx >= 0) {
+          state.rules[idx] = { ...state.rules[idx], ...body, updated_at: nowIso() }
+          return sendJson(res, 200, state.rules[idx])
+        }
+        return sendJson(res, 404, { error: { code: 'not_found', message: 'not found' } })
+      }
+
+      if (p === '/api/v1/frp-releases' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          cache_status: 'stale',
+          last_success_at: '2026-12-26T01:00:00Z',
+          error_reason: 'rate_limited',
+          items: [
+            {
+              version: '0.73.0',
+              tag: 'v0.73.0',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
+              published_at: '2026-12-20T00:00:00Z',
+              support: 'blocked',
+            },
+            {
+              version: '0.72.1',
+              tag: 'v0.72.1',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
+              published_at: '2026-12-10T00:00:00Z',
+              support: 'baseline',
+            },
+            {
+              version: '0.71.0',
+              tag: 'v0.71.0',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
+              published_at: '2026-11-01T00:00:00Z',
+              support: 'blocked',
+            },
+          ],
+        })
+      }
+
+      if (p === '/api/v1/frp-releases/refresh' && req.method === 'POST') {
+        return sendJson(res, 200, {
+          cache_status: 'stale',
+          last_success_at: '2026-12-26T01:00:00Z',
+          error_reason: 'partial_refresh',
+          items: [
+            {
+              version: '0.73.0',
+              tag: 'v0.73.0',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.73.0',
+              published_at: '2026-12-20T00:00:00Z',
+              support: 'blocked',
+            },
+            {
+              version: '0.72.1',
+              tag: 'v0.72.1',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.72.1',
+              published_at: '2026-12-10T00:00:00Z',
+              support: 'baseline',
+            },
+            {
+              version: '0.71.0',
+              tag: 'v0.71.0',
+              release_url: 'https://github.com/fatedier/frp/releases/tag/v0.71.0',
+              published_at: '2026-11-01T00:00:00Z',
+              support: 'blocked',
+            },
+          ],
+        })
+      }
+
+      if (p === '/api/v1/upgrades' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          page: 1,
+          page_size: 20,
+          total: 1,
+          items: [
+            {
+              id: 'upg_1',
+              target_version: '0.72.1',
+              status: 'succeeded',
+              created_at: nowIso(-120_000),
+              finished_at: nowIso(-60_000),
+              items: [
+                {
+                  instance_id: 'ins_1',
+                  instance_name: 'main-frps',
+                  kind: 'frps',
+                  from_version: '0.72.1',
+                  status: 'succeeded',
+                  step: 'completed',
+                  error: '',
+                },
+              ],
+            },
+          ],
+        })
+      }
+
+      if (p === '/api/v1/stats/traffic' && req.method === 'GET') {
+        const effFrom = nowIso(-7 * 86_400_000)
+        const effTo = nowIso()
+        return sendJson(res, 200, {
+          effective_from: effFrom,
+          effective_to: effTo,
+          granularity: 'day',
+          saturated: true,
+          points: [
+            { at: effFrom, bytes_in: 1024, bytes_out: 2048, max_conns: 4 },
+          ],
+        })
+      }
+
+      if (p === '/api/v1/stats/top' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          effective_from: nowIso(-7 * 86_400_000),
+          effective_to: nowIso(),
+          effective_bucket: 'day',
+          saturated: true,
+          items: [
+            {
+              id: 'tun_1',
+              name: 'ssh-tunnel',
+              deleted: false,
+              bytes_in: 123456,
+              bytes_out: 654321,
+            },
+          ],
         })
       }
 
@@ -509,10 +777,13 @@ async function run() {
     await page.getByRole('button', { name: '重新补齐' }).click()
     await page.getByText('timeout15-recovered').waitFor({ timeout: 3000 })
 
-    // 6. 独立历史页不连续显示「此处可能缺少日志」且 422 游标失效保留已加载内容并提供「重新打开历史」
+    // 6. 独立历史页 409 node_offline 保留游标不失效；不连续显示「此处可能缺少日志」；422 游标失效保留已加载内容并提供「重新打开历史」
     await page.goto(`${baseUrl}/logs?instance_id=ins_hist_gap`, { waitUntil: 'domcontentloaded' })
     await page.getByText('hist-gap-newer').waitFor({ timeout: 3000 })
     await page.getByRole('button', { name: '查看历史' }).first().click()
+    await page.getByRole('button', { name: '加载更早历史' }).click()
+    await page.getByText('节点当前离线，已保留当前历史记录与游标').waitFor({ timeout: 3000 })
+    assert.equal(await page.getByRole('button', { name: '重新打开历史' }).count(), 0)
     await page.getByRole('button', { name: '加载更早历史' }).click()
     await page.getByText('此处可能缺少日志').waitFor({ timeout: 3000 })
     await page.getByText('hist-gap-older').waitFor({ timeout: 3000 })
@@ -533,14 +804,77 @@ async function run() {
       clearInterval(eventSpam)
     }
 
-    // 8. 360px 移动端视口无横向溢出
+    // 8. 告警管理：无原密钥编辑提 ""、Telegram 无清除勾选、测试后刷新展示 last_error、规则 source_status/停用确认/frps 目标
+    await page.goto(`${baseUrl}/alerts?tab=channels`, { waitUntil: 'domcontentloaded' })
+    await page.getByText('webhook-no-sec').waitFor({ timeout: 3000 })
+    await page.locator('tr', { hasText: 'webhook-no-sec' }).getByRole('button', { name: '编辑' }).click()
+    await page.getByPlaceholder(/输入新 URL/).fill('https://hooks.example.com/updated')
+    await page.getByRole('button', { name: '保存修改' }).click()
+    await page.waitForTimeout(150)
+    const whPatch = state.channelPatches.find((x) => x.id === 'ch_wh_nosec')
+    assert.deepEqual(whPatch?.body?.webhook, {
+      url: 'https://hooks.example.com/updated',
+      signing_secret: '',
+    })
+
+    await page.locator('tr', { hasText: 'smtp-no-pwd' }).getByRole('button', { name: '编辑' }).click()
+    await page.getByPlaceholder('smtp.example.com').fill('smtp2.example.com')
+    await page.getByRole('button', { name: '保存修改' }).click()
+    await page.waitForTimeout(150)
+    const smtpPatch = state.channelPatches.find((x) => x.id === 'ch_smtp_nopwd')
+    assert.equal(smtpPatch?.body?.email?.password, '')
+
+    await page.locator('tr', { hasText: 'tg-chan' }).getByRole('button', { name: '编辑' }).click()
+    assert.equal(await page.getByText('清除').count(), 0)
+    await page.getByRole('button', { name: '取消' }).click()
+
+    await page.locator('tr', { hasText: 'smtp-no-pwd' }).getByRole('button', { name: '测试' }).click()
+    await page.getByText('SMTP auth timeout').waitFor({ timeout: 3000 })
+
+    await page.goto(`${baseUrl}/alerts?tab=rules`, { waitUntil: 'domcontentloaded' })
+    await page.getByText('当前不会触发').waitFor({ timeout: 3000 })
+    await page.getByText('未配置可用节点，当前不会触发').waitFor({ timeout: 3000 })
+    await page.locator('tr', { hasText: 'node-offline-check' }).locator('.n-switch').click()
+    await page.getByText('静默恢复').waitFor({ timeout: 2000 })
+    await page.getByRole('button', { name: '确认停用' }).click()
+    await page.waitForTimeout(150)
+    assert.equal(state.rulePatches[0]?.body?.enabled, false)
+
+    await page.getByRole('button', { name: '新建规则' }).click()
+    await page.getByText('含应处于运行状态的计划实例和孤立实例').waitFor({ timeout: 2000 })
+    await page.getByRole('button', { name: '取消' }).click()
+
+    // 9. 版本管理：cache_status/last_success_at/error_reason、partial_refresh 非成功提示、blocked 原因区分与同版本无需切换
+    await page.goto(`${baseUrl}/releases`, { waitUntil: 'domcontentloaded' })
+    await page.getByText('缓存已过期或需注意').waitFor({ timeout: 3000 })
+    await page.getByText(/上游仓库触发限流/).waitFor({ timeout: 3000 })
+    await page.getByText(/低于最低支持版本/).waitFor({ timeout: 3000 })
+    await page.getByText(/存在已知严重问题或校验异常/).waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '从官方同步' }).click()
+    await page.getByText(/部分版本附件或校验清单同步失败/).waitFor({ timeout: 3000 })
+
+    await page.getByText('切换任务与进度').click()
+    await page.getByText('当前已是目标版本，无需切换').waitFor({ timeout: 3000 })
+
+    // 10. 流量统计：粒度/范围不匹配提示、下限 (≥)、口径可展开详情
+    await page.goto(`${baseUrl}/stats`, { waitUntil: 'domcontentloaded' })
+    await page.getByText(/实际按「按天」粒度统计/).waitFor({ timeout: 3000 })
+    await page.getByText(/所示数值为下限（≥）/).waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '查看详情' }).click()
+    await page.getByText(/XTCP 隧道在两端之间直接打洞传输/).waitFor({ timeout: 2000 })
+
+    // 11. 360px 移动端视口无横向溢出（覆盖 /logs、/alerts、/releases、/stats）
     await page.setViewportSize({ width: 360, height: 800 })
-    await page.goto(`${baseUrl}/logs?instance_id=ins_1`, { waitUntil: 'networkidle' })
-    assert.equal(
-      await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth),
-      false,
-      '360px horizontal overflow on /logs',
-    )
+    for (const routePath of ['/logs?instance_id=ins_1', '/alerts?tab=channels', '/releases', '/stats']) {
+      await page.goto(`${baseUrl}${routePath}`, { waitUntil: 'networkidle' })
+      assert.equal(
+        await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth),
+        false,
+        `360px horizontal overflow on ${routePath}`,
+      )
+    }
+    await page.goto(`${baseUrl}/releases`, { waitUntil: 'networkidle' })
+    await page.getByText(/低于最低支持版本/).waitFor({ timeout: 3000 })
 
     await context.close()
   } finally {
@@ -553,6 +887,7 @@ async function run() {
       !e.includes('ERR_ABORTED') &&
       !e.includes('WebSocket connection') &&
       !e.includes('15 秒') &&
+      !e.includes('status of 409') &&
       !e.includes('status of 422'),
   )
   console.log('LOGS_BROWSER_TESTS_PASSED', JSON.stringify({ realErrors }))

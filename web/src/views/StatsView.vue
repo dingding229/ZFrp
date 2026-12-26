@@ -19,13 +19,13 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, PageHeader } from '@/components'
-import { formatBytes } from '@/utils/format'
+import { formatBytes, formatDateTime } from '@/utils/format'
 import TrafficChart from './stats/TrafficChart.vue'
 import TrafficTopPanel from './stats/TrafficTopPanel.vue'
 import {
   addDaysInZoneMs,
   alignTrafficBounds,
-  buildTrafficBuckets,
+  buildTrafficBucketsWithMeta,
   resolveDisplayTimeZone,
   startOfDayInZoneMs,
   startOfUtcHourMs,
@@ -35,11 +35,21 @@ import {
 type RangePreset = '24h' | '7d' | '30d' | 'custom'
 type ScopeKind = 'all' | 'frps' | 'node' | 'tunnel'
 
+type TrafficSeriesPayload = Schemas['TrafficSeries'] & {
+  effective_from?: string
+  effective_to?: string
+  saturated?: boolean
+}
+
 interface LoadedSeriesSnapshot {
-  data: Schemas['TrafficSeries']
+  data: TrafficSeriesPayload
   fromMs: number
   toMs: number
   granularity: TrafficGranularity
+  requestedFromMs: number
+  requestedToMs: number
+  requestedGranularity: TrafficGranularity
+  saturated: boolean
   timeZone: string
 }
 
@@ -118,10 +128,10 @@ const effectiveBounds = computed(() => {
 const fromIso = computed(() => new Date(effectiveBounds.value.fromMs).toISOString())
 const toIso = computed(() => new Date(effectiveBounds.value.toMs).toISOString())
 
-const buckets = computed(() => {
+const bucketsResult = computed(() => {
   const snap = loadedSeries.value
-  if (!snap) return []
-  return buildTrafficBuckets(
+  if (!snap) return { buckets: [], truncated: false, effectiveFromMs: 0, effectiveToMs: 0 }
+  return buildTrafficBucketsWithMeta(
     snap.data.points,
     snap.granularity,
     snap.fromMs,
@@ -130,7 +140,30 @@ const buckets = computed(() => {
   )
 })
 
+const buckets = computed(() => bucketsResult.value.buckets)
+
 const hasAnyPoint = computed(() => buckets.value.some((b) => !b.missing))
+
+const actualGranularityLabel = computed(() =>
+  loadedSeries.value?.granularity === 'day' ? '按天' : '按小时',
+)
+const requestedGranularityLabel = computed(() =>
+  loadedSeries.value?.requestedGranularity === 'day' ? '按天' : '按小时',
+)
+
+const hasGranularityMismatch = computed(() => {
+  const snap = loadedSeries.value
+  return Boolean(snap && snap.granularity !== snap.requestedGranularity)
+})
+
+const hasRangeMismatch = computed(() => {
+  const snap = loadedSeries.value
+  if (!snap) return false
+  return (
+    Math.abs(snap.fromMs - snap.requestedFromMs) >= 60_000 ||
+    Math.abs(snap.toMs - snap.requestedToMs) >= 60_000
+  )
+})
 
 const statsDisplay = computed(() => {
   const snap = loadedSeries.value
@@ -142,6 +175,7 @@ const statsDisplay = computed(() => {
       peakConns: '—',
     }
   }
+  const prefix = snap.saturated ? '≥ ' : ''
   const bytesIn = snap.data.total.bytes_in
   const bytesOut = snap.data.total.bytes_out
   let max = 0
@@ -149,9 +183,9 @@ const statsDisplay = computed(() => {
     if (b.maxConns !== null && b.maxConns > max) max = b.maxConns
   }
   return {
-    inbound: formatBytes(bytesIn),
-    outbound: formatBytes(bytesOut),
-    total: formatBytes(bytesIn + bytesOut),
+    inbound: `${prefix}${formatBytes(bytesIn)}`,
+    outbound: `${prefix}${formatBytes(bytesOut)}`,
+    total: `${prefix}${formatBytes(bytesIn + bytesOut)}`,
     peakConns: max,
   }
 })
@@ -226,7 +260,7 @@ async function fetchSeries() {
   error.value = null
 
   try {
-    const res = await unwrap(
+    const res = (await unwrap(
       api.GET('/stats/traffic', {
         params: {
           query: {
@@ -240,13 +274,19 @@ async function fetchSeries() {
         },
         signal: controller.signal,
       }),
-    )
+    )) as TrafficSeriesPayload
     if (seq !== seriesFetchSeq) return
+    const parsedFrom = res.effective_from ? Date.parse(res.effective_from) : NaN
+    const parsedTo = res.effective_to ? Date.parse(res.effective_to) : NaN
     loadedSeries.value = {
       data: res,
-      fromMs: reqFromMs,
-      toMs: reqToMs,
+      fromMs: Number.isNaN(parsedFrom) ? reqFromMs : parsedFrom,
+      toMs: Number.isNaN(parsedTo) ? reqToMs : parsedTo,
       granularity: res.granularity ?? reqGranularity,
+      requestedFromMs: reqFromMs,
+      requestedToMs: reqToMs,
+      requestedGranularity: reqGranularity,
+      saturated: Boolean(res.saturated),
       timeZone: reqTimeZone,
     }
   } catch (err) {
@@ -326,13 +366,21 @@ useRealtimeSubscription(['traffic.updated'], {
   },
 })
 
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    void fetchSettingsOnly()
+  }
+}
+
 onMounted(() => {
   // 先读取时区设置即可立即请求首张流量图，节点/隧道分页列表后台异步加载不阻塞首图
   void fetchSettingsOnly()
   void fetchScopeTargets()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   seriesAbortCtrl?.abort()
   seriesAbortCtrl = null
   if (realtimeThrottleTimer !== null) {
@@ -407,8 +455,30 @@ onUnmounted(() => {
       </div>
     </NAlert>
 
-    <NAlert v-if="effectiveBounds.truncated" type="warning" class="tz-banner">
-      所选时间跨度超过按小时展示上限（1000 小时），已自动从结束时间向前截取最近 1000 小时展示；如需更长跨度请切换为「按天」粒度。
+    <NAlert v-if="effectiveBounds.truncated || bucketsResult.truncated" type="warning" class="tz-banner">
+      所选或服务端返回的实际时间跨度超出前端展示上限（最多 1000 个时间桶），已自动截断较早部分并保留最新一端数据；如需更长跨度请切换粒度或缩小查询范围。
+    </NAlert>
+
+    <NAlert
+      v-if="hasGranularityMismatch || hasRangeMismatch"
+      type="info"
+      class="tz-banner"
+    >
+      <div>
+        <span v-if="hasGranularityMismatch">
+          受小时/日数据保留期策略影响，当前请求按「{{ requestedGranularityLabel }}」，实际按「{{ actualGranularityLabel }}」粒度统计。
+        </span>
+        <span v-if="hasRangeMismatch" class="mono">
+          实际统计时段：{{ formatDateTime(new Date(loadedSeries!.fromMs).toISOString()) }} ~
+          {{ formatDateTime(new Date(loadedSeries!.toMs).toISOString()) }}（请求：{{
+            formatDateTime(new Date(loadedSeries!.requestedFromMs).toISOString())
+          }} ~ {{ formatDateTime(new Date(loadedSeries!.requestedToMs).toISOString()) }}）。
+        </span>
+      </div>
+    </NAlert>
+
+    <NAlert v-if="loadedSeries?.saturated" type="warning" class="tz-banner">
+      部分累计流量已达到服务端整数统计上限，下方入站、出站与双向总流量数值均为下限（≥）。
     </NAlert>
 
     <NCard size="small" class="filter-card">

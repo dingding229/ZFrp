@@ -1,12 +1,19 @@
 <script setup lang="ts">
-import { NCard, NProgress, NSelect, NTag, type DataTableColumns, type SelectOption } from 'naive-ui'
+import { NAlert, NCard, NProgress, NSelect, NTag, type DataTableColumns, type SelectOption } from 'naive-ui'
 import { computed, h, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, ResponsiveTable } from '@/components'
-import { formatBytes } from '@/utils/format'
+import { formatBytes, formatDateTime } from '@/utils/format'
+import type { TrafficGranularity } from './trafficTime'
 
 type TopBy = 'tunnel' | 'node' | 'frps'
 type TopItem = Schemas['TrafficTop']['items'][number]
+type TrafficTopPayload = Schemas['TrafficTop'] & {
+  effective_from?: string
+  effective_to?: string
+  effective_bucket?: TrafficGranularity
+  saturated?: boolean
+}
 
 const props = defineProps<{
   fromIso: string
@@ -31,9 +38,27 @@ const limit = ref<number>(10)
 const loading = ref(false)
 const error = ref<unknown>(null)
 const items = ref<TopItem[]>([])
+const effectiveFrom = ref<string | null>(null)
+const effectiveTo = ref<string | null>(null)
+const effectiveBucket = ref<TrafficGranularity | null>(null)
+const saturated = ref(false)
+const requestedFromSnapshot = ref<string>('')
+const requestedToSnapshot = ref<string>('')
 
 let fetchSeq = 0
 let abortCtrl: AbortController | null = null
+
+const hasRangeMismatch = computed(() => {
+  if (!effectiveFrom.value || !effectiveTo.value) return false
+  const ef = Date.parse(effectiveFrom.value)
+  const et = Date.parse(effectiveTo.value)
+  const rf = Date.parse(requestedFromSnapshot.value)
+  const rt = Date.parse(requestedToSnapshot.value)
+  if ([ef, et, rf, rt].some(Number.isNaN)) return false
+  return Math.abs(ef - rf) >= 60_000 || Math.abs(et - rt) >= 60_000
+})
+
+const formatMetric = (bytes: number) => `${saturated.value ? '≥ ' : ''}${formatBytes(bytes)}`
 
 const maxTotal = computed(() => {
   let max = 0
@@ -57,26 +82,38 @@ async function fetchTop() {
 
   loading.value = true
   error.value = null
+  const reqFrom = props.fromIso
+  const reqTo = props.toIso
   try {
-    const res = await unwrap(
+    const res = (await unwrap(
       api.GET('/stats/top', {
         params: {
           query: {
-            from: props.fromIso,
-            to: props.toIso,
+            from: reqFrom,
+            to: reqTo,
             by: by.value,
             limit: limit.value,
           },
         },
         signal: controller.signal,
       }),
-    )
+    )) as TrafficTopPayload
     if (seq !== fetchSeq) return
     items.value = res.items
+    effectiveFrom.value = res.effective_from ?? null
+    effectiveTo.value = res.effective_to ?? null
+    effectiveBucket.value = res.effective_bucket ?? null
+    saturated.value = Boolean(res.saturated)
+    requestedFromSnapshot.value = reqFrom
+    requestedToSnapshot.value = reqTo
   } catch (err) {
     if (seq !== fetchSeq) return
     if (err instanceof Error && err.name === 'AbortError') return
     items.value = []
+    effectiveFrom.value = null
+    effectiveTo.value = null
+    effectiveBucket.value = null
+    saturated.value = false
     error.value = err
   } finally {
     if (seq === fetchSeq) {
@@ -109,13 +146,13 @@ const columns: DataTableColumns<TopItem> = [
     title: '入站流量',
     key: 'bytes_in',
     width: 120,
-    render: (row) => h('span', { class: 'mono' }, formatBytes(row.bytes_in)),
+    render: (row) => h('span', { class: 'mono' }, formatMetric(row.bytes_in)),
   },
   {
     title: '出站流量',
     key: 'bytes_out',
     width: 120,
-    render: (row) => h('span', { class: 'mono' }, formatBytes(row.bytes_out)),
+    render: (row) => h('span', { class: 'mono' }, formatMetric(row.bytes_out)),
   },
   {
     title: '总流量与占比',
@@ -123,7 +160,7 @@ const columns: DataTableColumns<TopItem> = [
     minWidth: 220,
     render: (row) =>
       h('div', { class: 'top-total-cell' }, [
-        h('span', { class: 'mono' }, formatBytes(row.bytes_in + row.bytes_out)),
+        h('span', { class: 'mono' }, formatMetric(row.bytes_in + row.bytes_out)),
         h(NProgress, {
           type: 'line',
           percentage: totalPercent(row),
@@ -173,6 +210,24 @@ onUnmounted(() => {
 
     <ErrorAlert :error="error" retryable @retry="fetchTop" />
 
+    <NAlert
+      v-if="hasRangeMismatch || saturated"
+      :type="saturated ? 'warning' : 'info'"
+      class="top-notice"
+    >
+      <div v-if="hasRangeMismatch" class="mono">
+        排行实际统计范围：{{ formatDateTime(effectiveFrom!) }} ~ {{ formatDateTime(effectiveTo!) }}
+        <span v-if="effectiveBucket">（实际粒度：{{ effectiveBucket === 'day' ? '按天' : '按小时' }}）</span>
+      </div>
+      <div v-if="saturated">
+        部分排行对象累计流量已达到统计上限，所示数值为下限（≥）。
+      </div>
+    </NAlert>
+    <p v-else-if="effectiveFrom && effectiveTo" class="top-effective-note mono">
+      实际统计范围：{{ formatDateTime(effectiveFrom) }} ~ {{ formatDateTime(effectiveTo) }}
+      <template v-if="effectiveBucket">（{{ effectiveBucket === 'day' ? '按天' : '按小时' }}汇总）</template>
+    </p>
+
     <ResponsiveTable
       :columns="columns"
       :data="items"
@@ -189,9 +244,9 @@ onUnmounted(() => {
             <NTag v-if="item.deleted" size="small">已删除</NTag>
           </div>
           <div class="top-card-metrics">
-            <span>入站：{{ formatBytes(item.bytes_in) }}</span>
-            <span>出站：{{ formatBytes(item.bytes_out) }}</span>
-            <strong class="mono">合计：{{ formatBytes(item.bytes_in + item.bytes_out) }}</strong>
+            <span>入站：{{ formatMetric(item.bytes_in) }}</span>
+            <span>出站：{{ formatMetric(item.bytes_out) }}</span>
+            <strong class="mono">合计：{{ formatMetric(item.bytes_in + item.bytes_out) }}</strong>
           </div>
           <NProgress :percentage="totalPercent(item)" :show-indicator="false" :height="6" />
         </div>
@@ -205,6 +260,17 @@ onUnmounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.top-notice {
+  margin-bottom: 10px;
+}
+
+.top-effective-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+  overflow-wrap: anywhere;
 }
 
 .top-select {

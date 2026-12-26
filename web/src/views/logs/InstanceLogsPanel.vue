@@ -393,8 +393,10 @@ function startNewSession(opts?: { alreadySubscribed?: boolean }) {
   applyEffects(transition.effects)
 }
 
-function isDeterministicClientError(err: unknown): boolean {
-  return err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429
+function isHistoryCursorInvalidError(err: unknown, isOffline: boolean): boolean {
+  if (isOffline) return false
+  if (err instanceof IncompatibleLogProtocolError) return true
+  return err instanceof ApiError && err.status === 422
 }
 
 async function executeLogsGet(
@@ -473,8 +475,13 @@ async function executeLogsGet(
     if (activeControllers.get(key) === entry) activeControllers.delete(key)
     if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) return
 
-    const isOffline = !entry.timedOut && err instanceof ApiError && err.code === 'node_offline'
-    const deterministic = !entry.timedOut && (err instanceof IncompatibleLogProtocolError || isDeterministicClientError(err))
+    const isOffline =
+      !entry.timedOut && err instanceof ApiError && (err.status === 409 || err.code === 'node_offline')
+    const cursorInvalid =
+      !entry.timedOut &&
+      mode === 'history' &&
+      Boolean(cursor) &&
+      isHistoryCursorInvalidError(err, isOffline)
     const message = entry.timedOut
       ? '日志请求超时（15 秒），请重试'
       : err instanceof Error
@@ -499,7 +506,7 @@ async function executeLogsGet(
         requestId,
         message,
         isNodeOffline: isOffline,
-        cursorInvalid: deterministic,
+        cursorInvalid,
       })
     }
   }
@@ -605,6 +612,9 @@ function handleFilterOrRefresh() {
 }
 
 function applySearch() {
+  if (keywordInput.value.length > 200) {
+    keywordInput.value = keywordInput.value.slice(0, 200)
+  }
   activeKeyword.value = keywordInput.value
   handleFilterOrRefresh()
 }
@@ -794,7 +804,8 @@ onUnmounted(() => {
         <NInput
           v-model:value="keywordInput"
           clearable
-          placeholder="关键词筛选（不区分大小写，回车查询）"
+          :maxlength="200"
+          placeholder="关键词筛选（不区分大小写，最多 200 字，回车查询）"
           aria-label="关键词筛选"
           class="filter-keyword"
           @keydown.enter="applySearch"
@@ -998,12 +1009,16 @@ onUnmounted(() => {
         已达到历史视图保留上限（{{ maxLines }} 行），较新端记录已裁剪；点击「回到实时」可查看当前实时窗口。
       </NAlert>
 
-      <NAlert v-if="selectedInstance && isNodeOffline" type="warning" class="truncated-alert">
+      <NAlert
+        v-if="selectedInstance && (isNodeOffline || historyState.errorOffline)"
+        type="warning"
+        class="truncated-alert"
+      >
         节点当前离线，已保留当前历史记录与游标；节点重新上线后可点击「加载更早历史」继续翻页。
       </NAlert>
 
       <ErrorAlert
-        v-if="historyRawError && !historyState.cursorInvalidNotice"
+        v-if="historyRawError && !historyState.cursorInvalidNotice && !historyState.errorOffline"
         :error="historyRawError"
         retryable
         @retry="retryHistory"

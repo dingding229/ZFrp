@@ -16,7 +16,7 @@ import { useRealtimeSubscription } from '@/api/realtime'
 import { EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
-import { UPGRADE_ITEM_DESC, UPGRADE_ITEM_STEP_PERCENT } from './releaseMeta'
+import { describeUpgradeItemStatus, UPGRADE_ITEM_STEP_PERCENT } from './releaseMeta'
 
 type UpgradeJob = Schemas['UpgradeJob']
 type UpgradeJobItem = UpgradeJob['items'][number]
@@ -373,7 +373,7 @@ defineExpose({
               />
 
               <div class="job-item-desc">
-                {{ UPGRADE_ITEM_DESC[item.status] }}
+                {{ describeUpgradeItemStatus(item.status, item.from_version, job.target_version) }}
               </div>
 
               <NAlert
