@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/frpc"
@@ -29,16 +30,28 @@ import (
 
 // In the isolated Linux test container, build the release entry point:
 // go build -o /tmp/zfrp-s2 ./cmd/zfrp
-// ZFRP_S2_E2E_BINARY=/tmp/zfrp-s2 go test -count=1 -run '^TestS2TunnelBinaries$' ./internal/instance
-func TestS2TunnelBinaries(t *testing.T) {
-	bin := os.Getenv("ZFRP_S2_E2E_BINARY")
+// ZFRP_E2E_BINARY=/tmp/zfrp-s2 go test -count=1 -run '^TestE2ES2Tunnels$' ./internal/instance
+func TestE2ES2Tunnels(t *testing.T) {
+	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
-		t.Skip("设置 ZFRP_S2_E2E_BINARY 运行隧道流量测试")
+		t.Skip("设置 ZFRP_E2E_BINARY 运行隧道流量测试")
 	}
 	if runtime.GOOS != "linux" {
 		t.Fatal("隧道流量测试需要 Linux（读取 agent 的子进程 PID）")
 	}
 	b := &binarySite{t: t, bin: bin, addr: loopback(frptest.Port(t)), setup: rand.Text(), panelDir: t.TempDir(), serverDir: t.TempDir(), clientDir: t.TempDir()}
+	otherDir := t.TempDir()
+	// Share the official archive cache, not the agents’ own version stores.
+	asset := frptest.Asset(t)
+	for _, dir := range []string{b.serverDir, b.clientDir, otherDir} {
+		versions, err := frpbin.New(filepath.Join(dir, "versions"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := versions.Ensure(t.Context(), asset, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +63,6 @@ func TestS2TunnelBinaries(t *testing.T) {
 	relay := newBinaryRelay(t, panelURL)
 	b.agent(b.serverDir, panelURL, b.code(obj{"node_name": "s2-frps", "role": "frps"}))
 	a := b.agent(b.clientDir, relay.URL, b.code(obj{"node_name": "s2-a", "role": "frpc"}))
-	otherDir := t.TempDir()
 	other := b.agent(otherDir, panelURL, b.code(obj{"node_name": "s2-b", "role": "frpc"}))
 	serverNode, nodeA, nodeB := b.online(b.serverDir), b.online(b.clientDir), b.online(otherDir)
 	if nodeA == nodeB {
