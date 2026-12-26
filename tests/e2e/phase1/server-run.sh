@@ -156,6 +156,9 @@ else
   echo 'PASS: inverted setup assertion failed as expected'
 fi
 
+# Release the base panel before starting the proxy fixtures so their CPU
+# and memory budgets do not overlap.
+run_bounded 60s "${D[@]}" down --volumes --remove-orphans
 run_bounded 180s bash proxy/bad-https.sh
 run_bounded 600s bash proxy/run.sh
 fi

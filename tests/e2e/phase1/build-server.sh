@@ -11,6 +11,7 @@ extractor="zfrp-t1-extract-$short"
 image="zfrp-t1:$commit"
 # Never overwrite a directory or named Docker object that may belong to another run.
 if [[ -e $artifact ]]; then echo 'Artifact directory already exists; refusing to overwrite' >&2; exit 1; fi
+if timeout 10s docker image inspect "$image" >/dev/null 2>&1; then echo 'Image tag already exists; refusing to overwrite' >&2; exit 1; fi
 for name in "$compiler" "$extractor"; do
   if timeout 10s docker container inspect "$name" >/dev/null 2>&1; then echo "Container $name already exists" >&2; exit 1; fi
 done
