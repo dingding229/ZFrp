@@ -8,7 +8,7 @@ test('useTabKeyboard 输出 WAI-ARIA 属性并支持方向键、Home/End 与 onA
   const activated = []
 
   const { getTabProps, getTabId, getPanelId } = useTabKeyboard(
-    ['instance', 'events', 'audit'] as const,
+    ['instance', 'events', 'audit'],
     active,
     {
       idPrefix: 'logs-tab',
