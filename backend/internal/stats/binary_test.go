@@ -163,17 +163,31 @@ func TestE2ES3Traffic(t *testing.T) {
 	}
 	b.sql(db, `DROP TRIGGER s3_fail_batch`)
 	b.awaitTotal(s1, "", want1)
+	t.Log("统计事务失败不影响在线，故障撤销后自动重试补齐")
+
+	agent(syscall.SIGTERM)
+	awaitTraffic(t, "设备已停止", func() bool { return !b.online(nodeID) })
+	if err := os.WriteFile(filepath.Join(b.agentDir, "streams.json"), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	agent = b.agent(relay.URL, "")
+	awaitTraffic(t, "流量队列损坏仍可上线", func() bool {
+		log, _ := os.ReadFile(b.agentLog)
+		return bytes.Contains(log, []byte("流量采集已停用")) && b.online(nodeID)
+	})
+	b.waitPort(p1)
+	trafficTCPExchange(t, p1)
 	agent(syscall.SIGTERM)
 	panel(syscall.SIGTERM)
-	t.Log("统计事务失败不影响在线，故障撤销后自动重试补齐")
+	t.Log("设备队列损坏只停用流量采集，官方 frp 的 TCP 隧道继续可用")
 }
 
 type trafficJSON map[string]any
 
 type trafficSite struct {
-	t                                              *testing.T
-	bin, base, panelDir, agentDir, setup, panelLog string
-	client                                         *http.Client
+	t                                                        *testing.T
+	bin, base, panelDir, agentDir, setup, panelLog, agentLog string
+	client                                                   *http.Client
 }
 
 func (b *trafficSite) spawn(sub string, env ...string) func(syscall.Signal) {
@@ -184,6 +198,8 @@ func (b *trafficSite) spawn(sub string, env ...string) func(syscall.Signal) {
 	}
 	if sub == "server" {
 		b.panelLog = f.Name()
+	} else {
+		b.agentLog = f.Name()
 	}
 	cmd := exec.Command(b.bin, sub)
 	for _, entry := range os.Environ() {
@@ -267,8 +283,10 @@ func (b *trafficSite) call(method, path string, payload trafficJSON, status int)
 		b.t.Fatalf("%s %s: got %d, want %d: %s (%v)", method, path, resp.StatusCode, status, raw, err)
 	}
 	var out trafficJSON
-	if err := json.Unmarshal(raw, &out); err != nil {
-		b.t.Fatal(err)
+	if len(raw) != 0 || status != http.StatusAccepted {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			b.t.Fatalf("%s %s: invalid JSON: %v", method, path, err)
+		}
 	}
 	return out
 }
@@ -370,6 +388,8 @@ func awaitTraffic(t *testing.T, what string, f func() bool) {
 
 var testTrafficPayload = bytes.Repeat([]byte("zfrp-test"), 8192)
 
+const tcpReplyBytes = 48 << 10
+
 func trafficTCPBackend(l net.Listener) {
 	for {
 		c, err := l.Accept()
@@ -383,7 +403,7 @@ func trafficTCPBackend(l net.Listener) {
 			if _, err := io.ReadFull(c, p); err != nil {
 				return
 			}
-			_, _ = c.Write(bytes.ToUpper(p))
+			_, _ = c.Write(bytes.ToUpper(p[:tcpReplyBytes]))
 			_, _ = io.Copy(io.Discard, c)
 		}()
 	}
@@ -401,9 +421,9 @@ func trafficTCPExchange(t *testing.T, port int) Traffic {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := make([]byte, len(testTrafficPayload))
+	p := make([]byte, tcpReplyBytes)
 	out, err := io.ReadFull(c, p)
-	if err != nil || !bytes.Equal(p, bytes.ToUpper(testTrafficPayload)) {
+	if err != nil || !bytes.Equal(p, bytes.ToUpper(testTrafficPayload[:tcpReplyBytes])) {
 		t.Fatalf("TCP echo mismatch: %v", err)
 	}
 	return Traffic{int64(in), int64(out)}

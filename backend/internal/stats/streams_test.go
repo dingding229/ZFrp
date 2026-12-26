@@ -90,7 +90,7 @@ func TestHelloSwitchReconnectAndLateSamples(t *testing.T) {
 	})
 	var warnings []protocol.Event
 	d.Warnings = warningFunc(func(nodeID string, e protocol.Event) {
-		if nodeID != "server" || e.InstanceID != "s1" || e.Level != protocol.LevelWarning {
+		if nodeID != "server" || e.Level != protocol.LevelWarning || (e.Type != "stats.hello_failed" && e.InstanceID != "s1") {
 			t.Errorf("unexpected warning: node=%s %+v", nodeID, e)
 		}
 		warnings = append(warnings, e)
@@ -168,7 +168,7 @@ func TestHelloSwitchReconnectAndLateSamples(t *testing.T) {
 	if err != nil || !measured || got != (Traffic{180, 95}) {
 		t.Fatalf("same-process stream changes miscounted: %+v, %v, %v", got, measured, err)
 	}
-	if len(warnings) != 2 || warnings[0].Type != "stats.stream_mismatch" || warnings[1].Type != "stats.retired_stream" {
+	if len(warnings) != 3 || warnings[0].Type != "stats.hello_failed" || warnings[1].Type != "stats.stream_mismatch" || warnings[2].Type != "stats.retired_stream" {
 		t.Fatalf("warnings: %+v", warnings)
 	}
 }
