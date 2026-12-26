@@ -452,6 +452,9 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 }
 
 func main() {
+	if os.Geteuid() != 10001 || os.Getegid() != 10001 {
+		log.Fatal("load harness and real agent children must run as image user 10001:10001")
+	}
 	mode := flag.String("mode", "scale", "scale or soak")
 	duration := flag.Duration("duration", 30*time.Minute, "soak sampling duration (excludes provisioning)")
 	flag.Parse()

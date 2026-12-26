@@ -209,17 +209,32 @@ func scale(ctx context.Context, a *client, browserClients []*client, f fixture, 
 	if err != nil {
 		return err
 	}
-	pause(ctx, 30*time.Second)
-	idle2, err := snapshot(ctx, mc)
-	if err != nil {
-		return err
+	idleLast := idle1
+	idleRSS := idle1["rss_bytes"]
+	var idleCPU []float64
+	for range 3 {
+		pause(ctx, 30*time.Second)
+		next, e := snapshot(ctx, mc)
+		if e != nil {
+			return e
+		}
+		idleCPU = append(idleCPU, cpuPct(idleLast, next))
+		idleRSS = max(idleRSS, next["rss_bytes"])
+		idleLast = next
 	}
-	cpu := cpuPct(idle1, idle2)
+	cpu := cpuPct(idle1, idleLast)
 	report["quiescent_cpu_pct_single_core"] = cpu
+	report["quiescent_30s_cpu_pct_windows"] = idleCPU
+	report["quiescent_max_sample_rss_bytes"] = idleRSS
 	report["quiescent_before"] = idle1
-	report["quiescent_after"] = idle2
-	if cpu >= 5 || max(idle1["rss_bytes"], idle2["rss_bytes"]) >= 300_000_000 {
-		failures = append(failures, fmt.Errorf("quiescent resource budget exceeded"))
+	report["quiescent_after"] = idleLast
+	if cpu >= 5 || idleRSS >= 300_000_000 {
+		failures = append(failures, fmt.Errorf("quiescent budget: CPU %.2f%% (limit 5%%), RSS %.1f MB (limit 300 MB)", cpu, float64(idleRSS)/1e6))
+	}
+	// Profile a separate idle window, to keep profiler overhead out of the CPU gate.
+	if err := idleProfile(ctx, mc.Transport); err != nil {
+		report["idle_profile_error"] = err.Error()
+		failures = append(failures, err)
 	}
 	activeStart, err := snapshot(ctx, mc)
 	if err != nil {
@@ -332,6 +347,30 @@ func applies(sim []*simulator) uint64 {
 	}
 	return n
 }
+func idleProfile(ctx context.Context, rt http.RoundTripper) error {
+	c := &http.Client{Timeout: 38 * time.Second, Transport: rt}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/cpu-profile", nil)
+	if err != nil {
+		return err
+	}
+	r, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		return fmt.Errorf("idle CPU profile HTTP %d", r.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) < 2 || len(raw) > 4*1024*1024 || raw[0] != 0x1f || raw[1] != 0x8b {
+		return fmt.Errorf("idle CPU profile is not valid gzip or exceeds its budget")
+	}
+	return os.WriteFile(filepath.Join(work, "idle.cpu.pprof"), raw, 0600)
+}
+
 func snapshot(ctx context.Context, c *http.Client) (map[string]uint64, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/metrics", nil)
 	r, err := c.Do(req)

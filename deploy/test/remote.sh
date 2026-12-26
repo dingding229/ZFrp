@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest o6-fmt o6-build o6-scale o6-short o6-soak o6-status o6-wait o6-report o6-stop"
+steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-short o6-soak o6-status o6-wait o6-report o6-stop"
 
 usage() {
   cat >&2 <<EOF
@@ -31,6 +31,7 @@ usage() {
   selftest 检查清理的边界：不会影响名称相近的其他任务
   o6-fmt / o6-build   服务器格式化 / 构建规模测试专用程序
   o6-scale           运行规模测试并输出结果；先执行 image、o6-build
+  o6-profile         分析本次规模测试的面板空闲 CPU 剖析（在服务器执行）
   o6-short / o6-soak  启动 30 分钟 / 24 小时混合连续运行；先执行 image、o6-build
   o6-status          查看运行状态与最近采样
   o6-wait            等待容器自然结束并输出报告，不取消正在运行的测试

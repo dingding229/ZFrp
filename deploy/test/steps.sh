@@ -408,6 +408,14 @@ clean() {
   remove_owned volume "$prefix-web"
   remove_owned image "$image"
   remove_owned image "$prefix:old"
+  if [ "$task" = o6 ]; then
+    # Rebuilding :test can leave the previous image untagged. Remove only the
+    # image IDs carrying both this task and this worktree's ownership label.
+    local previous
+    previous=$(timeout 20 docker image ls --quiet --no-trunc --filter dangling=true \
+      --filter "label=zfrp.task=$task" --filter "label=zfrp.owner=$ident")
+    for name in $previous; do remove_owned image "$name"; done
+  fi
   remove_builder
   check_task # 删除前再确认一次
   rm -rf --one-file-system -- "${dir:?}"
@@ -670,7 +678,7 @@ o6_status_readonly() {
   found=$(inspect_owned container "$prefix-load") || { echo 'No O6 load container'; return; }
   [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
   cid=${found%% *}
-  timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} nano_cpus={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}' "$cid"
+  timeout 10 docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} user={{.Config.User}} nano_cpus={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}' "$cid"
   timeout 10 docker logs --tail 12 "$cid" 2>&1
   for file in samples.jsonl fixture.json scale.json soak.json failure.json; do
     path="$dir/o6-run/$file"
@@ -718,7 +726,7 @@ main() {
   trap 'stop_temp || true' EXIT
 
   case $step in
-    o6-build | o6-scale | o6-short | o6-soak)
+    o6-build | o6-profile | o6-scale | o6-short | o6-soak)
       . "$src/tests/load/runner.sh" ;;
   esac
   case $step in
@@ -727,6 +735,7 @@ main() {
       lock_light
       in_go 'gofmt -w /src/tests/load/*.go' ;;
     o6-build) o6_build ;;
+    o6-profile) o6_profile ;;
     o6-scale) o6_start scale 30m; o6_wait_scale ;;
     o6-short) o6_start soak 30m ;;
     o6-soak) o6_start soak 24h ;;

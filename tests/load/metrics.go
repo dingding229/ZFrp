@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/metrics"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +32,22 @@ func init() {
 	if err = os.Chmod(path, 0600); err != nil {
 		log.Fatal(err)
 	}
-	s := http.Server{ReadHeaderTimeout: time.Second, WriteTimeout: 3 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := http.Server{ReadHeaderTimeout: time.Second, WriteTimeout: 40 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cpu-profile" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if err := pprof.StartCPUProfile(w); err != nil {
+				http.Error(w, "CPU profile busy", http.StatusConflict)
+				return
+			}
+			defer pprof.StopCPUProfile()
+			timer := time.NewTimer(30 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			return
+		}
 		if r.URL.Path != "/metrics" {
 			http.NotFound(w, r)
 			return

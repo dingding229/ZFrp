@@ -29,7 +29,7 @@ o6_start() { # mode duration
   # Stock runtime image is used as-is; the instrumented test binaries are bind-mounted read-only.
   timeout 30 docker run -d --init --name "$o6_name" "${labels[@]}" \
     --cpus "$cpu" --memory "$ram" --memory-swap "$ram" --pids-limit 512 \
-    --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+    --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m \
     --log-driver json-file --log-opt max-size=4m --log-opt max-file=2 \
     -v "$dir/o6-bin:/load-bin:ro" -v "$o6_run:/load-state:rw" \
     --entrypoint /load-bin/o6-load "$image" -mode "$1" -duration "$2"
@@ -45,4 +45,15 @@ o6_wait_scale() {
   fi
   o6_status_readonly
   [ "$rc" = 0 ] || fail "scale exited with status $rc"
+}
+
+o6_profile() {
+  o6_base
+  local data=$o6_run/idle.cpu.pprof
+  [ ! -L "$o6_run" ] && [ -f "$data" ] && [ ! -L "$data" ] || fail 'no O6 idle CPU profile'
+  cp "$data" "$src/.o6-idle.cpu.pprof"
+  lock_light
+  in_go 'go tool pprof -symbolize=none -top -nodecount=20 /src/.o6-idle.cpu.pprof
+    go tool pprof -symbolize=none -top -cum -nodecount=40 /src/.o6-idle.cpu.pprof'
+  unlock_light
 }
