@@ -72,7 +72,7 @@ type Module struct {
 	warningMu sync.Mutex
 	warningAt map[[2]string]time.Time
 	pendingMu sync.Mutex
-	pending   map[helloConnection]*pendingHello
+	pending   map[node.Connection]*pendingHello
 }
 
 func (m *Module) readiness() error {
@@ -103,7 +103,7 @@ func New(d Deps) *Module {
 		m.Log.Error("流量统计未接线", "connection_gate", d.Connections != nil, "frps", d.Servers != nil, "settings", d.Settings != nil, "tunnels", d.Tunnels != nil, "database", d.DB != nil)
 	}
 	if d.Gateway != nil {
-		d.Gateway.OnConnect(m.optionalConnect)
+		d.Gateway.OnConnect(node.Optional(m.handleConnect))
 		d.Gateway.Handle(protocol.TypeStatsBatch, m.handleBatch)
 	}
 	return m

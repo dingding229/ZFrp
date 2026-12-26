@@ -196,31 +196,34 @@ func (q *Queue) PrepareHello(reports []protocol.InstanceReport) ([]protocol.Inst
 	return out, bound, nil
 }
 
-// RequestReconnect tells link to make one fresh hello when unannounced
-// streams acquire pending samples. Do not send those samples on this socket.
-// Requests are paced per Queue (across reconnects), with at most one request
-// per stream. One hello can advertise all streams included in this request.
-func (q *Queue) RequestReconnect(bound map[string]string, now time.Time) bool {
+// RequestReconnect asks link to make a fresh hello when an unannounced
+// stream has pending samples. The callback must be nonblocking and must not
+// call back into Queue. A rejected request never consumes the attempt.
+func (q *Queue) RequestReconnect(bound map[string]string, now time.Time, request func() bool) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.blocked != nil || !q.reconnectAt.IsZero() && now.Sub(q.reconnectAt) < reconnectInterval {
 		return false
 	}
-	if q.attempted == nil {
-		q.attempted = make(map[string]string)
-	}
-	request := false
+	var unannounced map[string]string
 	for _, p := range q.state.Pending {
 		id, stream := p.Batch.InstanceID, p.Batch.StreamID
 		if bound[id] != stream && q.attempted[id] != stream {
-			q.attempted[id] = stream
-			request = true
+			if unannounced == nil {
+				unannounced = make(map[string]string)
+			}
+			unannounced[id] = stream
 		}
 	}
-	if request {
-		q.reconnectAt = now
+	if len(unannounced) == 0 || !request() {
+		return false
 	}
-	return request
+	if q.attempted == nil {
+		q.attempted = make(map[string]string)
+	}
+	maps.Copy(q.attempted, unannounced)
+	q.reconnectAt = now
+	return true
 }
 
 // Streams is a snapshot for the link adapter's handshake. A replacement

@@ -3,6 +3,7 @@ package stats
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 func TestShorterDailyRetentionUsesHoursForWholeDays(t *testing.T) {
 	m, _ := testModule(t, "UTC")
 	m.Settings = testSettings{Timezone: "UTC", HourlyStatsDays: 30, DailyStatsDays: 7}
-	now := time.Now().UTC()
+	now := at("2026-12-26T20:34:00Z")
 	end := firstInstant(now.Format(time.DateOnly), time.UTC)
 	from := end.AddDate(0, 0, -20)
 	recent := end.AddDate(0, 0, -1)
@@ -38,7 +39,17 @@ func TestShorterDailyRetentionUsesHoursForWholeDays(t *testing.T) {
 		}
 	}
 	// HTTP curves explicitly requesting day and top both report their fallback.
-	h := statsHTTP(t, m)
+	h := http.NewServeMux()
+	for path, handle := range map[string]func(http.ResponseWriter, *http.Request, time.Time) error{
+		"/stats/traffic": m.handleTrafficAt, "/stats/top": m.handleTopAt,
+	} {
+		h.HandleFunc("/api/v1"+path, func(w http.ResponseWriter, r *http.Request) {
+			if err := handle(w, r, now); err != nil {
+				t.Errorf("%s: %v", r.URL, err)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		})
+	}
 	params := url.Values{"from": {from.Format(time.RFC3339)}, "to": {end.Format(time.RFC3339)}}.Encode()
 	var curve series
 	w := callStats(t, h, "/stats/traffic?granularity=day&"+params, 200)
@@ -85,5 +96,14 @@ func TestRetentionClipsAtPanelLocalDayWhenDailyHistoryIsLonger(t *testing.T) {
 	}
 	if _, err := retainedWindow(now.AddDate(-20, 0, 0), now, now, loc, settings.Settings{HourlyStatsDays: 7, DailyStatsDays: 30}, false, true); err == nil {
 		t.Fatal("retention should not bypass maximum requested range")
+	}
+}
+
+func TestClippedHourHistoryWithFutureEnd(t *testing.T) {
+	now := at("2026-12-26T20:34:00Z")
+	w, err := retainedWindow(now.AddDate(-2, 0, 0), now.AddDate(0, 0, 15), now, time.UTC,
+		settings.Settings{HourlyStatsDays: 365, DailyStatsDays: 7}, true, false)
+	if err != nil || w.span.Granularity != "hour" || !w.span.From.Equal(hourCutoff(now, 365)) || !w.span.To.Equal(hour(now).Add(time.Hour)) {
+		t.Fatalf("unexpected hour coverage: %+v, %v", w.span, err)
 	}
 }

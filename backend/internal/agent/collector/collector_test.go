@@ -218,14 +218,18 @@ func TestPrepareHelloAndReconnectPacing(t *testing.T) {
 		t.Fatalf("unannounced flow offered: %+v %v", got, err)
 	}
 	now := time.Now()
-	if !q.RequestReconnect(bound, now) || q.RequestReconnect(bound, now.Add(time.Minute)) {
+	accept := func() bool { return true }
+	if q.RequestReconnect(bound, now, func() bool { return false }) {
+		t.Fatal("rejected reconnect consumed the attempt")
+	}
+	if !q.RequestReconnect(bound, now, accept) || q.RequestReconnect(bound, now.Add(time.Minute), accept) {
 		t.Fatal("a pending stream should request exactly one reconnect")
 	}
 	b.InstanceID = "s3"
 	if err := q.Record(b); err != nil {
 		t.Fatal(err)
 	}
-	if q.RequestReconnect(bound, now.Add(time.Second)) || !q.RequestReconnect(bound, now.Add(time.Minute)) {
+	if q.RequestReconnect(bound, now.Add(time.Second), accept) || !q.RequestReconnect(bound, now.Add(time.Minute), accept) {
 		t.Fatal("reconnect rate limit did not apply across streams")
 	}
 }

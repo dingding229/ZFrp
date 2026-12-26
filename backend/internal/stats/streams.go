@@ -4,13 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -60,82 +60,76 @@ func (m *Module) handleConnect(ctx context.Context, nodeID string, h protocol.He
 		}
 		return nil
 	}
-	key := helloConnection{nodeID: nodeID, done: ctx.Done()}
-	m.clearPending(key, nil)
+	conn, known := node.ConnectionFromContext(ctx)
+	if known {
+		m.clearPending(conn, nil)
+	}
 	err := m.withConnection(ctx, nodeID, func() error {
 		if len(reports) == 0 {
 			return nil
 		}
 		return m.reconcileStreams(ctx, nodeID, reports)
 	})
-	if err != nil && len(reports) > 0 && key.done != nil && ctx.Err() == nil {
-		// The gate itself can fail before calling fn. Save the report only
-		// under this connection's lifetime; a retry must pass the gate again.
-		m.rememberHello(ctx, key, reports)
+	if err != nil {
+		if known && len(reports) > 0 {
+			// The callback can expire before the connection does. A retry
+			// must use its own context and pass the connection gate again.
+			m.rememberHello(conn, reports)
+		}
+		m.warnStreamCause(ctx, nodeID, "", "stats.hello_failed", "流量握手未完成；新流样本将触发重试", err)
 	}
 	return err
 }
 
-// This adapter matches node.Optional until O1's package-level wrapper is
-// available in main. A stats reconciliation failure cannot disconnect a node.
-func (m *Module) optionalConnect(ctx context.Context, nodeID string, h protocol.Hello) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			m.warnStreamCause(ctx, nodeID, "", "stats.hello_failed", "流量握手处理异常，节点保持连接", fmt.Errorf("panic: %v", recovered))
-			err = nil
-		}
-	}()
-	if cause := m.handleConnect(ctx, nodeID, h); cause != nil {
-		m.warnStreamCause(ctx, nodeID, "", "stats.hello_failed", "流量握手未完成，节点保持连接；新流样本将触发重试", cause)
-	}
-	return nil
-}
-
-// O1 derives callback contexts from the socket's cancellable context. Done
-// identifies that socket across callbacks, not the node or individual call.
-type helloConnection struct {
-	nodeID string
-	done   <-chan struct{}
-}
-
 type pendingHello struct {
 	reports []protocol.InstanceReport
-	stop    func() bool
+	stop    chan struct{}
 }
 
-func (m *Module) rememberHello(ctx context.Context, key helloConnection, reports []protocol.InstanceReport) {
+func (m *Module) rememberHello(conn node.Connection, reports []protocol.InstanceReport) {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
-	if m.pending == nil {
-		m.pending = make(map[helloConnection]*pendingHello)
-	}
-	if len(m.pending) >= 1024 {
+	select {
+	case <-conn.Done():
 		return
-	} // fail closed: unknown streams will not be ACKed
-	p := &pendingHello{reports: reports}
-	m.pending[key] = p
-	p.stop = context.AfterFunc(ctx, func() { m.clearPending(key, p) })
+	default:
+	}
+	if m.pending == nil {
+		m.pending = make(map[node.Connection]*pendingHello)
+	}
+	if old := m.pending[conn]; old != nil {
+		close(old.stop)
+	} else if len(m.pending) >= 1024 {
+		return // fail closed: unknown streams will not be ACKed
+	}
+	p := &pendingHello{reports: reports, stop: make(chan struct{})}
+	m.pending[conn] = p
+	go func() {
+		select {
+		case <-conn.Done():
+			m.clearPending(conn, p)
+		case <-p.stop:
+		}
+	}()
 }
 
-func (m *Module) clearPending(key helloConnection, expected *pendingHello) {
+func (m *Module) clearPending(conn node.Connection, expected *pendingHello) {
 	m.pendingMu.Lock()
-	p := m.pending[key]
-	if p != nil && (expected == nil || p == expected) {
-		delete(m.pending, key)
-	} else {
-		p = nil
-	}
-	m.pendingMu.Unlock()
-	if p != nil {
-		p.stop()
+	defer m.pendingMu.Unlock()
+	if p := m.pending[conn]; p != nil && (expected == nil || p == expected) {
+		delete(m.pending, conn)
+		close(p.stop)
 	}
 }
 
 // Caller must hold the connection gate for the received batch.
 func (m *Module) retryHello(ctx context.Context, nodeID, frpsID, streamID string) error {
-	key := helloConnection{nodeID: nodeID, done: ctx.Done()}
+	conn, ok := node.ConnectionFromContext(ctx)
+	if !ok {
+		return nil
+	}
 	m.pendingMu.Lock()
-	p := m.pending[key]
+	p := m.pending[conn]
 	m.pendingMu.Unlock()
 	if p == nil {
 		return nil
@@ -146,7 +140,7 @@ func (m *Module) retryHello(ctx context.Context, nodeID, frpsID, streamID string
 			if err := m.reconcileStreams(ctx, nodeID, p.reports); err != nil {
 				return err
 			}
-			m.clearPending(key, p)
+			m.clearPending(conn, p)
 			break
 		}
 	}

@@ -2539,7 +2539,7 @@ components:
       type: object
       required: [granularity, total, points, effective_from, effective_to]
       properties:
-        granularity: {type: string, enum: [hour, day], description: 实际统计粒度，早于小时保留期时可能回退到 day}
+        granularity: {type: string, enum: [hour, day], description: 实际统计粒度；取决于小时与日保留期，按小时查询可返回 day，按日查询也可返回 hour}
         effective_from: {type: string, format: date-time, description: 对齐到桶后的实际统计起点（含）}
         effective_to: {type: string, format: date-time, description: 对齐到桶后的实际统计终点（不含）}
         saturated: {type: boolean, description: 汇总超出 int64 表示范围时为 true，数值钳到最大值}
@@ -2560,7 +2560,7 @@ components:
       properties:
         effective_from: {type: string, format: date-time, description: 对齐到桶后的实际统计起点（含）}
         effective_to: {type: string, format: date-time, description: 对齐到桶后的实际统计终点（不含）}
-        effective_bucket: {type: string, enum: [hour, day], description: 实际统计粒度，早于小时保留期时使用 day}
+        effective_bucket: {type: string, enum: [hour, day], description: 实际统计粒度；取决于小时与日保留期，整日范围也可能按 hour 汇总}
         saturated: {type: boolean, description: 返回条目中有汇总超出 int64 表示范围时为 true，数值钳到最大值}
         items:
           type: array

@@ -6,12 +6,16 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/link"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
+	"github.com/dingding229/ZFrp/backend/internal/agent/state"
 	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 )
 
 var errStaleConnection = errors.New("test: replaced connection")
@@ -26,6 +30,50 @@ func (g *testGateway) OnConnect(h node.ConnectHandler) { g.hello = h }
 func (g *testGateway) Handle(kind protocol.Type, h node.MessageHandler) {
 	if kind == protocol.TypeStatsBatch {
 		g.batch = h
+	}
+}
+
+// Get a real connection identity with the callback's own cancellation removed
+// for reuse in synchronous, fault-injected module calls below.
+func statsConnection(t *testing.T) (context.Context, func()) {
+	t.Helper()
+	callbacks := make(chan context.Context, 1)
+	p := nodetest.New(t, func(n *node.Module) {
+		n.OnConnect(func(ctx context.Context, _ string, _ protocol.Hello) error {
+			select {
+			case callbacks <- context.WithoutCancel(ctx):
+			default:
+			}
+			return nil
+		})
+	})
+	dir, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	panelURL, err := url.Parse(p.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := link.New(link.Options{Dir: dir, PanelURL: panelURL, EnrollCode: p.Code("stats-test", ""),
+		Log: slog.New(slog.DiscardHandler), BootID: "boot-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = l.Run(ctx) }()
+	stop := func() { cancel(); <-done }
+	t.Cleanup(stop)
+	select {
+	case cb := <-callbacks:
+		if _, ok := node.ConnectionFromContext(cb); !ok {
+			t.Fatal("missing connection identity")
+		}
+		return cb, stop
+	case <-time.After(10 * time.Second):
+		t.Fatal("no connection callback")
+		return nil, nil
 	}
 }
 
@@ -149,6 +197,7 @@ func TestFailedOptionalHelloRetriesWithoutLosingSample(t *testing.T) {
 	g := &testGateway{}
 	d.Gateway = g
 	m := New(d)
+	ctx, _ := statsConnection(t)
 	now := time.Now().UTC()
 	b := protocol.StatsBatch{InstanceID: "s1", StreamID: "old", Sequence: 1, Epoch: "p", ServerDay: now.Format(time.DateOnly), SampledAt: now, Proxies: []protocol.ProxySample{{Name: "t1", TodayIn: 30}}}
 	send := func() error {
@@ -156,14 +205,14 @@ func TestFailedOptionalHelloRetriesWithoutLosingSample(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return g.batch(t.Context(), "server", e)
+		return g.batch(ctx, "server", e)
 	}
 	if err := send(); err != nil {
 		t.Fatal(err)
 	}
 	sqlOK(t, m, `CREATE TRIGGER stop_hello BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='new' BEGIN SELECT RAISE(ABORT,'offline write'); END`)
-	if err := g.hello(t.Context(), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}}); err != nil {
-		t.Fatalf("optional handshake disconnected node: %v", err)
+	if err := g.hello(ctx, "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}}); err == nil {
+		t.Fatal("failed hello must return its error for the optional gateway handler")
 	}
 	b.StreamID = "new"
 	b.Proxies[0].TodayIn = 75
@@ -204,8 +253,7 @@ func TestHelloConnectionCheckFailureCanRecoverOnSameSocket(t *testing.T) {
 	d.Gateway = g
 	var logs bytes.Buffer
 	d.Log = slog.New(slog.NewTextHandler(&logs, nil))
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx, _ := statsConnection(t)
 	checkErr := errors.New("simulated connection lookup failure")
 	var gateErr error
 	d.Connections = gateFunc(func(_ context.Context, _ string, fn func() error) error {
@@ -219,8 +267,11 @@ func TestHelloConnectionCheckFailureCanRecoverOnSameSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	gateErr = checkErr
-	if err := g.hello(context.WithValue(ctx, struct{}{}, "hello callback"), "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}}); err != nil {
-		t.Fatal(err)
+	helloCtx, cancel := context.WithTimeout(ctx, time.Second)
+	err := g.hello(helloCtx, "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", "new")}})
+	cancel()
+	if err == nil {
+		t.Fatal("expected a failed optional handshake")
 	}
 	if !strings.Contains(logs.String(), checkErr.Error()) {
 		t.Fatalf("missing reason in handshake log: %s", logs.String())
@@ -245,11 +296,11 @@ func TestFailedMultiFrpsHelloRetriesAndCannotCrossConnections(t *testing.T) {
 	g := &testGateway{}
 	d.Gateway = g
 	d.Servers = testServers{owners: map[string]string{"s1": "server", "s2": "server"}}
-	old, cancelOld := context.WithCancel(t.Context())
-	defer cancelOld()
-	active := old.Done()
+	old, cancelOld := statsConnection(t)
+	active, _ := node.ConnectionFromContext(old)
 	d.Connections = gateFunc(func(ctx context.Context, _ string, fn func() error) error {
-		if ctx.Done() != active || ctx.Err() != nil {
+		conn, _ := node.ConnectionFromContext(ctx)
+		if conn != active || ctx.Err() != nil {
 			return errStaleConnection
 		}
 		return fn()
@@ -258,14 +309,14 @@ func TestFailedMultiFrpsHelloRetriesAndCannotCrossConnections(t *testing.T) {
 	sqlOK(t, m, `INSERT INTO instances(id,node_id,kind,name,desired_version,created_at,updated_at) VALUES ('s2','server','frps','s2','0.72.1',0,0)`)
 	sqlOK(t, m, `INSERT INTO frps_servers(id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('s2','host',7001,x'00',0,0)`)
 	sqlOK(t, m, `CREATE TRIGGER stop_s2 BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='new2' BEGIN SELECT RAISE(ABORT,'temporary'); END`)
-	hello := func(ctx context.Context, one, two string) {
+	hello := func(ctx context.Context, one, two string, wantErr bool) {
 		t.Helper()
-		if err := g.hello(ctx, "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", one), report("s2", two)}}); err != nil {
-			t.Fatal(err)
+		if err := g.hello(ctx, "server", protocol.Hello{Instances: []protocol.InstanceReport{report("s1", one), report("s2", two)}}); (err != nil) != wantErr {
+			t.Fatalf("hello error = %v, want error: %v", err, wantErr)
 		}
 	}
-	hello(old, "old1", "old2")
-	hello(old, "new1", "new2")
+	hello(old, "old1", "old2", false)
+	hello(old, "new1", "new2", true)
 	if err := sendStreamSample(t, g, old, "s1", "new1", "t1", 11); err == nil {
 		t.Fatal("partial hello should not activate the first stream")
 	}
@@ -281,13 +332,31 @@ func TestFailedMultiFrpsHelloRetriesAndCannotCrossConnections(t *testing.T) {
 	// Keep a new failed hello around while the connection is replaced; none of
 	// its stream bindings can be applied by the new connection.
 	sqlOK(t, m, `CREATE TRIGGER stop_replacement BEFORE INSERT ON traffic_streams WHEN NEW.stream_id='abandoned2' BEGIN SELECT RAISE(ABORT,'temporary'); END`)
-	hello(old, "abandoned1", "abandoned2")
+	hello(old, "abandoned1", "abandoned2", true)
 	cancelOld()
-	replacement, cancelNew := context.WithCancel(t.Context())
-	defer cancelNew()
-	active = replacement.Done()
+	oldConnection := active
+	select {
+	case <-oldConnection.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("old connection still live")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.pendingMu.Lock()
+		p := m.pending[oldConnection]
+		m.pendingMu.Unlock()
+		if p == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pending hello not removed after disconnect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	replacement, _ := statsConnection(t)
+	active, _ = node.ConnectionFromContext(replacement)
 	sqlOK(t, m, `DROP TRIGGER stop_replacement`)
-	hello(replacement, "final1", "final2")
+	hello(replacement, "final1", "final2", false)
 	if err := sendStreamSample(t, g, replacement, "s1", "abandoned1", "t1", 999); !errors.Is(err, errUnconfirmedStream) {
 		t.Fatalf("abandoned stream was authorized on new connection: %v", err)
 	}

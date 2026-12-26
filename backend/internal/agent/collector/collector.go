@@ -117,9 +117,6 @@ func (c *Collector) sample(ctx context.Context, t Target) (protocol.StatsBatch, 
 }
 
 func (c *Collector) emitDrops() error {
-	if c.EmitWarning == nil {
-		return nil
-	}
 	now := time.Now()
 	if !c.lastNotice.IsZero() && now.Sub(c.lastNotice) < 5*time.Minute {
 		return nil
@@ -129,6 +126,13 @@ func (c *Collector) emitDrops() error {
 		return nil
 	}
 	c.lastNotice = now
+	if c.EmitWarning == nil {
+		if c.Log != nil {
+			c.Log.Warn("流量离线缓冲区已满，已丢弃部分未发送样本", "dropped", n)
+		}
+		// No confirmed event writer: don't mark the notice as delivered.
+		return nil
+	}
 	if err := c.EmitWarning(protocol.Event{Level: protocol.LevelWarning, Type: "stats.buffer_dropped", Message: "流量离线缓冲区已满，已丢弃部分未发送样本", Detail: map[string]string{"dropped": strconv.FormatUint(n, 10)}, OccurredAt: now.UTC()}); err != nil {
 		return err
 	}

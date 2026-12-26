@@ -142,8 +142,15 @@ func retainedWindow(from, to, now time.Time, loc *time.Location, cfg settings.Se
 	case daysCover || !hoursCover && dayStart.Before(hourStart):
 		bt, cutoff = dayBuckets, dayStart
 	}
-	if from.Before(cutoff) {
+	clipped := from.Before(cutoff)
+	if clipped {
 		from = cutoff
+	}
+	// If retention selected hours and clipped the past, a future end must
+	// not make even the maximum retained history exceed the hour limit.
+	// Keep up to the end of the current hour, which is an exclusive bound.
+	if bt == hourBuckets && clipped && to.After(hour(now).Add(time.Hour)) {
+		to = hour(now).Add(time.Hour)
 	}
 	if !from.Before(to) {
 		// Entirely expired: anchor the empty range at the first retained bucket.
@@ -344,6 +351,10 @@ func queryRange(q url.Values, g string, now time.Time, loc *time.Location) (from
 }
 
 func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
+	return m.handleTrafficAt(w, r, time.Now())
+}
+
+func (m *Module) handleTrafficAt(w http.ResponseWriter, r *http.Request, now time.Time) error {
 	if err := m.readiness(); err != nil {
 		return err
 	}
@@ -359,7 +370,6 @@ func (m *Module) handleTraffic(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
 	from, to, err := queryRange(q, g, now, loc)
 	if err != nil {
 		return err
@@ -539,6 +549,10 @@ func (m *Module) names(ctx context.Context, by string, ids []string) (map[string
 }
 
 func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
+	return m.handleTopAt(w, r, time.Now())
+}
+
+func (m *Module) handleTopAt(w http.ResponseWriter, r *http.Request, now time.Time) error {
 	if err := m.readiness(); err != nil {
 		return err
 	}
@@ -562,7 +576,6 @@ func (m *Module) handleTop(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
 	from, to, err := queryRange(q, "hour", now, loc)
 	if err != nil {
 		return err

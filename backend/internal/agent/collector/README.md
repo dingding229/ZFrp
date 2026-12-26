@@ -4,7 +4,7 @@ frp v0.72.1 的 [`server/http/controller.go`](https://github.com/fatedier/frp/bl
 
 `Source` 由 supervisor 适配，使用实际进程代次、回环 dashboard 地址和认证信息。任一接口失败、跨 frps 当地午夜或进程变更时丢弃整次采样，不产生假零。不同代理类型的列表不是原子快照。
 
-**接线：** O1 link 删除自己的流量 outbox/序号实现；`streams.json` 只由 collector 写。发送 `hello` 前，使用 supervisor 的完整本机 frps 清单（包括停止、尚未启动 dashboard 的实例），调用 `Queue.PrepareHello`，由它通过 `EnsureStream` 写入零序号的流，并填写 `InstanceReport.stream_id`。每个连接保留它在 `hello` 中发送的绑定映射：用 `Ready` 取得每实例至多一个已宣告的待发批次，用 `Confirm` 处理 ACK；出现未宣告的待发流时调用 `RequestReconnect`，同一个流只触发一次，跨流请求也至少间隔 30 秒。`Collector.EmitWarning` 应持久写入 link 的节点事件 outbox。正式接线依赖 O1、O2 和 app。
+**接线：** agent 通过 supervisor 枚举 frps 的本机管理接口，`PrepareHello` 用完整实例清单填充流 ID（包括已停止的 frps）。发送方使用当次连接实际宣告的流绑定，未确认批次按原消息 ID 重发；只处理对应发送会话的 ACK。出现未宣告的待发流时请求新握手；只有 link 接受请求，队列才标记已请求，受限频拒绝后仍会重试。打开队列失败只停用流量采集，不影响 frp 和面板连接。
 
 上限为 64 批、单批 ≤512 KiB、文件 ≤36 MiB、最多 256 条流。已发批次保留到 ACK，未发的同日同进程快照可压缩；观察到的代理出现、消失或计数回退保留边界。总容量不足时，优先驱逐占用最多的实例的最旧未发样本；若全部待 ACK，则拒绝新样本。容量损失计数持久化并限频上报。极端离线积压仍可能丢失自然日或进程代次边界；压缩后的流量归到最后保留的样本桶。删除 `streams.json` 会同时放弃旧流待确认样本。
 

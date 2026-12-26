@@ -1986,7 +1986,7 @@ export interface components {
         };
         TrafficSeries: {
             /**
-             * @description 实际统计粒度，早于小时保留期时可能回退到 day
+             * @description 实际统计粒度；取决于小时与日保留期，按小时查询可返回 day，按日查询也可返回 hour
              * @enum {string}
              */
             granularity: "hour" | "day";
@@ -2025,7 +2025,7 @@ export interface components {
              */
             effective_to: string;
             /**
-             * @description 实际统计粒度，早于小时保留期时使用 day
+             * @description 实际统计粒度；取决于小时与日保留期，整日范围也可能按 hour 汇总
              * @enum {string}
              */
             effective_bucket: "hour" | "day";
