@@ -33,10 +33,38 @@ trap interrupted HUP INT TERM
 cleanup() {
   local rc=$? failed=0
   trap - EXIT HUP INT TERM
-  COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-badhttps" timeout 60s docker compose -f proxy/bad-https.yml down --volumes --remove-orphans || failed=1
-  PROXY_IP=127.0.0.1 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-proxy" timeout 60s docker compose -f proxy/compose.yml down --volumes --remove-orphans || failed=1
-  timeout 60s "${D[@]}" down --volumes --remove-orphans || failed=1
-  docker image rm "$E2E_IMAGE" >/dev/null 2>&1 || true
+  # Enumerate only this invocation's projects and recheck each object's label
+  # immediately before removing by ID. Never invoke a global prune.
+  local project kind id label
+  for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy" "${COMPOSE_PROJECT_NAME}-badhttps"; do
+    for kind in container network volume; do
+      if [[ $kind == container ]]; then
+        ids=$(timeout 10s docker ps -aq --filter "label=com.docker.compose.project=$project") || { failed=1; continue; }
+      else
+        ids=$(timeout 10s docker "$kind" ls -q --filter "label=com.docker.compose.project=$project") || { failed=1; continue; }
+      fi
+      for id in $ids; do
+        if [[ $kind == container ]]; then
+          label=$(timeout 10s docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || { failed=1; continue; }
+        else
+          label=$(timeout 10s docker "$kind" inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || { failed=1; continue; }
+        fi
+        [[ $label == "$project" ]] || { echo "FAIL: refusing unowned $kind $id" >&2; failed=1; continue; }
+        if [[ $kind == container ]]; then
+          timeout 30s docker rm -f "$id" >/dev/null || failed=1
+        else
+          timeout 30s docker "$kind" rm "$id" >/dev/null || failed=1
+        fi
+      done
+    done
+  done
+  local image_owner
+  image_owner=$(docker image inspect --format '{{ index .Config.Labels "zfrp.e2e.owner" }}' "$E2E_IMAGE" 2>/dev/null || true)
+  if [[ -n $image_owner ]]; then
+    [[ $image_owner == "$COMPOSE_PROJECT_NAME" ]] && docker image rm "$E2E_IMAGE" >/dev/null || failed=1
+  elif docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then
+    echo 'FAIL: refusing unowned test image' >&2; failed=1
+  fi
   if docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then echo "FAIL: test image remains" >&2; failed=1; fi
   docker buildx rm "$builder" >/dev/null 2>&1 || true
   local stable=0 deadline=$((SECONDS + 90)) pass
@@ -80,7 +108,42 @@ wait_lock 9 root
 wait_lock 8 host
 run_bounded 60s docker buildx create --name "$builder" --driver docker-container \
   --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
-run_bounded 900s docker buildx build --builder "$builder" --load -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
+run_bounded 900s docker buildx build --builder "$builder" --load --label "zfrp.e2e.owner=$COMPOSE_PROJECT_NAME" -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
+if [[ $E2E_SUITE == agents ]]; then
+  export E2E_WORK="$src/agent-work"
+  mkdir -m 700 "$E2E_WORK"
+  A=(docker compose -f agents.compose.yml)
+  run_bounded 90s "${A[@]}" up -d panel
+  run_bounded 120s "${A[@]}" run --rm probe
+  # Generated exclusively by the probe and restricted to alphanumeric codes.
+  set -a
+  . "$E2E_WORK/codes.env"
+  set +a
+  run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
+  probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
+  probe wait
+  # Derive and verify IDs before touching either object.
+  container=$("${A[@]}" ps -q frpc1)
+  network=$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+  [[ -n $container && -n $network && $network != *$'\n'* ]] || { echo 'ambiguous fixture IDs' >&2; exit 1; }
+  [[ $(docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container") == "$COMPOSE_PROJECT_NAME" ]]
+  [[ $(docker network inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+  run_bounded 30s docker network disconnect "$network" "$container"
+  probe wait frpc1
+  run_bounded 30s docker network connect "$network" "$container"
+  probe wait
+  run_bounded 30s "${A[@]}" stop panel
+  run_bounded 60s "${A[@]}" start panel
+  probe wait
+  run_bounded 30s docker kill --signal KILL "$container"
+  probe wait frpc1
+  run_bounded 30s docker start "$container"
+  probe wait
+  probe rotate frpc1
+  probe wait
+  echo 'PASS: agent enrollment, disconnect/reconnect, panel restart and agent kill/restart; rotation request accepted only'
+  exit 0
+fi
 run_bounded 90s "${D[@]}" up -d panel
 run_bounded 480s "${D[@]}" run --rm probe
 if [[ $E2E_SUITE == auth ]]; then

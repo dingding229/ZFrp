@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../../.."
 [[ $ZFRP_TEST_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || exit 2
 ref=${1:-HEAD}
 suite=${2:-auth}
-[[ $suite == auth || $suite == enrollment ]] || { echo 'suite must be auth or enrollment' >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents ]] || { echo 'suite must be auth, enrollment or agents' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$ref" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
