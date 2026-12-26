@@ -5,10 +5,12 @@ import { operations } from './operations.mjs'
 import { offlineFlow } from './offline.mjs'
 import { controls } from './controls.mjs'
 import { deletes } from './deletes.mjs'
+import { matrix } from './matrix.mjs'
 
 // The host-side fixture waits for these UI-created one-time codes and only
 // then starts the real agents; it never creates or substitutes enrollments.
-export async function fullFlow(page, context, secrets) {
+export async function fullFlow(page, context, secrets, clipboardPage) {
+  const readClipboard = async () => { await clipboardPage.bringToFront(); const value = await clipboardPage.evaluate(() => navigator.clipboard.readText()); await page.bringToFront(); return value }
   const base = process.env.E2E_BASE_URL
   const url = path => new URL(path, base).href
   const choice = async (label, text) => {
@@ -26,6 +28,14 @@ export async function fullFlow(page, context, secrets) {
     const code = (await page.locator('.enroll-result .cmd-pre').first().innerText()).trim()
     expect(code).toMatch(/^[A-Za-z0-9]+$/)
     secrets.push(code)
+    if (clipboardPage && role === 'frps') {
+      expect(await page.evaluate(() => isSecureContext)).toBe(false)
+      const block = page.locator('.cmd-block').filter({ has: page.getByRole('button', { name: '复制安装命令' }) })
+      const expected = (await block.locator('pre').innerText()).trim()
+      await block.getByRole('button', { name: '复制安装命令' }).click()
+      expect((await readClipboard()).trim()).toBe(expected)
+      console.log('matrix: install command copied through HTTP fallback')
+    }
     await page.getByRole('button', { name: '我已复制，关闭' }).click()
     return code
   }
@@ -81,6 +91,12 @@ export async function fullFlow(page, context, secrets) {
   await page.getByRole('button', { name: '创建隧道', exact: true }).click()
   await expect.poll(async () => (await get('/tunnels'))?.items?.find(x => x.name === 'ui-http'), { timeout: 30000 }).toBeTruthy()
   await expect(page.getByText(/ui\.t1\.invalid:18080/).first()).toBeVisible()
+  if (clipboardPage) {
+    const button = page.getByRole('button', { name: '复制访问地址' }).first()
+    await button.click()
+    expect(await readClipboard()).toContain('ui.t1.invalid:18080')
+    console.log('matrix: access address copied through HTTP fallback')
+  }
   const remote = await context.newPage()
   try {
     await expect.poll(async () => {
@@ -91,6 +107,7 @@ export async function fullFlow(page, context, secrets) {
     }, { timeout: 180000, intervals: [2000] }).toBe(true)
   } finally { await remote.close() }
   await expect.poll(async () => (await get('/tunnels'))?.items?.find(x => x.name === 'ui-http')?.sync?.status, { timeout: 120000 }).toBe('synced')
+  if (process.env.E2E_MATRIX === '1') await matrix(page, context, get, Number(process.env.E2E_WIDTH))
   if (process.env.E2E_CONTROLS === '1') await controls(page, context, get)
   if (process.env.E2E_DELETES === '1') await deletes(page, context, get)
   if (process.env.E2E_OPERATIONS === '1') await operations(page, context, get)

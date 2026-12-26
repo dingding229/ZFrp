@@ -1,0 +1,98 @@
+import { expect } from '@playwright/test'
+import { lookup } from 'node:dns/promises'
+
+export async function matrix(page, context, get, width) {
+  const url = path => new URL(path, process.env.E2E_BASE_URL).href
+  const row = () => page.locator('tr, .mobile-card').filter({ hasText: 'ui-http' }).first()
+  const fits = async () => expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1)
+  console.log('matrix: navigation, theme and layout')
+  await page.goto(url('/tunnels'))
+  if (width === 1440) {
+    const sider = page.locator('.app-sider')
+    const full = await sider.boundingBox()
+    await page.locator('.n-layout-toggle-button').click()
+    await expect.poll(async () => (await sider.boundingBox()).width).toBeLessThan(full.width)
+    await page.locator('.n-layout-toggle-button').click()
+    await expect.poll(async () => (await sider.boundingBox()).width).toBeGreaterThan(200)
+  } else {
+    await page.getByRole('button', { name: '打开导航菜单' }).click()
+    await expect(page.getByRole('navigation', { name: '移动端主导航' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('navigation', { name: '移动端主导航' })).not.toBeVisible()
+  }
+  for (const [path, text] of [['/', '总览'], ['/frps', '服务端'], ['/devices', '设备'], ['/tunnels', '隧道'], ['/stats', '流量'], ['/logs', '日志'], ['/alerts', '告警'], ['/releases', 'frp 版本'], ['/backups', '备份'], ['/settings', '设置']]) {
+    if (width === 360) await page.getByRole('button', { name: '打开导航菜单' }).click()
+    const nav = page.getByRole('navigation', { name: width === 360 ? '移动端主导航' : '主导航' })
+    const link = nav.getByRole('link', { name: text, exact: true })
+    await link.focus(); await page.keyboard.press('Enter')
+    await expect.poll(() => new URL(page.url()).pathname).toBe(path)
+    if (width === 360) await expect(nav).not.toBeVisible()
+    await fits()
+  }
+  for (const target of ['dark', 'light']) {
+    const button = page.getByRole('button', { name: target === 'dark' ? '切换到深色模式' : '切换到浅色模式' })
+    if (await button.count()) await button.click()
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('zfrp:theme'))).toBe(target)
+    await page.reload()
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('zfrp:theme'))).toBe(target)
+    await fits()
+  }
+  if (width === 360) {
+    for (const path of ['/frps', '/devices', '/tunnels']) {
+      await page.goto(url(path)); await expect(page.locator('.mobile-card').first()).toBeVisible(); await fits()
+    }
+  }
+  console.log('matrix: eight tunnel forms')
+  await page.goto(url('/tunnels'))
+  await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
+  const typeItem = page.locator('.n-form-item').filter({ hasText: '隧道类型（type）' })
+  const types = [
+    ['TCP', true, false, false], ['UDP', true, false, false], ['HTTP', false, true, false],
+    ['HTTPS', false, true, false], ['TCPMux', false, true, false], ['STCP', false, false, true],
+    ['SUDP', false, false, true], ['XTCP', false, false, true],
+  ]
+  for (const [type, port, domain, secret] of types) {
+    await typeItem.locator('.n-base-selection').click()
+    await page.locator('.n-base-select-option').filter({ has: page.getByText(type, { exact: true }) }).first().click()
+    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret]]) {
+      const item = page.locator('.n-form-item').filter({ hasText: label })
+      if (present) await expect(item).toBeVisible(); else await expect(item).toHaveCount(0)
+    }
+    await expect(page.getByPlaceholder('127.0.0.1')).toBeVisible()
+    await expect(page.getByPlaceholder('例如 22 / 8080')).toBeVisible()
+  }
+  await page.getByRole('button', { name: '取消', exact: true }).last().click()
+  // Real conflict against an existing TCP port, before attempting save.
+  await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
+  await page.getByPlaceholder('例如：办公室 SSH / NAS Web').fill('matrix-tcp')
+  await page.getByPlaceholder('127.0.0.1').fill((await lookup('target')).address)
+  await page.getByPlaceholder('例如 22 / 8080').fill('9001')
+  await page.getByPlaceholder('留空自动分配').fill('12007')
+  await page.getByRole('button', { name: '创建隧道', exact: true }).click()
+  await expect.poll(async () => (await get('/tunnels'))?.items?.some(x => x.name === 'matrix-tcp')).toBe(true)
+  await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
+  await page.getByPlaceholder('例如：办公室 SSH / NAS Web').fill('matrix-conflict')
+  await page.getByPlaceholder('127.0.0.1').fill((await lookup('target')).address)
+  await page.getByPlaceholder('例如 22 / 8080').fill('9001')
+  await page.getByPlaceholder('留空自动分配').fill('12007')
+  await page.getByRole('button', { name: '检查冲突', exact: true }).click()
+  await expect(page.getByText('检测到配置冲突')).toBeVisible()
+  await page.getByRole('button', { name: '取消', exact: true }).last().click()
+  console.log('matrix: TCP conflict checked')
+  // Explicit UI-only response injection; the live server and agent state are
+  // unchanged, so this tests rendering rather than deployment semantics.
+  let injected
+  await page.route('**/api/v1/tunnels?*', async route => {
+    const response = await route.fetch()
+    const body = await response.json()
+    body.items = body.items.map(t => t.name === 'ui-http' ? { ...t, status: injected.status, status_error: injected.status === 'error' ? 'matrix-tunnel-error' : '', sync: { ...t.sync, status: injected.sync, error: injected.sync === 'failed' ? 'matrix-deploy-error' : '' } } : t)
+    await route.fulfill({ response, json: body })
+  })
+  for (const [sync, status, label] of [['pending', 'waiting', '已保存'], ['applying', 'waiting', '下发中'], ['synced', 'running', '已生效'], ['failed', 'waiting', '下发失败'], ['synced', 'error', '隧道错误']]) {
+    injected = { sync, status }
+    await page.goto(url('/tunnels'))
+    await expect(row().getByText(label, { exact: true })).toBeVisible()
+  }
+  await page.unroute('**/api/v1/tunnels?*')
+  console.log('matrix: five statuses rendered with intercepted responses')
+}

@@ -1,6 +1,7 @@
 // Fresh isolated panel for each viewport. No credentials are printed.
 import { test, expect } from '@playwright/test'
 import { createHmac } from 'node:crypto'
+import { createServer } from 'node:http'
 import { fullFlow } from './full-flow.mjs'
 
 test.setTimeout(900000)
@@ -35,6 +36,15 @@ async function fits(page) {
 test('fresh setup, two-factor login and session return without secret leakage', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width, height: 900 } })
   const page = await context.newPage()
+  let clipboardServer, clipboardPage
+  if (process.env.E2E_MATRIX === '1') {
+    clipboardServer = createServer((req, res) => { res.end('clipboard reader') })
+    await new Promise(resolve => clipboardServer.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${clipboardServer.address().port}`
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
+    clipboardPage = await context.newPage()
+    await clipboardPage.goto(origin)
+  }
   page.setDefaultTimeout(15000)
   const visible = []
   const secrets = [setup, password]
@@ -85,7 +95,7 @@ test('fresh setup, two-factor login and session return without secret leakage', 
     await expect.poll(() => new URL(page.url()).pathname).toBe('/tunnels')
     expect(await page.evaluate(async () => (await fetch('/api/v1/auth/me')).status)).toBe(200)
     await fits(page)
-    if (process.env.E2E_FULL === '1') { console.log('browser: starting device flow'); await fullFlow(page, context, secrets) }
+    if (process.env.E2E_FULL === '1') { console.log('browser: starting device flow'); await fullFlow(page, context, secrets, clipboardPage) }
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage }, url: location.href }))
     for (const secretValue of secrets) {
       expect(storage.includes(secretValue), 'secret in URL or browser storage').toBe(false)
@@ -98,6 +108,7 @@ test('fresh setup, two-factor login and session return without secret leakage', 
     console.log('browser diagnostic errors:', sanitize(visible.slice(-10).join(' | ')))
     throw error
   } finally {
+    if (clipboardServer) await new Promise(resolve => clipboardServer.close(resolve))
     await context.close()
   }
 })
