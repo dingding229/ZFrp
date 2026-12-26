@@ -8,6 +8,8 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/alert"
 	"github.com/dingding229/ZFrp/backend/internal/backup"
 	"github.com/dingding229/ZFrp/backend/internal/instance"
+	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/overview"
 	"github.com/dingding229/ZFrp/backend/internal/release"
 )
 
@@ -66,5 +68,19 @@ func backupAlertSource(read func(context.Context) (*backup.Outcome, error)) func
 			return nil, err
 		}
 		return []alert.Outcome{{ID: v.ID, Status: v.Status, Sequence: v.Sequence, FinishedAt: v.FinishedAt}}, nil
+	}
+}
+
+func overviewEvents(read func(context.Context, int) ([]node.Event, error)) func(context.Context, int) ([]overview.Event, error) {
+	return func(ctx context.Context, limit int) ([]overview.Event, error) {
+		rows, err := read(ctx, limit)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]overview.Event, len(rows))
+		for i, v := range rows {
+			out[i] = overview.Event(v)
+		}
+		return out, nil
 	}
 }

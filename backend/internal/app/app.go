@@ -49,6 +49,7 @@ type Runner interface {
 
 // Run 运行面板直到 ctx 取消。
 func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
+	startedAt := time.Now()
 	hooks, err := restoreHooks()
 	if err != nil {
 		return err
@@ -93,7 +94,7 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	adminAuth, agentAuth, modules, err := build(cfg, log, db, box, hooks, func() { cancel(ErrRestart) })
+	adminAuth, agentAuth, modules, err := build(cfg, log, db, box, startedAt, hooks, func() { cancel(ErrRestart) })
 	if err != nil {
 		return err
 	}
@@ -146,7 +147,10 @@ var (
 )
 
 // build 按依赖顺序创建模块。依赖方向见 docs/architecture.md。
-func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, hooks backup.RestoreHooks, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module, error) {
+func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, startedAt time.Time, hooks backup.RestoreHooks, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module, error) {
+	if err := validateRestoreHooks(hooks); err != nil {
+		return nil, nil, nil, err
+	}
 	bus := events.NewBus()
 	l := func(name string) *slog.Logger { return log.With("module", name) }
 
@@ -180,7 +184,8 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, h
 		Deployments: mapSource(in.LatestDeployments, deploymentAlert), Backups: backupAlertSource(ba.LatestOutcome),
 		Upgrades: mapSource(re.UpgradeOutcomes, upgradeAlert)})
 	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, Sessions: au, PublicURL: cfg.PublicURL})
-	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al})
+	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al,
+		Location: se, Schema: db, StartedAt: startedAt, Events: overviewEvents(no.RecentEvents)})
 
 	in.RegisterRenderer(protocol.KindFRPS, fs)
 	in.RegisterRenderer(protocol.KindFRPC, fc)

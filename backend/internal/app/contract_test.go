@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/config"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -59,7 +60,7 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, modules, err := build(config.Server{}, slog.New(slog.DiscardHandler), nil, nil, hooks, func() {})
+	_, _, modules, err := build(config.Server{}, slog.New(slog.DiscardHandler), nil, nil, time.Time{}, hooks, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
