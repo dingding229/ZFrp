@@ -343,3 +343,39 @@ func TestReadLimit(t *testing.T) {
 		t.Fatalf("oversized frame not rejected: %v", err)
 	}
 }
+
+func TestLogQueueReservesControlFramesAndBytes(t *testing.T) {
+	m := New(Deps{})
+	c := &client{module: m, out: make(chan outgoing, outboundLength), slow: make(chan struct{}, 1)}
+	for i := 0; i < queueLength; i++ {
+		c.send(message{Type: "event", Data: []byte("{}")}, nil)
+	}
+	for i := 0; i < maxTopics; i++ {
+		c.send(errorMessage("logs:ins", "req", apierr.Validation()), nil)
+	}
+	if len(c.out) != outboundLength || len(c.slow) != 0 {
+		t.Fatalf("no room for a valid control burst: %d", len(c.out))
+	}
+	for len(c.out) > 0 {
+		c.release(<-c.out)
+	}
+	if c.queued.Load() != 0 || m.queued.Load() != 0 {
+		t.Fatal("queue reservation leaked")
+	}
+	for i := 0; i <= clientQueueBytes/maxChunk; i++ {
+		c.send(message{Type: "event", Data: make([]byte, maxChunk)}, nil)
+	}
+	if c.queued.Load() != clientQueueBytes || len(c.slow) != 1 {
+		t.Fatal("byte limit was not enforced")
+	}
+	for len(c.out) > 0 {
+		c.release(<-c.out)
+	}
+	// Reserve capacity on behalf of other clients and check global rejection
+	// rolls back this client's reservation.
+	m.queued.Store(globalQueueBytes)
+	c.send(message{Type: "event", Data: []byte("{}")}, nil)
+	if c.queued.Load() != 0 || c.chunks.Load() != 0 || len(c.out) != 0 || m.queued.Load() != globalQueueBytes {
+		t.Fatal("global byte limit was not enforced")
+	}
+}

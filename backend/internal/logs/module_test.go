@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
@@ -40,11 +41,14 @@ type gateway struct {
 	calls     chan call
 	connected node.ConnectHandler
 	chunk     node.MessageHandler
+	ended     node.MessageHandler
 }
 
 func (g *gateway) Handle(t protocol.Type, f node.MessageHandler) {
 	if t == protocol.TypeLogChunk {
 		g.chunk = f
+	} else if t == protocol.TypeLogsEnded {
+		g.ended = f
 	}
 }
 func (g *gateway) OnConnect(f node.ConnectHandler) { g.connected = f }
@@ -141,6 +145,10 @@ func TestSharedBarrierAndReconnect(t *testing.T) {
 	if err := g.connected(t.Context(), "node-one", protocol.Hello{}); err != nil {
 		t.Fatal(err)
 	}
+	oldUnsub := take(t, g.calls)
+	if oldUnsub.t != protocol.TypeLogsUnsubscribe || oldUnsub.data.(protocol.LogsUnsubscribe).SubscriptionID != id1 {
+		t.Fatal(oldUnsub)
+	}
 	call2 := take(t, g.calls)
 	id2 := call2.data.(protocol.LogsSubscribe).SubscriptionID
 	if id1 == id2 {
@@ -148,6 +156,11 @@ func TestSharedBarrierAndReconnect(t *testing.T) {
 	}
 	stopA()
 	logFrame(t, g, id1, "node-one", "stale")
+	stale := take(t, g.calls)
+	if stale.t != protocol.TypeLogsUnsubscribe || stale.data.(protocol.LogsUnsubscribe).SubscriptionID != id1 {
+		t.Fatal(stale)
+	}
+	logFrame(t, g, id1, "node-one", "stale again")
 	logFrame(t, g, id2, "node-one", "new epoch")
 	call2.reply <- answer{}
 	for _, dest := range []chan realtime.LogNotice{b, c} {
@@ -306,5 +319,84 @@ func TestPanelHeapUnderSustainedIngress(t *testing.T) {
 	t.Logf("%d rows, %.0f rows/s, base heap %d bytes, heap at 0.4/0.8/1.2/1.6s %v bytes, pending %d bytes, dropped %d", devices*rounds*linesPerChunk, float64(devices*rounds*linesPerChunk)/elapsed.Seconds(), baseline, samples, total, dropped)
 	if dropped == 0 || samples[3] > baseline+devices*maxPendingBytes+(2<<20) || samples[3] > samples[2]+(1<<20) {
 		t.Fatal("pending queue did not plateau")
+	}
+}
+
+func TestReconnectDuringSubscribeAndEnded(t *testing.T) {
+	m, g := fixture(t)
+	notices := make(chan realtime.LogNotice, 8)
+	stop, err := m.StreamLogs(t.Context(), "ins", func(n realtime.LogNotice) { notices <- n })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	old := take(t, g.calls)
+	if err = g.connected(t.Context(), "node-one", protocol.Hello{}); err != nil {
+		t.Fatal(err)
+	}
+	old.reply <- answer{}
+	unsub := take(t, g.calls)
+	if unsub.t != protocol.TypeLogsUnsubscribe || unsub.data.(protocol.LogsUnsubscribe).SubscriptionID != old.data.(protocol.LogsSubscribe).SubscriptionID {
+		t.Fatal(unsub)
+	}
+	sub := take(t, g.calls)
+	sub.reply <- answer{}
+	if !take(t, notices).Ready {
+		t.Fatal("new subscription not ready")
+	}
+	ended := protocol.LogsEnded{SubscriptionID: sub.data.(protocol.LogsSubscribe).SubscriptionID, Code: protocol.LogsReadFailed}
+	e, err := protocol.NewEnvelope("ended", protocol.TypeLogsEnded, "", ended)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = g.ended(t.Context(), "other-node", e); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case n := <-notices:
+		t.Fatal(n)
+	default:
+	}
+	if err = g.ended(t.Context(), "node-one", e); err != nil {
+		t.Fatal(err)
+	}
+	if got := apierr.From(take(t, notices).Err); got.Code != protocol.LogsReadFailed {
+		t.Fatal(got)
+	}
+}
+
+func TestHistoryCancelAndPerInstanceAdmission(t *testing.T) {
+	m, g := fixture(t)
+	request := func(ctx context.Context, id string) *http.Request {
+		r := httptest.NewRequest("GET", "/instances/"+id+"/logs", nil).WithContext(ctx)
+		r.SetPathValue("id", id)
+		return r
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- m.query(httptest.NewRecorder(), request(ctx, "first")) }()
+	take(t, g.calls) // first instance's query remains outstanding
+	if err := m.query(httptest.NewRecorder(), request(t.Context(), "first")); apierr.From(err).Status != 429 {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	w := httptest.NewRecorder()
+	go func() { second <- m.query(w, request(t.Context(), "second")) }()
+	other := take(t, g.calls)
+	if other.data.(protocol.LogsQuery).InstanceID != "second" {
+		t.Fatal(other)
+	}
+	e, err := protocol.NewEnvelope("msg", protocol.TypeResult, "cmd", protocol.LogsResult{Lines: []protocol.LogLine{}, NextCursor: "older"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.reply <- answer{envelope: e}
+	if err = take(t, second); err != nil || !strings.Contains(w.Body.String(), `"next_cursor":"older"`) || !strings.Contains(w.Body.String(), `"lines":[]`) {
+		t.Fatal(err, w.Body.String())
+	}
+	cancel()
+	if err = take(t, done); err == nil {
+		t.Fatal("cancellation did not reach gateway call")
 	}
 }

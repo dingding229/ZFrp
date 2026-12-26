@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -38,12 +39,16 @@ type Deps struct {
 
 type Module struct {
 	Deps
-	mu      sync.Mutex
-	wired   bool
-	running int
-	history chan struct{}
-	active  map[string]*stream
-	byID    map[string]*stream
+	mu           sync.Mutex
+	wired        bool
+	running      int
+	history      chan struct{}
+	querying     map[string]struct{}
+	active       map[string]*stream
+	byID         map[string]*stream
+	unknown      map[string]time.Time
+	unknownSlots chan struct{}
+	lastInvalid  time.Time
 }
 
 const (
@@ -70,7 +75,7 @@ type listener struct{ notify func(realtime.LogNotice) }
 var _ realtime.LogStreamer = (*Module)(nil)
 
 func New(d Deps) *Module {
-	return &Module{Deps: d, history: make(chan struct{}, 16), active: make(map[string]*stream), byID: make(map[string]*stream)}
+	return &Module{Deps: d, history: make(chan struct{}, 16), querying: make(map[string]struct{}), active: make(map[string]*stream), byID: make(map[string]*stream), unknown: make(map[string]time.Time), unknownSlots: make(chan struct{}, 8)}
 }
 
 // WireGateway is called once by app before starting gateway or HTTP handling.
@@ -84,6 +89,7 @@ func (m *Module) WireGateway() error {
 		return nil
 	}
 	m.Gateway.Handle(protocol.TypeLogChunk, m.onChunk)
+	m.Gateway.Handle(protocol.TypeLogsEnded, m.onEnded)
 	m.Gateway.OnConnect(m.onConnect)
 	m.wired = true
 	return nil
@@ -178,6 +184,14 @@ func (m *Module) query(w http.ResponseWriter, r *http.Request) error {
 	default:
 		return apierr.New(429, "rate_limited", "查询过多")
 	}
+	m.mu.Lock()
+	if _, busy := m.querying[q.InstanceID]; busy {
+		m.mu.Unlock()
+		return apierr.New(429, "rate_limited", "该实例的日志查询仍在进行")
+	}
+	m.querying[q.InstanceID] = struct{}{}
+	m.mu.Unlock()
+	defer func() { m.mu.Lock(); delete(m.querying, q.InstanceID); m.mu.Unlock() }()
 	in, err := m.locate(r.Context(), q.InstanceID)
 	if err != nil {
 		return err
@@ -346,10 +360,10 @@ func (m *Module) run(s *stream) {
 		}
 		closed := s.closed
 		m.mu.Unlock()
-		// If the epoch changed, the previous device session no longer exists.
-		// Otherwise clean up even after a timeout: the device may have subscribed.
+		// A new connection can accept the command before OnConnect bumps the
+		// epoch. Clean up the old ID even after a timeout or generation change.
+		m.unsubscribe(s.node, subID)
 		if closed {
-			_, _ = m.call(context.Background(), s.node, protocol.TypeLogsUnsubscribe, protocol.LogsUnsubscribe{SubscriptionID: subID})
 			return
 		}
 	}
@@ -361,22 +375,92 @@ func (s *stream) broadcast(payload json.RawMessage) {
 	}
 }
 
+func (m *Module) unsubscribe(nodeID, subID string) {
+	_, _ = m.call(context.Background(), nodeID, protocol.TypeLogsUnsubscribe, protocol.LogsUnsubscribe{SubscriptionID: subID})
+}
+
+// Called under mu. Recovery is bounded per node, globally, and does not block
+// the gateway reader: the unsubscription result is read on that same path.
+func (m *Module) unknownChunk(nodeID, subID string) {
+	if !strings.HasPrefix(subID, "sub_") || len(subID) > 128 {
+		return
+	}
+	now := time.Now()
+	if now.Before(m.unknown[nodeID]) {
+		return
+	}
+	for n, until := range m.unknown {
+		if !now.Before(until) {
+			delete(m.unknown, n)
+		}
+	}
+	if len(m.unknown) >= maxStreams {
+		return
+	}
+	select {
+	case m.unknownSlots <- struct{}{}:
+		m.unknown[nodeID] = now.Add(time.Second)
+		go func() { defer func() { <-m.unknownSlots }(); m.unsubscribe(nodeID, subID) }()
+	default:
+	}
+}
+func (m *Module) invalidChunk() {
+	m.mu.Lock()
+	if m.Log == nil || time.Since(m.lastInvalid) < time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.lastInvalid = time.Now()
+	m.mu.Unlock()
+	m.Log.Warn("discarded malformed or oversized agent log chunk")
+}
+
+func (m *Module) onEnded(_ context.Context, nodeID string, e protocol.Envelope) error {
+	if len(e.Payload) > 1024 {
+		return nil
+	}
+	ended, err := protocol.Decode[protocol.LogsEnded](e)
+	if err != nil || ended.Code != protocol.LogsReadFailed {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.byID[ended.SubscriptionID]
+	if s == nil || s.node != nodeID {
+		return nil
+	}
+	err = apierr.New(502, protocol.LogsReadFailed, "设备持续无法读取日志，已停止订阅")
+	for l := range s.listeners {
+		l.notify(realtime.LogNotice{Err: err})
+	}
+	clear(s.listeners)
+	m.close(s)
+	return nil
+}
+
 func (m *Module) onChunk(_ context.Context, nodeID string, e protocol.Envelope) error {
 	if len(e.Payload) > maxChunkBytes {
+		m.invalidChunk()
 		return nil
 	}
 	c, err := protocol.Decode[protocol.LogChunk](e)
-	if err != nil || len(c.Lines) > 200 || c.Dropped < 0 || !validLines(c.Lines) {
+	if err != nil || c.SubscriptionID == "" || len(c.SubscriptionID) > 128 || len(c.Lines) > 200 || c.Dropped < 0 || !validLines(c.Lines) {
+		m.invalidChunk()
 		return nil
 	}
 	p, err := json.Marshal(publicChunk{publicLines(c.Lines), c.Dropped})
 	if err != nil || len(p) > maxChunkBytes {
+		m.invalidChunk()
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.byID[c.SubscriptionID]
-	if s == nil || s.node != nodeID {
+	if s == nil {
+		m.unknownChunk(nodeID, c.SubscriptionID)
+		return nil
+	}
+	if s.node != nodeID {
 		return nil
 	}
 	if s.ready {

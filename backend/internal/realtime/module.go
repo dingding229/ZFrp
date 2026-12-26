@@ -55,6 +55,9 @@ const (
 	maxMessage            = 16 << 10
 	maxChunk              = 256 << 10
 	queueLength           = 16
+	outboundLength        = queueLength + maxTopics
+	clientQueueBytes      = 512 << 10
+	globalQueueBytes      = 16 << 20
 	writeTimeout          = 5 * time.Second
 )
 
@@ -65,6 +68,7 @@ type Module struct {
 	total    int
 	sessions map[string]usage
 	interval time.Duration
+	queued   atomic.Int64
 }
 
 func New(d Deps) *Module {
@@ -162,7 +166,7 @@ func (m *Module) connect(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(maxMessage)
-	c := &client{module: m, sid: sid, out: make(chan outgoing, queueLength), slow: make(chan struct{}, 1), topics: make(map[string]*subscription)}
+	c := &client{module: m, sid: sid, out: make(chan outgoing, outboundLength), slow: make(chan struct{}, 1), topics: make(map[string]*subscription)}
 	c.serve(r.Context(), ws)
 	return nil
 }
@@ -194,6 +198,7 @@ type message struct {
 type outgoing struct {
 	message
 	guard *subscription
+	bytes int64
 }
 type subscription struct {
 	active    atomic.Bool
@@ -208,21 +213,67 @@ type client struct {
 	slow   chan struct{}
 	mu     sync.Mutex
 	topics map[string]*subscription
+	queued atomic.Int64
+	chunks atomic.Int32
 }
 
+func reserve(counter *atomic.Int64, n, max int64) bool {
+	for {
+		old := counter.Load()
+		if n > max-old {
+			return false
+		}
+		if counter.CompareAndSwap(old, old+n) {
+			return true
+		}
+	}
+}
 func (c *client) send(m message, s *subscription) {
 	if s != nil && !s.active.Load() {
 		return
 	}
-	if len(m.Data) > maxChunk {
+	n := int64(len(m.Data))
+	if n > maxChunk {
 		c.overloaded()
 		return
 	}
+	q := outgoing{message: m, guard: s, bytes: n}
+	if n != 0 {
+		// Keep space for a whole subscribe request's acknowledgements, in the
+		// same FIFO as data so control messages never reorder a subscription.
+		if c.chunks.Add(1) > queueLength {
+			c.chunks.Add(-1)
+			c.overloaded()
+			return
+		}
+		if !reserve(&c.queued, n, clientQueueBytes) {
+			c.chunks.Add(-1)
+			c.overloaded()
+			return
+		}
+		if c.module != nil && !reserve(&c.module.queued, n, globalQueueBytes) {
+			c.queued.Add(-n)
+			c.chunks.Add(-1)
+			c.overloaded()
+			return
+		}
+	}
 	select {
-	case c.out <- outgoing{m, s}:
+	case c.out <- q:
 	default:
+		c.release(q)
 		c.overloaded()
 	}
+}
+func (c *client) release(q outgoing) {
+	if q.bytes == 0 {
+		return
+	}
+	c.queued.Add(-q.bytes)
+	if c.module != nil {
+		c.module.queued.Add(-q.bytes)
+	}
+	c.chunks.Add(-1)
 }
 func (c *client) overloaded() {
 	select {
@@ -251,7 +302,19 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() { defer close(done); defer c.clear(); c.read(ctx, ws) }()
-	defer func() { cancel(); ws.CloseNow(); <-done }()
+	defer func() {
+		cancel()
+		ws.CloseNow()
+		<-done
+		for {
+			select {
+			case q := <-c.out:
+				c.release(q)
+			default:
+				return
+			}
+		}
+	}()
 	var bus <-chan events.Event
 	var sub *events.Subscription
 	if c.module.Bus != nil {
@@ -262,6 +325,8 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 	tick := time.NewTicker(c.module.interval)
 	defer tick.Stop()
 	var dropped int64
+	pingDone := make(chan error, 1)
+	pingRunning := false
 	for {
 		// Never let an always-ready outbound queue starve a detected overload.
 		select {
@@ -280,9 +345,12 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 			return
 		case q := <-c.out:
 			if q.guard != nil && !q.guard.active.Load() {
+				c.release(q)
 				continue
 			}
-			if write(ctx, ws, q.message) != nil {
+			err := write(ctx, ws, q.message)
+			c.release(q)
+			if err != nil {
 				return
 			}
 			if q.guard != nil && q.Type == "error" {
@@ -314,9 +382,16 @@ func (c *client) serve(parent context.Context, ws *websocket.Conn) {
 				ws.Close(4401, "session expired or revoked")
 				return
 			}
-			pctx, end := context.WithTimeout(ctx, writeTimeout)
-			err = ws.Ping(pctx)
-			end()
+			if !pingRunning {
+				pingRunning = true
+				go func() {
+					pctx, end := context.WithTimeout(ctx, writeTimeout)
+					defer end()
+					pingDone <- ws.Ping(pctx)
+				}()
+			}
+		case err := <-pingDone:
+			pingRunning = false
 			if err != nil {
 				return
 			}
