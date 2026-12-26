@@ -50,6 +50,7 @@ func (c *frpComponent) Register(l *link.Link) {
 	c.link = l
 	l.Capability(string(protocol.KindFRPS), string(protocol.KindFRPC))
 	l.Reports(c.supervisor.Reports)
+	registerLogs(l, c.supervisor)
 	types := []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove}
 	if c.supervisor.SupportsUpgrade() {
 		l.Capability(protocol.CapUpgrade)

@@ -212,7 +212,9 @@ func testFrpStatusDuringWelcome(t *testing.T, sendWelcome bool) {
 		t.Fatal(err)
 	}
 	c := components[0].(*frpComponent)
-	c.Register(l)
+	for _, component := range components {
+		component.Register(l)
+	}
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, log, l, components, false) }()
 	defer func() {

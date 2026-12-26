@@ -281,6 +281,11 @@ func (m *Module) revisionContent(ctx context.Context, q store.Querier, id string
 	return c, json.Unmarshal(raw, &c)
 }
 
+func (r row) canReuseAsset() bool {
+	return !r.restored && r.control == "" && r.DesiredState == protocol.DesiredRunning &&
+		r.ActualState == string(protocol.StateRunning) && r.ActualVersion == r.DesiredVersion && r.AppliedRevision > 0
+}
+
 // resolve 取得下载地址与官方校验值。版本管理尚未实现时，使用内置的基准版本。
 func (m *Module) resolve(ctx context.Context, version string, n node.Node) (protocol.Asset, error) {
 	if n.OS == "" || n.Arch == "" {

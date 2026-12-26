@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,6 +44,8 @@ type instance struct {
 	retryAt time.Time // 下次允许自动启动的时间
 	notes   []protocol.Event
 	wake    chan struct{}
+
+	logSecrets atomic.Pointer[[]string] // immutable snapshots for log readers
 
 	// mu 只保护快照，绝不在持有时做耗时操作。
 	mu       sync.Mutex
@@ -135,6 +138,9 @@ func (i *instance) create(t tombstone) error {
 func (i *instance) load() error {
 	if err := readJSON(i.path("state.json"), &i.st); err != nil {
 		return err
+	}
+	if err := i.rememberLogSecrets(source{}, endpoint{}); err != nil {
+		i.s.Log.Warn("无法登记历史日志凭据", "instance", i.id, "error", err)
 	}
 	for _, d := range []string{"candidate", trashPrefix + "current", trashPrefix + "previous"} {
 		if err := os.RemoveAll(i.path(d)); err != nil {
@@ -597,6 +603,12 @@ func (i *instance) leave() error {
 func (i *instance) writeConfig(dir, tokenDir string, src source, admin endpoint) error {
 	raw, err := src.render(admin, i.path(tokenDir, "token"), i.logPath())
 	if err != nil {
+		return err
+	}
+	if dir == "candidate" {
+		admin = endpoint{} // verify 使用占位口令，从不用于已启动的进程。
+	}
+	if err := i.rememberLogSecrets(src, admin); err != nil {
 		return err
 	}
 	return writeFile(i.path(dir, "config.json"), raw)

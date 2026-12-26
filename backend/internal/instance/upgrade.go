@@ -103,7 +103,7 @@ func validAssetPin(pin string) bool {
 
 // currentPin 只接受设备已证明正在运行的修订。历史修订无 SHA 时不能走隔离例外。
 func (m *Module) currentPin(ctx context.Context, q store.Querier, r row) (string, error) {
-	if r.ActualState != string(protocol.StateRunning) || r.ActualVersion != r.DesiredVersion || r.AppliedRevision <= 0 {
+	if !r.canReuseAsset() {
 		return "", nil
 	}
 	var ver string
