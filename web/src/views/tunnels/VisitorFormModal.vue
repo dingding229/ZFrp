@@ -299,6 +299,7 @@ async function handleSubmit() {
         emit('update:show', false)
         return
       }
+      // schema.d.ts 中 VisitorPatch 为 VisitorFields & Record<string, never>，此处断言用于发送真实部分更新
       saved = await unwrap(
         api.PATCH('/visitors/{id}', {
           params: { path: { id: e.id } },

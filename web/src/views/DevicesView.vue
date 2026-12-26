@@ -86,6 +86,8 @@ const nodeFilters = reactive({
 // frpc 与 frps 状态
 const frpcLoading = ref(false)
 const frpcError = ref<unknown>(null)
+const frpcLoaded = ref(false)
+const frpsLoaded = ref(false)
 const frpcList = ref<Frpc[]>([])
 const frpsList = ref<Frps[]>([])
 
@@ -269,13 +271,19 @@ async function loadFrpcAndFrps() {
   frpcLoading.value = true
   frpcError.value = null
   try {
-    const [frpcRes, frpsRes] = await Promise.all([
+    const [frpcRes, frpsOutcome] = await Promise.all([
       unwrap(api.GET('/frpc')),
-      unwrap(api.GET('/frps')).catch(() => ({ items: [] as Frps[] })),
+      Promise.allSettled([unwrap(api.GET('/frps'))]).then(([res]) => res),
     ])
     if (seq !== frpcSeq) return
     frpcList.value = frpcRes.items
-    frpsList.value = frpsRes.items
+    frpcLoaded.value = true
+    if (frpsOutcome.status === 'fulfilled') {
+      frpsList.value = frpsOutcome.value.items
+      frpsLoaded.value = true
+    } else {
+      frpsLoaded.value = false
+    }
     if (frpcDetailOpen.value && selectedFrpcId.value) {
       const fresh = frpcRes.items.find((c) => c.id === selectedFrpcId.value)
       if (fresh) {
@@ -287,6 +295,7 @@ async function loadFrpcAndFrps() {
     }
   } catch (err) {
     if (seq !== frpcSeq) return
+    frpcLoaded.value = false
     frpcError.value = err
   } finally {
     if (seq === frpcSeq) frpcLoading.value = false
@@ -1632,6 +1641,7 @@ onUnmounted(() => {
       :node="selectedNode"
       :frpc-list="frpcList"
       :frps-list="frpsList"
+      :instances-known="frpcLoaded && frpsLoaded"
       :event-refresh-tick="eventRefreshTick"
       @refresh="loadAll"
       @re-enroll="(n) => openEnrollModal(n)"

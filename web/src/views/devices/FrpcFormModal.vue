@@ -241,8 +241,9 @@ function buildOptions(): FrpcOptions {
 
 const editPatchState = computed(() => {
   if (!props.editing) {
+    const emptyBody: Schemas['FrpcPatch'] = {}
     return {
-      body: {} as Schemas['FrpcPatch'],
+      body: emptyBody,
       onlyNameChanged: false,
       hasRestartChanges: false,
     }

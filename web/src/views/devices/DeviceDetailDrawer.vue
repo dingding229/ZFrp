@@ -23,10 +23,10 @@ import { useViewport } from '@/composables/useViewport'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import {
   detachNodeApi,
+  findCascadeDetachFrps,
   formatDeletingWait,
   formatDetachError,
   formatOrphanRemoveError,
-  type InstanceNameLookup,
 } from './instanceMeta'
 
 type NodeItem = Schemas['Node']
@@ -41,10 +41,12 @@ const props = withDefaults(
     node: NodeItem | null
     frpcList: Frpc[]
     frpsList?: Frps[]
+    instancesKnown?: boolean
     eventRefreshTick?: number
   }>(),
   {
     frpsList: () => [],
+    instancesKnown: false,
   },
 )
 
@@ -127,20 +129,16 @@ const deletingInstances = computed(() => [
 
 const removingOrphans = computed(() => orphans.value.filter((o) => o.removing))
 
+const cascadeDetachFrps = computed(() => {
+  if (!props.node || !props.instancesKnown) return []
+  return findCascadeDetachFrps(props.node.id, props.frpsList, props.frpcList)
+})
+
 const canDetachNode = computed(
   () =>
     Boolean(props.node && !props.node.online) &&
     (deletingInstances.value.length > 0 || removingOrphans.value.length > 0),
 )
-
-const activeInstanceLookups = computed<InstanceNameLookup[]>(() => [
-  ...nodeFrpsList.value.map((s) => ({
-    id: s.instance.id,
-    kind: 'frps' as const,
-    name: s.name ?? s.id,
-  })),
-  ...nodeFrpcList.value.map((c) => ({ id: c.instance.id, kind: 'frpc' as const, name: c.name })),
-])
 
 async function loadEvents() {
   if (!props.node) return
@@ -257,7 +255,7 @@ async function handleDetachNode() {
     await loadOrphans()
     emit('refresh')
   } catch (err) {
-    detachError.value = formatDetachError(err, activeInstanceLookups.value)
+    detachError.value = formatDetachError(err)
     if (err instanceof ApiError && err.code === 'node_online') {
       emit('refresh')
     }
@@ -729,6 +727,14 @@ async function handleRevokeCredential() {
                 </span>
                 <span class="muted">等待设备确认</span>
               </div>
+              <div v-for="s in cascadeDetachFrps" :key="`cascade-${s.id}`" class="deleting-summary-row">
+                <span>
+                  <NTag size="small" type="warning" :bordered="false">frps · 将一并解除</NTag>
+                  <strong>{{ s.name || s.id }}</strong>
+                  <span class="mono muted">（{{ s.instance.id }}）</span>
+                </span>
+                <span class="muted">可能仍在设备上运行</span>
+              </div>
             </div>
             <div>
               <NButton type="error" secondary @click="openDetachDialog">
@@ -783,7 +789,15 @@ async function handleRevokeCredential() {
     <ul class="danger-notes">
       <li>此操作<strong>不会停止设备上的 frp</strong>，也不代表设备已被清理；</li>
       <li>请随后<strong>更换相关 frps 的 token</strong>，否则该设备上的 frpc 仍能继续连接；</li>
-      <li>正在删除的实例将转为「未记录的实例」，设备以后重新接入时仍需管理员手动确认才会移除。</li>
+      <li>正在删除的实例将转为「未记录的实例」，设备以后重新接入时仍需管理员手动确认才会移除；</li>
+      <li v-if="!instancesKnown">
+        若本节点上仍有尚未删除的 frps 且其所有 frpc 都在本设备并正等待删除，解除管理会将其一并解除；<strong>它们可能仍在设备上运行</strong>，设备重新接入后同样需要手动确认移除。
+      </li>
+      <li v-else-if="cascadeDetachFrps.length > 0">
+        以下尚未删除的 frps 因全部关联 frpc 都在本设备且正等待删除，将被一并解除管理：
+        <strong>{{ cascadeDetachFrps.map((s) => s.name || s.id).join('、') }}</strong>
+        （<strong>它们可能仍在设备上运行</strong>，设备重新接入后需手动确认才会移除）。
+      </li>
     </ul>
   </ConfirmDialog>
 </template>

@@ -6,6 +6,39 @@ export interface InstanceNameLookup {
   name: string
 }
 
+export interface CascadeFrpsInput {
+  id: string
+  name?: string | null
+  node_id: string
+  instance: { deleting?: boolean }
+}
+
+export interface CascadeFrpcInput {
+  frps_id: string
+  node_id: string
+  instance: { deleting?: boolean }
+}
+
+/**
+ * 与后端 checkDetachClients 规则一致：
+ * 若本节点某台尚未标记删除的 frps 至少存在一条 frpc，且所有连接它的 frpc 都位于本节点并正等待删除，
+ * 则解除管理时会一并解除该 frps。
+ */
+export function findCascadeDetachFrps<T extends CascadeFrpsInput>(
+  nodeId: string,
+  frpsList: readonly T[],
+  frpcList: readonly CascadeFrpcInput[],
+): T[] {
+  return frpsList.filter((s) => {
+    if (s.node_id !== nodeId || s.instance.deleting) return false
+    const clients = frpcList.filter((c) => c.frps_id === s.id)
+    return (
+      clients.length > 0 &&
+      clients.every((c) => c.node_id === nodeId && Boolean(c.instance.deleting))
+    )
+  })
+}
+
 export const DELETING_TIMEOUT_SECONDS = 120
 
 export function formatDeletingWait(
@@ -59,7 +92,7 @@ export async function detachNodeApi(nodeId: string, confirmName: string): Promis
 
 export function formatDetachError(
   err: unknown,
-  activeInstances: readonly InstanceNameLookup[],
+  _activeInstances?: readonly InstanceNameLookup[],
 ): unknown {
   if (!(err instanceof ApiError)) return err
   if (err.status === 409 && err.code === 'node_online') {
@@ -71,19 +104,15 @@ export function formatDetachError(
     })
   }
   if (err.status === 409 && err.code === 'instances_active') {
-    const lookup = new Map(activeInstances.map((item) => [item.id, item]))
-    const listed = err.fields
-      .map((f) => {
-        const hit = lookup.get(f.field)
-        return hit ? `${hit.kind}「${hit.name}」（${hit.id}）` : f.field
-      })
-      .filter(Boolean)
-    const detail = listed.length > 0 ? `仍存在的实例：${listed.join('、')}` : '请先删除设备上仍在运行的 frps 或 frpc 实例'
+    // 后端 error.fields 已逐条指出阻塞解除管理的 frpc、隧道或访问端，保留原字段列表交由 ErrorAlert 逐条展示
     return new ApiError(err.status, {
       code: err.code,
       fields: err.fields,
       request_id: err.requestId,
-      message: `无法解除管理：请先删除尚未发起移除的实例后重试。${detail}`,
+      message:
+        err.fields.length > 0
+          ? '无法解除管理：请先处理以下仍存在或有依赖的实例、隧道或访问端：'
+          : err.message || '无法解除管理：请先处理阻止解除管理的实例、隧道或访问端。',
     })
   }
   return err
