@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -263,5 +264,44 @@ func TestFloodingInstanceEvictsItsOwnHistoryAndReportsDrop(t *testing.T) {
 	}
 	if len(events) != 1 || events[0].Detail["dropped"] != "2" {
 		t.Fatalf("drop reports: %+v", events)
+	}
+}
+
+func TestPruneRemovedAndPartialHelloWhenFull(t *testing.T) {
+	dir := t.TempDir()
+	q := openQueue(t, dir)
+	for i := range maxStreams {
+		if _, err := q.EnsureStream(fmt.Sprintf("server-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"server-0", "server-1"} {
+		b := batch("run", "2026-12-01", 100)
+		b.InstanceID = id
+		if err := q.Record(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := []protocol.InstanceReport{{InstanceID: "new", Kind: protocol.KindFRPS}, {InstanceID: "server-1", Kind: protocol.KindFRPS}}
+	reports, bound, err := q.PrepareHello(input)
+	if err == nil || reports[0].StreamID != "" || reports[1].StreamID == "" || len(bound) != 1 {
+		t.Fatalf("单个流超限阻塞其他流: %+v %+v %v", reports, bound, err)
+	}
+	ready, err := q.Ready(bound)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("已有流不能发送: %+v %v", ready, err)
+	}
+	if err := q.PruneRemoved(func(id string) bool { return id == "server-0" }); err != nil {
+		t.Fatal(err)
+	}
+	q = openQueue(t, dir)
+	if _, ok := q.Streams()["server-0"]; ok {
+		t.Fatal("已移除的实例仍占流位置")
+	}
+	if len(q.state.Pending) != 1 || q.state.Pending[0].Batch.InstanceID != "server-1" || !q.state.Pending[0].Offered {
+		t.Fatalf("清理影响了存续流或残留已移除流的批次: %+v", q.state.Pending)
+	}
+	if _, bound, err := q.PrepareHello(input); err != nil || len(bound) != 2 {
+		t.Fatalf("清理后仍无法宣告新流: %+v %v", bound, err)
 	}
 }

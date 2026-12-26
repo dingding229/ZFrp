@@ -189,11 +189,13 @@ func (m *Module) ingest(ctx context.Context, nodeID string, b protocol.StatsBatc
 		return err
 	})
 	if err == nil {
+		if unowned {
+			m.warnUnownedBatch(ctx, nodeID, b.InstanceID)
+		}
 		for _, w := range []struct {
 			warn          bool
 			kind, message string
 		}{
-			{unowned, "stats.unowned_batch", "已丢弃不存在或不属于该节点的 frps 样本"},
 			{wrongStream, "stats.stream_mismatch", "已忽略非当前流的流量样本"},
 			{overflow, "stats.bucket_limit", "已丢弃超过流量桶上限的代理增量"},
 			{expired, "stats.expired_batch", "样本时间早于保留期，未计入汇总"},

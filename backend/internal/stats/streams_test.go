@@ -372,3 +372,22 @@ func TestFailedMultiFrpsHelloRetriesAndCannotCrossConnections(t *testing.T) {
 		t.Fatalf("unexpected traffic after multi-frps recovery: %+v %v", got, err)
 	}
 }
+
+func TestUnownedWarningsOncePerConnectionAndInstance(t *testing.T) {
+	m, _ := testModule(t, "UTC")
+	var warned []string
+	m.Warnings = warningFunc(func(_ string, e protocol.Event) {
+		warned = append(warned, e.InstanceID)
+	})
+	old, stop := statsConnection(t)
+	for _, id := range []string{"s1", "s1", "s2", "s2"} {
+		m.warnUnownedBatch(old, "server", id)
+	}
+	stop()
+	fresh, _ := statsConnection(t)
+	m.warnUnownedBatch(fresh, "server", "s1")
+	m.warnUnownedBatch(fresh, "server", "s1")
+	if got := strings.Join(warned, ","); got != "s1,s2,s1" {
+		t.Fatalf("错误的连接内限频: %s", got)
+	}
+}

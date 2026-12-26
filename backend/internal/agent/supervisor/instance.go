@@ -45,9 +45,10 @@ type instance struct {
 	wake    chan struct{}
 
 	// mu 只保护快照，绝不在持有时做耗时操作。
-	mu     sync.Mutex
-	report protocol.InstanceReport
-	admin  endpoint
+	mu       sync.Mutex
+	report   protocol.InstanceReport
+	admin    endpoint
+	location *time.Location
 }
 
 func (s *Supervisor) newInstance(id string) *instance {
@@ -323,16 +324,18 @@ func (i *instance) update(s protocol.State, lastError string) bool {
 		HighestRevision: i.st.HighestRevision, HighestSeq: i.st.HighestSeq, LastError: lastError,
 	}
 	var admin endpoint
+	var loc *time.Location
 	if i.proc != nil {
 		started := i.proc.started
 		r.Epoch, r.StartedAt, r.FRPVersion, admin = i.proc.epoch, &started, i.proc.version, i.proc.admin
+		loc = i.proc.location
 	}
 	i.mu.Lock()
 	if s == protocol.StateRunning && i.report.Epoch == r.Epoch {
 		r.Proxies = i.report.Proxies
 	}
 	changed := !reflect.DeepEqual(r, i.report)
-	i.report, i.admin = r, admin
+	i.report, i.admin, i.location = r, admin, loc
 	i.mu.Unlock()
 	return changed
 }
@@ -520,11 +523,18 @@ func (i *instance) startProcess() error {
 	if err := i.writeConfig("current", "current", *i.cur, admin); err != nil {
 		return err
 	}
-	p, err := startProcess(i.s.versions.Path(i.cur.Version, i.cur.Asset, i.cur.Kind), i.path("current", "config.json"), i.dir, i.poke)
+	var tz string
+	var loc *time.Location
+	if i.cur.Kind == protocol.KindFRPS {
+		if tz, loc, err = i.s.frpsTimezone(i.dir); err != nil {
+			return err
+		}
+	}
+	p, err := startProcess(i.s.versions.Path(i.cur.Version, i.cur.Asset, i.cur.Kind), i.path("current", "config.json"), i.dir, tz, i.poke)
 	if err != nil {
 		return err
 	}
-	p.admin, p.version = admin, i.cur.Version
+	p.admin, p.version, p.location = admin, i.cur.Version, loc
 	i.proc = p
 	i.publish(protocol.StateStarting, "")
 	i.s.Log.Info("frp 已启动", "instance", i.id, "kind", i.cur.Kind, "version", p.version, "pid", p.pid)

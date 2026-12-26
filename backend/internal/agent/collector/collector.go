@@ -48,8 +48,10 @@ func (c *Collector) Run(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var lastWarn time.Time
 	for {
-		if err := c.Poll(ctx); err != nil && ctx.Err() == nil && c.Log != nil {
+		if err := c.Poll(ctx); err != nil && ctx.Err() == nil && c.Log != nil && time.Since(lastWarn) >= time.Minute {
+			lastWarn = time.Now()
 			c.Log.Warn("采集 frps 流量失败", "error", err)
 		}
 		select {

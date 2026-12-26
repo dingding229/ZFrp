@@ -226,6 +226,42 @@ func (m *Module) warnStreamCause(ctx context.Context, nodeID, frpsID, kind, mess
 	}
 	m.warningAt[k] = now
 	m.warningMu.Unlock()
+	m.writeStreamWarning(ctx, nodeID, frpsID, kind, message, cause, now)
+}
+
+func (m *Module) warnUnownedBatch(ctx context.Context, nodeID, frpsID string) {
+	const kind, message = "stats.unowned_batch", "已丢弃不存在或不属于该节点的 frps 样本"
+	conn, ok := node.ConnectionFromContext(ctx)
+	if !ok {
+		m.warnStream(ctx, nodeID, frpsID, kind, message)
+		return
+	}
+	m.warningMu.Lock()
+	seen := m.unownedSeen[conn]
+	if seen == nil {
+		if m.unownedSeen == nil {
+			m.unownedSeen = make(map[node.Connection]map[string]struct{})
+		}
+		seen = make(map[string]struct{})
+		m.unownedSeen[conn] = seen
+		go func() {
+			<-conn.Done()
+			m.warningMu.Lock()
+			delete(m.unownedSeen, conn)
+			m.warningMu.Unlock()
+		}()
+	}
+	// Bound memory even if a peer keeps sending fabricated instance IDs.
+	if _, exists := seen[frpsID]; exists || len(seen) >= maxWarningKeys {
+		m.warningMu.Unlock()
+		return
+	}
+	seen[frpsID] = struct{}{}
+	m.warningMu.Unlock()
+	m.writeStreamWarning(ctx, nodeID, frpsID, kind, message, nil, time.Now())
+}
+
+func (m *Module) writeStreamWarning(ctx context.Context, nodeID, frpsID, kind, message string, cause error, now time.Time) {
 	if m.Log != nil {
 		level := slog.LevelWarn
 		if kind == "stats.unavailable" {

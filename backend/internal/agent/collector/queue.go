@@ -182,16 +182,26 @@ func (q *Queue) EnsureStream(instanceID string) (string, error) {
 func (q *Queue) PrepareHello(reports []protocol.InstanceReport) ([]protocol.InstanceReport, map[string]string, error) {
 	out := slices.Clone(reports)
 	bound := map[string]string{}
+	var failed int
+	var first error
 	for i, r := range out {
 		if r.Kind != protocol.KindFRPS {
 			continue
 		}
 		st, err := q.EnsureStream(r.InstanceID)
 		if err != nil {
-			return nil, nil, err
+			failed++
+			if first == nil {
+				first = err
+			}
+			out[i].StreamID = ""
+			continue
 		}
 		out[i].StreamID = st
 		bound[r.InstanceID] = st
+	}
+	if first != nil {
+		return out, bound, fmt.Errorf("%d 个 frps 未能宣告流量流: %w", failed, first)
 	}
 	return out, bound, nil
 }
@@ -233,6 +243,14 @@ func (q *Queue) Streams() map[string]Stream {
 	defer q.mu.Unlock()
 	return maps.Clone(q.state.Streams)
 }
+// Blocked reports a failed durability barrier. The process cannot safely
+// reuse the queue until it has been reopened from disk.
+func (q *Queue) Blocked() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.blocked != nil
+}
+
 func (q *Queue) Dropped() uint64 { q.mu.Lock(); defer q.mu.Unlock(); return q.state.Dropped }
 
 func (q *Queue) Record(b protocol.StatsBatch) error {
@@ -421,27 +439,41 @@ func (q *Queue) Confirm(replyTo string) error {
 	return q.save(next)
 }
 
-// Forget retires local state for permanently deleted instances after the
-// transport has settled their queue. Temporarily stopped instances keep it.
-func (q *Queue) Forget(instanceID string) error {
+// PruneRemoved retires streams and pending samples of permanently removed
+// instances in one write. Such samples can no longer be attributed on the
+// panel; keeping them until ACK would block reclamation while offline, or
+// forever when the removed instance can no longer be announced.
+// The nonblocking predicate must not call back into Queue.
+func (q *Queue) PruneRemoved(removed func(string) bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.blocked != nil {
 		return q.blocked
 	}
-	if slices.ContainsFunc(q.state.Pending, func(p pending) bool { return p.Batch.InstanceID == instanceID }) {
-		return errors.New("实例仍有待确认的流量")
+	var deleted map[string]bool
+	for id := range q.state.Streams {
+		if removed(id) {
+			if deleted == nil {
+				deleted = make(map[string]bool)
+			}
+			deleted[id] = true
+		}
 	}
-	if _, ok := q.state.Streams[instanceID]; !ok {
+	if len(deleted) == 0 {
 		return nil
 	}
 	next := q.state
 	next.Streams = maps.Clone(next.Streams)
-	delete(next.Streams, instanceID)
+	for id := range deleted {
+		delete(next.Streams, id)
+	}
+	next.Pending = slices.DeleteFunc(slices.Clone(next.Pending), func(p pending) bool { return deleted[p.Batch.InstanceID] })
 	if err := q.save(next); err != nil {
 		return err
 	}
-	delete(q.attempted, instanceID)
+	for id := range deleted {
+		delete(q.attempted, id)
+	}
 	return nil
 }
 

@@ -100,6 +100,9 @@ func New(o Options) (*Supervisor, error) {
 		pickPort: freePort,
 		ready:    func(ctx context.Context, e endpoint, k protocol.Kind) bool { return e.ready(ctx, k) },
 		reload:   func(ctx context.Context, e endpoint) error { return e.reload(ctx) }}
+	// Initialize Go's cached local zone while the agent starts, so the
+	// fallback remains the agent's original local timezone.
+	_ = time.Local.String()
 	graves, err := s.readGraves()
 	if err != nil {
 		return nil, fmt.Errorf("读取墓碑: %w", err)
@@ -654,12 +657,21 @@ func (s *Supervisor) Reports() []protocol.InstanceReport {
 	return out
 }
 
+// InstanceRemoved reports a completed removal, not a stop, a detach, or
+// absence due to a quarantined instance. Re-created instances are live again.
+func (s *Supervisor) InstanceRemoved(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.graves[id].Stage == stageDone && s.instances[id] == nil && !s.unknown[id] && !s.doubt[id]
+}
+
 // Admin 是运行中的 frp 进程的本地管理接口，供流量采集使用。
 type Admin struct {
 	URL      string // http://127.0.0.1:端口
 	User     string
 	Password string
 	Epoch    string
+	Location *time.Location // identical for repeated reads of one frps process
 }
 
 // Admin 返回实例的本地管理接口，进程未运行时 ok 为假。端口与口令在每次启动时更换，不要缓存。
@@ -675,7 +687,7 @@ func (s *Supervisor) Admin(instanceID string) (a Admin, ok bool) {
 	if i.report.State != protocol.StateRunning {
 		return a, false
 	}
-	return Admin{URL: "http://" + i.admin.addr(), User: i.admin.User, Password: i.admin.Password, Epoch: i.report.Epoch}, true
+	return Admin{URL: "http://" + i.admin.addr(), User: i.admin.User, Password: i.admin.Password, Epoch: i.report.Epoch, Location: i.location}, true
 }
 
 // LogPath 返回实例的 frp 日志文件。frp 按天轮转，旧文件在同一目录。

@@ -69,10 +69,11 @@ type Deps struct {
 
 type Module struct {
 	Deps
-	warningMu sync.Mutex
-	warningAt map[[2]string]time.Time
-	pendingMu sync.Mutex
-	pending   map[node.Connection]*pendingHello
+	warningMu   sync.Mutex
+	warningAt   map[[2]string]time.Time
+	unownedSeen map[node.Connection]map[string]struct{}
+	pendingMu   sync.Mutex
+	pending     map[node.Connection]*pendingHello
 }
 
 func (m *Module) readiness() error {

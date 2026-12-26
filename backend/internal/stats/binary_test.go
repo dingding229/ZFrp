@@ -68,7 +68,13 @@ func TestE2ES3Traffic(t *testing.T) {
 	b.call("GET", "/stats/top?by=frps", nil, 200)
 	relay := newTrafficRelay(t, b.base)
 	code := b.call("POST", "/enrollments", trafficJSON{"node_name": "s3-test", "role": "hybrid"}, 201)["code"].(string)
-	agent := b.agent(relay.URL, code)
+	// Set an old local midnight just after the first poll and before the
+	// second. Replacing the agent's TZif simulates changing /etc/localtime
+	// without changing the host clock or any other test process.
+	oldMidnight := time.Now().Truncate(time.Second).Add(50 * time.Second)
+	oldTZ, _ := testFRPZone(t, oldMidnight)
+	newTZ, _ := testFRPZone(t, oldMidnight.Add(12*time.Hour))
+	agent := b.agent(relay.URL, code, "TZ="+oldTZ)
 	var nodeID string
 	awaitTraffic(t, "agent 注册上线", func() bool {
 		raw, _ := os.ReadFile(filepath.Join(b.agentDir, "identity.json"))
@@ -79,6 +85,18 @@ func TestE2ES3Traffic(t *testing.T) {
 		nodeID = identity.NodeID
 		return nodeID != "" && b.online(nodeID)
 	})
+	// Replace atomically on the same filesystem. The running agent already
+	// initialized time.Local when it formatted its startup logs.
+	tzData, err := os.ReadFile(newTZ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldTZ+".next", tzData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(oldTZ+".next", oldTZ); err != nil {
+		t.Fatal(err)
+	}
 	tcp := listener(t)
 	go trafficTCPBackend(tcp)
 	p1 := frptest.Port(t)
@@ -100,6 +118,25 @@ func TestE2ES3Traffic(t *testing.T) {
 	b.awaitTotal(s1, http2, Traffic{})
 	b.awaitTotal(s1, "", want1)
 	t.Logf("第二台 frps 新建后入账，HTTP 本地传输字节精确一致，两台 frps 不串数据，关闭后约 %s 入账", time.Since(closedHTTP).Round(time.Second))
+
+	if !time.Now().Before(oldMidnight) {
+		t.Fatal("未能在旧时区午夜前采到首批数据")
+	}
+	db, err := store.Open(t.Context(), filepath.Join(b.panelDir, "zfrp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	awaitTraffic(t, "面板收到旧时区午夜之后的新样本", func() bool {
+		var at int64
+		q := `SELECT last_sampled_at FROM traffic_streams WHERE frps_id=? AND retired_at IS NULL`
+		err := db.QueryRowContext(t.Context(), q, s1).Scan(&at)
+		return err == nil && time.UnixMilli(at).After(oldMidnight)
+	})
+	if got := b.total(s1, ""); got != want1 {
+		t.Fatalf("跨旧时区午夜未传输却改变了累计: got %+v, want %+v", got, want1)
+	}
+	t.Log("运行中的 agent 改时区后新建 frps，实际跨过旧午夜仍不重复计入")
 
 	relay.offline(true)
 	awaitTraffic(t, "面板观察到设备断线", func() bool { return !b.online(nodeID) })
@@ -144,11 +181,6 @@ func TestE2ES3Traffic(t *testing.T) {
 	b.awaitTotal(s2, "", want2)
 	t.Log("frps 重启后的第一笔新传输只累计新字节")
 
-	db, err := store.Open(t.Context(), filepath.Join(b.panelDir, "zfrp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	b.sql(db, `CREATE TRIGGER s3_fail_batch BEFORE UPDATE OF last_sequence ON traffic_streams BEGIN SELECT RAISE(ABORT,'s3 injected failure'); END`)
 	prior := want1
 	increment := trafficTCPExchange(t, p1)
@@ -177,6 +209,19 @@ func TestE2ES3Traffic(t *testing.T) {
 	})
 	b.waitPort(p1)
 	trafficTCPExchange(t, p1)
+	awaitTraffic(t, "面板收到采集停用节点事件", func() bool {
+		events := b.call("GET", "/events?node_id="+nodeID, nil, 200)["items"].([]any)
+		count := 0
+		for _, item := range events {
+			if item.(map[string]any)["type"] == "stats.collection_disabled" {
+				count++
+			}
+		}
+		if count > 1 {
+			t.Fatal("采集停用事件重复")
+		}
+		return count == 1
+	})
 	agent(syscall.SIGTERM)
 	panel(syscall.SIGTERM)
 	t.Log("设备队列损坏只停用流量采集，官方 frp 的 TCP 隧道继续可用")
@@ -252,8 +297,9 @@ func (b *trafficSite) panel() func(syscall.Signal) {
 	return p
 }
 
-func (b *trafficSite) agent(panel, code string) func(syscall.Signal) {
-	return b.spawn("agent", "ZFRP_AGENT_DIR="+b.agentDir, "ZFRP_PANEL_URL="+panel, "ZFRP_ALLOW_INSECURE=true", "ZFRP_ENROLL_CODE="+code)
+func (b *trafficSite) agent(panel, code string, extra ...string) func(syscall.Signal) {
+	env := []string{"ZFRP_AGENT_DIR=" + b.agentDir, "ZFRP_PANEL_URL=" + panel, "ZFRP_ALLOW_INSECURE=true", "ZFRP_ENROLL_CODE=" + code}
+	return b.spawn("agent", append(env, extra...)...)
 }
 
 func (b *trafficSite) call(method, path string, payload trafficJSON, status int) trafficJSON {
