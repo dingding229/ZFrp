@@ -34,13 +34,16 @@ import {
   type FormInst,
   type FormRules,
 } from 'naive-ui'
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { useRealtimeStore } from '@/api/realtime'
+import {
+  acquireUnauthorizedSuspension,
+  type UnauthorizedSuspensionHandle,
+} from '@/api/unauthorizedGuard'
 import { ErrorAlert } from '@/components'
 import { useViewport } from '@/composables/useViewport'
-import { setUnauthorizedRedirectSuspended } from '@/main'
 import { useSessionStore } from '@/stores/session'
 import { formatBytes } from '@/utils/format'
 import {
@@ -59,6 +62,7 @@ import { createRecoveryEvaluator } from './restoreState'
 
 const emit = defineEmits<{
   switchToList: []
+  uncertainChange: [uncertain: boolean]
 }>()
 
 const router = useRouter()
@@ -81,6 +85,7 @@ type RestorePhase =
 
 const phase = ref<RestorePhase>('wizard')
 const currentStep = ref<number>(1)
+let suspensionHandle: UnauthorizedSuspensionHandle | null = null
 
 // Step 1: 文件选择
 const fileInputRef = ref<HTMLInputElement | null>(null)
@@ -266,15 +271,42 @@ const errorGuidance = computed(() => {
   }
 })
 
-function restoreRealtimeIfSessionValid() {
-  setUnauthorizedRedirectSuspended(false)
+function ensureUnauthorizedSuspended() {
+  if (!suspensionHandle || !suspensionHandle.active) {
+    suspensionHandle = acquireUnauthorizedSuspension()
+  }
+}
+
+function releaseUnauthorizedSuspension() {
+  suspensionHandle?.release()
+  suspensionHandle = null
+}
+
+function reconnectRealtimeIfAuthenticated() {
   if (session.status === 'authenticated') {
     realtime.connect()
   }
 }
 
+const isUncertainState = computed(() => {
+  return (
+    phase.value === 'outcome_uncertain' ||
+    phase.value === 'connected_unverified' ||
+    phase.value === 'uncertain_timeout' ||
+    (phase.value === 'probing' && !has202.value)
+  )
+})
+
+watch(
+  isUncertainState,
+  (val) => {
+    emit('uncertainChange', val)
+  },
+  { immediate: true },
+)
+
 /**
- * 清除未提交的表单密文输入（用于切换出恢复标签时，不影响已受理的后台恢复探测）。
+ * 清除未提交的表单密文输入（用于切换出恢复标签时，不影响已受理的后台恢复探测与暂停保护）。
  */
 function clearUnsubmittedSecrets() {
   credentials.admin_password = ''
@@ -289,7 +321,7 @@ function clearUnsubmittedSecrets() {
 }
 
 /**
- * 离开页面或组件卸载时清理所有密码输入并中止未完成的探测/上传。
+ * 离开页面或组件卸载时清理所有密码输入、中止未完成的探测/上传并释放未授权跳转暂停句柄。
  */
 function clearAllAndAbort() {
   activeUploadTask?.abort()
@@ -297,7 +329,8 @@ function clearAllAndAbort() {
   pollAbortController?.abort()
   pollAbortController = null
   clearUnsubmittedSecrets()
-  restoreRealtimeIfSessionValid()
+  releaseUnauthorizedSuspension()
+  reconnectRealtimeIfAuthenticated()
 }
 
 function triggerFilePicker() {
@@ -424,7 +457,7 @@ async function beginHealthPolling(options: {
   timeoutMs?: number
   continueObservations?: boolean
 }) {
-  setUnauthorizedRedirectSuspended(true)
+  ensureUnauthorizedSuspended()
   realtime.disconnect()
   pollAbortController?.abort()
   pollAbortController = new AbortController()
@@ -458,14 +491,17 @@ async function beginHealthPolling(options: {
   })
 
   if (outcome === 'recovered') {
-    // 规则 A/E：绝不自动登出或跳转，由用户手动点击去登录
+    // 规则 A/E：绝不自动登出或跳转，保持暂停句柄直至用户点击手动登录或离开页面
     phase.value = 'recovered'
   } else if (outcome === 'session_still_valid') {
-    restoreRealtimeIfSessionValid()
+    // 202 后探测到期且旧会话仍有效：释放暂停句柄并恢复实时连接
+    releaseUnauthorizedSuspension()
+    reconnectRealtimeIfAuthenticated()
     phase.value = 'session_still_valid'
   } else if (outcome === 'connected_unverified') {
+    // 结果待确认时即使某次探测到会话有效，也绝不释放暂停句柄；仅在会话有效时可重连实时连接
     if (activeEvaluator.lastAuthKind === 'zfrp_session_valid') {
-      restoreRealtimeIfSessionValid()
+      reconnectRealtimeIfAuthenticated()
     }
     phase.value = 'connected_unverified'
   } else if (outcome === 'probe_auth_indeterminate') {
@@ -486,8 +522,8 @@ async function startRestore() {
   has202.value = false
   activeEvaluator = null
 
-  // 规则 A：提交恢复前先断开全局实时连接，并暂停全流程中的任何自动登出或跳转
-  setUnauthorizedRedirectSuspended(true)
+  // 规则 A：开始提交时取得暂停句柄并断开全局实时连接
+  ensureUnauthorizedSuspended()
   realtime.disconnect()
 
   phase.value = 'uploading'
@@ -540,24 +576,28 @@ async function startRestore() {
     }
 
     if (errStage === 'aborted_before_upload_end') {
-      restoreRealtimeIfSessionValid()
+      // 数据确定未改：释放句柄并恢复实时连接
+      releaseUnauthorizedSuspension()
+      reconnectRealtimeIfAuthenticated()
       phase.value = 'aborted_early'
       return
     }
 
     if (errStage === 'outcome_uncertain') {
-      // 待确认状态下不自动恢复全局未授权跳转，也不恢复实时连接
+      // 待确认状态下继续持有暂停句柄，不恢复实时连接
       phase.value = 'outcome_uncertain'
       return
     }
 
-    // 规则 A/C：可验证 401 只提示登录已过期并给手动登录按钮，不自动跳转也不重连 WS；其余明确拒绝恢复 WS
+    // POST 返回可验证 401：不重连实时连接、不自动跳转、保持句柄直到点击手动登录或离开页面
     if (apiErr instanceof ApiError && apiErr.status === 401) {
       phase.value = 'error'
       return
     }
 
-    restoreRealtimeIfSessionValid()
+    // 非 401 的明确拒绝（数据确定未改）：释放句柄并恢复实时连接
+    releaseUnauthorizedSuspension()
+    reconnectRealtimeIfAuthenticated()
 
     if (apiErr instanceof ApiError && apiErr.status === 422 && apiErr.code === 'validation_failed') {
       if (mapValidationFields(apiErr)) {
@@ -586,7 +626,6 @@ function resetWizardToStart() {
   has202.value = false
   activeEvaluator = null
   acknowledgedImpact.value = false
-  restoreRealtimeIfSessionValid()
   phase.value = 'wizard'
   currentStep.value = 1
 }
@@ -601,7 +640,7 @@ function goLoginManually() {
   activeUploadTask?.abort()
   activeUploadTask = null
   clearUnsubmittedSecrets()
-  setUnauthorizedRedirectSuspended(false)
+  releaseUnauthorizedSuspension()
   session.clearSession()
   void router.replace({ name: 'login' })
 }

@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  acquireUnauthorizedSuspension,
+  isUnauthorizedRedirectSuspended,
+} from '../../api/unauthorizedGuard.ts'
+import {
   classifyAuthMeResponse,
   classifyReadyResponse,
   createRecoveryEvaluator,
@@ -349,4 +353,20 @@ test('代理 JSON 401（缺头或头不匹配）与代理 502 不能被认作 ZF
   const timeoutRes = resolveRecoveryTimeout(state)
   assert.equal(timeoutRes.outcome, 'probe_auth_indeterminate')
   assert.equal(timeoutRes.shouldLogout, false)
+})
+
+test('unauthorizedGuard 支持多句柄与幂等释放', () => {
+  assert.equal(isUnauthorizedRedirectSuspended(), false)
+  const h1 = acquireUnauthorizedSuspension()
+  const h2 = acquireUnauthorizedSuspension()
+  assert.equal(isUnauthorizedRedirectSuspended(), true)
+  assert.equal(h1.active, true)
+
+  h1.release()
+  h1.release()
+  assert.equal(h1.active, false)
+  assert.equal(isUnauthorizedRedirectSuspended(), true)
+
+  h2.release()
+  assert.equal(isUnauthorizedRedirectSuspended(), false)
 })

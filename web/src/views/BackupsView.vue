@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { Plus } from 'lucide-vue-next'
-import { NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
+import { HelpCircle, Plus } from 'lucide-vue-next'
+import { NAlert, NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
 import { onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -15,6 +15,7 @@ const TAB_NAMES = ['list', 'schedule', 'restore'] as const
 
 const activeTab = ref<string>('list')
 const createModalOpen = ref(false)
+const restoreUncertain = ref(false)
 
 const listPanelRef = ref<InstanceType<typeof BackupListPanel> | null>(null)
 const schedulePanelRef = ref<InstanceType<typeof BackupSchedulePanel> | null>(null)
@@ -52,7 +53,7 @@ useRealtimeSubscription(['backup.changed'], {
   },
 })
 
-// 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留已受理恢复的状态轮询
+// 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留同一页面内的恢复状态探测与暂停保护
 watch(activeTab, (_newTab, oldTab) => {
   if (oldTab === 'schedule') {
     schedulePanelRef.value?.clearSecrets()
@@ -85,6 +86,23 @@ onUnmounted(() => {
         </NButton>
       </template>
     </PageHeader>
+
+    <NAlert
+      v-if="restoreUncertain && activeTab !== 'restore'"
+      type="warning"
+      title="恢复结果待确认"
+      class="restore-uncertain-banner"
+    >
+      <template #icon>
+        <NIcon :component="HelpCircle" />
+      </template>
+      <div class="restore-uncertain-banner-body">
+        <span>
+          当前仍有一次恢复请求结果待确认，页面已继续暂停 401 自动登出与跳转。核实备份列表后可切回“从备份恢复”继续核对或手动登录。
+        </span>
+        <NButton size="small" secondary @click="activeTab = 'restore'">返回恢复状态</NButton>
+      </div>
+    </NAlert>
 
     <NTabs v-model:value="activeTab" type="line" animated class="backups-tabs">
       <NTabPane
@@ -126,6 +144,7 @@ onUnmounted(() => {
         <BackupRestorePanel
           ref="restorePanelRef"
           @switch-to-list="activeTab = 'list'"
+          @uncertain-change="restoreUncertain = $event"
         />
       </NTabPane>
     </NTabs>
@@ -143,6 +162,18 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.restore-uncertain-banner {
+  margin-bottom: 12px;
+}
+
+.restore-uncertain-banner-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
 @media (max-width: 767px) {

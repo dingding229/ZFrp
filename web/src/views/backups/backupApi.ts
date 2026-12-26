@@ -332,7 +332,23 @@ export function startRestoreUpload(
       xhr.abort()
     })
 
-    xhr.send(formData)
+    try {
+      xhr.send(formData)
+    } catch (sendErr) {
+      const stage = markUploadNetworkFailure(tracker)
+      options?.onStageChange?.(stage)
+      const message =
+        sendErr instanceof Error && sendErr.message
+          ? `发送恢复请求失败：${sendErr.message}`
+          : '发送恢复请求失败，结果待确认'
+      fail(
+        stage,
+        new ApiError(0, {
+          code: 'send_failed',
+          message,
+        }),
+      )
+    }
   })
 
   return {
