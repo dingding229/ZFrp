@@ -77,9 +77,9 @@ func runServer(ctx context.Context) error {
 	}
 }
 
-// The app integration owner sets this to instance.ResetAfterRestore once O2
-// merges. Until then the command must fail closed rather than skip the hook.
-var offlineRestoreHooks []backup.RestoreHook
+// The app integration owner supplies the same instance, release and alert
+// callbacks as online recovery. Until then the command fails closed.
+var offlineRestoreHooks backup.RestoreHooks
 
 func runOfflineRestore(ctx context.Context, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
@@ -116,7 +116,7 @@ func runOfflineRestore(ctx context.Context, args []string) error {
 		defer f.Close()
 		input = f
 	}
-	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input, offlineRestoreHooks...); err != nil {
+	if err := backup.RestoreOffline(ctx, cfg.DataDir, args[0], input, offlineRestoreHooks); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stdout, "已离线恢复。启动面板后重新登录并检查设备凭证及进行中的操作；若原库无法读取，节点需要重新注册。确认后可停机清理数据目录中的 restore-previous-*。")

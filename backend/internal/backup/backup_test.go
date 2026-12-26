@@ -62,7 +62,7 @@ func fixture(t *testing.T) *Module {
 	must(t, err)
 	b, err := secret.NewBox(k)
 	must(t, err)
-	m := New(Deps{DataDir: d, Dir: filepath.Join(d, "backups"), DB: db, Secrets: b, KeyPath: filepath.Join(d, keyName), Audit: memoryAudit{}, Restart: func() {}, RestoreHooks: []RestoreHook{func(context.Context, store.Querier) error { return nil }}})
+	m := New(Deps{DataDir: d, Dir: filepath.Join(d, "backups"), DB: db, Secrets: b, KeyPath: filepath.Join(d, keyName), Audit: memoryAudit{}, Restart: func() {}, RestoreHooks: testRestoreHooks()})
 	m.ready.Store(true)
 	return m
 }
@@ -323,7 +323,7 @@ func TestRestoreDelegatesOptionalSecondFactor(t *testing.T) {
 		return nil // auth accepts password only when two-factor is disabled
 	})
 	hooks := m.RestoreHooks
-	m.RestoreHooks = nil
+	m.RestoreHooks = RestoreHooks{}
 	if got := apierr.From(m.restore(httptest.NewRecorder(), upload(t, archive, "current-password", ""))).Status; got != 501 || called {
 		t.Fatalf("unwired hooks should reject restore before confirmation: %d", got)
 	}
@@ -536,8 +536,8 @@ func TestRestoreHooksSeeCandidateAndRunInOrder(t *testing.T) {
 	sqlExec(t, src.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('rotate','node','credential.rotate',x'01','sent',1,2)`)
 	sqlExec(t, src.DB, `INSERT INTO node_credentials (id,node_id,secret_hash,status,created_at,rotation_id) VALUES ('pending','node',x'01','pending',1,'rotate')`)
 	var order []int
-	dst.RestoreHooks = []RestoreHook{
-		func(ctx context.Context, q store.Querier) error {
+	dst.RestoreHooks = RestoreHooks{
+		Instance: func(ctx context.Context, q store.Querier) error {
 			order = append(order, 1)
 			var value, status, credential string
 			must(t, q.QueryRowContext(ctx, `SELECT value,(SELECT status FROM node_commands WHERE id='rotate'),(SELECT status FROM node_credentials WHERE id='pending') FROM settings WHERE key='origin'`).Scan(&value, &status, &credential))
@@ -547,7 +547,7 @@ func TestRestoreHooksSeeCandidateAndRunInOrder(t *testing.T) {
 			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"first hook"' WHERE key='origin'`)
 			return err
 		},
-		func(ctx context.Context, q store.Querier) error {
+		Release: func(ctx context.Context, q store.Querier) error {
 			order = append(order, 2)
 			var value string
 			must(t, q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='origin'`).Scan(&value))
@@ -557,9 +557,14 @@ func TestRestoreHooksSeeCandidateAndRunInOrder(t *testing.T) {
 			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"second hook"' WHERE key='origin'`)
 			return err
 		},
+		Alert: func(ctx context.Context, q store.Querier) error {
+			order = append(order, 3)
+			_, err := q.ExecContext(ctx, `UPDATE settings SET value='"third hook"' WHERE key='origin' AND value='"second hook"'`)
+			return err
+		},
 	}
 	must(t, dst.stage(t.Context(), bytes.NewReader(portable(t, src)), []byte(testPhrase)))
-	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+	if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
 		t.Fatalf("incorrect hook order %v", order)
 	}
 	scalar(t, dst.DB, `SELECT value FROM settings WHERE key='origin'`, `"live"`)
@@ -568,7 +573,7 @@ func TestRestoreHooksSeeCandidateAndRunInOrder(t *testing.T) {
 	db, err := store.Open(t.Context(), filepath.Join(dst.DataDir, dbName))
 	must(t, err)
 	defer db.Close()
-	scalar(t, db, `SELECT value FROM settings WHERE key='origin'`, `"second hook"`)
+	scalar(t, db, `SELECT value FROM settings WHERE key='origin'`, `"third hook"`)
 }
 
 func TestRestoreHookFailureRollsBackAndPreventsPublication(t *testing.T) {
@@ -589,7 +594,7 @@ func TestRestoreHookFailureRollsBackAndPreventsPublication(t *testing.T) {
 	}
 	scalar(t, src.DB, `SELECT value FROM settings WHERE key='hook'`, `"before"`)
 	scalar(t, src.DB, `SELECT count(*) FROM sessions`, 1)
-	dst.RestoreHooks = hooks
+	dst.RestoreHooks = RestoreHooks{Instance: hooks[0], Release: hooks[1], Alert: hooks[2]}
 	if err := dst.stage(t.Context(), bytes.NewReader(portable(t, src)), []byte(testPhrase)); !errors.Is(err, failed) {
 		t.Fatalf("restore failure was not propagated: %v", err)
 	}
@@ -663,4 +668,48 @@ func TestBackupTerminalEventsReflectPersistedRecords(t *testing.T) {
 	}
 	next("", "")
 	next("", "failed")
+}
+
+func TestMissingRestoreHookRejectedBeforeReadingInputs(t *testing.T) {
+	m := fixture(t)
+	m.SensitiveOperationConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string, string, string, string, string) error {
+		t.Fatal("confirmation called with incomplete restore registry")
+		return nil
+	})
+	for _, name := range []string{"instance", "release", "alert"} {
+		t.Run(name, func(t *testing.T) {
+			hooks := testRestoreHooks()
+			switch name {
+			case "instance":
+				hooks.Instance = nil
+			case "release":
+				hooks.Release = nil
+			case "alert":
+				hooks.Alert = nil
+			}
+			m.RestoreHooks = hooks
+			body := unreadRestoreInput{t}
+			// Not even a valid multipart request: missing wiring wins before parsing.
+			r := httptest.NewRequest("POST", "/backups/restore", body)
+			got := apierr.From(m.restore(httptest.NewRecorder(), r))
+			if got.Status != 501 || got.Message != "未接入恢复后处理："+name {
+				t.Fatalf("wrong online rejection: %+v", got)
+			}
+			archive := filepath.Join(m.DataDir, "nonexistent")
+			err := RestoreOffline(t.Context(), m.DataDir, archive, body, hooks)
+			if !errors.Is(err, errRestoreHooks) || err.Error() != "未接入恢复后处理："+name {
+				t.Fatalf("wrong offline rejection: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(m.DataDir, ".lock")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("offline restore touched volume: %v", err)
+			}
+		})
+	}
+}
+
+type unreadRestoreInput struct{ t *testing.T }
+
+func (r unreadRestoreInput) Read([]byte) (int, error) {
+	r.t.Fatal("restore read input before verifying wiring")
+	return 0, io.EOF
 }

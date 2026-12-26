@@ -475,6 +475,10 @@ func validateDB(ctx context.Context, db *sql.DB) error {
 }
 
 func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte) error {
+	hooks, err := m.RestoreHooks.validated()
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	if err := requireSpace(m.DataDir, archiveEstimate(upload)); err != nil {
@@ -522,7 +526,7 @@ func (m *Module) stage(ctx context.Context, upload io.Reader, passphrase []byte)
 		return errInvalidBackup
 	} // don't log attacker-controlled SQLite details
 	defer candidate.Close()
-	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now()), append([]RestoreHook{preserveSecurityAndSchedule(m.DB, time.Now())}, m.RestoreHooks...)...); err != nil {
+	if err := invalidateRestoreState(ctx, candidate, store.Millis(time.Now()), append([]RestoreHook{preserveSecurityAndSchedule(m.DB, time.Now())}, hooks...)...); err != nil {
 		return err
 	}
 
@@ -628,10 +632,16 @@ func fieldOrder(field string) error {
 }
 
 func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
-	if m.SensitiveOperationConfirmer == nil || m.Restart == nil || len(m.RestoreHooks) == 0 {
+	if _, err := m.RestoreHooks.validated(); err != nil {
+		return apierr.New(http.StatusNotImplemented, "not_implemented", err.Error())
+	}
+	if m.SensitiveOperationConfirmer == nil || m.Restart == nil {
 		return apierr.NotImplemented(restoreAction)
 	}
-	if !m.ready.Load() || !m.upload.TryLock() {
+	if err := m.checkAvailable(w); err != nil {
+		return err
+	}
+	if !m.upload.TryLock() {
 		return busy()
 	}
 	defer m.upload.Unlock()

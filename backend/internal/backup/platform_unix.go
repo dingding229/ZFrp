@@ -4,6 +4,7 @@ package backup
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -42,76 +43,115 @@ func offlineLock(dir string) (func() error, error) {
 				_ = f.Close()
 			}
 		}()
-		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() {
-			return nil, errRestoreOwner
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return nil, errRestoreOwner
-		}
-		own, err := f.Stat()
-		if err != nil {
-			return nil, errRestoreOwner
-		}
-		current, ok := own.Sys().(*syscall.Stat_t)
-		if !ok || (current.Uid != st.Uid || current.Gid != st.Gid) && f.Chown(int(st.Uid), int(st.Gid)) != nil {
-			return nil, errRestoreOwner
+		if os.Geteuid() == 0 {
+			info, err := restoreVolumeOwner(dir)
+			if err != nil {
+				return nil, err
+			}
+			own, err := f.Stat()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errRestoreOwner, err)
+			}
+			if err := matchRestoreOwner(info, own, f.Chown); err != nil {
+				return nil, err
+			}
 		}
 		keep = true
 	}
 	return f.Close, nil
 }
 
-// copyRestoreAttributes uses the owner of the corresponding live file, or
-// the data-directory owner when no live file exists. Pass private=true for
-// key files so a corrupt/insecure old key cannot make recovery unbootable.
-func copyRestoreAttributes(dst, live, dir string, defaultMode os.FileMode, private bool) error {
-	info, err := os.Lstat(live)
-	mode := defaultMode
-	if errors.Is(err, os.ErrNotExist) {
+// The existing private key identifies the panel user even when the volume is
+// owned by a different uid and access is granted through a shared group.
+func restoreVolumeOwner(dir string) (os.FileInfo, error) {
+	info, err := os.Lstat(filepath.Join(dir, keyName))
+	if err == nil && info.Mode().IsRegular() {
+		return info, nil
+	}
+	if err == nil || errors.Is(err, os.ErrNotExist) {
 		info, err = os.Lstat(dir)
-	} else if err == nil {
-		if !info.Mode().IsRegular() {
-			return errRestoreOwner
+		if err == nil && info.IsDir() {
+			return info, nil
 		}
-		mode = info.Mode().Perm()
 	}
-	if err != nil {
-		return errRestoreOwner
-	}
-	if private && (mode&0o077 != 0 || mode&0o400 == 0) {
-		mode = defaultMode
-	}
-	return setRestoreOwner(dst, info, mode)
+	return nil, errRestoreOwner
 }
 
-func setRestoreOwner(dst string, reference os.FileInfo, mode os.FileMode) error {
-	source, ok := reference.Sys().(*syscall.Stat_t)
-	if !ok {
+func checkOfflineExecutor(dir string) error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	info, err := os.Lstat(filepath.Join(dir, keyName))
+	if errors.Is(err, os.ErrNotExist) {
+		// With no old key, the directory owner need not be the panel user.
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
 		return errRestoreOwner
 	}
-	st, err := os.Lstat(dst)
-	if err != nil {
-		return errRestoreOwner
-	}
-	target, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errRestoreOwner
-	}
-	if (source.Uid != target.Uid || source.Gid != target.Gid) && os.Chown(dst, int(source.Uid), int(source.Gid)) != nil {
-		return errRestoreOwner
-	}
-	if st.Mode().Perm() != mode && os.Chmod(dst, mode) != nil {
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(owner.Uid) != os.Geteuid() {
 		return errRestoreOwner
 	}
 	return nil
 }
 
-func privateRestoreDirectory(path, dir string) error {
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
+// Both the restored database (which contains credentials) and the key must be
+// private and writable by the panel, regardless of the old file's permissions.
+func copyRestoreAttributes(dst, live, dir string) error {
+	info, err := os.Lstat(live)
+	if errors.Is(err, os.ErrNotExist) {
+		info, err = restoreVolumeOwner(dir)
+	} else if err == nil && !info.Mode().IsRegular() {
 		return errRestoreOwner
+	}
+	if err != nil {
+		return errRestoreOwner
+	}
+	return setRestoreOwner(dst, info, 0o600)
+}
+
+func matchRestoreOwner(reference, target os.FileInfo, chown func(int, int) error) error {
+	source, okSource := reference.Sys().(*syscall.Stat_t)
+	current, okTarget := target.Sys().(*syscall.Stat_t)
+	if !okSource || !okTarget {
+		return errRestoreOwner
+	}
+	if source.Uid != current.Uid || source.Gid != current.Gid {
+		if err := chown(int(source.Uid), int(source.Gid)); err != nil {
+			return fmt.Errorf("%w: %w", errRestoreOwner, err)
+		}
+	}
+	return nil
+}
+
+func setRestoreOwner(dst string, reference os.FileInfo, mode os.FileMode) error {
+	st, err := os.Lstat(dst)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errRestoreOwner, err)
+	}
+	if os.Geteuid() == 0 {
+		if err := matchRestoreOwner(reference, st, func(uid, gid int) error { return os.Chown(dst, uid, gid) }); err != nil {
+			return err
+		}
+	}
+	if st.Mode().Perm() != mode {
+		if err := os.Chmod(dst, mode); err != nil {
+			return fmt.Errorf("%w: %w", errRestoreOwner, err)
+		}
+	}
+	return nil
+}
+
+func privateRestoreDirectory(path, dir string) error {
+	if os.Geteuid() != 0 {
+		// Newly created by this process with mode 0700. In particular, do
+		// not chown to a shared volume's owner/group during online replay.
+		return nil
+	}
+	info, err := restoreVolumeOwner(dir)
+	if err != nil {
+		return err
 	}
 	return setRestoreOwner(path, info, 0o700)
 }

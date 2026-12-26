@@ -3,10 +3,13 @@ package backup
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +39,32 @@ type SensitiveOperationConfirmer interface {
 // emit external effects because the transaction and restore can still fail.
 type RestoreHook = func(ctx context.Context, q store.Querier) error
 
+// RestoreHooks names the three required module callbacks. Both recovery paths
+// run them in this order, inside the same candidate transaction.
+type RestoreHooks struct {
+	Instance RestoreHook
+	Release  RestoreHook
+	Alert    RestoreHook
+}
+
+var errRestoreHooks = errors.New("未接入恢复后处理")
+
+func (h RestoreHooks) validated() ([]RestoreHook, error) {
+	var missing []string
+	for _, slot := range []struct {
+		name string
+		hook RestoreHook
+	}{{"instance", h.Instance}, {"release", h.Release}, {"alert", h.Alert}} {
+		if slot.hook == nil {
+			missing = append(missing, slot.name)
+		}
+	}
+	if len(missing) != 0 {
+		return nil, fmt.Errorf("%w：%s", errRestoreHooks, strings.Join(missing, ", "))
+	}
+	return []RestoreHook{h.Instance, h.Release, h.Alert}, nil
+}
+
 type Deps struct {
 	Log                         *slog.Logger
 	DB                          *store.DB
@@ -48,7 +77,7 @@ type Deps struct {
 	Dir                         string
 	Restart                     func() // 请求面板优雅重启，使待恢复的数据生效
 	SensitiveOperationConfirmer SensitiveOperationConfirmer
-	RestoreHooks                []RestoreHook
+	RestoreHooks                RestoreHooks
 }
 
 type Module struct {
@@ -83,15 +112,26 @@ func (m *Module) requireNoPending() error {
 	return busy()
 }
 
+func backupUnavailable(w http.ResponseWriter, reason string) error {
+	w.Header().Set("Retry-After", "60")
+	return apierr.New(http.StatusServiceUnavailable, "backup_unavailable", "备份模块暂不可用："+reason)
+}
+
+func (m *Module) checkAvailable(w http.ResponseWriter) error {
+	if m.ready.Load() {
+		return nil
+	}
+	reason := "awaiting_archive_registration"
+	if saved := m.failure.Load(); saved != nil {
+		reason = *saved
+	}
+	return backupUnavailable(w, reason)
+}
+
 func (m *Module) available(next httpapi.HandlerFunc) httpapi.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		if !m.ready.Load() {
-			reason := "awaiting_archive_registration"
-			if saved := m.failure.Load(); saved != nil {
-				reason = *saved
-			}
-			w.Header().Set("Retry-After", "60")
-			return apierr.New(503, "backup_unavailable", "备份模块暂不可用："+reason)
+		if err := m.checkAvailable(w); err != nil {
+			return err
 		}
 		return next(w, r)
 	}
@@ -102,7 +142,7 @@ func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("POST /backups", httpapi.Admin, m.available(m.create))
 	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.available(m.delete))
 	r.Handle("GET /backups/{id}/download", httpapi.Admin, m.available(m.download))
-	r.Handle("POST /backups/restore", httpapi.Admin, m.available(m.restore), httpapi.WithMaxBody(maxBackupLen))
+	r.Handle("POST /backups/restore", httpapi.Admin, m.restore, httpapi.WithMaxBody(maxBackupLen))
 	r.Handle("GET /backup-schedule", httpapi.Admin, m.available(m.getSchedule))
 	r.Handle("PUT /backup-schedule", httpapi.Admin, m.available(m.putSchedule))
 }

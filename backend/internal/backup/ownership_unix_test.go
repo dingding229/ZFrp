@@ -20,11 +20,12 @@ func TestOfflineReplaysAsOriginalVolumeOwner(t *testing.T) {
 	must(t, os.WriteFile(archive, portable(t, src), 0o600))
 	must(t, dst.DB.Close())
 	p := filepath.Join(dst.DataDir, dbName)
-	for _, path := range []string{dst.DataDir, p, dst.KeyPath} {
+	must(t, os.Chown(dst.DataDir, 0, 10003))
+	for _, path := range []string{p, dst.KeyPath} {
 		must(t, os.Chown(path, 10001, 10002))
 	}
 	must(t, os.Chmod(p, 0o640))
-	must(t, RestoreOffline(t.Context(), dst.DataDir, archive, strings.NewReader(testPhrase), offlineTestHook))
+	must(t, RestoreOffline(t.Context(), dst.DataDir, archive, strings.NewReader(testPhrase), testRestoreHooks()))
 	owner := func(path string, mode os.FileMode) {
 		t.Helper()
 		st, err := os.Stat(path)
@@ -34,7 +35,7 @@ func TestOfflineReplaysAsOriginalVolumeOwner(t *testing.T) {
 			t.Fatalf("attributes not retained for %s: %d:%d %o", filepath.Base(path), ids.Uid, ids.Gid, st.Mode().Perm())
 		}
 	}
-	owner(p, 0o640)
+	owner(p, 0o600)
 	owner(dst.KeyPath, 0o600)
 	owner(filepath.Join(dst.DataDir, ".lock"), 0o600)
 	previous, err := filepath.Glob(filepath.Join(dst.DataDir, "restore-previous-*"))

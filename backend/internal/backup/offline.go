@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -19,14 +20,13 @@ import (
 // RestoreOffline is a local recovery operation authorized by control of the
 // stopped panel's volume. It uses exactly the lock that app.Run acquires.
 // It does not open the damaged database for writing or depend on app startup.
-func RestoreOffline(ctx context.Context, dir, archive string, passphraseInput io.Reader, restoreHooks ...RestoreHook) error {
-	if len(restoreHooks) == 0 {
-		return errOfflineHooks
+func RestoreOffline(ctx context.Context, dir, archive string, passphraseInput io.Reader, registry RestoreHooks) error {
+	restoreHooks, err := registry.validated()
+	if err != nil {
+		return err
 	}
-	for _, hook := range restoreHooks {
-		if hook == nil {
-			return errOfflineHooks
-		}
+	if err := checkOfflineExecutor(dir); err != nil {
+		return err
 	}
 
 	unlock, err := offlineLock(dir)
@@ -160,10 +160,10 @@ func RestoreOffline(ctx context.Context, dir, archive string, passphraseInput io
 	if err := candidate.Close(); err != nil {
 		return offlineReason(err)
 	}
-	if err := copyRestoreAttributes(path, filepath.Join(dir, dbName), dir, 0o600, false); err != nil {
+	if err := copyRestoreAttributes(path, filepath.Join(dir, dbName), dir); err != nil {
 		return err
 	}
-	if err := copyRestoreAttributes(filepath.Join(stage, keyName), filepath.Join(dir, keyName), dir, 0o600, true); err != nil {
+	if err := copyRestoreAttributes(filepath.Join(stage, keyName), filepath.Join(dir, keyName), dir); err != nil {
 		return err
 	}
 	if err := privateRestoreDirectory(stage, dir); err != nil {
@@ -190,7 +190,7 @@ func RestoreOffline(ctx context.Context, dir, archive string, passphraseInput io
 		return offlineReason(err)
 	}
 	if err := ApplyPending(dir); err != nil {
-		return errors.New("恢复已提交；请保留数据目录并重新启动以完成重放")
+		return fmt.Errorf("恢复已提交；请保留数据目录并重新启动以完成重放: %w", err)
 	}
 	return nil
 }
@@ -203,7 +203,6 @@ func revokeUnknownOffline(now time.Time) RestoreHook {
 }
 
 var errRestoreOwner = errors.New("无法保留数据文件属主或权限；请使用有权访问该卷的用户执行恢复")
-var errOfflineHooks = errors.New("离线恢复未接入实例恢复处理，拒绝执行")
 
 func offlineReason(err error) error {
 	if errors.Is(err, errInvalidBackup) {

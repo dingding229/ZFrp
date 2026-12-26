@@ -184,11 +184,11 @@ func TestPreMigrationRollbackIgnoresProducerAndDoesNotNeedInventory(t *testing.T
 	must(t, m.DB.Close())
 	unlock, err := offlineLock(m.DataDir)
 	must(t, err)
-	if err := RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), offlineTestHook); err == nil {
+	if err := RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), testRestoreHooks()); err == nil {
 		t.Fatal("offline recovery did not respect app lock")
 	}
 	must(t, unlock())
-	must(t, RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), offlineTestHook))
+	must(t, RestoreOffline(t.Context(), m.DataDir, path, strings.NewReader(""), testRestoreHooks()))
 	db, err := store.Open(t.Context(), filepath.Join(m.DataDir, dbName))
 	must(t, err)
 	defer db.Close()
@@ -420,7 +420,10 @@ func TestRestoreWithRealS1Confirmation(t *testing.T) {
 	scalar(t, dst.DB, `SELECT count(*) FROM audit_logs WHERE action='backup.restore' AND result='success'`, 1)
 }
 
-func offlineTestHook(context.Context, store.Querier) error { return nil }
+func testRestoreHooks() RestoreHooks {
+	noop := func(context.Context, store.Querier) error { return nil }
+	return RestoreHooks{Instance: noop, Release: noop, Alert: noop}
+}
 
 func TestOfflineFromUnreadableDBRetainsRediscoveredScheduledBackups(t *testing.T) {
 	src, m := fixture(t), fixture(t)
@@ -440,11 +443,13 @@ func TestOfflineFromUnreadableDBRetainsRediscoveredScheduledBackups(t *testing.T
 	must(t, os.WriteFile(filepath.Join(m.DataDir, dbName), []byte("invalid sqlite"), 0o600))
 	// N3: recovering a portable archive must not require the corrupt old key.
 	must(t, os.WriteFile(m.KeyPath, []byte("invalid key"), 0o600))
-	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase)); !errors.Is(err, errOfflineHooks) {
+	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), RestoreHooks{}); !errors.Is(err, errRestoreHooks) {
 		t.Fatalf("accepted missing modules: %v", err)
 	}
 	failed := errors.New("fixture refuses restore")
-	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), func(context.Context, store.Querier) error { return failed }); err == nil {
+	hooks := testRestoreHooks()
+	hooks.Release = func(context.Context, store.Querier) error { return failed }
+	if err := RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), hooks); err == nil {
 		t.Fatal("hook failure was ignored")
 	}
 	raw, err := os.ReadFile(filepath.Join(m.DataDir, dbName))
@@ -465,7 +470,8 @@ func TestOfflineFromUnreadableDBRetainsRediscoveredScheduledBackups(t *testing.T
 		_, err := q.ExecContext(ctx, `INSERT INTO settings VALUES ('offline-hook','1',1)`)
 		return err
 	}
-	must(t, RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), hook))
+	hooks.Release = hook
+	must(t, RestoreOffline(t.Context(), m.DataDir, archive, strings.NewReader(testPhrase), hooks))
 	if ran != 1 {
 		t.Fatalf("hook ran %d times", ran)
 	}
