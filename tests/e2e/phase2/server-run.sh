@@ -112,6 +112,21 @@ if [[ $E2E_SUITE == typecheck ]]; then
     '
   exit 0
 fi
+if [[ $E2E_SUITE == migration ]]; then
+  # The old and new panels share only this invocation's named data volume.
+  # The source archive has no .git; the runner supplies the exact approved ID.
+  old=${E2E_OLD_COMMIT:?}
+  [[ $old =~ ^[0-9a-f]{40}$ ]] || exit 2
+  new_image=$E2E_IMAGE
+  export E2E_IMAGE="zfrp-t2:$old"
+  run_bounded 90s "${D[@]}" up -d panel
+  run_bounded 120s "${D[@]}" run --rm probe python -u /tests/migration_probe.py seed
+  run_bounded 60s "${D[@]}" stop panel
+  export E2E_IMAGE="$new_image"
+  run_bounded 90s "${D[@]}" up -d --force-recreate panel
+  run_bounded 120s "${D[@]}" run --rm probe python -u /tests/migration_probe.py verify
+  exit 0
+fi
 if [[ $E2E_SUITE == build-check ]]; then
   # Only Go format, module consistency, vet and compilation run under build locks;
   # actual tests are precompiled and execute separately without those locks.
