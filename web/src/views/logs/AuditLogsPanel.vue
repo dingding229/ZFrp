@@ -16,6 +16,7 @@ import { h, onMounted, onUnmounted, ref } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert, ResponsiveTable } from '@/components'
 import { formatDateTime } from '@/utils/format'
+import { BoundedQueryRunner, DEFAULT_QUERY_TIMEOUT_MS } from './boundedQuery'
 
 type AuditLog = Schemas['AuditLog']
 
@@ -45,18 +46,11 @@ const targetIdFilter = ref('')
 const resultFilter = ref<string>('all')
 const timeRange = ref<[number, number] | null>(null)
 
-let fetchSeq = 0
-let abortCtrl: AbortController | null = null
+let unmounted = false
 
-async function fetchAuditLogs() {
-  const seq = ++fetchSeq
-  abortCtrl?.abort()
-  const controller = new AbortController()
-  abortCtrl = controller
-
-  loading.value = true
-  error.value = null
-  try {
+const auditQuery = new BoundedQueryRunner<{ items: AuditLog[]; total: number }>({
+  timeoutMs: DEFAULT_QUERY_TIMEOUT_MS,
+  async fetcher(signal) {
     const res = await unwrap(
       api.GET('/audit-logs', {
         params: {
@@ -73,27 +67,31 @@ async function fetchAuditLogs() {
             to: timeRange.value ? new Date(timeRange.value[1]).toISOString() : undefined,
           },
         },
-        signal: controller.signal,
+        signal,
       }),
     )
-    if (seq !== fetchSeq) return
-    items.value = res.items
-    total.value = res.total
-  } catch (err) {
-    if (seq !== fetchSeq) return
-    if (err instanceof Error && err.name === 'AbortError') return
-    error.value = err
-  } finally {
-    if (seq === fetchSeq) {
-      loading.value = false
-      if (abortCtrl === controller) abortCtrl = null
-    }
-  }
+    return { items: res.items, total: res.total }
+  },
+  onLoadingChange(val) {
+    if (!unmounted) loading.value = val
+  },
+  onSuccess(data) {
+    if (unmounted) return
+    items.value = data.items
+    total.value = data.total
+  },
+  onError(err) {
+    if (!unmounted) error.value = err
+  },
+})
+
+function fetchAuditLogs() {
+  auditQuery.triggerManual()
 }
 
 function resetAndFetch() {
   page.value = 1
-  void fetchAuditLogs()
+  auditQuery.triggerManual()
 }
 
 function handleClearAction() {
@@ -178,12 +176,12 @@ const columns: DataTableColumns<AuditLog> = [
 ]
 
 onMounted(() => {
-  void fetchAuditLogs()
+  fetchAuditLogs()
 })
 
 onUnmounted(() => {
-  abortCtrl?.abort()
-  abortCtrl = null
+  unmounted = true
+  auditQuery.dispose()
 })
 </script>
 

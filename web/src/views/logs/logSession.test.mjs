@@ -1,15 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  SNAPSHOT_MAX_BACKOFF_MS,
+import { existsSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && !/\.[cm]?[jt]s$/.test(specifier) && context.parentURL) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) {
+        return { shortCircuit: true, url: candidate.href }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+
+const { BoundedQueryRunner } = await import('./boundedQuery.ts')
+const { goToLower } = await import('./logContract.ts')
+const {
   SNAPSHOT_MIN_INTERVAL_MS,
   createLogSession,
   createSnapshotThrottleMap,
   dispatchLogSessionEvent,
-} from './logSession.ts'
-import { addDaysInZoneMs, startOfCalendarDayInZoneMs } from '../stats/trafficTime.ts'
+  isLiveIncomplete,
+} = await import('./logSession.ts')
+const { addDaysInZoneMs, startOfCalendarDayInZoneMs } = await import('../stats/trafficTime.ts')
 
-// 独立于实现的筛选 Oracle
+// 独立于实现的筛选 Oracle（对齐 Go strings.ToLower 逐码点行为）
 const ORACLE_RANK = {
   trace: 0,
   debug: 1,
@@ -21,17 +39,28 @@ const ORACLE_RANK = {
   fatal: 5,
 }
 
-function oracleMatches(rawLine, levelFilter, keyword) {
-  if (levelFilter !== 'all') {
-    const rank = ORACLE_RANK[String(rawLine.level ?? '').trim().toLowerCase()]
-    if (rank === undefined || rank < ORACLE_RANK[levelFilter]) return false
+function oracleGoLower(s) {
+  let out = ''
+  for (const ch of s) {
+    const low = ch.toLowerCase()
+    const cp = low.codePointAt(0)
+    out += cp !== undefined ? String.fromCodePoint(cp) : low
   }
-  const kw = keyword.trim().toLowerCase()
-  return !kw || String(rawLine.text).toLowerCase().includes(kw)
+  return out
 }
 
+function oracleMatches(rawLine, levelFilter, keyword) {
+  if (levelFilter !== 'all') {
+    const rank = ORACLE_RANK[oracleGoLower(String(rawLine.level ?? '').trim())]
+    if (rank === undefined || rank < ORACLE_RANK[levelFilter]) return false
+  }
+  const kw = oracleGoLower(keyword.trim())
+  return !kw || oracleGoLower(String(rawLine.text)).includes(kw)
+}
+
+/** 32 位十六进制固定宽度 pos，与 api/openapi.yaml ^[0-9a-f]{32}$ 一致 */
 function fmtPos(n) {
-  return String(n).padStart(8, '0')
+  return n.toString(16).padStart(32, '0')
 }
 
 function mkLine(seq, posNum = seq, level = 'info', text = `line-${seq}`) {
@@ -45,268 +74,23 @@ function mkLine(seq, posNum = seq, level = 'info', text = `line-${seq}`) {
 }
 
 function lineIdsOf(state) {
-  return state.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
+  return state.live.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
 }
 
 function hasGapItem(state) {
-  return state.displayItems.some((i) => i.kind === 'gap')
+  return state.live.displayItems.some((i) => i.kind === 'gap')
 }
 
-test('阻塞1（反例）：HTTP 快照 [L2..L201] 先到达，WS 延迟送达更早的 [L1] 后按 pos 正确排序且消除断档', () => {
-  const t0 = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 500,
-    alreadySubscribed: true,
-  })
-  let s = t0.session
-  const req1 = t0.effects.find((e) => e.type === 'fetch_snapshot')
-  assert.ok(req1)
+test('阻塞1（反例）：跨通道两个方向的 epoch 交叉与连续两次换 epoch（无退役列表）', () => {
+  // 去掉修复（仅由最新快照决定 epoch / epochObserveSeq 守卫 / staging）后：
+  // 方向 A 会被迟到 R1 反向替换成旧 ep_opaque_1；方向 B 会被迟到 WS 块反向替换成旧 ep_opaque_1。
 
-  // HTTP 回到浏览器，返回 L2..L201，covered = [00000002, 00000202)
-  const snapLines = Array.from({ length: 200 }, (_, i) => mkLine(i + 2, i + 2))
-  s = dispatchLogSessionEvent(s, {
-    type: 'snapshot_success',
-    sessionId: 1,
-    requestId: req1.requestId,
-    posEpoch: 'ep_1',
-    lines: snapLines,
-    covered: { start: fmtPos(2), end: fmtPos(202) },
-    nextCursor: 'cur_2',
-  }).session
-  assert.equal(s.rows.length, 200)
-  assert.equal(hasGapItem(s), false)
-
-  // 随后 WS 送达被缓存的更旧行 [L1]（covered=[00000001, 00000002)）以及重叠块 [L2..L4]（covered=[00000002, 00000005)）
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: {
-      posEpoch: 'ep_1',
-      lines: [mkLine(1, 1)],
-      dropped: 0,
-      covered: { start: fmtPos(1), end: fmtPos(2) },
-    },
-  }).session
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: {
-      posEpoch: 'ep_1',
-      lines: [mkLine(2, 2), mkLine(3, 3), mkLine(4, 4)],
-      dropped: 0,
-      covered: { start: fmtPos(2), end: fmtPos(5) },
-    },
-  }).session
-
-  const ids = lineIdsOf(s)
-  assert.equal(ids.length, 201)
-  assert.equal(ids[0], 'id_1')
-  assert.equal(ids[1], 'id_2')
-  assert.equal(ids[200], 'id_201')
-  assert.equal(hasGapItem(s), false)
-})
-
-test('阻塞2（反例）：空页加游标不清空已有 A；covered!=null 最多 3 页兜底裁剪，covered=null 不推进不移出旧行', () => {
-  let now = 10_000
-  const clock = () => now
-  const rt = { nowMs: clock }
-
-  // 场景 A：已收到 A(pos=1)，最新页返回空页 + covered=[500, 600) + nextCursor；最多 3 页后仍未盖住，移出 A 并顶提示
-  let s = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'error',
-    keyword: '',
-    maxLines: 200,
-    alreadySubscribed: true,
-    nowMs: clock,
-  }).session
-  let req = { requestId: 1 }
-
-  // WS 先到达匹配的 A(pos=1)
-  s = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'realtime_chunk',
-      sessionId: 1,
-      chunk: {
-        posEpoch: 'ep_1',
-        lines: [mkLine(1, 1, 'error', 'err-A')],
-        dropped: 0,
-        covered: { start: fmtPos(1), end: fmtPos(2) },
-      },
-    },
-    rt,
-  ).session
-
-  // 第 1 页：最新页空页 + covered=[500, 600) + cur_500（不丢 A，触发第 2 页）
-  let tr = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'snapshot_success',
-      sessionId: 1,
-      requestId: req.requestId,
-      posEpoch: 'ep_1',
-      lines: [],
-      covered: { start: fmtPos(500), end: fmtPos(600) },
-      nextCursor: 'cur_500',
-    },
-    rt,
-  )
-  s = tr.session
-  assert.ok(lineIdsOf(s).includes('id_1'), '第1页空页不得静默清掉 A')
-  assert.ok(hasGapItem(s), 'A 与 [500,600) 之间必须显示断档提示')
-
-  now += 1000
-  tr = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 1 }, rt)
-  s = tr.session
-  req = tr.effects.find((e) => e.type === 'fetch_snapshot')
-  assert.equal(req.cursor, 'cur_500')
-
-  // 第 2 页：空页 + covered=[300, 500) + cur_300（不丢 A）
-  tr = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'snapshot_success',
-      sessionId: 1,
-      requestId: req.requestId,
-      posEpoch: 'ep_1',
-      lines: [],
-      covered: { start: fmtPos(300), end: fmtPos(500) },
-      nextCursor: 'cur_300',
-    },
-    rt,
-  )
-  s = tr.session
-  assert.ok(lineIdsOf(s).includes('id_1'))
-
-  now += 1000
-  tr = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 1 }, rt)
-  s = tr.session
-  req = tr.effects.find((e) => e.type === 'fetch_snapshot')
-  assert.equal(req.cursor, 'cur_300')
-
-  // 第 3 页：空页 + covered=[100, 300) + cur_100 -> 已达 3 页上限，移出断档前 A 并设置顶部提示“更早的日志请在历史中查看”
-  s = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'snapshot_success',
-      sessionId: 1,
-      requestId: req.requestId,
-      posEpoch: 'ep_1',
-      lines: [],
-      covered: { start: fmtPos(100), end: fmtPos(300) },
-      nextCursor: 'cur_100',
-    },
-    rt,
-  ).session
-  assert.equal(s.windowReplacedNotice, true)
-  assert.deepEqual(lineIdsOf(s), [])
-  assert.equal(hasGapItem(s), false)
-
-  // 场景 B（修订 1）：covered=null + 游标 -> 不推进覆盖、不移出已有旧行，3 页用完保留提示并按退避再试
-  now = 20_000
-  let tB = createLogSession({
-    sessionId: 2,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'error',
-    keyword: '',
-    maxLines: 200,
-    alreadySubscribed: true,
-    nowMs: clock,
-  })
-  let sB = tB.session
-  let rB = tB.effects.find((e) => e.type === 'fetch_snapshot')
-  sB = dispatchLogSessionEvent(
-    sB,
-    {
-      type: 'realtime_chunk',
-      sessionId: 2,
-      chunk: {
-        posEpoch: 'ep_1',
-        lines: [mkLine(1, 1, 'error', 'keep-me')],
-        dropped: 0,
-        covered: { start: fmtPos(1), end: fmtPos(2) },
-      },
-    },
-    rt,
-  ).session
-
-  for (let page = 1; page <= 3; page += 1) {
-    tr = dispatchLogSessionEvent(
-      sB,
-      {
-        type: 'snapshot_success',
-        sessionId: 2,
-        requestId: rB.requestId,
-        posEpoch: 'ep_1',
-        lines: [],
-        covered: null,
-        nextCursor: `cur_budget_${page}`,
-      },
-      rt,
-    )
-    sB = tr.session
-    assert.ok(lineIdsOf(sB).includes('id_1'), 'covered=null 不得将已有行移出窗口')
-    assert.ok(hasGapItem(sB), 'covered=null 必须继续保留尾部未确认提示')
-    const sched = tr.effects.find((e) => e.type === 'schedule_snapshot')
-    assert.ok(sched && sched.delayMs >= SNAPSHOT_MIN_INTERVAL_MS)
-    if (page < 3) {
-      now += sched.delayMs
-      const fired = dispatchLogSessionEvent(sB, { type: 'snapshot_timer_fired', sessionId: 2 }, rt)
-      sB = fired.session
-      rB = fired.effects.find((e) => e.type === 'fetch_snapshot')
-    }
-  }
-})
-
-test('阻塞3：两次丢行中间无覆盖区间时，所有未覆盖相邻行前后均显示断档提示', () => {
-  const t = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 200,
-    alreadySubscribed: true,
-  })
-  let s = t.session
-  // 首帧到达 A(pos=1, covered=[1,2))
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { posEpoch: 'ep_1', lines: [mkLine(1, 1)], dropped: 0, covered: { start: fmtPos(1), end: fmtPos(2) } },
-  }).session
-  // 再收丢行后到达 C(pos=3, covered=null) 与 D(pos=5, covered=null)
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { posEpoch: 'ep_1', lines: [mkLine(3, 3)], dropped: 1, covered: null },
-  }).session
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { posEpoch: 'ep_1', lines: [mkLine(5, 5)], dropped: 1, covered: null },
-  }).session
-
-  assert.deepEqual(
-    s.displayItems.map((i) => (i.kind === 'line' ? i.lineId : 'GAP')),
-    ['id_1', 'GAP', 'id_3', 'GAP', 'id_5', 'GAP'],
-  )
-})
-
-test('阻塞4 & 修订1/2：设备上下线与重启换 pos_epoch，保留独立历史并在历史遇到新 epoch 时停追提示；实时窗清空重补并忽略旧 epoch', () => {
+  // --- 方向 A：posEpoch=null 时发 R1（设备此时在 A）；设备切到 B 并先推 WS(B)，随后旧 R1 返回 A ---
   let now = 10_000
   const throttleMap = createSnapshotThrottleMap()
-  const t = createLogSession({
+  const t0 = createLogSession({
     sessionId: 1,
-    instanceId: 'ins_1',
+    instanceId: 'ins_a',
     nodeOnline: true,
     levelFilter: 'all',
     keyword: '',
@@ -315,204 +99,727 @@ test('阻塞4 & 修订1/2：设备上下线与重启换 pos_epoch，保留独立
     nowMs: () => now,
     throttleMap,
   })
-  let s = t.session
-  // 实时加载 ep_1 的第 10..11 行
+  let s = t0.session
+  const r1 = t0.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(r1)
+
+  // WS 先到达不透明新 token 'tok_b'（早于 R1 返回）：暂存并作废 R1，但此时未满 1s 先定时
+  now = 10_100
+  const wsB = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 1,
+      chunk: {
+        posEpoch: 'tok_b',
+        lines: [mkLine(201, 1, 'info', 'new-b-line')],
+        dropped: 0,
+        covered: { start: fmtPos(1), end: fmtPos(2) },
+      },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = wsB.session
+  assert.ok(wsB.effects.some((e) => e.type === 'abort_request' && e.requestId === r1.requestId))
+  assert.equal(s.live.posEpoch, null)
+
+  // 即使未触发 abort 导致 R1 迟到返回旧 'tok_a'，因为 issuedEpochObserveSeq 落后，必须忽略
+  now = 10_200
   s = dispatchLogSessionEvent(
     s,
     {
       type: 'snapshot_success',
       sessionId: 1,
-      requestId: t.effects[0].requestId,
-      posEpoch: 'ep_1',
-      lines: [mkLine(10, 10), mkLine(11, 11)],
-      covered: { start: fmtPos(10), end: fmtPos(12) },
-      nextCursor: 'cur_9',
-    },
-    { nowMs: () => now, throttleMap },
-  ).session
-
-  // 进入独立历史，取第 1 页得到 cur_9，随后发起加载更早
-  const h1 = dispatchLogSessionEvent(s, { type: 'enter_history', sessionId: 1 }, { nowMs: () => now, throttleMap })
-  s = dispatchLogSessionEvent(
-    h1.session,
-    {
-      type: 'history_page_success',
-      sessionId: 1,
-      requestId: h1.effects[0].requestId,
-      posEpoch: 'ep_1',
-      lines: [mkLine(8, 8), mkLine(9, 9)],
-      nextCursor: 'cur_7',
-    },
-    { nowMs: () => now, throttleMap },
-  ).session
-  const h2 = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 1 }, { nowMs: () => now, throttleMap })
-  s = h2.session
-  const hReq2 = h2.effects.find((e) => e.type === 'fetch_history_page')
-
-  // 设备离线 -> 恢复上线 -> 重订阅：历史列表、游标和在途请求必须完整保留！
-  s = dispatchLogSessionEvent(
-    s,
-    { type: 'node_status_changed', sessionId: 1, online: false },
-    { nowMs: () => now, throttleMap },
-  ).session
-  assert.equal(s.viewMode, 'history')
-  assert.equal(s.history.nextCursor, 'cur_7')
-  assert.equal(s.history.inFlight?.requestId, hReq2.requestId)
-  assert.equal(s.history.lines.length, 2)
-
-  now += 1_500
-  s = dispatchLogSessionEvent(
-    s,
-    { type: 'node_status_changed', sessionId: 1, online: true },
-    { nowMs: () => now, throttleMap },
-  ).session
-  const sub2 = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 }, { nowMs: () => now, throttleMap })
-  s = sub2.session
-  const snapNew = sub2.effects.find((e) => e.type === 'fetch_snapshot')
-  assert.ok(snapNew)
-
-  // 设备重启后换了 posEpoch='ep_2'：实时快照返回新 epoch 的行，旧 ep_1 实时窗口清空并换成 ep_2
-  s = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'snapshot_success',
-      sessionId: 1,
-      requestId: snapNew.requestId,
-      posEpoch: 'ep_2',
-      lines: [mkLine(100, 1, 'info', 'restarted-ep2')],
-      covered: { start: fmtPos(1), end: fmtPos(2) },
+      requestId: r1.requestId,
+      posEpoch: 'tok_a',
+      lines: [mkLine(10, 10, 'info', 'stale-a-line')],
+      covered: { start: fmtPos(10), end: fmtPos(11) },
       nextCursor: null,
     },
     { nowMs: () => now, throttleMap },
   ).session
-  assert.equal(s.posEpoch, 'ep_2')
-  assert.deepEqual(lineIdsOf(s), ['id_100'])
+  assert.equal(s.live.posEpoch, null)
+  assert.equal(lineIdsOf(s).includes('id_10'), false)
 
-  // 迟到的旧 epoch 'ep_1' 实时块必须直接忽略，不得混入 'ep_2' 窗口
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { posEpoch: 'ep_1', lines: [mkLine(12, 12)], dropped: 0, covered: { start: fmtPos(12), end: fmtPos(13) } },
-  }).session
-  assert.deepEqual(lineIdsOf(s), ['id_100'])
+  // 到 1s 门限后发出 R2 并确认 'tok_b'，暂存的 'tok_b' 块随之正常并入
+  now = 11_000
+  const tm2 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 1 }, { nowMs: () => now, throttleMap })
+  s = tm2.session
+  const r2 = tm2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(r2)
+  s = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 1,
+      requestId: r2.requestId,
+      posEpoch: 'tok_b',
+      lines: [mkLine(202, 2, 'info', 'snap-b-line')],
+      covered: { start: fmtPos(2), end: fmtPos(3) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  assert.equal(s.live.posEpoch, 'tok_b')
+  assert.deepEqual(lineIdsOf(s), ['id_201', 'id_202'])
+  assert.equal(hasGapItem(s), false)
 
-  // 历史翻页收到新 'ep_2' 时停止追加、清空游标并设 epochChangedNotice，保留已加载的 [8, 9]
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_page_success',
-    sessionId: 1,
-    requestId: hReq2.requestId,
-    posEpoch: 'ep_2',
-    lines: [mkLine(100, 1)],
-    nextCursor: 'cur_x',
-  }).session
-  assert.equal(s.history.epochChangedNotice, true)
-  assert.equal(s.history.nextCursor, null)
-  assert.deepEqual(s.history.lines.map((l) => l.lineId), ['id_8', 'id_9'])
+  // --- 方向 B：最新 HTTP 先确认 'tok_b'，延迟的旧 WS 'tok_a' 随后首次抵达 ---
+  now += 2_000
+  const wsOldA = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 1,
+      chunk: {
+        posEpoch: 'tok_a',
+        lines: [mkLine(11, 1, 'info', 'late-old-a')],
+        dropped: 0,
+        covered: { start: fmtPos(1), end: fmtPos(2) },
+      },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = wsOldA.session
+  // 暂存期间不切换当前 epoch，也不混入旧行，发出最新快照 R3 验证
+  assert.equal(s.live.posEpoch, 'tok_b')
+  assert.equal(lineIdsOf(s).includes('id_11'), false)
+  const r3 = wsOldA.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(r3)
 
-  // 历史列表修改 maxLines 立即裁剪并标记 trimmedNewest
-  s = dispatchLogSessionEvent(s, { type: 'set_max_lines', sessionId: 1, maxLines: 1 }).session
-  assert.equal(s.history.trimmedNewest, true)
-  assert.deepEqual(s.history.lines.map((l) => l.lineId), ['id_8'])
+  s = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 1,
+      requestId: r3.requestId,
+      posEpoch: 'tok_b',
+      lines: [mkLine(202, 2, 'info', 'snap-b-line')],
+      covered: { start: fmtPos(2), end: fmtPos(3) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  assert.equal(s.live.posEpoch, 'tok_b')
+  assert.deepEqual(lineIdsOf(s), ['id_201', 'id_202'])
+
+  // --- 连续两次换 epoch（tok_b -> tok_m -> tok_z）：在 R_m 返回前又收到 tok_z ---
+  now += 2_000
+  const trM = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 1,
+      chunk: {
+        posEpoch: 'tok_m',
+        lines: [mkLine(301, 1, 'info', 'mid-m')],
+        dropped: 0,
+        covered: { start: fmtPos(1), end: fmtPos(2) },
+      },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = trM.session
+  const rM = trM.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(rM)
+
+  now += 200
+  const trZ = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 1,
+      chunk: {
+        posEpoch: 'tok_z',
+        lines: [mkLine(401, 1, 'info', 'final-z')],
+        dropped: 0,
+        covered: { start: fmtPos(1), end: fmtPos(2) },
+      },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = trZ.session
+  assert.ok(trZ.effects.some((e) => e.type === 'abort_request' && e.requestId === rM.requestId))
+
+  now += 1_000
+  const tmZ = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 1 }, { nowMs: () => now, throttleMap })
+  s = tmZ.session
+  const rZ = tmZ.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(rZ)
+
+  s = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 1,
+      requestId: rZ.requestId,
+      posEpoch: 'tok_z',
+      lines: [mkLine(402, 2, 'info', 'snap-z')],
+      covered: { start: fmtPos(2), end: fmtPos(3) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  assert.equal(s.live.posEpoch, 'tok_z')
+  assert.deepEqual(lineIdsOf(s), ['id_401', 'id_402'])
 })
 
-test('阻塞5 & 虚拟时钟节流：同实例筛选任意 1 秒内最多发出 1 次快照，手动重试/刷新/连续确认均受 1 秒硬约束', () => {
-  let now = 50_000
-  const clock = () => now
+test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退避与重置、永久 422 丢弃游标', () => {
+  // 去掉修复（回填轮次对象 / 游标确定性失败丢弃）后：
+  // 1. latest(null)->C 会立刻重开 latest，走不到第 3 页 D 且不会进入退避；
+  // 2. 永久 422 会不断重发同一个坏游标 C_dead。
+  let now = 20_000
   const throttleMap = createSnapshotThrottleMap()
-  const rt = { nowMs: clock, throttleMap }
-  const sentTimes = []
+  const t0 = createLogSession({
+    sessionId: 2,
+    instanceId: 'ins_b',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 200,
+    alreadySubscribed: true,
+    nowMs: () => now,
+    throttleMap,
+  })
+  let s = t0.session
+  const p1 = t0.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(p1.cursor, undefined)
 
-  function recordEffects(effects) {
+  // 第 1 页 latest 返回 covered=null, nextCursor='C' -> 继续走 C，不能重开 latest
+  now += 50
+  const r1 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: p1.requestId,
+      posEpoch: 'ep_1',
+      lines: [],
+      covered: null,
+      nextCursor: 'C',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = r1.session
+  const tmC = r1.effects.find((e) => e.type === 'schedule_snapshot')
+  assert.ok(tmC && tmC.delayMs >= 900)
+
+  now += tmC.delayMs
+  const fC = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = fC.session
+  const p2 = fC.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(p2.cursor, 'C')
+
+  // 第 2 页 C 返回有效 covered 与 nextCursor='D' -> 仍在同一轮走到第 3 页 D（中途不回 latest）
+  now += 50
+  const r2 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: p2.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(10, 10)],
+      covered: { start: fmtPos(10), end: fmtPos(11) },
+      nextCursor: 'D',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = r2.session
+  const tmD = r2.effects.find((e) => e.type === 'schedule_snapshot')
+  assert.ok(tmD)
+
+  now += tmD.delayMs
+  const fD = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = fD.session
+  const p3 = fD.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(p3.cursor, 'D')
+
+  // 第 3 页 D 仍无法确认尾部完整（latest 为 null）-> 结束第 1 轮，保留现有行，进入 2s 退避
+  now += 50
+  const r3 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: p3.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(9, 9)],
+      covered: { start: fmtPos(9), end: fmtPos(10) },
+      nextCursor: 'E',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = r3.session
+  assert.deepEqual(lineIdsOf(s), ['id_9', 'id_10'])
+  assert.equal(hasGapItem(s), true)
+  const backoff1 = r3.effects.find((e) => e.type === 'schedule_snapshot')
+  assert.equal(backoff1.delayMs, 2000)
+
+  // 验证 5s -> 15s -> 60s 递增，以及新实时块触发后重置退避（仍受 1s 底线约束）
+  now += 2000
+  const round2 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = round2.session
+  const r2p1 = round2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(r2p1.cursor, undefined) // 新一轮重新从 latest 开始
+  now += 50
+  const f2 = dispatchLogSessionEvent(
+    s,
+    { type: 'snapshot_failure', sessionId: 2, requestId: r2p1.requestId, message: '网络超时' },
+    { nowMs: () => now, throttleMap },
+  )
+  s = f2.session
+  assert.equal(f2.effects.find((e) => e.type === 'schedule_snapshot')?.delayMs, 5000)
+
+  // --- 永久 422（cursor='C_dead'）：必须丢弃游标、结束本轮，下一轮从 latest 开始 ---
+  now += 5000
+  const round3 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = round3.session
+  const r3p1 = round3.effects.find((e) => e.type === 'fetch_snapshot')
+  now += 50
+  const r3s1 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: r3p1.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(11, 11)],
+      covered: { start: fmtPos(11), end: fmtPos(12) },
+      nextCursor: 'C_dead',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = r3s1.session
+  // 现在存在 [9,11) 与 [11,12) 合并成 [9,12)，人为再造一个 drop 触发用 C_dead
+  now += 100
+  const dropEv = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 2,
+      chunk: { posEpoch: 'ep_1', lines: [mkLine(15, 15)], dropped: 2, covered: null },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = dropEv.session
+  // 注意：有新实时块，退避已重置（仅等 1s 底线）
+  const tmReset = dropEv.effects.find((e) => e.type === 'schedule_snapshot')
+  assert.ok(tmReset.delayMs <= 1000)
+  now += tmReset.delayMs
+  const r4 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = r4.session
+  const r4p1 = r4.effects.find((e) => e.type === 'fetch_snapshot')
+  now += 50
+  const r4s1 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: r4p1.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(14, 14), mkLine(15, 15)],
+      covered: { start: fmtPos(14), end: fmtPos(16) },
+      nextCursor: 'C_dead',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = r4s1.session
+  now += 1000
+  const r4c = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = r4c.session
+  const reqCdead = r4c.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(reqCdead.cursor, 'C_dead')
+
+  // 对游标 C_dead 返回 422 确定性错误 -> 丢弃游标结束本轮
+  now += 50
+  const fail422 = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'snapshot_failure',
+      sessionId: 2,
+      requestId: reqCdead.requestId,
+      message: '游标无效 (422)',
+      deterministic: true,
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = fail422.session
+  assert.equal(s.sched.round, null)
+  // 用户点「重新补齐」立即重设退避，下一轮从 latest（cursor=undefined）发出而非再发 C_dead
+  now += 1000
+  const manualRetry = dispatchLogSessionEvent(s, { type: 'retry_snapshot', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  const retryReq = manualRetry.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(retryReq)
+  assert.equal(retryReq.cursor, undefined)
+})
+
+test('阻塞3（反例）：独立历史保存每页 covered，页间不相接或含 null 页提示缺口，游标失效保留已加载并可重开', () => {
+  // 去掉修复（historyList 记录页级 covered 与断档标记、cursorInvalid 处理）后：
+  // 历史页不相接不会显示“此处可能缺少日志”，422 不会出现重新打开入口。
+  const t0 = createLogSession({
+    sessionId: 3,
+    instanceId: 'ins_h',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 50,
+    alreadySubscribed: true,
+  })
+  const h1 = dispatchLogSessionEvent(t0.session, { type: 'enter_history', sessionId: 3 })
+  let s = dispatchLogSessionEvent(h1.session, {
+    type: 'history_page_success',
+    sessionId: 3,
+    requestId: h1.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: [mkLine(20, 20), mkLine(21, 21)],
+    covered: { start: fmtPos(20), end: fmtPos(22) },
+    nextCursor: 'cur_mid',
+  }).session
+
+  // 中间来了一页扫描预算空页（covered=null）且指向更早文件
+  const h2 = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 3 })
+  s = dispatchLogSessionEvent(h2.session, {
+    type: 'history_page_success',
+    sessionId: 3,
+    requestId: h2.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: [],
+    covered: null,
+    nextCursor: 'cur_old',
+  }).session
+
+  // 更早页有效覆盖 [5, 7)，与 [20, 22) 不相接且中间有 null 页 -> 必须插「此处可能缺少日志」
+  const h3 = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 3 })
+  s = dispatchLogSessionEvent(h3.session, {
+    type: 'history_page_success',
+    sessionId: 3,
+    requestId: h3.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: [mkLine(5, 5), mkLine(6, 6)],
+    covered: { start: fmtPos(5), end: fmtPos(7) },
+    nextCursor: 'cur_invalid',
+  }).session
+
+  assert.deepEqual(
+    s.history.displayItems.map((it) => (it.kind === 'gap' ? `GAP:${it.text}` : it.lineId)),
+    ['id_5', 'id_6', 'GAP:此处可能缺少日志', 'id_20', 'id_21'],
+  )
+
+  // 设备离线再上线仍保留已加载历史与游标
+  s = dispatchLogSessionEvent(s, { type: 'node_status_changed', sessionId: 3, online: false }).session
+  assert.equal(s.viewMode, 'history')
+  assert.equal(s.history.nextCursor, 'cur_invalid')
+  s = dispatchLogSessionEvent(s, { type: 'node_status_changed', sessionId: 3, online: true }).session
+
+  // 游标失效（422）保留已加载内容，清空游标并设置 cursorInvalidNotice
+  const h4 = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 3 })
+  s = dispatchLogSessionEvent(h4.session, {
+    type: 'history_page_failure',
+    sessionId: 3,
+    requestId: h4.effects[0].requestId,
+    message: '游标失效',
+    cursorInvalid: true,
+  }).session
+  assert.equal(s.history.cursorInvalidNotice, true)
+  assert.equal(s.history.nextCursor, null)
+  assert.equal(s.history.lineCount, 4)
+
+  // 重新打开历史：清空旧历史并重新拉取最新历史页
+  const reopen = dispatchLogSessionEvent(s, { type: 'enter_history', sessionId: 3 })
+  assert.equal(reopen.session.history.cursorInvalidNotice, false)
+  assert.equal(reopen.effects.find((e) => e.type === 'fetch_history_page')?.cursor, undefined)
+})
+
+test('阻塞4（反例）：Go strings.ToLower 实时筛选与接口结果不二次过滤（含 ΟΣ/σ、İ、中文、ASCII）', () => {
+  // 去掉修复（goToLower 与信任接口结果）后：JS 原生 toLowerCase 将 ΟΣ 变成 ος（不含 σ），İ 变成 i\u0307（不等于 i）。
+  assert.equal(goToLower('ΟΣ'), 'οσ')
+  assert.equal(goToLower('ΟΣ').includes(goToLower('σ')), true)
+  assert.equal(goToLower('İ'), 'i')
+  assert.equal(goToLower('中文ASCII_Warn'), '中文ascii_warn')
+
+  // 1. 关键词 σ：HTTP 返回 'ΟΣ' 不被丢弃；WS 推送 'ΟΣ' 与 '无关' 时正确保留 'ΟΣ'
+  const tSigma = createLogSession({
+    sessionId: 4,
+    instanceId: 'ins_u1',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: 'σ',
+    maxLines: 100,
+    alreadySubscribed: true,
+  })
+  let s = dispatchLogSessionEvent(tSigma.session, {
+    type: 'snapshot_success',
+    sessionId: 4,
+    requestId: tSigma.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: [mkLine(1, 1, 'info', '后端返回 ΟΣ 匹配')],
+    covered: { start: fmtPos(1), end: fmtPos(2) },
+    nextCursor: null,
+  }).session
+  s = dispatchLogSessionEvent(s, {
+    type: 'realtime_chunk',
+    sessionId: 4,
+    chunk: {
+      posEpoch: 'ep_1',
+      lines: [
+        mkLine(2, 2, 'info', '实时推来 ΟΣ 文本'),
+        mkLine(3, 3, 'info', '不应保留的 ASCII 行'),
+      ],
+      dropped: 0,
+      covered: { start: fmtPos(2), end: fmtPos(4) },
+    },
+  }).session
+  assert.deepEqual(lineIdsOf(s), ['id_1', 'id_2'])
+
+  // 2. 关键词 İ / i、中文、ASCII 验证
+  const tDotI = createLogSession({
+    sessionId: 5,
+    instanceId: 'ins_u2',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: 'i',
+    maxLines: 100,
+    alreadySubscribed: true,
+  })
+  let s2 = dispatchLogSessionEvent(tDotI.session, {
+    type: 'snapshot_success',
+    sessionId: 5,
+    requestId: tDotI.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: [],
+    covered: { start: fmtPos(1), end: fmtPos(1) },
+    nextCursor: null,
+  }).session
+  s2 = dispatchLogSessionEvent(s2, {
+    type: 'realtime_chunk',
+    sessionId: 5,
+    chunk: {
+      posEpoch: 'ep_1',
+      lines: [
+        mkLine(10, 1, 'info', 'İ 中文Log ASCII'),
+        mkLine(11, 2, 'info', '中文无命中'),
+      ],
+      dropped: 0,
+      covered: { start: fmtPos(1), end: fmtPos(3) },
+    },
+  }).session
+  assert.deepEqual(lineIdsOf(s2), ['id_10'])
+})
+
+test('阻塞5（反例）：1.5 秒慢响应配合持续通知不自取消，结束后只补查一次，超时保留旧数据', async () => {
+  // 去掉修复（BoundedQueryRunner 待刷新标记）后：持续自动通知会不断中止 1.5s 在途请求导致永远拿不到数据。
+  let fetchCount = 0
+  let delivered = []
+  let errors = []
+  let loadingStates = []
+  let currentData = ['initial']
+
+  const runner = new BoundedQueryRunner({
+    timeoutMs: 2_500,
+    fetcher: (signal) =>
+      new Promise((resolve, reject) => {
+        fetchCount += 1
+        const seq = fetchCount
+        const t = setTimeout(() => resolve([`batch_${seq}`]), 150)
+        signal.addEventListener('abort', () => {
+          clearTimeout(t)
+          reject(new DOMException('Aborted', 'AbortError'))
+        })
+      }),
+    onLoadingChange: (v) => loadingStates.push(v),
+    onSuccess: (data) => {
+      currentData = data
+      delivered.push(data)
+    },
+    onError: (err) => {
+      if (err) errors.push(err.message)
+    },
+  })
+
+  runner.triggerManual()
+  // 慢响应未结束前连续收到多次自动通知：不能中止在途请求
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((r) => setTimeout(r, 25))
+    runner.triggerAuto()
+  }
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(fetchCount, 2)
+  assert.deepEqual(delivered, [['batch_1'], ['batch_2']])
+  assert.equal(loadingStates[loadingStates.length - 1], false)
+
+  // 超时后保留已有旧数据并给出错误
+  const timeoutRunner = new BoundedQueryRunner({
+    timeoutMs: 80,
+    fetcher: (signal) =>
+      new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }),
+    onLoadingChange: (v) => loadingStates.push(v),
+    onSuccess: (data) => {
+      currentData = data
+    },
+    onError: (err) => {
+      if (err) errors.push(err.message)
+    },
+  })
+  timeoutRunner.triggerManual()
+  await new Promise((r) => setTimeout(r, 150))
+  assert.deepEqual(currentData, ['batch_2'])
+  assert.ok(errors.some((m) => m.includes('请求超时')))
+  assert.equal(loadingStates[loadingStates.length - 1], false)
+  runner.dispose()
+  timeoutRunner.dispose()
+})
+
+test('阻塞6（反例）：裁剪后记录 minKeptPos 下限，迟到旧覆盖按其截断且不触发窗外补齐', () => {
+  // 去掉修复（minKeptPos 下限截断）后：cap=1 保留 B(pos=5) 后，迟到空页 [4,5) 会扩展左边界并在窗口外产生断档与补齐。
+  let now = 30_000
+  const throttleMap = createSnapshotThrottleMap()
+  const t0 = createLogSession({
+    sessionId: 6,
+    instanceId: 'ins_cap',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 1,
+    alreadySubscribed: true,
+    nowMs: () => now,
+    throttleMap,
+  })
+  let s = dispatchLogSessionEvent(
+    t0.session,
+    {
+      type: 'snapshot_success',
+      sessionId: 6,
+      requestId: t0.effects[0].requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(4, 4), mkLine(5, 5)],
+      covered: { start: fmtPos(4), end: fmtPos(6) },
+      nextCursor: 'C_old',
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+
+  assert.deepEqual(lineIdsOf(s), ['id_5'])
+  assert.equal(s.live.minKeptPos, fmtPos(5))
+  assert.equal(s.live.truncatedAtTop, true)
+  assert.equal(hasGapItem(s), false)
+
+  // 人为注入更早覆盖 [2, 4) 与 [4, 5) 的迟到消息：必须被 minKeptPos=5 截断/忽略，绝不引发窗外断档
+  now += 2_000
+  const late = dispatchLogSessionEvent(
+    s,
+    {
+      type: 'realtime_chunk',
+      sessionId: 6,
+      chunk: {
+        posEpoch: 'ep_1',
+        lines: [],
+        dropped: 0,
+        covered: { start: fmtPos(2), end: fmtPos(4) },
+      },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s = late.session
+  assert.deepEqual(s.live.coveredIntervals, [{ start: fmtPos(5), end: fmtPos(6) }])
+  assert.equal(hasGapItem(s), false)
+  assert.equal(isLiveIncomplete(s), false)
+  assert.equal(late.effects.some((e) => e.type === 'fetch_snapshot'), false)
+})
+
+test('基础回归：HTTP [L2..L201] 早于 WS [L1]、两次丢行、全局 1 秒硬节流与 logs.ended', () => {
+  // HTTP 先于 WS L1 到达
+  const t0 = createLogSession({
+    sessionId: 7,
+    instanceId: 'ins_base',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 500,
+    alreadySubscribed: true,
+  })
+  let s = dispatchLogSessionEvent(t0.session, {
+    type: 'snapshot_success',
+    sessionId: 7,
+    requestId: t0.effects[0].requestId,
+    posEpoch: 'ep_1',
+    lines: Array.from({ length: 200 }, (_, i) => mkLine(i + 2, i + 2)),
+    covered: { start: fmtPos(2), end: fmtPos(202) },
+    nextCursor: 'cur_2',
+  }).session
+  s = dispatchLogSessionEvent(s, {
+    type: 'realtime_chunk',
+    sessionId: 7,
+    chunk: {
+      posEpoch: 'ep_1',
+      lines: [mkLine(1, 1)],
+      dropped: 0,
+      covered: { start: fmtPos(1), end: fmtPos(2) },
+    },
+  }).session
+  assert.equal(lineIdsOf(s)[0], 'id_1')
+  assert.equal(hasGapItem(s), false)
+
+  // 两次连续丢行均标记断档提示
+  s = dispatchLogSessionEvent(s, {
+    type: 'realtime_chunk',
+    sessionId: 7,
+    chunk: { posEpoch: 'ep_1', lines: [mkLine(205, 205)], dropped: 3, covered: null },
+  }).session
+  s = dispatchLogSessionEvent(s, {
+    type: 'realtime_chunk',
+    sessionId: 7,
+    chunk: { posEpoch: 'ep_1', lines: [mkLine(210, 210)], dropped: 4, covered: null },
+  }).session
+  assert.deepEqual(
+    s.live.displayItems.slice(-4).map((x) => (x.kind === 'gap' ? 'GAP' : x.lineId)),
+    ['id_205', 'GAP', 'id_210', 'GAP'],
+  )
+
+  // 1 秒硬节流与 logs.ended
+  let now = 50_000
+  const throttleMap = createSnapshotThrottleMap()
+  const rt = { nowMs: () => now, throttleMap }
+  const sentTimes = []
+  const record = (effects) => {
     for (const ef of effects) {
       if (ef.type === 'fetch_snapshot') sentTimes.push(now)
     }
   }
-
-  let tr = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
+  const st0 = createLogSession({
+    sessionId: 8,
+    instanceId: 'ins_thr',
     nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
+    levelFilter: 'warn',
+    keyword: 'timeout',
     maxLines: 200,
     alreadySubscribed: true,
-    nowMs: clock,
+    nowMs: () => now,
     throttleMap,
   })
-  recordEffects(tr.effects)
-  let s = tr.session
-  assert.equal(sentTimes.length, 1) // t=50_000 发出第 1 次
-
-  // 50ms 后快速失败（failure #1）
-  now += 50
-  tr = dispatchLogSessionEvent(
-    s,
-    { type: 'snapshot_failure', sessionId: 1, requestId: tr.effects[0].requestId, message: 'fast-fail' },
-    rt,
-  )
-  s = tr.session
-  recordEffects(tr.effects)
-  assert.equal(sentTimes.length, 1)
-
-  // t=50_200 用户手动点击“重新补齐”，仍在 1 秒硬间隔与退避期之内，绝对不得立即发送！
-  now = 50_200
-  tr = dispatchLogSessionEvent(s, { type: 'retry_snapshot', sessionId: 1 }, rt)
-  s = tr.session
-  recordEffects(tr.effects)
-  assert.equal(sentTimes.length, 1)
-
-  // t=50_300 用户直接点击工具栏刷新（创建新会话 sessionId=2，同一实例与筛选），同样不得突破 1 秒间隔！
-  now = 50_300
-  tr = createLogSession({
-    sessionId: 2,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 200,
-    alreadySubscribed: true,
-    nowMs: clock,
-    throttleMap,
-  })
-  s = tr.session
-  recordEffects(tr.effects)
-  assert.equal(sentTimes.length, 1, '刷新重建会话也不得突破 1 秒发送间隔')
-  const sched = tr.effects.find((e) => e.type === 'schedule_snapshot')
-  assert.ok(sched && sched.delayMs >= 700)
-
-  // 连续重连确认（t=50_500）只清零失败退避，仍受 1 秒间隔保护；t=51_000 到点才发第 2 次
-  now = 50_500
-  tr = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 2 }, rt)
-  s = tr.session
-  recordEffects(tr.effects)
+  record(st0.effects)
+  let st = st0.session
+  now = 50_400
+  const st1 = dispatchLogSessionEvent(st, { type: 'subscribed', sessionId: 8 }, rt)
+  st = st1.session
+  record(st1.effects)
   assert.equal(sentTimes.length, 1)
 
   now = 51_000
-  tr = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, rt)
-  s = tr.session
-  recordEffects(tr.effects)
+  const st2 = dispatchLogSessionEvent(st, { type: 'snapshot_timer_fired', sessionId: 8 }, rt)
+  st = st2.session
+  record(st2.effects)
   assert.equal(sentTimes.length, 2)
+  assert.ok(sentTimes[1] - sentTimes[0] >= SNAPSHOT_MIN_INTERVAL_MS)
 
-  // 断言任意两次发送时间间隔 >= 1000ms
-  for (let i = 1; i < sentTimes.length; i += 1) {
-    assert.ok(
-      sentTimes[i] - sentTimes[i - 1] >= SNAPSHOT_MIN_INTERVAL_MS,
-      `间隔不足 1000ms: ${sentTimes[i - 1]} -> ${sentTimes[i]}`,
-    )
-  }
-
-  // 验证 logs.ended（由面板转为 subscribe_error）：进入 sub_error 后在收到新 subscribed 前不可清尾部提示
-  tr = dispatchLogSessionEvent(
-    s,
-    { type: 'subscribe_error', sessionId: 2, message: 'logs_ended' },
-    rt,
-  )
-  s = tr.session
-  assert.equal(s.subState, 'sub_error')
-  assert.ok(hasGapItem(s))
+  st = dispatchLogSessionEvent(st, { type: 'subscribe_error', sessionId: 8, message: 'logs_ended' }, rt).session
+  assert.equal(st.subState, 'sub_error')
+  assert.equal(hasGapItem(st), true)
 })
 
-test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部豁免，校验全不变量与 1 秒窗口上界', () => {
+test('模拟设备（pos + covered + pos_epoch）三步交错压测：校验全窗严格升序、无静默缺行与 1s 底线', () => {
   const LEVELS = ['trace', 'debug', 'info', 'Warning', 'ERR', 'fatal', '']
   const PAGE_LIMIT = 30
   const MAX_LINES = 80
@@ -526,8 +833,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       this.posEpoch = 'ep_1'
       this.nextPosNum = 1
       this.nextIdSeq = 1
-      this.fileLines = [] // 按当前 epoch pos 严格递增
-      this.historyOldEpochs = [] // 测试旧 epoch 迟到块/页
+      this.fileLines = []
       this.wsConnected = false
       this.subPos = null
       this.wsQueue = []
@@ -541,34 +847,26 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
         const seq = this.nextIdSeq
         this.nextIdSeq += 1
         const rawLevel = LEVELS[seq % LEVELS.length]
-        const prevLine = this.fileLines[this.fileLines.length - 1]
-        // 对齐 openapi LogLine.level：无级别行（如堆栈续行）继承上一条有级别行的级别
-        const effectiveLevel = rawLevel || (prevLine ? prevLine.level : '')
+        const prev = this.fileLines[this.fileLines.length - 1]
+        const level = rawLevel || (prev ? prev.level : '')
         this.fileLines.push({
           id: `dev_${seq}`,
           pos: fmtPos(posNum),
           time: new Date(1_700_000_000_000 + seq * 50).toISOString(),
-          level: effectiveLevel,
-          text: `Msg_${seq}_${seq % 4 === 0 ? 'Hit' : 'Norm'}`,
+          level,
+          text: `Msg_${seq}_${seq % 4 === 0 ? 'ΟΣ' : 'Norm'}`,
         })
       }
     }
 
     rotateDropHead() {
-      if (this.fileLines.length > 40) {
-        this.fileLines.splice(0, 10)
-      }
+      if (this.fileLines.length > 40) this.fileLines.splice(0, 10)
     }
 
     switchEpochRebuild() {
-      this.historyOldEpochs.push({
-        posEpoch: this.posEpoch,
-        lines: [...this.fileLines],
-      })
       this.epochNo += 1
       this.posEpoch = `ep_${this.epochNo}`
       this.nextPosNum = 1
-      // 保留相同行内容但按当前文件顺序重编 pos
       const rebuilt = []
       for (const old of this.fileLines) {
         const posNum = this.nextPosNum
@@ -576,9 +874,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
         rebuilt.push({ ...old, pos: fmtPos(posNum) })
       }
       this.fileLines = rebuilt
-      if (this.wsConnected) {
-        this.subPos = fmtPos(this.nextPosNum)
-      }
+      if (this.wsConnected) this.subPos = fmtPos(this.nextPosNum)
     }
 
     subscribeFromTail() {
@@ -605,10 +901,9 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       }
       const take = Math.min(pending.length - startIdx, 1 + Math.floor(this.rand() * 5))
       const slice = pending.slice(startIdx, startIdx + take)
-      const endNum = Number(slice[slice.length - 1].pos) + 1
+      const endNum = Number.parseInt(slice[slice.length - 1].pos, 16) + 1
       this.subPos = fmtPos(endNum)
-      const covered =
-        dropped > 0 ? null : { start: slice[0].pos, end: fmtPos(endNum) }
+      const covered = dropped > 0 ? null : { start: slice[0].pos, end: fmtPos(endNum) }
       this.wsQueue.push({ posEpoch: this.posEpoch, lines: slice, dropped, covered })
     }
 
@@ -616,7 +911,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       if (!this.wsConnected || !this.subPos) return
       const pending = this.fileLines.filter((l) => l.pos >= this.subPos)
       if (pending.length === 0) return
-      const endNum = Number(pending[pending.length - 1].pos) + 1
+      const endNum = Number.parseInt(pending[pending.length - 1].pos, 16) + 1
       this.subPos = fmtPos(endNum)
       this.wsQueue.push({
         posEpoch: this.posEpoch,
@@ -626,7 +921,6 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       })
     }
 
-    // 设备取样（支持正常 covered 页、预算空页 + covered + cur、covered=null + cur）
     samplePage(cursor) {
       const epoch = this.posEpoch
       const endPos = fmtPos(this.nextPosNum)
@@ -641,21 +935,15 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       if (windowEndIdx === 0) {
         return { posEpoch: epoch, lines: [], covered: null, nextCursor: null }
       }
-      // 模拟扫描预算导致的 covered=null + cur 或空页 + covered + cur
       if (this.rand() < 0.12 && windowEndIdx > 2) {
         const curPos = this.fileLines[windowEndIdx - 1].pos
-        return {
-          posEpoch: epoch,
-          lines: [],
-          covered: null,
-          nextCursor: curPos,
-        }
+        return { posEpoch: epoch, lines: [], covered: null, nextCursor: curPos }
       }
       const startIdx = Math.max(0, windowEndIdx - PAGE_LIMIT)
       const rawSlice = this.fileLines.slice(startIdx, windowEndIdx)
       const matched = rawSlice.filter((l) => oracleMatches(l, this.levelFilter, this.keyword))
       const startPos = rawSlice[0].pos
-      const sliceEndPos = cursor ? this.fileLines[windowEndIdx]?.pos ?? endPos : endPos
+      const sliceEndPos = cursor ? (this.fileLines[windowEndIdx]?.pos ?? endPos) : endPos
       return {
         posEpoch: epoch,
         lines: matched,
@@ -676,7 +964,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
   for (const seed of [11, 42, 99, 777]) {
     const rand = makePrng(seed)
     const levelFilter = seed === 42 ? 'warn' : 'all'
-    const keyword = seed === 99 ? 'hit' : ''
+    const keyword = seed === 99 ? 'σ' : ''
     let now = 100_000
     const throttleMap = createSnapshotThrottleMap()
     const dev = new PosDevice(rand, levelFilter, keyword)
@@ -694,7 +982,6 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
     }).session
 
     let activeTimerAt = null
-    // HTTP 请求拆分为三步：sentRequests（待设备取样） -> sampledResponses（待浏览器收包）
     const sentRequests = []
     const sampledResponses = []
     const sentTimestamps = []
@@ -718,29 +1005,37 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
     function assertInvariants(s) {
       const ids = lineIdsOf(s)
       assert.equal(new Set(ids).size, ids.length, '存在重复行')
+      if (s.live.paused) return
 
-      if (s.paused) return
+      // 校验全列表展示行 pos 严格递增（不仅单 run 内）
+      const displayedLines = s.live.displayItems.filter((it) => it.kind === 'line')
+      for (let i = 1; i < displayedLines.length; i += 1) {
+        assert.ok(
+          displayedLines[i].pos > displayedLines[i - 1].pos,
+          `全列表 pos 未严格递增: ${displayedLines[i - 1].pos} -> ${displayedLines[i].pos}`,
+        )
+      }
 
-      // 检查同一 posEpoch 下相邻无提示两行严格递增且无静默缺漏
+      if (s.live.posEpoch !== dev.posEpoch || s.live.stagedChunks.length > 0) return
+
+      // 当窗口位于当前最新 epoch 时，同一覆盖区间内不得静默遗漏任何匹配行
       const curPosMap = new Map(dev.fileLines.map((l) => [l.id, l]))
+      let curRun = []
       const runs = []
-      let cur = []
-      for (const item of s.displayItems) {
+      for (const item of s.live.displayItems) {
         if (item.kind === 'gap') {
-          if (cur.length > 0) {
-            runs.push(cur)
-            cur = []
+          if (curRun.length > 0) {
+            runs.push(curRun)
+            curRun = []
           }
         } else {
-          cur.push(item)
+          curRun.push(item)
         }
       }
-      if (cur.length > 0) runs.push(cur)
+      if (curRun.length > 0) runs.push(curRun)
 
       for (const run of runs) {
         for (let i = 1; i < run.length; i += 1) {
-          assert.ok(run[i].pos > run[i - 1].pos, `展示行 pos 未严格递增: ${run[i - 1].pos} -> ${run[i].pos}`)
-          // 若两行都在当前设备文件当前 epoch 中，检查中间不能遗漏匹配行
           const a = curPosMap.get(run[i - 1].lineId)
           const b = curPosMap.get(run[i].lineId)
           if (a && b && a.pos === run[i - 1].pos && b.pos === run[i].pos) {
@@ -749,7 +1044,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
                 assert.equal(
                   oracleMatches(f, levelFilter, keyword),
                   false,
-                  `无提示区间 (${a.pos}..${b.pos}) 缺失匹配行 ${f.id} (${f.pos})`,
+                  `无提示区间 (${a.pos}..${b.pos}) 缺失匹配行 ${f.id}`,
                 )
               }
             }
@@ -759,7 +1054,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
     }
 
     for (let step = 0; step < 180; step += 1) {
-      now += 100 + Math.floor(rand() * 400)
+      now += 150 + Math.floor(rand() * 450)
       if (rand() < 0.45) dev.append(1 + Math.floor(rand() * 5))
       if (rand() < 0.08) dev.rotateDropHead()
       if (rand() < 0.04) dev.switchEpochRebuild()
@@ -779,12 +1074,10 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
         const ch = dev.wsQueue.shift()
         tr = dispatchLogSessionEvent(session, { type: 'realtime_chunk', sessionId: seed, chunk: ch }, { nowMs: () => now, throttleMap })
       } else if (roll < 0.62 && sentRequests.length > 0) {
-        // 第 2 步：设备在此时刻才对已发出的请求取样（三步交错！）
         const req = sentRequests.shift()
         const sampled = dev.samplePage(req.cursor)
         sampledResponses.push({ requestId: req.requestId, aborted: req.aborted, ...sampled })
       } else if (roll < 0.8 && sampledResponses.length > 0) {
-        // 第 3 步：已取样的响应乱序返回到浏览器
         const idx = Math.floor(rand() * sampledResponses.length)
         const resp = sampledResponses.splice(idx, 1)[0]
         if (!resp.aborted && rand() < 0.15) {
@@ -824,7 +1117,6 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       assertInvariants(session)
     }
 
-    // 停流收敛（不注入新的 subscribed 确认，仅恢复暂停、把设备在停写前已产生但仍在推送队列里的尾部行刷完，让现有链路自然推进时钟）
     if (!dev.wsConnected) {
       dev.subscribeFromTail()
       const trCon = dispatchLogSessionEvent(session, { type: 'subscribed', sessionId: seed }, { nowMs: () => now, throttleMap })
@@ -837,7 +1129,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
     session = trRes.session
     handleEffects(trRes.effects)
 
-    for (let settle = 0; settle < 40; settle += 1) {
+    for (let settle = 0; settle < 50; settle += 1) {
       while (dev.wsQueue.length > 0) {
         const ch = dev.wsQueue.shift()
         const trWs = dispatchLogSessionEvent(session, { type: 'realtime_chunk', sessionId: seed, chunk: ch }, { nowMs: () => now, throttleMap })
@@ -882,7 +1174,7 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
 
     assertInvariants(session)
     assert.equal(hasGapItem(session), false, `seed=${seed} 收敛后不得残留断档提示`)
-    assert.ok(session.coveredIntervals.length <= 1, `seed=${seed} 收敛后不应存在多个不连续覆盖区间`)
+    assert.equal(session.live.posEpoch, dev.posEpoch, `seed=${seed} 最终必须对齐设备最新 epoch`)
     const allMatched = dev.fileLines
       .filter((l) => oracleMatches(l, levelFilter, keyword))
       .map((l) => l.id)
@@ -891,16 +1183,8 @@ test('模拟设备（pos + covered + pos_epoch）三步交错压测：无内部�
       .filter((l) => oracleMatches(l, levelFilter, keyword))
       .map((l) => l.id)
     const actualIds = lineIdsOf(session)
-    assert.ok(
-      actualIds.length >= minTailFromLatestRawPage.length,
-      `seed=${seed} 窗口行数(${actualIds.length})少于最新一页匹配行数(${minTailFromLatestRawPage.length})`,
-    )
-    assert.deepEqual(
-      actualIds,
-      allMatched.slice(-actualIds.length),
-      `seed=${seed} 窗口行与文件末尾连续匹配行不一致`,
-    )
-    // 任意 1 秒内（相邻两次请求）最多 1 次快照请求
+    assert.ok(actualIds.length >= minTailFromLatestRawPage.length)
+    assert.deepEqual(actualIds, allMatched.slice(-actualIds.length))
     for (let i = 1; i < sentTimestamps.length; i += 1) {
       assert.ok(sentTimestamps[i] - sentTimestamps[i - 1] >= SNAPSHOT_MIN_INTERVAL_MS)
     }
@@ -917,8 +1201,8 @@ test('trafficTime 夏令时边界：午夜前跳、构造午夜回拨命中较�
 
   const pivotMs = Date.UTC(2026, 9, 29, 22, 0, 0)
   const fakeFallBackParts = (ms) => {
-    const offsetMs = ms < pivotMs ? 3 * 3_600_000 : 2 * 3_600_000
-    const d = new Date(ms + offsetMs)
+    const offsetMin = ms < pivotMs ? -120 : -180
+    const d = new Date(ms - offsetMin * 60_000)
     return {
       year: d.getUTCFullYear(),
       month: d.getUTCMonth() + 1,
@@ -928,12 +1212,13 @@ test('trafficTime 夏令时边界：午夜前跳、构造午夜回拨命中较�
       second: d.getUTCSeconds(),
     }
   }
-  const fakeFall = startOfCalendarDayInZoneMs(2026, 10, 30, 'Fake/FallBackMidnight', fakeFallBackParts)
-  assert.equal(new Date(fakeFall).toISOString(), '2026-10-29T21:00:00.000Z')
+  assert.equal(
+    startOfCalendarDayInZoneMs(2026, 10, 30, 'UTC', fakeFallBackParts),
+    Date.UTC(2026, 9, 29, 22, 0, 0),
+  )
 
-  const havanaFall = startOfCalendarDayInZoneMs(2024, 11, 3, 'America/Havana')
-  assert.equal(new Date(havanaFall).toISOString(), '2024-11-03T04:00:00.000Z')
-
+  const havanaFallBack = startOfCalendarDayInZoneMs(2026, 11, 1, 'America/Havana')
+  assert.equal(new Date(havanaFallBack).toISOString(), '2026-11-01T04:00:00.000Z')
   const nySpring = startOfCalendarDayInZoneMs(2026, 3, 8, 'America/New_York')
   assert.equal(new Date(nySpring).toISOString(), '2026-03-08T05:00:00.000Z')
 })

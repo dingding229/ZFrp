@@ -17,16 +17,23 @@ import { ApiError, api, isNotImplemented, unwrap, type Schemas } from '@/api/cli
 import { useRealtimeStore, useRealtimeSubscription, type UseRealtimeOptions } from '@/api/realtime'
 import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { formatDateTime } from '@/utils/format'
-import { normalizeLogChunk, normalizeLogPage } from './logContract'
+import { BoundedQueryRunner, DEFAULT_QUERY_TIMEOUT_MS } from './boundedQuery'
+import {
+  IncompatibleLogProtocolError,
+  normalizeLogChunk,
+  normalizeLogPage,
+  type SessionLogChunk,
+} from './logContract'
 import {
   createLogSession,
   createSnapshotThrottleMap,
   dispatchLogSessionEvent,
+  getLiveDisplayItems,
+  isLiveIncomplete,
   type LogDisplayItem,
   type LogSessionEffect,
   type LogSessionEvent,
   type LogSessionState,
-  type SessionLogChunk,
 } from './logSession'
 import VirtualLogViewer, { type LogDisplayLine } from './VirtualLogViewer.vue'
 
@@ -49,7 +56,7 @@ const MAX_LINES_OPTIONS: SelectOption[] = [
 ]
 
 const SUB_CONFIRM_TIMEOUT_MS = 10_000
-const HISTORY_REQUEST_TIMEOUT_MS = 15_000
+const LOGS_REQUEST_TIMEOUT_MS = DEFAULT_QUERY_TIMEOUT_MS
 
 const route = useRoute()
 const router = useRouter()
@@ -60,6 +67,7 @@ const loadingMeta = ref(false)
 const metaError = ref<unknown>(null)
 const snapshotRawError = ref<unknown>(null)
 const historyRawError = ref<unknown>(null)
+const protocolError = ref<unknown>(null)
 const subSuspended = ref(false)
 
 const instances = ref<InstanceItem[]>([])
@@ -76,7 +84,6 @@ const resetTick = ref(0)
 const inspectedLine = ref<LogDisplayLine | null>(null)
 
 let sessionSeq = 1
-let metaFetchSeq = 0
 let metaRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let subConfirmTimer: ReturnType<typeof setTimeout> | null = null
 let snapshotTimer: ReturnType<typeof setTimeout> | null = null
@@ -143,31 +150,31 @@ const activeTopics = computed(() => {
 const subState = computed(() => sessionState.value.subState)
 const subErrorDetail = computed(() => sessionState.value.subErrorDetail)
 const viewMode = computed(() => sessionState.value.viewMode)
-const paused = computed(() => sessionState.value.paused)
-const pausedNewCount = computed(() => sessionState.value.pausedNewCount)
-const maxLinesChangedWhilePaused = computed(() => sessionState.value.maxLinesChangedWhilePaused)
-const isIncomplete = computed(
-  () => sessionState.value.tailDirty || sessionState.value.coveredIntervals.length > 1,
+const paused = computed(() => sessionState.value.live.paused)
+const pausedNewCount = computed(() => sessionState.value.live.pausedNewCount)
+const maxLinesChangedWhilePaused = computed(
+  () => sessionState.value.live.maxLinesChangedWhilePaused,
 )
-const droppedTotal = computed(() => sessionState.value.droppedTotal)
-const truncatedAtTop = computed(() => sessionState.value.truncatedAtTop)
-const windowReplacedNotice = computed(() => sessionState.value.windowReplacedNotice)
-const snapshotError = computed(() => sessionState.value.snapshotError)
+const isIncomplete = computed(() => isLiveIncomplete(sessionState.value))
+const droppedTotal = computed(() => sessionState.value.live.droppedTotal)
+const truncatedAtTop = computed(() => sessionState.value.live.truncatedAtTop)
+const windowReplacedNotice = computed(() => sessionState.value.live.windowReplacedNotice)
+const snapshotError = computed(() => sessionState.value.sched.lastError)
 const isLogsOfflineError = computed(
   () =>
-    sessionState.value.snapshotErrorOffline ||
+    sessionState.value.sched.lastErrorOffline ||
     (snapshotRawError.value instanceof ApiError && snapshotRawError.value.code === 'node_offline'),
 )
 const loadingLive = computed(
   () =>
-    sessionState.value.rows.length === 0 &&
-    (sessionState.value.inFlightSnapshot !== null || subState.value === 'waiting_confirm'),
+    sessionState.value.live.rows.length === 0 &&
+    (sessionState.value.sched.round?.inFlight !== null || subState.value === 'waiting_confirm'),
 )
 const historyState = computed(() => sessionState.value.history)
-const displayItems = computed<LogDisplayItem[]>(() => sessionState.value.displayItems)
+const displayItems = computed<LogDisplayItem[]>(() => getLiveDisplayItems(sessionState.value))
 const lineCount = computed(() =>
   viewMode.value === 'history'
-    ? historyState.value.lines.length
+    ? historyState.value.lineCount
     : displayItems.value.filter((item) => item.kind === 'line').length,
 )
 
@@ -339,16 +346,16 @@ function dispatchEvent(event: LogSessionEvent) {
   if (FLUSH_BEFORE_EVENTS.has(event.type)) {
     flushPendingChunksForSession(event.sessionId)
   }
-  const prevWasIncomplete = sessionState.value.tailDirty || sessionState.value.coveredIntervals.length > 1
+  const prevWasIncomplete = isLiveIncomplete(sessionState.value)
   const transition = dispatchLogSessionEvent(sessionState.value, event, { throttleMap })
   sessionState.value = transition.session
 
-  const nowComplete = !sessionState.value.tailDirty && sessionState.value.coveredIntervals.length <= 1
+  const nowComplete = !isLiveIncomplete(sessionState.value)
   if (
     event.type === 'snapshot_success' &&
     prevWasIncomplete &&
     nowComplete &&
-    !sessionState.value.paused &&
+    !sessionState.value.live.paused &&
     sessionState.value.sessionId === event.sessionId
   ) {
     autoScroll.value = true
@@ -367,6 +374,7 @@ function startNewSession(opts?: { alreadySubscribed?: boolean }) {
   clearPendingRawChunks()
   snapshotRawError.value = null
   historyRawError.value = null
+  protocolError.value = null
   autoScroll.value = true
 
   sessionSeq += 1
@@ -383,6 +391,10 @@ function startNewSession(opts?: { alreadySubscribed?: boolean }) {
   })
   sessionState.value = transition.session
   applyEffects(transition.effects)
+}
+
+function isDeterministicClientError(err: unknown): boolean {
+  return err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429
 }
 
 async function executeLogsGet(
@@ -406,7 +418,7 @@ async function executeLogsGet(
   const timeoutTimer = setTimeout(() => {
     entry.timedOut = true
     entry.controller.abort()
-  }, HISTORY_REQUEST_TIMEOUT_MS)
+  }, LOGS_REQUEST_TIMEOUT_MS)
 
   try {
     const raw = await unwrap(
@@ -431,6 +443,7 @@ async function executeLogsGet(
     if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) return
 
     const page = normalizeLogPage(raw)
+    protocolError.value = null
     if (mode === 'snapshot') {
       flushPendingChunksForSession(sessionId)
       snapshotRawError.value = null
@@ -451,6 +464,7 @@ async function executeLogsGet(
         requestId,
         posEpoch: page.posEpoch,
         lines: page.lines,
+        covered: page.covered,
         nextCursor: page.nextCursor,
       })
     }
@@ -460,6 +474,7 @@ async function executeLogsGet(
     if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) return
 
     const isOffline = !entry.timedOut && err instanceof ApiError && err.code === 'node_offline'
+    const deterministic = !entry.timedOut && (err instanceof IncompatibleLogProtocolError || isDeterministicClientError(err))
     const message = entry.timedOut
       ? '日志请求超时（15 秒），请重试'
       : err instanceof Error
@@ -475,6 +490,7 @@ async function executeLogsGet(
         requestId,
         message,
         isNodeOffline: isOffline,
+        deterministic,
       })
     } else {
       historyRawError.value = errObj
@@ -484,6 +500,7 @@ async function executeLogsGet(
         requestId,
         message,
         isNodeOffline: isOffline,
+        cursorInvalid: deterministic,
       })
     }
   }
@@ -492,7 +509,16 @@ async function executeLogsGet(
 function enqueueRealtimeChunk(rawChunk: unknown) {
   const sid = sessionState.value.sessionId
   if (!sessionState.value.instanceId || !sessionState.value.nodeOnline) return
-  const chunk = normalizeLogChunk(rawChunk)
+  let chunk: SessionLogChunk
+  try {
+    chunk = normalizeLogChunk(rawChunk)
+  } catch (err) {
+    if (err instanceof IncompatibleLogProtocolError) {
+      protocolError.value = err
+    }
+    return
+  }
+  protocolError.value = null
   pendingRawChunks.push({ sessionId: sid, chunk })
 
   let queuedLineCount = 0
@@ -543,7 +569,7 @@ function loadEarlierHistory() {
 }
 
 function retryHistory() {
-  if (historyState.value.lines.length === 0 && !historyState.value.nextCursor) {
+  if (historyState.value.lineCount === 0 && !historyState.value.nextCursor) {
     enterHistory()
   } else {
     loadEarlierHistory()
@@ -595,11 +621,13 @@ function handleSelectInstance(nextId: string | null) {
   void router.replace({ query: { ...route.query, instance_id: nextId || undefined } })
 }
 
-async function fetchAllNodes(): Promise<NodeItem[]> {
+async function fetchAllNodes(signal: AbortSignal): Promise<NodeItem[]> {
   const all: NodeItem[] = []
   let page = 1
   while (page <= 50) {
-    const res = await unwrap(api.GET('/nodes', { params: { query: { page, page_size: 100 } } }))
+    const res = await unwrap(
+      api.GET('/nodes', { params: { query: { page, page_size: 100 } }, signal }),
+    )
     all.push(...res.items)
     if (all.length >= res.total || res.items.length === 0) break
     page += 1
@@ -607,23 +635,30 @@ async function fetchAllNodes(): Promise<NodeItem[]> {
   return all
 }
 
-async function fetchMetadata() {
-  const seq = ++metaFetchSeq
-  loadingMeta.value = true
-  metaError.value = null
-  try {
+const metaQuery = new BoundedQueryRunner<{
+  instances: InstanceItem[]
+  nodesMap: Record<string, NodeItem>
+}>({
+  timeoutMs: LOGS_REQUEST_TIMEOUT_MS,
+  async fetcher(signal) {
     const [insRes, allNodes] = await Promise.all([
-      unwrap(api.GET('/instances')),
-      fetchAllNodes().catch((err) => {
+      unwrap(api.GET('/instances', { signal })),
+      fetchAllNodes(signal).catch((err) => {
         if (isNotImplemented(err)) return [] as NodeItem[]
         throw err
       }),
     ])
-    if (seq !== metaFetchSeq || unmounted) return
-    instances.value = insRes.items
     const map: Record<string, NodeItem> = {}
     for (const node of allNodes) map[node.id] = node
-    nodesMap.value = map
+    return { instances: insRes.items, nodesMap: map }
+  },
+  onLoadingChange(val) {
+    if (!unmounted) loadingMeta.value = val
+  },
+  onSuccess(data) {
+    if (unmounted) return
+    instances.value = data.instances
+    nodesMap.value = data.nodesMap
 
     const queryId = typeof route.query.instance_id === 'string' ? route.query.instance_id : ''
     if (!initialQueryHandled && queryId && instances.value.some((i) => i.id === queryId)) {
@@ -637,19 +672,21 @@ async function fetchMetadata() {
       const onlineFirst = instances.value.find((i) => nodesMap.value[i.node_id]?.online)
       selectedInstanceId.value = onlineFirst?.id ?? instances.value[0]?.id ?? null
     }
-  } catch (err) {
-    if (seq !== metaFetchSeq || unmounted) return
-    metaError.value = err
-  } finally {
-    if (seq === metaFetchSeq && !unmounted) loadingMeta.value = false
-  }
+  },
+  onError(err) {
+    if (!unmounted) metaError.value = err
+  },
+})
+
+function fetchMetadataManual() {
+  metaQuery.triggerManual()
 }
 
 function scheduleMetadataRefresh() {
   if (metaRefreshTimer !== null) return
   metaRefreshTimer = setTimeout(() => {
     metaRefreshTimer = null
-    void fetchMetadata()
+    metaQuery.triggerAuto()
   }, 800)
 }
 
@@ -712,11 +749,12 @@ const realtimeOptions: UseRealtimeOptions = {
 useRealtimeSubscription(activeTopics, realtimeOptions)
 
 onMounted(() => {
-  void fetchMetadata()
+  fetchMetadataManual()
 })
 
 onUnmounted(() => {
   unmounted = true
+  metaQuery.dispose()
   clearSubConfirmTimer()
   clearSnapshotTimer()
   abortAllRequests()
@@ -730,7 +768,8 @@ onUnmounted(() => {
 
 <template>
   <section class="instance-logs-panel">
-    <ErrorAlert :error="metaError" retryable @retry="fetchMetadata" />
+    <ErrorAlert :error="metaError" retryable @retry="fetchMetadataManual" />
+    <ErrorAlert :error="protocolError" retryable @retry="handleFilterOrRefresh" />
 
     <div class="logs-toolbar">
       <div class="logs-toolbar-filters">
@@ -781,7 +820,7 @@ onUnmounted(() => {
         <template v-if="viewMode === 'history'">
           <NButton
             size="small"
-            :disabled="!historyState.nextCursor || historyState.loading || isNodeOffline || historyState.epochChangedNotice"
+            :disabled="!historyState.nextCursor || historyState.loading || isNodeOffline || historyState.epochChangedNotice || historyState.cursorInvalidNotice"
             :loading="historyState.loading"
             @click="loadEarlierHistory"
           >
@@ -855,7 +894,7 @@ onUnmounted(() => {
             {{ syncBadge.text }}
           </NTag>
           <NTag v-if="paused" size="small" type="warning" :bordered="false">
-            已暂停，新增 {{ pausedNewCount }} 行
+            已暂停，新增 {{ pausedNewCount }} 条实时推送
           </NTag>
           <NTag v-if="viewMode === 'history'" size="small" type="info" :bordered="false">
             独立历史视图（后台实时流继续运行）
@@ -931,7 +970,7 @@ onUnmounted(() => {
       </NAlert>
 
       <ErrorAlert
-        v-else-if="snapshotRawError && sessionState.rows.length === 0"
+        v-else-if="snapshotRawError && sessionState.live.rows.length === 0"
         :error="snapshotRawError"
         retryable
         @retry="retrySnapshot"
@@ -939,9 +978,19 @@ onUnmounted(() => {
     </template>
 
     <template v-else>
-      <NAlert v-if="historyState.epochChangedNotice" type="warning" class="truncated-alert">
+      <NAlert
+        v-if="historyState.epochChangedNotice || historyState.cursorInvalidNotice"
+        type="warning"
+        class="truncated-alert"
+      >
         <div class="sub-alert-row">
-          <span>设备日志位置代次已变更，已停止继续追加旧历史；请重新打开历史视图查看完整记录。</span>
+          <span>
+            {{
+              historyState.epochChangedNotice
+                ? '设备日志位置代次已变更，已停止继续追加旧历史；请重新打开历史视图查看完整记录。'
+                : '当前历史游标已失效，已保留已加载内容；请重新打开历史视图查看最新历史。'
+            }}
+          </span>
           <NButton size="small" type="warning" secondary @click="enterHistory">重新打开历史</NButton>
         </div>
       </NAlert>
@@ -955,7 +1004,7 @@ onUnmounted(() => {
       </NAlert>
 
       <ErrorAlert
-        v-if="historyRawError"
+        v-if="historyRawError && !historyState.cursorInvalidNotice"
         :error="historyRawError"
         retryable
         @retry="retryHistory"
@@ -994,8 +1043,8 @@ onUnmounted(() => {
       v-else
       ref="historyViewerRef"
       v-model:auto-scroll="historyAutoScroll"
-      :items="historyState.lines"
-      :loading="historyState.loading && historyState.lines.length === 0"
+      :items="historyState.displayItems"
+      :loading="historyState.loading && historyState.lineCount === 0"
       :empty-text="
         isNodeOffline
           ? '设备离线，暂无更多历史记录'

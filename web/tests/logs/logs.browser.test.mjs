@@ -22,7 +22,7 @@ const MIME = {
   '.woff2': 'font/woff2',
 }
 
-const fmtPos = (n) => String(n).padStart(8, '0')
+const fmtPos = (n) => n.toString(16).padStart(32, '0')
 const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString()
 
 function mkLine(id, posNum, level = 'info', text = `line-${id}`) {
@@ -40,6 +40,7 @@ function createMockServer() {
     wsConnectCount: 0,
     ins1Mode: 'initial', // 'initial' | 'batch_recon'
     insTimeout15Calls: 0,
+    eventsCalls: 0,
     activeSockets: new Set(),
   }
 
@@ -111,9 +112,57 @@ function createMockServer() {
           items: [
             makeIns('ins_http_first', 'frps', 'http-first-frps'),
             makeIns('ins_1', 'frps', 'main-frps'),
+            makeIns('ins_hist_gap', 'frpc', 'hist-gap-frpc'),
             makeIns('ins_slow', 'frpc', 'slow-frpc'),
             makeIns('ins_fast', 'frpc', 'fast-frpc'),
             makeIns('ins_timeout15', 'frpc', 'timeout15-frpc'),
+          ],
+        })
+      }
+
+      if (p === '/api/v1/instances/ins_hist_gap/logs') {
+        const cursor = url.searchParams.get('cursor') || ''
+        if (!cursor) {
+          return sendJson(res, 200, {
+            pos_epoch: 'ep_hg_1',
+            lines: [mkLine('HG_NEW', 10, 'info', 'hist-gap-newer')],
+            covered: { start: fmtPos(10), end: fmtPos(12) },
+            next_cursor: 'cur_gap_old',
+          })
+        }
+        if (cursor === 'cur_gap_old') {
+          return sendJson(res, 200, {
+            pos_epoch: 'ep_hg_1',
+            lines: [mkLine('HG_OLD', 1, 'info', 'hist-gap-older')],
+            covered: { start: fmtPos(1), end: fmtPos(3) },
+            next_cursor: 'cur_dead_422',
+          })
+        }
+        if (cursor === 'cur_dead_422') {
+          return sendJson(res, 422, {
+            error: { code: 'validation_failed', message: '历史游标已失效', request_id: 'r422' },
+          })
+        }
+      }
+
+      if (p === '/api/v1/events') {
+        state.eventsCalls += 1
+        const callNo = state.eventsCalls
+        await new Promise((r) => setTimeout(r, 1500))
+        return sendJson(res, 200, {
+          page: 1,
+          page_size: 20,
+          total: 1,
+          items: [
+            {
+              id: `evt_${callNo}`,
+              node_id: 'nod_1',
+              node_name: 'node-1',
+              level: 'info',
+              type: 'agent.online',
+              message: `slow-event-rendered-${callNo}`,
+              occurred_at: nowIso(),
+            },
           ],
         })
       }
@@ -244,7 +293,7 @@ function createMockServer() {
     )
     state.wsConnectCount += 1
     const sendFrame = (obj) => {
-      if (socket.destroyed) return
+      if (socket.destroyed || !socket.writable) return
       const buf = Buffer.from(JSON.stringify(obj), 'utf8')
       let header
       if (buf.length < 126) header = Buffer.from([0x81, buf.length])
@@ -254,11 +303,16 @@ function createMockServer() {
         header[1] = 126
         header.writeUInt16BE(buf.length, 2)
       }
-      socket.write(Buffer.concat([header, buf]))
+      try {
+        socket.write(Buffer.concat([header, buf]))
+      } catch {
+        // ignore half-closed socket
+      }
     }
     const clientObj = { socket, send: sendFrame }
     state.activeSockets.add(clientObj)
     socket.on('close', () => state.activeSockets.delete(clientObj))
+    socket.on('error', () => state.activeSockets.delete(clientObj))
 
     setTimeout(() => sendFrame({ type: 'ready' }), state.wsConnectCount === 1 ? 150 : 30)
 
@@ -455,7 +509,31 @@ async function run() {
     await page.getByRole('button', { name: '重新补齐' }).click()
     await page.getByText('timeout15-recovered').waitFor({ timeout: 3000 })
 
-    // 6. 360px 移动端视口无横向溢出
+    // 6. 独立历史页不连续显示「此处可能缺少日志」且 422 游标失效保留已加载内容并提供「重新打开历史」
+    await page.goto(`${baseUrl}/logs?instance_id=ins_hist_gap`, { waitUntil: 'domcontentloaded' })
+    await page.getByText('hist-gap-newer').waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '查看历史' }).first().click()
+    await page.getByRole('button', { name: '加载更早历史' }).click()
+    await page.getByText('此处可能缺少日志').waitFor({ timeout: 3000 })
+    await page.getByText('hist-gap-older').waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '加载更早历史' }).click()
+    await page.getByRole('button', { name: '重新打开历史' }).waitFor({ timeout: 3000 })
+    await page.getByText('hist-gap-older').waitFor({ timeout: 1000 })
+
+    // 7. 节点事件页 1.5 秒慢响应配合持续 node.event 通知不自取消，首请求成功渲染且补查更新
+    await page.goto(`${baseUrl}/logs?tab=events`, { waitUntil: 'domcontentloaded' })
+    const eventSpam = setInterval(() => {
+      for (const c of state.activeSockets) {
+        c.send({ type: 'event', topic: 'node.event', entity_id: 'nod_1', at: nowIso() })
+      }
+    }, 350)
+    try {
+      await page.getByText('slow-event-rendered-1').waitFor({ timeout: 4000 })
+    } finally {
+      clearInterval(eventSpam)
+    }
+
+    // 8. 360px 移动端视口无横向溢出
     await page.setViewportSize({ width: 360, height: 800 })
     await page.goto(`${baseUrl}/logs?instance_id=ins_1`, { waitUntil: 'networkidle' })
     assert.equal(
@@ -471,7 +549,11 @@ async function run() {
   }
 
   const realErrors = errors.filter(
-    (e) => !e.includes('ERR_ABORTED') && !e.includes('WebSocket connection') && !e.includes('15 秒'),
+    (e) =>
+      !e.includes('ERR_ABORTED') &&
+      !e.includes('WebSocket connection') &&
+      !e.includes('15 秒') &&
+      !e.includes('status of 422'),
   )
   console.log('LOGS_BROWSER_TESTS_PASSED', JSON.stringify({ realErrors }))
   if (realErrors.length > 0) process.exitCode = 1

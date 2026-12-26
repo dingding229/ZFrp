@@ -2,10 +2,11 @@
 import { RefreshCw } from 'lucide-vue-next'
 import { NButton, NDatePicker, NIcon, NSelect, type DataTableColumns, type SelectOption } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, ref } from 'vue'
-import { api, isNotImplemented, unwrap, type Schemas } from '@/api/client'
+import { api, createTimeoutSignal, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
 import { formatDateTime } from '@/utils/format'
+import { BoundedQueryRunner, DEFAULT_QUERY_TIMEOUT_MS } from './boundedQuery'
 
 type NodeEvent = Schemas['NodeEvent']
 type NodeItem = Schemas['Node']
@@ -30,41 +31,39 @@ const nodeFilter = ref<string | null>(null)
 const levelFilter = ref<string>('all')
 const timeRange = ref<[number, number] | null>(null)
 
-let fetchSeq = 0
-let abortCtrl: AbortController | null = null
 let eventThrottleTimer: ReturnType<typeof setTimeout> | null = null
+let unmounted = false
 
 const nodeOptions = computed<SelectOption[]>(() =>
   nodes.value.map((n) => ({ label: n.name, value: n.id })),
 )
 
 async function fetchNodes() {
+  const { signal, cleanup } = createTimeoutSignal(DEFAULT_QUERY_TIMEOUT_MS)
   try {
     const all: NodeItem[] = []
     let cur = 1
     while (cur <= 50) {
-      const res = await unwrap(api.GET('/nodes', { params: { query: { page: cur, page_size: 100 } } }))
+      const res = await unwrap(
+        api.GET('/nodes', { params: { query: { page: cur, page_size: 100 } }, signal }),
+      )
       all.push(...res.items)
       if (all.length >= res.total || res.items.length === 0) break
       cur += 1
     }
-    nodes.value = all
+    if (!unmounted) nodes.value = all
   } catch (err) {
     if (!isNotImplemented(err)) {
       // 节点列表仅用于筛选下拉，不阻塞事件主查询
     }
+  } finally {
+    cleanup()
   }
 }
 
-async function fetchEvents() {
-  const seq = ++fetchSeq
-  abortCtrl?.abort()
-  const controller = new AbortController()
-  abortCtrl = controller
-
-  loading.value = true
-  error.value = null
-  try {
+const eventsQuery = new BoundedQueryRunner<{ items: NodeEvent[]; total: number }>({
+  timeoutMs: DEFAULT_QUERY_TIMEOUT_MS,
+  async fetcher(signal) {
     const res = await unwrap(
       api.GET('/events', {
         params: {
@@ -80,27 +79,31 @@ async function fetchEvents() {
             to: timeRange.value ? new Date(timeRange.value[1]).toISOString() : undefined,
           },
         },
-        signal: controller.signal,
+        signal,
       }),
     )
-    if (seq !== fetchSeq) return
-    items.value = res.items
-    total.value = res.total
-  } catch (err) {
-    if (seq !== fetchSeq) return
-    if (err instanceof Error && err.name === 'AbortError') return
-    error.value = err
-  } finally {
-    if (seq === fetchSeq) {
-      loading.value = false
-      if (abortCtrl === controller) abortCtrl = null
-    }
-  }
+    return { items: res.items, total: res.total }
+  },
+  onLoadingChange(val) {
+    if (!unmounted) loading.value = val
+  },
+  onSuccess(data) {
+    if (unmounted) return
+    items.value = data.items
+    total.value = data.total
+  },
+  onError(err) {
+    if (!unmounted) error.value = err
+  },
+})
+
+function fetchEvents() {
+  eventsQuery.triggerManual()
 }
 
 function resetAndFetch() {
   page.value = 1
-  void fetchEvents()
+  eventsQuery.triggerManual()
 }
 
 function scheduleRealtimeRefresh() {
@@ -108,7 +111,7 @@ function scheduleRealtimeRefresh() {
   eventThrottleTimer = setTimeout(() => {
     eventThrottleTimer = null
     if (page.value === 1) {
-      void fetchEvents()
+      eventsQuery.triggerAuto()
     }
   }, 1000)
 }
@@ -151,18 +154,18 @@ useRealtimeSubscription(['node.event'], {
     scheduleRealtimeRefresh()
   },
   onResync() {
-    void fetchEvents()
+    if (page.value === 1) eventsQuery.triggerAuto()
   },
 })
 
 onMounted(() => {
   void fetchNodes()
-  void fetchEvents()
+  fetchEvents()
 })
 
 onUnmounted(() => {
-  abortCtrl?.abort()
-  abortCtrl = null
+  unmounted = true
+  eventsQuery.dispose()
   if (eventThrottleTimer !== null) {
     clearTimeout(eventThrottleTimer)
     eventThrottleTimer = null
