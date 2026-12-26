@@ -20,6 +20,83 @@ EOF
 
 die() { echo "错误：$*" >&2; exit 1; }
 
+program_version() {
+  output=$("$1" version) || return 1
+  case $output in 'zfrp '*) output=${output#zfrp }; printf '%s\n' "${output%% *}" ;; *) return 1 ;; esac
+}
+
+# 比较 SemVer（前缀 v 可选、忽略构建元数据）；拒绝无法判断的升级。
+# dev 是源码构建的默认值，只能覆盖 dev，不得覆盖带版本号的安装。
+version_allows() {
+  awk -v old="$1" -v new="$2" '
+    function parse(v, a,    p,n,i,t) {
+      sub(/^v/, "", v)
+      if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) return 0
+      sub(/\+.*/, "", v)
+      p = index(v, "-")
+      if (p) { t = substr(v, p+1); v = substr(v, 1, p-1) }
+      split(v, a, /\./)
+      if (p) {
+        n = split(t, ids, /\./)
+        for (i=1; i<=n; i++) { if (ids[i] ~ /^0[0-9]+$/) return 0; a[i+3] = ids[i] }
+      }
+      for (i=1; i<=3; i++) if (a[i] ~ /^0[0-9]+$/) return 0
+      return 3+n
+    }
+    function cmp(a,b) { return (a == b) ? 0 : ((a > b) ? 1 : -1) }
+    function num(a,b) { return length(a) == length(b) ? cmp("x" a, "x" b) : cmp(length(a), length(b)) }
+    BEGIN {
+      if (new == "dev") exit (old != "dev")
+      nb = parse(new,b); if (!nb) exit 1
+      if (old == "dev") exit 0
+      na = parse(old,a); if (!na) exit 1
+      for (i=1; i<=3; i++) { d = num(b[i],a[i]); if (d) exit (d < 0) }
+      if (na == 3 || nb == 3) exit (nb != 3)
+      for (i=4; i<=na && i<=nb; i++) {
+        x = a[i] ~ /^[0-9]+$/; y = b[i] ~ /^[0-9]+$/
+        d = x && y ? num(b[i],a[i]) : (x != y ? cmp(x,y) : cmp("x" b[i], "x" a[i]))
+        if (d) exit (d < 0)
+      }
+      exit (nb < na)
+    }' </dev/null
+}
+
+# v235 有 StateDirectory=，但尚不会将旧版服务的真实目录移入 private；v236 起由 systemd 迁移。
+migrate_systemd_235() (
+  private_root=$(dirname "$private_state")
+  if [ ! -e "$private_root" ] && [ ! -L "$private_root" ]; then
+    mkdir -m 0700 "$private_root" || die "无法创建 $private_root"
+  fi
+  [ ! -L "$private_root" ] && [ -d "$private_root" ] &&
+    [ "$(stat -c '%u:%g:%a' "$private_root")" = 0:0:700 ] || die "$private_root 必须是 root:root 所有的 0700 真实目录"
+  # 不允许 mv 在跨文件系统时退化为逐个复制文件。
+  state_identity=$(stat -c '%d:%i' "$state") || die "无法读取旧状态目录"
+  [ "${state_identity%%:*}" = "$(stat -c %d "$private_root")" ] || die "旧状态目录与 private 不在同一文件系统，已保留原目录"
+
+  was_active=false
+  restore_state() {
+    if [ ! -e "$state" ] && [ ! -L "$state" ] && [ ! -L "$private_state" ] &&
+      [ "$(stat -c '%d:%i' "$private_state" 2>/dev/null)" = "$state_identity" ]; then
+      mv -nT "$private_state" "$state" || true
+    fi
+    if [ ! -L "$state" ] && [ "$(stat -c '%d:%i' "$state" 2>/dev/null)" = "$state_identity" ]; then
+      if $was_active; then systemctl start zfrp-agent.service || echo "旧服务未恢复，请手动启动。" >&2; fi
+    else
+      echo "未能恢复公开路径；状态数据仍保留在 $private_state，请检查后恢复。" >&2
+    fi
+  }
+  trap restore_state EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ -f "$unit" ]; then
+    if systemctl is-active --quiet zfrp-agent.service; then was_active=true; fi
+    systemctl stop zfrp-agent.service || die "未能停止旧服务，未迁移状态目录"
+  fi
+  # 同时防止前置检查之后出现新的目标（-n 跳过时退出码可能仍为 0）。
+  mv -nT "$state" "$private_state" && [ ! -e "$state" ] || die "无法迁移旧状态目录，未覆盖目标"
+  ln -sT private/zfrp-agent "$state" || die "无法建立状态目录链接"
+  trap - EXIT
+)
+
 main() { # 整个脚本读完后才开始执行，下载中断时不会只执行前半部分
 
 panel='' enroll=false code=${ZFRP_ENROLL_CODE:-} insecure=false uninstall=false purge=false
@@ -45,6 +122,7 @@ bin=$root/usr/local/bin/zfrp
 conf=$root/etc/zfrp-agent
 unit=$root/etc/systemd/system/zfrp-agent.service
 state=$root/var/lib/zfrp-agent
+private_state=$root/var/lib/private/zfrp-agent
 
 [ -n "$root" ] || [ "$(id -u)" = 0 ] || die "请使用 root 运行（例如 sudo）"
 systemd=false
@@ -55,9 +133,18 @@ if $uninstall; then
   rm -f "$unit" "$bin" "$conf/agent.env"
   if [ -d "$conf" ]; then rmdir "$conf" 2>/dev/null || true; fi
   if $systemd; then systemctl daemon-reload; fi
-  if $purge; then rm -rf "$state"; echo "已卸载，并删除了凭证与配置。"
+  if $purge; then
+    rm -rf "$state" "$private_state" # DynamicUser 的 StateDirectory 实际路径
+    echo "已卸载，并删除了凭证与配置。"
   else echo "已卸载。凭证与配置保留在 $state，用 --uninstall --purge 可一并删除。"; fi
   exit 0
+fi
+
+systemd_version=0
+if $systemd; then
+  systemd_version=$(systemctl --version | awk 'NR == 1 && $1 == "systemd" { print $2 }')
+  case $systemd_version in '' | *[!0-9]*) die "无法确定 systemd 的版本" ;; esac
+  [ "$systemd_version" -ge 235 ] || die "安装要求 systemd 235 或更高版本，请先升级 systemd"
 fi
 
 # 这些值会写入环境文件，只接受不需要转义的字符。
@@ -68,6 +155,14 @@ case $panel in
   http://?*) proto='=http'; $insecure || die "面板地址使用 http:// 会明文传输凭证；如确需使用，请加 --allow-insecure" ;;
   *) die "面板地址必须以 https:// 开头" ;;
 esac
+[ "$(uname -s)" = Linux ] || die "目前只支持在 Linux 上自动安装"
+case $(uname -m) in
+  x86_64 | amd64) arch=amd64 ;;
+  aarch64 | arm64) arch=arm64 ;;
+  armv7* | armv6*) arch=arm ;;
+  *) die "不支持的处理器架构 $(uname -m)" ;;
+esac
+
 [ -f "$state/identity.json" ] || enroll=true
 if $enroll && [ -z "$code" ]; then
   # 标准输入是脚本本身，因此从终端读取，且不回显。
@@ -84,28 +179,27 @@ if $enroll && [ -z "$code" ]; then
 fi
 case $code in *[!A-Za-z0-9_-]*) die "注册码格式不正确" ;; esac
 
-[ "$(uname -s)" = Linux ] || die "目前只支持在 Linux 上自动安装"
-case $(uname -m) in
-  x86_64 | amd64) arch=amd64 ;;
-  aarch64 | arm64) arch=arm64 ;;
-  armv7* | armv6*) arch=arm ;;
-  *) die "不支持的处理器架构 $(uname -m)" ;;
-esac
-
 mkdir -p "$(dirname "$bin")" "$(dirname "$unit")"
 umask 077
 tmp=$(mktemp -d "$(dirname "$bin")/.zfrp-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+unit_tmp=''
+trap 'rm -rf "$tmp"; if [ -n "$unit_tmp" ]; then rm -f "$unit_tmp"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 url=$panel/api/v1/agent/download/linux/$arch
 echo "正在下载 $url"
 # 不接受任何跳转：程序会以 root 运行，只能来自面板本身。
 if command -v curl >/dev/null 2>&1; then
-  status=$(curl -fsS --proto "$proto" --retry 3 -D "$tmp/headers" -o "$tmp/zfrp" -w '%{http_code}' "$url") || die "下载失败"
-elif wget --help 2>&1 | grep -q -- --max-redirect; then # BusyBox 的 wget 不能禁止跳转，不使用
+  status=$(curl -fsS --proto "$proto" --connect-timeout 10 --max-time 120 --retry 3 --retry-max-time 120 -D "$tmp/headers" -o "$tmp/zfrp" -w '%{http_code}' "$url") || die "下载失败"
+elif wget_help=$(wget --help 2>&1) && printf '%s\n' "$wget_help" | grep -q -- --max-redirect; then
+  wget_download() {
+    if [ "$proto" = '=https' ] && printf '%s\n' "$wget_help" | grep -q -- --https-only; then
+      set -- --https-only "$@"
+    fi
+    wget --max-redirect=0 --timeout=30 --tries=3 "$@" -S -O "$tmp/zfrp" "$url"
+  }
   failed=false
-  wget --max-redirect=0 -S -O "$tmp/zfrp" "$url" 2>"$tmp/headers" || failed=true
+  wget_download 2>"$tmp/headers" || failed=true
   status=$(awk '$1 ~ /^HTTP\// { if (s == "" || $2 != 200) s = $2 } END { print s }' "$tmp/headers")
   case $status in 3??) ;; *) if $failed; then cat "$tmp/headers" >&2; die "下载失败"; fi ;; esac
 else
@@ -121,8 +215,11 @@ got=$(sha256sum "$tmp/zfrp" | awk '{ print $1 }')
 [ -n "$want" ] || die "面板没有返回校验值"
 [ "$want" = "$got" ] || die "校验值不符，下载内容可能不完整"
 chmod 0755 "$tmp/zfrp"
-"$tmp/zfrp" version || die "程序无法在本机运行"
-mv -f "$tmp/zfrp" "$bin" # 同一文件系统内改名，不影响正在运行的旧程序
+new_version=$(program_version "$tmp/zfrp") || die "无法读取下载程序的版本"
+old_version=dev
+if [ -e "$bin" ]; then old_version=$(program_version "$bin") || die "无法读取已安装程序的版本"; fi
+LC_ALL=C version_allows "$old_version" "$new_version" || die "拒绝降级或无法比较版本：$old_version → $new_version"
+printf 'ZFrp 版本：%s\n' "$new_version"
 
 mkdir -p "$conf"
 chmod 0700 "$conf"
@@ -134,9 +231,9 @@ write_env() { # 参数：注册码，可为空
   } >"$conf/agent.env.new"
   mv -f "$conf/agent.env.new" "$conf/agent.env"
 }
-write_env "$code"
 
-cat >"$unit" <<'EOF'
+unit_tmp=$(mktemp "${unit}.XXXXXX")
+cat >"$unit_tmp" <<'EOF'
 [Unit]
 Description=ZFrp agent
 Wants=network-online.target
@@ -145,21 +242,39 @@ After=network-online.target
 [Service]
 EnvironmentFile=/etc/zfrp-agent/agent.env
 ExecStart=/usr/local/bin/zfrp agent
+DynamicUser=true
+User=zfrp-agent
 StateDirectory=zfrp-agent
+# 用于 frps 监听低位端口，不授予其他 capability。
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 StateDirectoryMode=0700
-Restart=always
+Restart=on-failure
 RestartSec=5
 # 78：没有有效的注册码，重启无济于事。
 RestartPreventExitStatus=78
 KillMode=mixed
-TimeoutStopSec=30
+TimeoutStopSec=45
 LimitNOFILE=1048576
 NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
 EOF
-chmod 0644 "$unit"
+chmod 0644 "$unit_tmp"
+
+if $systemd && [ -d "$state" ] && [ ! -L "$state" ]; then
+  if [ -e "$private_state" ] || [ -L "$private_state" ]; then
+    die "公开与 private 状态目录同时存在，已保留两份数据；请核对备份后再升级"
+  fi
+  if [ "$systemd_version" -eq 235 ]; then migrate_systemd_235; fi
+fi
+mv -f "$tmp/zfrp" "$bin" # 同一文件系统内改名，不影响正在运行的旧程序
+write_env "$code"
+mv -fT "$unit_tmp" "$unit" # 同一目录内原子替换
 
 if $systemd; then
   systemctl daemon-reload

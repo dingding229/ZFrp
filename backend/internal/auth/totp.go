@@ -210,6 +210,7 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	defer attempt.release(ctx)
 	var factorInvalid bool
+	var revoked []string
 	codes := make([]string, recoveryCount)
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := sessionActive(ctx, tx); err != nil {
@@ -255,8 +256,10 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		if err := revokeOtherRows(ctx, tx); err != nil {
+		if ids, err := revokeOtherRows(ctx, tx); err != nil {
 			return err
+		} else {
+			revoked = ids
 		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.totp_enable", TargetType: "admin"})
 	})
@@ -266,6 +269,7 @@ func (m *Module) enableTOTP(w http.ResponseWriter, r *http.Request) error {
 	if factorInvalid {
 		return m.auditedRejection(ctx, attempt, "auth.totp_enable", credentialField("code", "invalid_totp", "验证码无效"))
 	}
+	m.notifyRevoked(revoked)
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]string{"codes": codes})
 }
 
@@ -288,6 +292,7 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	var factorInvalid bool
+	var revoked []string
 	var wait time.Duration
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		current, err := confirmedAdmin(ctx, tx, a)
@@ -313,8 +318,10 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM admin_recovery_codes`); err != nil {
 			return err
 		}
-		if err := revokeOtherRows(ctx, tx); err != nil {
+		if ids, err := revokeOtherRows(ctx, tx); err != nil {
 			return err
+		} else {
+			revoked = ids
 		}
 		return m.Record(ctx, tx, AuditEntry{Actor: "admin", Action: "auth.totp_disable", TargetType: "admin"})
 	})
@@ -327,6 +334,7 @@ func (m *Module) disableTOTP(w http.ResponseWriter, r *http.Request) error {
 	if factorInvalid {
 		return m.auditedRejection(ctx, attempt, "auth.totp_disable", credentialField("code", "invalid_totp", "验证码或恢复码无效"))
 	}
+	m.notifyRevoked(revoked)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -360,9 +368,4 @@ func confirmedAdmin(ctx context.Context, tx *sql.Tx, before administrator) (admi
 		return a, apierr.Unauthorized()
 	}
 	return a, err
-}
-
-func revokeOtherRows(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id <> ?`, httpapi.PrincipalFrom(ctx).SessionID)
-	return err
 }
