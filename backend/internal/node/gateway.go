@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	statsInterval = 60 * time.Second
-	inboundQueue  = 1024
-	inboundBytes  = 16 << 20 // 每个连接等待处理的消息总量，须大于 agent 的在途上限
-	maxIDLen      = 64
+	statsInterval  = 60 * time.Second
+	inboundQueue   = 1024
+	inboundBytes   = 16 << 20 // 每个连接等待处理的消息总量，须大于 agent 的在途上限
+	maxIDLen       = 64
+	handlerTimeout = 30 * time.Second
 )
 
 var errOffline = apierr.Conflict("node_offline", "节点不在线")
@@ -38,12 +39,14 @@ type conn struct {
 	ws        *websocket.Conn
 	hello     protocol.Hello
 
-	ctx    context.Context // 连接结束后取消
-	cancel context.CancelFunc
-	queue  chan protocol.Envelope
-	queued atomic.Int64 // queue 中消息的字节数
-	wake   chan struct{}
-	ready  chan struct{} // 对账完成后关闭，此后才发送排队的命令
+	ctx      context.Context // 工作上下文，凭证失效时立即取消
+	cancel   context.CancelFunc
+	wireCtx  context.Context // 允许在取消业务处理后发送关闭码
+	stopWire context.CancelFunc
+	queue    chan protocol.Envelope
+	queued   atomic.Int64 // queue 中消息的字节数
+	wake     chan struct{}
+	ready    chan struct{} // 对账完成后关闭，此后才发送排队的命令
 
 	lastMessage atomic.Int64 // UTC 毫秒
 	retired     atomic.Bool  // 已被取代或正在关闭，不再处理其消息
@@ -60,14 +63,31 @@ func (m *Module) current(nodeID string) *conn {
 	return m.conns[nodeID]
 }
 
-func (m *Module) Online(nodeID string) bool { return m.current(nodeID) != nil }
+func (m *Module) Online(nodeID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conns[nodeID].active()
+}
+
+func (c *conn) active() bool { return c != nil && !c.retired.Load() && c.ctx.Err() == nil }
+
+func (m *Module) isCurrent(c *conn) bool {
+	if c == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conns[c.principal.NodeID] == c && c.active()
+}
 
 func (m *Module) onlineIDs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ids := make([]string, 0, len(m.conns))
-	for nodeID := range m.conns {
-		ids = append(ids, nodeID)
+	for nodeID, c := range m.conns {
+		if c.active() {
+			ids = append(ids, nodeID)
+		}
 	}
 	return ids
 }
@@ -80,17 +100,25 @@ func (m *Module) nodeLock(nodeID string) chan struct{} {
 	return v.(chan struct{})
 }
 
-func (m *Module) lockNode(nodeID string) (unlock func()) {
+func (m *Module) lockNode(ctx context.Context, nodeID string) (func(), error) {
 	lock := m.nodeLock(nodeID)
-	lock <- struct{}{}
-	return func() { <-lock }
+	select {
+	case lock <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-lock
+			return nil, err
+		}
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // fence 在提交会让凭证失效的变更之前调用，提交并断开旧连接之后再 unlock。
-// 旧连接的消息因此要么在变更前处理完，要么不会落地。
+// 减少对正在处理的消息的干扰；正确性由写事务内的 cancelRevoked 保证。
 //
 // 节点锁空闲说明没有消息在处理，直接取得即可。否则先让当前连接失效并取消其 ctx，中断正在执行的事务，再等处理函数退出。
-// 等待有上限：处理函数不理会取消时，超时后仍继续执行变更，不能让它挡住吊销。此时它的 ctx 已取消，之后的事务都无法提交。
+// 等待有上限：超时后仍继续执行变更，此时可能有另一条旧凭证连接登记。
 //
 // 不能在写事务中调用：处理函数可能正持有节点锁等待写锁。
 func (m *Module) fence(ctx context.Context, nodeID string) (unlock func(), err error) {
@@ -113,6 +141,9 @@ func (m *Module) fence(ctx context.Context, nodeID string) (unlock func(), err e
 		return nil, ctx.Err()
 	case <-t.C:
 		m.Log.Error("处理函数没有及时退出，不再等待", "node_id", nodeID)
+		if m.afterFenceTimeout != nil {
+			m.afterFenceTimeout()
+		}
 		return func() {}, nil
 	}
 }
@@ -121,7 +152,7 @@ func (m *Module) fence(ctx context.Context, nodeID string) (unlock func(), err e
 // 因此即使随后的变更没有提交，也只是多一次重连。
 func (c *conn) abort() {
 	c.retired.Store(true)
-	c.cancel()
+	c.stopWire()
 }
 
 func (m *Module) handleConnect(w http.ResponseWriter, r *http.Request) error {
@@ -146,10 +177,12 @@ func (m *Module) handleConnect(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Principal) {
-	ctx, cancel := context.WithCancel(ctx)
+	wireCtx, stopWire := context.WithCancel(ctx)
+	defer stopWire()
+	ctx, cancel := context.WithCancel(wireCtx)
 	defer cancel()
 	log := m.Log.With("node_id", p.NodeID)
-	c := &conn{m: m, principal: p, ws: ws, ctx: ctx, cancel: cancel, queue: make(chan protocol.Envelope, inboundQueue),
+	c := &conn{m: m, principal: p, ws: ws, ctx: ctx, cancel: cancel, wireCtx: wireCtx, stopWire: stopWire, queue: make(chan protocol.Envelope, inboundQueue),
 		wake: make(chan struct{}, 1), ready: make(chan struct{}), calls: map[string]chan protocol.Envelope{}, sent: map[string]bool{}}
 
 	if err := c.handshake(); err != nil {
@@ -157,6 +190,13 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 		return
 	}
 	c.lastMessage.Store(time.Now().UnixMilli())
+	// 登记可能在等上一次处理函数退出；此时也要读 socket，及时发现对端已断开。
+	readDone := make(chan error, 1)
+	go func() {
+		err := c.read()
+		stopWire()
+		readDone <- err
+	}()
 	if m.beforeRegister != nil {
 		m.beforeRegister()
 	}
@@ -182,8 +222,7 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 	wg.Go(c.process)
 	wg.Go(c.sendCommands)
 	wg.Go(c.watch)
-	err := c.read()
-	cancel()
+	err := <-readDone
 	wg.Wait()
 	log.Info("节点连接已结束", "reason", err.Error())
 }
@@ -244,16 +283,28 @@ var errStopping = errors.New("面板正在停止")
 //
 // 核对与登记在同一个写事务中，与 RevokeNode 的调用方事务互斥：要么它看得到本连接，要么这里看得到凭证已失效。
 func (m *Module) publish(c *conn) error {
-	unlock := m.lockNode(c.principal.NodeID)
+	ctx, cancel := context.WithTimeout(c.ctx, m.timing.handler)
+	defer cancel()
+	defer context.AfterFunc(m.stopping, cancel)()
+	unlock, err := m.lockNode(ctx, c.principal.NodeID)
+	if err != nil {
+		if m.stopping.Err() != nil {
+			return errStopping
+		}
+		return err
+	}
 	defer unlock()
-	return m.DB.Tx(c.ctx, func(tx *sql.Tx) error {
-		if ok, err := credentialActive(c.ctx, tx, c.principal.CredentialID); err != nil {
+	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if ok, err := credentialActive(ctx, tx, c.principal.CredentialID); err != nil {
 			return err
 		} else if !ok {
 			return errCredentialRevoked
 		}
 		if m.beforeReplace != nil {
 			m.beforeReplace()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if !m.register(c) {
 			return errStopping
@@ -294,9 +345,17 @@ func (m *Module) replace(old, by *conn) {
 
 func (m *Module) unregister(c *conn) {
 	nodeID := c.principal.NodeID
+	if m.current(nodeID) != c {
+		return
+	}
 	// 与下一个连接的登记互斥，避免迟到的离线记录覆盖新连接的状态。
-	unlock := m.lockNode(nodeID)
-	defer unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), m.timing.closeGrace)
+	defer cancel()
+	defer context.AfterFunc(m.stopping, cancel)()
+	unlock, err := m.lockNode(ctx, nodeID)
+	if err == nil {
+		defer unlock()
+	}
 	m.mu.Lock()
 	wasCurrent := m.conns[nodeID] == c
 	if wasCurrent {
@@ -304,10 +363,9 @@ func (m *Module) unregister(c *conn) {
 	}
 	closing := m.closing
 	m.mu.Unlock()
-	if !wasCurrent || closing {
+	if !wasCurrent || closing || err != nil {
 		return
 	}
-	ctx := context.WithoutCancel(c.ctx)
 	if _, err := m.DB.ExecContext(ctx, `UPDATE nodes SET last_seen_at = MAX(COALESCE(last_seen_at, 0), ?) WHERE id = ?`, c.lastMessage.Load(), nodeID); err != nil {
 		m.Log.Error("更新最后在线时间失败", "node_id", nodeID, "error", err)
 	}
@@ -323,8 +381,33 @@ func (m *Module) recordOffline(ctx context.Context, nodeID string) {
 	m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.offline", "节点已断开")
 }
 
+// cancelRevoked 必须在作废凭证的写事务中调用，不等待节点锁。
+// publish 也持有数据库写锁：已登记的旧连接在这里被取消，尚未登记的旧连接会在校验时被拒绝。
+func (m *Module) cancelRevoked(nodeID string, credentials []string) {
+	if len(credentials) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.conns[nodeID]
+	if c == nil || !slices.Contains(credentials, c.principal.CredentialID) {
+		return
+	}
+	c.retired.Store(true)
+	c.cancel()
+	// 给提交后的 disconnect 留出发送关闭码的机会。事务回滚或提交后回调迟到时也会断开。
+	t := time.AfterFunc(m.timing.closeGrace, c.stopWire)
+	context.AfterFunc(c.wireCtx, func() { t.Stop() })
+}
+
 // disconnect 断开节点当前的连接，仅当它使用的凭证在 credentials 中：调用可能晚于节点重新接入，不得影响新的连接。
 func (m *Module) disconnect(nodeID string, credentials []string, code websocket.StatusCode, reason string) {
+	if len(credentials) == 0 {
+		return
+	}
+	if m.beforeDisconnect != nil {
+		m.beforeDisconnect()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.conns[nodeID]
@@ -333,10 +416,12 @@ func (m *Module) disconnect(nodeID string, credentials []string, code websocket.
 	}
 	delete(m.conns, nodeID)
 	c.retired.Store(true)
-	m.wg.Go(func() { c.close(code, reason) })
+	if !m.closing {
+		m.wg.Go(func() { c.close(code, reason) })
+	}
 }
 
-func (m *Module) shutdown() {
+func (m *Module) shutdown(sweepDone <-chan struct{}) {
 	m.mu.Lock()
 	m.closing = true
 	for _, c := range m.conns {
@@ -344,17 +429,26 @@ func (m *Module) shutdown() {
 	}
 	m.mu.Unlock()
 	m.stop()
-	m.wg.Wait()
+	done := make(chan struct{})
+	go func() { m.wg.Wait(); <-sweepDone; close(done) }()
+	t := time.NewTimer(m.timing.shutdown)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		m.Log.Error("节点网关停机等待超时；可能有处理函数未响应 ctx 取消")
+	}
 }
 
 // close 发送关闭码并结束连接；对方没有及时确认时强制断开。
 func (c *conn) close(code websocket.StatusCode, reason string) {
 	c.retired.Store(true)
 	c.closeOnce.Do(func() {
-		t := time.AfterFunc(c.m.timing.closeGrace, c.cancel)
+		c.cancel()
+		t := time.AfterFunc(c.m.timing.closeGrace, c.stopWire)
 		defer t.Stop()
 		c.ws.Close(code, reason)
-		c.cancel()
+		c.stopWire()
 	})
 }
 
@@ -376,7 +470,7 @@ func (c *conn) next(ctx context.Context) (protocol.Envelope, error) {
 // read 只负责收取和分发，不做耗时操作：处理函数可能正在通过 Call 等待这里收到的结果。
 func (c *conn) read() error {
 	for {
-		e, err := c.next(c.ctx)
+		e, err := c.next(c.wireCtx)
 		if err != nil {
 			return err
 		}
@@ -409,8 +503,11 @@ func (c *conn) enqueue(e protocol.Envelope) bool {
 
 // process 先对账，再依次处理收到的消息。
 func (c *conn) process() {
-	unlock := c.m.lockNode(c.principal.NodeID)
-	err := c.reconcile()
+	unlock, err := c.m.lockNode(c.ctx, c.principal.NodeID)
+	if err != nil {
+		return
+	}
+	err = c.reconcile()
 	unlock()
 	if err != nil {
 		c.m.Log.Error("对账失败，断开后重试", "node_id", c.principal.NodeID, "error", err)
@@ -430,11 +527,14 @@ func (c *conn) process() {
 }
 
 func (c *conn) reconcile() error {
-	ctx, leave := c.enter()
+	ctx, leave := c.enter("on_connect")
 	defer leave()
 	for _, h := range c.m.onConnect {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if c.retired.Load() {
-			return nil
+			return errNotCurrent
 		}
 		err := guard(func() error { return h(ctx, c.principal.NodeID, c.hello) })
 		if _, ok := errors.AsType[optionalError](err); ok {
@@ -447,11 +547,14 @@ func (c *conn) reconcile() error {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (c *conn) handle(e protocol.Envelope) {
-	unlock := c.m.lockNode(c.principal.NodeID)
+	unlock, lockErr := c.m.lockNode(c.ctx, c.principal.NodeID)
+	if lockErr != nil {
+		return
+	}
 	defer unlock()
 	if c.retired.Load() { // 等待期间可能已被吊销或取代；需要确认的消息会由新连接重发
 		return
@@ -591,13 +694,29 @@ type scope struct {
 type scopeKey struct{}
 
 // enter 返回交给处理函数的 ctx。须在持有节点锁时调用，并在解锁前调用 leave。
-func (c *conn) enter() (ctx context.Context, leave func()) {
+func (c *conn) enter(kind string) (ctx context.Context, leave func()) {
 	s := &scope{c: c}
-	return context.WithValue(c.ctx, scopeKey{}, s), func() { s.done.Store(true) }
+	ctx, stop := c.m.handlerContext(c.ctx, c.principal.NodeID, kind)
+	return context.WithValue(ctx, scopeKey{}, s), func() {
+		s.done.Store(true)
+		stop()
+	}
+}
+
+func (m *Module) handlerContext(parent context.Context, nodeID, kind string) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(parent, m.timing.handler)
+	// 即使连接或停机先取消，超过总时限还不返回也要留下错误日志。
+	t := time.AfterFunc(m.timing.handler, func() {
+		m.Log.Error("节点处理函数超过总时限，必须响应 ctx 取消", "node_id", nodeID, "type", kind)
+	})
+	return ctx, func() {
+		t.Stop()
+		cancel()
+	}
 }
 
 func (c *conn) invoke(e protocol.Envelope) (bool, error) {
-	ctx, leave := c.enter()
+	ctx, leave := c.enter(clip(string(e.Type), 64))
 	defer leave()
 	return c.m.invoke(ctx, c.principal.NodeID, e)
 }
@@ -613,7 +732,7 @@ var errNotCurrent = errors.New("消息不是来自节点当前的连接")
 // 这些操作会取消 ctx 并等待 fn 退出，等待有上限；fn 须在使用 ctx 的事务中写库，才能保证失效后不会落地。
 func (m *Module) WithCurrentConnection(ctx context.Context, nodeID string, fn func() error) error {
 	s, _ := ctx.Value(scopeKey{}).(*scope)
-	if s == nil || s.done.Load() || s.c.retired.Load() || m.current(nodeID) != s.c {
+	if s == nil || s.done.Load() || ctx.Err() != nil || s.c.principal.NodeID != nodeID || !m.isCurrent(s.c) {
 		return errNotCurrent
 	}
 	if ok, err := credentialActive(ctx, m.DB, s.c.principal.CredentialID); err != nil {
@@ -628,11 +747,14 @@ func (m *Module) WithCurrentConnection(ctx context.Context, nodeID string, fn fu
 func (m *Module) invoke(ctx context.Context, nodeID string, e protocol.Envelope) (bool, error) {
 	hs := m.handlers[e.Type]
 	for _, h := range hs {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		if err := guard(func() error { return h(ctx, nodeID, e) }); err != nil {
 			return true, err
 		}
 	}
-	return len(hs) > 0, nil
+	return len(hs) > 0, ctx.Err()
 }
 
 // guard 把 panic 转换为错误：处理函数在后台协程中运行，不能因一条消息让面板退出。
@@ -744,7 +866,7 @@ func (c *conn) flush() error {
 		c.sent[cmd.id] = true
 		c.mu.Unlock()
 		if err := c.write(protocol.Envelope{ID: cmd.id, Type: cmd.typ, SentAt: time.Now().UTC(), TTLMillis: ttl, Payload: payload}); err != nil {
-			c.cancel() // 写到一半的连接不能再用；重连后重发
+			c.stopWire() // 写到一半的连接不能再用；重连后重发
 			return err
 		}
 	}
@@ -782,7 +904,7 @@ func (m *Module) Call(ctx context.Context, nodeID string, t protocol.Type, paylo
 		return none, fmt.Errorf("命令 %s 应使用 Enqueue", t)
 	}
 	c := m.current(nodeID)
-	if c == nil {
+	if !m.isCurrent(c) {
 		return none, errOffline
 	}
 	e, err := protocol.NewEnvelope(id.New(id.Command), t, "", payload)
@@ -811,10 +933,16 @@ func (m *Module) Call(ctx context.Context, nodeID string, t protocol.Type, paylo
 	}
 	select {
 	case r := <-reply:
+		if m.beforeCallCheck != nil {
+			m.beforeCallCheck()
+		}
+		if !m.isCurrent(c) {
+			return none, errOffline
+		}
 		// 读循环只认连接，凭证可能已失效而连接还没有断开；在这里核对，不让读循环等待。
 		if ok, err := credentialActive(ctx, m.DB, c.principal.CredentialID); err != nil {
 			return none, err
-		} else if !ok {
+		} else if !ok || !m.isCurrent(c) {
 			return none, errOffline
 		}
 		if r.Error != nil {

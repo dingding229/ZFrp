@@ -28,3 +28,9 @@ var (
 	FreeNameMax = maxNameLen
 	Clip        = clip
 )
+
+func (m *Module) AfterFenceTimeout(f func())         { m.afterFenceTimeout = f }
+func (m *Module) BeforeDisconnect(f func())          { m.beforeDisconnect = f }
+func (m *Module) BeforeCallCheck(f func())           { m.beforeCallCheck = f }
+func (m *Module) SetHandlerTimeout(d time.Duration)  { m.timing.handler = d }
+func (m *Module) SetShutdownTimeout(d time.Duration) { m.timing.shutdown = d }

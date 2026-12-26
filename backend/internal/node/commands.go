@@ -18,6 +18,7 @@ import (
 
 const (
 	commandTTL       = 30 * 24 * time.Hour
+	upgradeTTL       = time.Hour
 	restartTTL       = 10 * time.Minute // 避免节点离线很久后突然重启
 	commandRetention = 7 * 24 * time.Hour
 	// 给消息外层留出余量，保证整条消息不超过协议上限。
@@ -57,7 +58,10 @@ func (m *Module) Enqueue(ctx context.Context, q store.Querier, nodeID string, t 
 		return "", apierr.New(http.StatusUnprocessableEntity, "payload_too_large", "下发内容超过 4 MiB")
 	}
 	ttl := commandTTL
-	if t == protocol.TypeInstanceControl {
+	switch t {
+	case protocol.TypeInstanceUpgrade:
+		ttl = upgradeTTL
+	case protocol.TypeInstanceControl:
 		var v protocol.InstanceControl
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return "", err
@@ -193,7 +197,7 @@ func (c *conn) openCommand(cmdID string) (protocol.Type, error) {
 }
 
 // acceptResult 用 agent 的结果结束命令。同时要求来源凭证仍有效：处理期间节点被吊销或重新接入时，
-// 命令保持未结束，由新的接入重新执行。
+// 命令保持未结束，由新的连接重发结果。
 func (m *Module) acceptResult(ctx context.Context, credentialID, cmdID, status string, e *protocol.Error) error {
 	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if ok, err := credentialActive(ctx, tx, credentialID); err != nil || !ok {
@@ -214,7 +218,10 @@ func finishCommand(ctx context.Context, q store.Querier, cmdID, status string, e
 
 // closeCommand 结束一条没有得到 agent 结果的命令，并以同样的方式通知处理函数。
 func (m *Module) closeCommand(ctx context.Context, nodeID, cmdID, status string, e protocol.Error) error {
-	unlock := m.lockNode(nodeID)
+	unlock, err := m.lockNode(ctx, nodeID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	t, err := m.openCommand(ctx, nodeID, cmdID)
 	if err != nil || t == "" {
@@ -228,7 +235,9 @@ func (m *Module) closeCommand(ctx context.Context, nodeID, cmdID, status string,
 		return err
 	}
 	r.Error = &e
-	if _, err := m.invoke(ctx, nodeID, r); err != nil {
+	handlerCtx, stop := m.handlerContext(ctx, nodeID, "synthetic_result")
+	defer stop()
+	if _, err := m.invoke(handlerCtx, nodeID, r); err != nil {
 		return err
 	}
 	if err := finishCommand(ctx, m.DB, cmdID, status, &e); err != nil {

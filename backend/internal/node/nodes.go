@@ -241,8 +241,12 @@ func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) error {
 		} else if err != nil {
 			return err
 		}
-		return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: "node.delete", TargetType: "node", TargetID: nodeID,
-			Detail: map[string]any{"name": v.Name}})
+		if err := m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: "node.delete", TargetType: "node", TargetID: nodeID,
+			Detail: map[string]any{"name": v.Name}}); err != nil {
+			return err
+		}
+		m.cancelRevoked(nodeID, revoked)
+		return nil
 	})
 	if err != nil {
 		return err

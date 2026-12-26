@@ -1058,3 +1058,113 @@ func TestRevokeNode(t *testing.T) {
 		t.Fatal("节点不存在应报错")
 	}
 }
+
+func TestBufferedReplyRejectedAfterTakeover(t *testing.T) {
+	t.Parallel()
+	buffered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	p := newPanel(t, func(m *node.Module) {
+		m.BeforeCallCheck(func() { close(buffered); <-release })
+	})
+	defer resume()
+	cred := newNode(t, p, "buffered")
+	old := connect(t, p, cred)
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.Node.Call(t.Context(), cred.nodeID, protocol.TypeLogsQuery, protocol.LogsQuery{})
+		result <- err
+	}()
+	e := old.recv()
+	old.send(protocol.TypeResult, e.ID, struct{}{})
+	awaitSignal(t, buffered, "旧响应已进入缓冲，Call 已取出")
+	fresh := connect(t, p, cred)
+	msg := fresh.send(protocol.TypeEvent, "", protocol.Event{Type: "test.takeover", Level: protocol.LevelInfo})
+	if e := fresh.recv(); e.Type != protocol.TypeAck || e.ReplyTo != msg {
+		t.Fatalf("新连接未接管：%+v", e)
+	}
+	resume()
+	select {
+	case err := <-result:
+		if e, ok := errors.AsType[*apierr.Error](err); !ok || e.Code != "node_offline" {
+			t.Fatalf("被取代连接的结果应被拒绝：%v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Call 未返回")
+	}
+}
+
+func TestHandlerTimeoutAllowsReregistration(t *testing.T) {
+	t.Parallel()
+	entered, timedOut, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	var first sync.Once
+	p := newPanel(t, func(m *node.Module) {
+		m.SetHandlerTimeout(100 * time.Millisecond)
+		m.Handle(protocol.TypeStatsBatch, func(ctx context.Context, _ string, _ protocol.Envelope) error {
+			first.Do(func() {
+				close(entered)
+				select {
+				case <-ctx.Done():
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						close(timedOut)
+					}
+				case <-release: // 失败路径也能退出，不拖住清理
+				}
+			})
+			return ctx.Err()
+		})
+	})
+	defer resume()
+	cred := newNode(t, p, "timeout")
+	old := connect(t, p, cred)
+	old.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	awaitSignal(t, entered, "处理函数开始")
+	awaitSignal(t, timedOut, "仍在线的旧连接的处理函数收到总时限")
+	fresh := connect(t, p, cred)
+	msg := fresh.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	if e := fresh.recv(); e.Type != protocol.TypeAck || e.ReplyTo != msg {
+		t.Fatalf("超时后新连接未能登记并处理请求：%+v", e)
+	}
+}
+
+func TestShutdownBoundWithUnresponsiveHandler(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	p := newPanel(t, func(m *node.Module) {
+		m.SetShutdownTimeout(100 * time.Millisecond)
+		m.Handle(protocol.TypeStatsBatch, func(context.Context, string, protocol.Envelope) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	})
+	defer resume()
+	cred := newNode(t, p, "shutdown")
+	old := connect(t, p, cred)
+	old.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+	awaitSignal(t, entered, "处理函数开始")
+	waiting := open(t, p, cred)
+	waiting.send(protocol.TypeHello, "", hello())
+	if e := waiting.recv(); e.Type != protocol.TypeWelcome {
+		t.Fatal(e)
+	}
+	done := make(chan struct{})
+	go func() { p.Stop(); close(done) }()
+	waiting.closed(websocket.StatusGoingAway)
+	awaitSignal(t, done, "处理函数未返回时面板仍能停止")
+}
+
+func TestUpgradeCommandExpiresInOneHour(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	cred := newNode(t, p, "upgrade")
+	cmd := enqueue(t, p, cred.nodeID, protocol.TypeInstanceUpgrade, protocol.InstanceUpgrade{})
+	var ttl int64
+	if err := p.DB.QueryRow(`SELECT expires_at - created_at FROM node_commands WHERE id = ?`, cmd).Scan(&ttl); err != nil {
+		t.Fatal(err)
+	}
+	if ttl != time.Hour.Milliseconds() {
+		t.Fatalf("instance.upgrade 有效期 %d ms，应为一小时", ttl)
+	}
+}

@@ -206,6 +206,9 @@ func (m *Module) handleEnroll(w http.ResponseWriter, r *http.Request) error {
 	created := false
 	err = m.DB.Tx(ctx, func(tx *sql.Tx) (err error) { // 事务开始即持有写锁，并发请求依次执行
 		out, revoked, created, err = m.enroll(ctx, tx, in, hash)
+		if err == nil {
+			m.cancelRevoked(out.NodeID, revoked)
+		}
 		return err
 	})
 	if err != nil {

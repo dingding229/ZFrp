@@ -280,3 +280,173 @@ func TestRevokedReplyRejected(t *testing.T) {
 		t.Fatalf("应立即拒绝: %v（%v）", err, time.Since(start))
 	}
 }
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("超时：%s", what)
+	}
+}
+
+// A 占锁，变更等待超时；B 用同一旧凭证登记并收到命令，在尝试业务写入前暂停。
+// 变更提交后、发送关闭码之前，B 必须已经被取消，不能再写入自己的表。
+func TestOldCredentialCannotWriteAfterFenceTimeout(t *testing.T) {
+	for _, op := range []string{"revoke", "reenroll", "activate", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			aEntered, aRelease := make(chan struct{}), make(chan struct{})
+			bEntered, bRelease := make(chan struct{}), make(chan struct{})
+			timedOut, beginTx := make(chan struct{}), make(chan struct{})
+			committed, disconnect := make(chan struct{}), make(chan struct{})
+			resumeA, resumeB := sync.OnceFunc(func() { close(aRelease) }), sync.OnceFunc(func() { close(bRelease) })
+			resumeTx, resumeDisconnect := sync.OnceFunc(func() { close(beginTx) }), sync.OnceFunc(func() { close(disconnect) })
+			wrote := make(chan error, 1)
+			var p *nodetest.Panel
+			p = newPanel(t, func(m *node.Module) {
+				m.AfterFenceTimeout(func() { close(timedOut); <-beginTx })
+				m.BeforeDisconnect(func() { close(committed); <-disconnect })
+				m.Handle(protocol.TypeStatsBatch, func(context.Context, string, protocol.Envelope) error {
+					close(aEntered)
+					<-aRelease
+					return nil
+				})
+				m.Handle(protocol.TypeResult, func(ctx context.Context, _ string, _ protocol.Envelope) error {
+					close(bEntered)
+					<-bRelease
+					err := p.DB.Tx(ctx, func(tx *sql.Tx) error {
+						_, err := tx.ExecContext(ctx, `INSERT INTO biz (id) VALUES ('B')`)
+						return err
+					})
+					wrote <- err
+					return err
+				})
+			})
+			defer resumeA()
+			defer resumeB()
+			defer resumeTx()
+			defer resumeDisconnect()
+			if _, err := p.DB.Exec(`CREATE TABLE biz (id TEXT PRIMARY KEY)`); err != nil {
+				t.Fatal(err)
+			}
+			old := newNode(t, p, "a")
+			a := connect(t, p, old)
+			freshSecret := protocol.NewSecret()
+			freshHash := hashOf(t, freshSecret)
+			if op == "activate" {
+				rotate := enqueue(t, p, old.nodeID, protocol.TypeCredentialRotate, protocol.CredentialRotate{})
+				a.recv()
+				a.send(protocol.TypeResult, rotate, protocol.CredentialRotateResult{SecretSHA256: freshHash})
+				if e := a.recv(); e.Type != protocol.TypeAck {
+					t.Fatal(e)
+				}
+			}
+			a.send(protocol.TypeStatsBatch, "", protocol.StatsBatch{})
+			awaitSignal(t, aEntered, "A 开始处理")
+			cmdID := enqueue(t, p, old.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{})
+			result := make(chan int, 1)
+			var fresh *agent
+			switch op {
+			case "activate":
+				fresh = open(t, p, credential{old.nodeID, freshSecret})
+				fresh.send(protocol.TypeHello, "", hello())
+			case "reenroll":
+				code := p.Code("", old.nodeID)
+				go func() { status, _ := enroll(t, p, code, freshHash); result <- status }()
+			case "revoke":
+				go func() { result <- p.Do("POST", "/nodes/"+old.nodeID+"/credential/revoke", nil, nil) }()
+			case "delete":
+				go func() { result <- p.Do("DELETE", "/nodes/"+old.nodeID, nil, nil) }()
+			}
+			awaitSignal(t, timedOut, "变更等 A 超时")
+			resumeA()
+			b := connect(t, p, old)
+			e := b.recv()
+			if op == "activate" && e.Type == protocol.TypeCredentialRotate {
+				e = b.recv() // 待启用的凭证对应的更换命令也会重发
+			}
+			if e.ID != cmdID {
+				t.Fatalf("B 未收到命令：%+v", e)
+			}
+			b.send(protocol.TypeResult, cmdID, protocol.InstanceReport{InstanceID: "i"})
+			awaitSignal(t, bEntered, "B 到达业务事务前")
+			resumeTx()
+			awaitSignal(t, committed, "作废提交但尚未断开 B")
+			resumeB()
+			select {
+			case err := <-wrote:
+				if err == nil || p.Count(`SELECT COUNT(*) FROM biz`) != 0 {
+					t.Fatalf("B 在凭证失效后写入了业务表：%v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("B 未完成业务写入尝试")
+			}
+			resumeDisconnect()
+			if fresh != nil {
+				if e := fresh.recv(); e.Type != protocol.TypeWelcome {
+					t.Fatal(e)
+				}
+			} else {
+				want := http.StatusNoContent
+				if op == "reenroll" {
+					want = http.StatusOK
+				}
+				select {
+				case got := <-result:
+					if got != want {
+						t.Fatalf("变更响应 %d，预期 %d", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("变更未完成")
+				}
+			}
+		})
+	}
+}
+
+func TestResultReplayAfterBusinessCommit(t *testing.T) {
+	t.Parallel()
+	committed, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	first := sync.OnceFunc(func() { close(committed); <-release })
+	var attempts atomic.Int32
+	var p *nodetest.Panel
+	p = newPanel(t, func(m *node.Module) {
+		m.BeforeAccept(first)
+		m.Handle(protocol.TypeResult, func(ctx context.Context, _ string, e protocol.Envelope) error {
+			attempts.Add(1)
+			return p.DB.Tx(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO biz (id) VALUES (?) ON CONFLICT DO NOTHING`, e.ReplyTo); err != nil {
+					return err
+				}
+				return nil
+			})
+		})
+	})
+	defer resume()
+	if _, err := p.DB.Exec(`CREATE TABLE biz (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	cred := newNode(t, p, "replay")
+	old := connect(t, p, cred)
+	cmd := enqueue(t, p, cred.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{})
+	old.recv()
+	old.send(protocol.TypeResult, cmd, protocol.InstanceReport{InstanceID: "i"})
+	awaitSignal(t, committed, "业务已提交")
+	if n := p.Count(`SELECT COUNT(*) FROM biz WHERE id = ?`, cmd); n != 1 || status(p, cmd) != "sent" {
+		t.Fatalf("应只提交了业务结果：写入 %d，命令状态 %s", n, status(p, cmd))
+	}
+	_ = old.ws.CloseNow()
+	eventually(t, "旧连接已取消", func() bool { return !p.Node.Online(cred.nodeID) })
+	resume()
+	fresh := connect(t, p, cred)
+	if e := fresh.recv(); e.ID != cmd {
+		t.Fatalf("命令未重发：%+v", e)
+	}
+	fresh.send(protocol.TypeResult, cmd, protocol.InstanceReport{InstanceID: "i"})
+	eventually(t, "重放使命令正常结束", func() bool { return status(p, cmd) == "succeeded" })
+	if n := p.Count(`SELECT COUNT(*) FROM biz`); n != 1 || attempts.Load() != 2 {
+		t.Fatalf("应处理两次，只生效一次：处理 %d，写入 %d", attempts.Load(), n)
+	}
+}

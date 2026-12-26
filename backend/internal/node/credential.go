@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -100,6 +99,9 @@ func (m *Module) admit(ctx context.Context, p httpapi.Principal, h protocol.Hell
 		_, err = tx.ExecContext(ctx, `UPDATE nodes SET hostname = ?, os = ?, arch = ?, agent_version = ?, protocol_version = ?, capabilities = ?,
 			last_ip = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
 			clip(h.Hostname, 255), clip(h.OS, 32), clip(h.Arch, 32), clip(h.AgentVersion, 64), version, caps, ip, now, now, p.NodeID)
+		if err == nil {
+			m.cancelRevoked(p.NodeID, replaced)
+		}
 		return err
 	})
 	if err != nil {
@@ -166,12 +168,16 @@ func (m *Module) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 		if revoked, err = revokeCredentials(ctx, tx, nodeID); err != nil {
 			return err
 		}
-		return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: "node.revoke_credential", TargetType: "node", TargetID: nodeID})
+		if err := m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: "node.revoke_credential", TargetType: "node", TargetID: nodeID}); err != nil {
+			return err
+		}
+		m.cancelRevoked(nodeID, revoked)
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	// 提交之后再断开：此刻起新的连接一定会被拒绝。
+	// 业务上下文已在事务内取消；提交后发送关闭码。
 	m.afterRevoke(ctx, nodeID, revoked)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -199,13 +205,11 @@ func (m *Module) RevokeNode(ctx context.Context, q store.Querier, nodeID string)
 	if err != nil {
 		return nil, err
 	}
-	if c := m.current(nodeID); c != nil && slices.Contains(revoked, c.principal.CredentialID) {
-		c.abort()
-	}
 	if _, err := q.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = '节点已解除管理', finished_at = ?
 		WHERE node_id = ? AND status IN ('pending', 'sent')`, protocol.ErrExpired, store.Millis(time.Now()), nodeID); err != nil {
 		return nil, err
 	}
+	m.cancelRevoked(nodeID, revoked)
 	return func() { m.afterRevoke(context.WithoutCancel(ctx), nodeID, revoked) }, nil
 }
 
