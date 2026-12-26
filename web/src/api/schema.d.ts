@@ -381,6 +381,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/nodes/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 解除对失联设备的管理
+         * @description 用于永久退役、无法再连上的设备，使等待它确认的删除得以结束。
+         *     只是面板不再管理：**不会停止设备上的 frp，它可能仍在运行**，也不表示设备已清理；
+         *     界面须明确说明，并提示更换相关 frps 的 token，否则该设备上的 frpc 仍能连接。
+         *
+         *     吊销节点凭证，作废未执行的命令，把正在删除的实例转为“未记录的实例”并保留其 ID 与序号。
+         *     设备以后重新接入时，它们需要管理员确认后才移除，不会自动恢复或删除。操作写入审计。
+         */
+        post: operations["detachNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/enrollments": {
         parameters: {
             query?: never;
@@ -450,7 +475,7 @@ export interface paths {
         put?: never;
         /**
          * 用注册码接入
-         * @description 用相同注册码和相同 `secret_sha256` 重试会返回相同结果。
+         * @description 注册码未过期、原凭证仍有效且 `secret_sha256` 相同时，重试返回同一节点；否则视为注册码已使用。
          */
         post: operations["enrollAgent"];
         delete?: never;
@@ -488,7 +513,7 @@ export interface paths {
         };
         /**
          * agent 安装脚本
-         * @description 脚本不含任何凭证；注册码由用户在命令行传入。
+         * @description 脚本不含任何凭证；运行时在终端提示输入注册码，自动化可用文件或环境变量提供。
          */
         get: operations["getInstallScript"];
         put?: never;
@@ -1458,13 +1483,18 @@ export interface components {
             node_id?: string;
             /** @default 30 */
             expires_in_minutes: number;
+            /**
+             * @description 面板地址为 http:// 时，允许生成明文传输凭证的安装命令
+             * @default false
+             */
+            allow_insecure: boolean;
         };
         EnrollmentCreated: {
             enrollment: components["schemas"]["Enrollment"];
             code: string;
-            /** @description 单文件安装命令 */
+            /** @description 单文件安装命令，不含注册码，运行时提示输入。面板地址为 http:// 且未允许明文时，只是一行以 # 开头的说明 */
             install_command: string;
-            /** @description Docker Compose 示例 */
+            /** @description Docker Compose 示例，注册码从环境变量 ZFRP_ENROLL_CODE 读取 */
             compose: string;
         };
         AgentEnrollRequest: {
@@ -1514,19 +1544,31 @@ export interface components {
             version: string;
             sync: components["schemas"]["Sync"];
             last_error: string;
-            /** @description 正在等待节点确认移除 */
+            /** @description 正在等待节点确认移除；移除失败的原因见 last_error，再次删除即重试 */
             deleting?: boolean;
+            /**
+             * Format: date-time
+             * @description 开始删除的时间。长时间没有结束时应提示“设备尚未确认”，设备上的 frp 可能仍在运行
+             */
+            deleting_at?: string | null;
             /** Format: date-time */
             status_at: string | null;
         };
         OrphanInstance: {
             instance_id: string;
+            /** @description 解除管理前的名称，其他来源为空 */
+            name: string;
             /** @enum {string} */
             kind: "frps" | "frpc";
             state: components["schemas"]["InstanceState"];
             version: string;
             /** @description 已确认移除，等待节点执行 */
             removing: boolean;
+            /**
+             * Format: date-time
+             * @description 非空表示已解除管理且设备没有再出现，设备上的 frp 可能仍在运行
+             */
+            detached_at: string | null;
             /** Format: date-time */
             first_seen_at: string;
             /** Format: date-time */
@@ -2878,6 +2920,55 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description 已解除管理，设备重新接入后才能移除（`detached`） */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    detachNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description 二次确认，须与节点名称完全相同 */
+                    confirm_name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 成功，无内容 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /**
+             * @description - `node_online`：节点在线，应直接删除实例
+             *     - `instances_active`：仍有没有删除的 frps 或 frpc，`error.fields` 的 `field` 是实例 ID
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             default: components["responses"]["Error"];
         };
