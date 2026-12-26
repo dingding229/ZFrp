@@ -66,6 +66,7 @@ const (
 	// CapUpgrade 的协议值由 O2 声明；合并后可直接使用 protocol.CapUpgrade。
 	upgradeCapability = "upgrade"
 	commandTTL        = time.Hour
+	queueTTL          = time.Hour // 每个子项从提交到登记命令的总期限。
 	offlineGrace      = 10 * time.Minute
 	dependencyGrace   = 10 * time.Minute
 	upgradeHistory    = 90 * 24 * time.Hour
@@ -173,12 +174,19 @@ func (m *Module) submit(ctx context.Context, req upgradeRequest) (upgradeJob, er
 					sum = a.SHA256
 				}
 			}
+			at := now
+			if stageRank[item.Status] == 0 {
+				at, err = terminalTime(ctx, tx, iid, now)
+				if err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO upgrade_job_items(job_id,instance_id,from_version,status,error_code,error_message,updated_at) VALUES(?,?,?,?,?,?,?)`,
-				job.ID, iid, item.FromVersion, item.Status, item.ErrorCode, item.ErrorMessage, now); err != nil {
+				job.ID, iid, item.FromVersion, item.Status, item.ErrorCode, item.ErrorMessage, at); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO upgrade_item_runs(job_id,instance_id,node_id,instance_name,node_name,from_version,status,error_code,error_message,updated_at,sha256)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?)`, job.ID, iid, nid, item.InstanceName, item.NodeName, item.FromVersion, item.Status, item.ErrorCode, item.ErrorMessage, now, sum); err != nil {
+				VALUES(?,?,?,?,?,?,?,?,?,?,?)`, job.ID, iid, nid, item.InstanceName, item.NodeName, item.FromVersion, item.Status, item.ErrorCode, item.ErrorMessage, at, sum); err != nil {
 				return err
 			}
 		}
@@ -301,7 +309,11 @@ func (m *Module) listUpgrades(w http.ResponseWriter, r *http.Request) error {
 
 // updateJob 与子项写入处在同一事务；仅成功的子项计为成功，回退不算成功。
 func updateJob(ctx context.Context, tx *sql.Tx, jobID string, now int64) error {
-	_, err := tx.ExecContext(ctx, `WITH totals AS (
+	return summarizeJob(ctx, tx, jobID, now, false)
+}
+
+func summarizeJob(ctx context.Context, q store.Querier, jobID string, now int64, restored bool) error {
+	_, err := q.ExecContext(ctx, `WITH totals AS (
 		SELECT COUNT(*) AS n,COUNT(*) FILTER(WHERE status='succeeded') AS ok,
 		       COUNT(*) FILTER(WHERE status IN `+activeItem+`) AS active,
 		       COUNT(*) FILTER(WHERE status<>'pending') AS started,MAX(updated_at) AS latest
@@ -310,7 +322,7 @@ func updateJob(ctx context.Context, tx *sql.Tx, jobID string, now int64) error {
 	UPDATE upgrade_jobs SET status=(SELECT CASE
 		WHEN active>0 THEN CASE WHEN started=0 AND upgrade_jobs.status='pending' THEN 'pending' ELSE 'running' END
 		WHEN n=0 OR ok=0 THEN 'failed' WHEN ok=n THEN 'succeeded' ELSE 'partial' END FROM totals),
-		finished_at=(SELECT CASE WHEN active=0 THEN COALESCE(latest,?) ELSE NULL END FROM totals) WHERE id=? AND finished_at IS NULL`, jobID, now, jobID)
+		finished_at=(SELECT CASE WHEN active=0 THEN COALESCE(latest,?) ELSE NULL END FROM totals) WHERE id=? AND (finished_at IS NULL OR ?)`, jobID, now, jobID, restored)
 	return err
 }
 
@@ -319,26 +331,44 @@ type workKey struct{ job, instance string }
 // ResetAfterRestore 由备份模块在恢复事务中调用。它应先标记未结束的节点命令为 expired，
 // 再调用本函数。清除保留引用、关闭升级任务；重复调用不改已结束记录。
 func ResetAfterRestore(ctx context.Context, q store.Querier) error {
-	now := store.Millis(time.Now())
-	if err := closeRestoredRuns(ctx, q, now, false); err != nil {
-		return err
-	}
-	_, err := q.ExecContext(ctx, `UPDATE upgrade_jobs SET status='failed',finished_at=? WHERE finished_at IS NULL`, now)
-	return err
+	return closeRestoredRuns(ctx, q, store.Millis(time.Now()), false)
 }
 
 func closeRestoredRuns(ctx context.Context, q store.Querier, now int64, closedOnly bool) error {
-	filter := ""
+	statusFilter := `j.finished_at IS NULL OR u.instance_id IS NOT NULL`
 	if closedOnly {
-		filter = ` AND job_id IN (SELECT id FROM upgrade_jobs WHERE finished_at IS NOT NULL)`
+		statusFilter = `j.finished_at IS NOT NULL AND u.instance_id IS NOT NULL`
 	}
-	for _, table := range []string{"upgrade_item_runs", "upgrade_job_items"} {
-		extra := ""
-		if table == "upgrade_item_runs" {
-			extra = ",open_command_id=NULL"
+	rows, err := q.QueryContext(ctx, `SELECT j.id,u.instance_id FROM upgrade_jobs j LEFT JOIN upgrade_item_runs u
+		ON u.job_id=j.id AND u.status IN `+activeItem+` WHERE `+statusFilter)
+	if err != nil {
+		return err
+	}
+	jobs := map[string]bool{}
+	var work []workKey
+	for rows.Next() {
+		var job string
+		var instance sql.NullString
+		if err := rows.Scan(&job, &instance); err != nil {
+			rows.Close()
+			return err
 		}
-		if _, err := q.ExecContext(ctx, `UPDATE `+table+` SET status='failed',error_code='restored',error_message='恢复备份后不再执行旧升级',updated_at=?`+extra+
-			` WHERE status IN `+activeItem+filter, now); err != nil {
+		jobs[job] = true
+		if instance.Valid {
+			work = append(work, workKey{job, instance.String})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, k := range work {
+		if err := writeItem(ctx, q, k, "failed", "restored", "恢复备份后不再执行旧升级", now); err != nil {
+			return err
+		}
+	}
+	for job := range jobs {
+		if err := summarizeJob(ctx, q, job, now, true); err != nil {
 			return err
 		}
 	}
@@ -364,14 +394,14 @@ func (m *Module) advance(ctx context.Context) error {
 			ROW_NUMBER() OVER (PARTITION BY u.node_id ORDER BY j.created_at,j.id,u.instance_id) AS pos
 		FROM upgrade_item_runs u JOIN upgrade_jobs j ON j.id=u.job_id
 		WHERE j.finished_at IS NULL AND u.command_id IS NULL AND u.status IN `+activeItem+`
-			AND (u.next_attempt_at<=? OR NOT EXISTS(SELECT 1 FROM node_credentials nc WHERE nc.node_id=u.node_id AND nc.status='active'))
+			AND (u.next_attempt_at<=? OR j.created_at<=? OR NOT EXISTS(SELECT 1 FROM node_credentials nc WHERE nc.node_id=u.node_id AND nc.status='active'))
 	), work AS (
 		SELECT u.job_id,u.instance_id,0 AS priority FROM upgrade_item_runs u JOIN upgrade_jobs j ON j.id=u.job_id
 		LEFT JOIN node_commands c ON c.id=u.open_command_id
 		WHERE j.finished_at IS NULL AND u.status IN `+activeItem+` AND u.command_id IS NOT NULL
 			AND (c.status IN ('succeeded','failed','expired') OR c.id IS NULL)
 		UNION ALL SELECT job_id,instance_id,1 FROM ready WHERE pos=1
-	) SELECT job_id,instance_id FROM work ORDER BY priority,job_id,instance_id`, now)
+	) SELECT job_id,instance_id FROM work ORDER BY priority,job_id,instance_id`, now, now-queueTTL.Milliseconds())
 	if err != nil {
 		return err
 	}
@@ -411,13 +441,13 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 		var cmd, cmdStatus, cmdCode, existingInstance sql.NullString
 		var finished, deleting, offlineSince, retryStarted, dependencySince sql.NullInt64
 		var retryCount int
-		var nextAttempt int64
+		var nextAttempt, created int64
 		err := tx.QueryRowContext(ctx, `SELECT j.target_version,u.status,u.node_id,i.id,i.deleting_at,u.command_id,c.status,c.error_code,c.finished_at,
-			u.sha256,u.offline_since,u.next_attempt_at,u.retry_started_at,u.dependency_since,u.retry_count
+			u.sha256,u.offline_since,u.next_attempt_at,u.retry_started_at,u.dependency_since,u.retry_count,j.created_at
 			FROM upgrade_item_runs u JOIN upgrade_jobs j ON j.id=u.job_id LEFT JOIN instances i ON i.id=u.instance_id
 			LEFT JOIN node_commands c ON c.id=u.open_command_id AND c.node_id=u.node_id AND c.type=?
 			WHERE u.job_id=? AND u.instance_id=? AND j.finished_at IS NULL`, protocol.TypeInstanceUpgrade, k.job, k.instance).
-			Scan(&target, &stage, &nid, &existingInstance, &deleting, &cmd, &cmdStatus, &cmdCode, &finished, &pinnedSum, &offlineSince, &nextAttempt, &retryStarted, &dependencySince, &retryCount)
+			Scan(&target, &stage, &nid, &existingInstance, &deleting, &cmd, &cmdStatus, &cmdCode, &finished, &pinnedSum, &offlineSince, &nextAttempt, &retryStarted, &dependencySince, &retryCount, &created)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && stageRank[stage] == 0) {
 			return nil
 		}
@@ -473,6 +503,9 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 		if !credential {
 			return failNode("node_credential_unavailable", "节点没有有效凭证，未登记切换命令")
 		}
+		if now-created >= queueTTL.Milliseconds() {
+			return finish("failed", "expired", "超过登记切换命令的总期限", now)
+		}
 		if now < nextAttempt {
 			return nil
 		}
@@ -492,12 +525,6 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 		}
 		if m.Gateway == nil || !m.Gateway.Online(nid) {
 			return waitOffline()
-		}
-		if offlineSince.Valid {
-			if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET offline_since=NULL WHERE node_id=? AND command_id IS NULL AND offline_since IS NOT NULL`, nid); err != nil {
-				return err
-			}
-			offlineSince = sql.NullInt64{}
 		}
 		if open {
 			return nil
@@ -541,9 +568,6 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 		if sendErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
-			}
-			if uncountedEnqueueError(sendErr) {
-				return sendErr
 			}
 			if _, err := tx.ExecContext(ctx, "ROLLBACK TO upgrade_enqueue"); err != nil {
 				return err
@@ -597,6 +621,10 @@ func (m *Module) advanceItem(ctx context.Context, k workKey) error {
 		if _, err := tx.ExecContext(ctx, "RELEASE upgrade_enqueue"); err != nil {
 			return err
 		}
+		// 只有成功登记命令，才确认节点已恢复而不是仅有在线信号。
+		if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET offline_since=NULL WHERE node_id=? AND command_id IS NULL AND offline_since IS NOT NULL`, nid); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET command_id=?,open_command_id=? WHERE job_id=? AND instance_id=?`, commandID, commandID, k.job, k.instance); err != nil {
 			return err
 		}
@@ -638,32 +666,39 @@ func failUnqueued(ctx context.Context, tx *sql.Tx, nid, code, msg string, now in
 	return events, nil
 }
 
-func uncountedEnqueueError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
+// terminalTime 保证单实例的终态顺序不依赖墙钟或命令完成时间；告警按此去重。
+func terminalTime(ctx context.Context, q store.Querier, instance string, at int64) (int64, error) {
+	var latest sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT MAX(updated_at) FROM upgrade_item_runs
+		WHERE instance_id=? AND status IN ('succeeded','failed','rolled_back')`, instance).Scan(&latest)
+	if latest.Valid {
+		at = max(at, latest.Int64+1)
 	}
-	var sqliteErr interface {
-		error
-		Code() int
-	}
-	if errors.As(err, &sqliteErr) {
-		switch sqliteErr.Code() & 0xff {
-		case 5, 6:
-			return true
-		} // SQLITE_BUSY、SQLITE_LOCKED 及扩展码
-	}
-	return false
+	return at, err
 }
 
 func setItem(ctx context.Context, tx *sql.Tx, k workKey, status, code, msg string, now int64) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE upgrade_item_runs SET status=?,error_code=?,error_message=?,updated_at=?,
-		open_command_id=CASE WHEN ? THEN NULL ELSE open_command_id END WHERE job_id=? AND instance_id=?`, status, code, msg, now, stageRank[status] == 0, k.job, k.instance); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE upgrade_job_items SET status=?,error_code=?,error_message=?,updated_at=? WHERE job_id=? AND instance_id=?`, status, code, msg, now, k.job, k.instance); err != nil {
+	if err := writeItem(ctx, tx, k, status, code, msg, now); err != nil {
 		return err
 	}
 	return updateJob(ctx, tx, k.job, now)
+}
+
+func writeItem(ctx context.Context, q store.Querier, k workKey, status, code, msg string, now int64) error {
+	terminal := stageRank[status] == 0
+	if terminal {
+		var err error
+		now, err = terminalTime(ctx, q, k.instance, now)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := q.ExecContext(ctx, `UPDATE upgrade_item_runs SET status=?,error_code=?,error_message=?,updated_at=?,
+		open_command_id=CASE WHEN ? THEN NULL ELSE open_command_id END WHERE job_id=? AND instance_id=?`, status, code, msg, now, terminal, k.job, k.instance); err != nil {
+		return err
+	}
+	_, err := q.ExecContext(ctx, `UPDATE upgrade_job_items SET status=?,error_code=?,error_message=?,updated_at=? WHERE job_id=? AND instance_id=?`, status, code, msg, now, k.job, k.instance)
+	return err
 }
 
 func commandFailure(status, code string) (string, string, string) {

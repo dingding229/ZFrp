@@ -145,7 +145,10 @@ func catalogPolicy(ctx context.Context, q store.Querier, v string) (string, stri
 	if err != nil {
 		return "", "", err
 	}
-	if issue == "checksum_changed" || (issue != "" && v != version.BaselineFRP) {
+	if v == version.BaselineFRP {
+		return "baseline", "", nil
+	}
+	if issue != "" {
 		return "blocked", issue, nil
 	}
 	return support(v, prerelease), issue, nil
@@ -153,17 +156,21 @@ func catalogPolicy(ctx context.Context, q store.Querier, v string) (string, stri
 
 // ResolveAsset 读取事务快照里的官方资产，不访问上游，也不改写为镜像 URL。
 func (m *Module) ResolveAsset(ctx context.Context, q store.Querier, v, os, arch string) (protocol.Asset, error) {
-	if !validVersion(v) || os != "linux" || !slices.Contains(linuxArches, arch) {
+	return m.resolveAsset(ctx, q, v, os, arch, false)
+}
+
+func (m *Module) resolveAsset(ctx context.Context, q store.Querier, v, os, arch string, current bool) (protocol.Asset, error) {
+	if !validVersion(v) || compareVersions(v, minimumFRP) < 0 || os != "linux" || !slices.Contains(linuxArches, arch) {
 		return protocol.Asset{}, assetUnavailable()
 	}
 	policy, issue, err := catalogPolicy(ctx, q, v)
 	if err != nil {
 		return protocol.Asset{}, err
 	}
-	if issue == "checksum_changed" {
+	if issue == "checksum_changed" && !current {
 		return protocol.Asset{}, apierr.Conflict("release_checksum_changed", "此版本的官方校验值发生变化，已禁止安装")
 	}
-	if policy == "blocked" {
+	if policy == "blocked" && !(current && issue == "checksum_changed") {
 		return protocol.Asset{}, assetUnavailable()
 	}
 	if v == version.BaselineFRP {
@@ -187,9 +194,19 @@ func (m *Module) ResolveAsset(ctx context.Context, q store.Querier, v, os, arch 
 	return a, nil
 }
 
-// Resolve 只读官方缓存或内置基准值，不在部署或数据库写事务中访问上游。
+// Resolve 供新安装使用，只读官方缓存或内置基准值，不访问上游。
 func (m *Module) Resolve(ctx context.Context, v, os, arch string) (protocol.Asset, error) {
-	a, err := m.ResolveAsset(ctx, m.DB, v, os, arch)
+	return m.resolve(ctx, v, os, arch, false)
+}
+
+// ResolveForCurrent 仅供普通配置下发；调用方必须确认该实例正在运行同一版本，
+// 且其校验值与固定值一致。此路径不允许新安装或切换版本。
+func (m *Module) ResolveForCurrent(ctx context.Context, v, os, arch string) (protocol.Asset, error) {
+	return m.resolve(ctx, v, os, arch, true)
+}
+
+func (m *Module) resolve(ctx context.Context, v, os, arch string, current bool) (protocol.Asset, error) {
+	a, err := m.resolveAsset(ctx, m.DB, v, os, arch, current)
 	if err != nil {
 		return a, err
 	}
@@ -230,7 +247,9 @@ func (m *Module) catalog(ctx context.Context) ([]releaseEntry, error) {
 		}
 		if !seen[e.Version] {
 			e.Support = support(e.Version, e.Prerelease)
-			if issue == "checksum_changed" || (issue != "" && e.Version != version.BaselineFRP) {
+			if e.Version == version.BaselineFRP {
+				e.Support = "baseline"
+			} else if issue != "" {
 				e.Support = "blocked"
 			}
 			e.PublishedAt = nullableTime(published)
@@ -309,7 +328,7 @@ func (m *Module) listReleases(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var quarantined bool
-	if err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM frp_release_issues WHERE reason='checksum_changed')`).Scan(&quarantined); err != nil {
+	if err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM frp_release_issues WHERE reason='checksum_changed' AND version<>?)`, minimumFRP).Scan(&quarantined); err != nil {
 		return err
 	}
 	reason := state.errorReason()

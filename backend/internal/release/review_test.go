@@ -91,11 +91,15 @@ func TestOfficialDigestChangeQuarantinesWithoutOverwriting(t *testing.T) {
 	defer sub.Close()
 	m := New(Deps{DB: db, Baseline: fixtureBaseline, Audit: &testAudit{}, Bus: bus})
 	current := sampleSum
+	var refreshUnavailable bool
 	changed := strings.Repeat("fe", 32)
 	baseSum := sampleSum
 	m.upstream.Transport = mockTransport(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.String() {
 		case releasePage:
+			if refreshUnavailable {
+				return mockResponse(503, ""), nil
+			}
 			return mockResponse(200, "["+mockRelease(minimumFRP, "sha256:"+baseSum)+","+mockRelease("0.73.0", "sha256:"+current)+"]"), nil
 		case downloadURL(minimumFRP, checksumName):
 			return mockResponse(200, checksum(minimumFRP, baseSum)), nil
@@ -107,7 +111,7 @@ func TestOfficialDigestChangeQuarantinesWithoutOverwriting(t *testing.T) {
 	})
 	for _, step := range []struct {
 		normal, base string
-		quarantined  int
+		audits       int
 	}{
 		{sampleSum, sampleSum, 0}, {changed, sampleSum, 1}, {sampleSum, changed, 2}, {sampleSum, sampleSum, 2},
 	} {
@@ -119,23 +123,44 @@ func TestOfficialDigestChangeQuarantinesWithoutOverwriting(t *testing.T) {
 		if got := count(t, db, `SELECT COUNT(*) FROM frp_release_assets WHERE sha256=?`, sampleSum); got != 2 {
 			t.Fatal(got)
 		}
-		if got := count(t, db, `SELECT COUNT(*) FROM audit_logs WHERE action='release.checksum_changed'`); got != step.quarantined {
+		if got := count(t, db, `SELECT COUNT(*) FROM audit_logs WHERE action='release.checksum_changed'`); got != step.audits {
 			t.Fatal(got)
 		}
-	}
-	for _, v := range []string{minimumFRP, "0.73.0"} {
-		if _, err := m.Resolve(t.Context(), v, "linux", "amd64"); err == nil || apierr.From(err).Code != "release_checksum_changed" {
-			t.Fatal(v, err)
+		if a, err := m.Resolve(t.Context(), minimumFRP, "linux", "amd64"); err != nil || a.SHA256 != sampleSum {
+			t.Fatal("baseline must remain usable with the built-in checksum", a, err)
 		}
 	}
+	if _, err := m.Resolve(t.Context(), "0.73.0", "linux", "amd64"); err == nil || apierr.From(err).Code != "release_checksum_changed" {
+		t.Fatal("quarantine must block new installs", err)
+	}
+	if a, err := m.ResolveForCurrent(t.Context(), "0.73.0", "linux", "amd64"); err != nil || a.SHA256 != sampleSum {
+		t.Fatal("current configurations must use the pinned checksum", a, err)
+	}
+	if _, err := m.ResolveForCurrent(t.Context(), "0.73.0", "linux", "arm64"); err == nil || apierr.From(err).Code != "asset_unavailable" {
+		t.Fatal("missing checksum must not fall back to upstream", err)
+	}
 	out := readCatalog(t, m)
-	if reasonOf(out) != "checksum_changed" || out.CacheStatus != "stale" {
+	if reasonOf(out) != "checksum_changed" || out.CacheStatus != "stale" || out.Items[0].Support != "blocked" || out.Items[1].Support != "baseline" {
 		t.Fatal(out)
+	}
+	refreshUnavailable = true
+	execSQL(t, db, `UPDATE frp_release_refresh SET retry_at=0`)
+	if _, err := m.refresh(t.Context(), true); err == nil {
+		t.Fatal("expected a refresh error alongside quarantine")
+	}
+	both := readCatalog(t, m)
+	if reasonOf(both) != "unavailable" || both.CacheStatus != "stale" || both.Items[0].Support != "blocked" ||
+		both.LastSuccessAt == nil || out.LastSuccessAt == nil || !both.LastSuccessAt.Equal(*out.LastSuccessAt) {
+		t.Fatal(both)
 	}
 	for _, v := range []string{"0.73.0", minimumFRP} {
 		select {
 		case e := <-sub.C:
-			if e.Topic != ReleaseChecksumChanged || e.EntityID != v {
+			wantSupport := "blocked"
+			if v == minimumFRP {
+				wantSupport = "baseline"
+			}
+			if e.Topic != ReleaseChecksumChanged || e.EntityID != v || e.Data.(map[string]string)["support"] != wantSupport {
 				t.Fatal(e)
 			}
 		default:
@@ -157,6 +182,7 @@ func TestBadReleaseDoesNotBlockSeparateBaselineOrOtherVersions(t *testing.T) {
 		t.Fatal(got)
 	}
 	var calls []string
+	var malformedCached bool
 	m.upstream.Transport = mockTransport(func(r *http.Request) (*http.Response, error) {
 		u := r.URL.String()
 		calls = append(calls, u)
@@ -172,6 +198,9 @@ func TestBadReleaseDoesNotBlockSeparateBaselineOrOtherVersions(t *testing.T) {
 		case downloadURL("0.74.0", checksumName):
 			return mockResponse(200, checksum("0.74.0", sampleSum)), nil // manifest disagrees with digest
 		case downloadURL("0.73.0", checksumName):
+			if malformedCached {
+				return mockResponse(200, "invalid checksum manifest"), nil
+			}
 			return mockResponse(200, checksum("0.73.0", sampleSum)), nil
 		default:
 			return nil, errors.New("unexpected route")
@@ -193,6 +222,14 @@ func TestBadReleaseDoesNotBlockSeparateBaselineOrOtherVersions(t *testing.T) {
 	}
 	if _, err := m.Resolve(t.Context(), "0.73.0", "linux", "amd64"); err != nil {
 		t.Fatal(err)
+	}
+	malformedCached = true
+	execSQL(t, db, `UPDATE frp_release_refresh SET retry_at=0`)
+	if _, err := m.refresh(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := m.Resolve(t.Context(), "0.73.0", "linux", "amd64"); err != nil || a.SHA256 != sampleSum {
+		t.Fatal("trusted release must survive bad metadata", a, err)
 	}
 	execSQL(t, db, `UPDATE frp_release_assets SET file_name='wrong-name.tar.gz' WHERE version='0.73.0'`)
 	if _, err := m.Resolve(t.Context(), "0.73.0", "linux", "amd64"); err == nil {
@@ -330,6 +367,40 @@ func TestEndedJobNeverEnqueuesAfterRestore(t *testing.T) {
 	}
 }
 
+func TestRestoreSummarizesAfterClosingRemainingItems(t *testing.T) {
+	for _, hook := range []bool{true, false} {
+		t.Run(fmt.Sprint("hook=", hook), func(t *testing.T) {
+			m, _, _, _, req := upgradeFixture(t, 2)
+			j := submitJob(t, m, req)
+			advanceJobs(t, m)
+			execSQL(t, m.DB, `UPDATE node_commands SET status='succeeded',finished_at=42 WHERE id=?`, j.ID+"-i1")
+			advanceJobs(t, m)
+			if err := m.DB.Tx(t.Context(), func(tx *sql.Tx) error {
+				execSQL(t, tx, `UPDATE node_commands SET status='expired',error_code='restored',finished_at=43 WHERE id=?`, j.ID+"-i2")
+				if hook {
+					return ResetAfterRestore(t.Context(), tx)
+				}
+				execSQL(t, tx, `UPDATE upgrade_job_items SET status='failed',error_code='restored' WHERE job_id=? AND status='pending'`, j.ID)
+				execSQL(t, tx, `UPDATE upgrade_jobs SET status='failed',finished_at=43 WHERE id=?`, j.ID)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hook {
+				advanceJobs(t, m)
+			}
+			got, err := readJob(t.Context(), m.DB, j.ID)
+			if err != nil || got.Status != "partial" || got.FinishedAt == nil || got.Items[0].Status != "succeeded" ||
+				got.Items[1].Status != "failed" || got.Items[1].ErrorCode != "restored" {
+				t.Fatal(got, err)
+			}
+			if count(t, m.DB, `SELECT COUNT(*) FROM upgrade_item_runs WHERE job_id=? AND open_command_id IS NOT NULL`, j.ID) != 0 {
+				t.Fatal("restore must release open command references")
+			}
+		})
+	}
+}
+
 func TestUnqueuedItemsStopWhenNodeOfflineRevokedOrExpired(t *testing.T) {
 	t.Run("offline", func(t *testing.T) {
 		m, g, f, now, req := upgradeFixture(t, 2)
@@ -436,22 +507,67 @@ func TestEnqueueRetriesAndNotImplemented(t *testing.T) {
 			}
 		})
 	}
-	t.Run("context errors do not count", func(t *testing.T) {
+	for _, sendErr := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(sendErr.Error(), func(t *testing.T) {
+			m, _, f, now, req := upgradeFixture(t, 1)
+			j := submitJob(t, m, req)
+			f.fail["i1"] = sendErr
+			for i := 0; i < 5; i++ {
+				advanceJobs(t, m)
+				*now = now.Add(time.Minute)
+			}
+			wantItems(t, m, j, "failed", "upgrade_enqueue_failed")
+			if f.calls["i1"] != 5 || count(t, m.DB, `SELECT COUNT(*) FROM node_commands`) != 0 {
+				t.Fatal("failed transaction was not rolled back or retries were not bounded", f.calls)
+			}
+		})
+	}
+	t.Run("outer cancellation does not count", func(t *testing.T) {
 		m, _, f, _, req := upgradeFixture(t, 1)
 		j := submitJob(t, m, req)
-		f.fail["i1"] = context.DeadlineExceeded
-		if err := m.advanceItem(t.Context(), workKey{j.ID, "i1"}); !errors.Is(err, context.DeadlineExceeded) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m.Upgrades = cancelingEnqueuer{f, cancel}
+		if err := m.advanceItem(ctx, workKey{j.ID, "i1"}); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		if count(t, m.DB, `SELECT retry_count FROM upgrade_item_runs WHERE job_id=?`, j.ID) != 0 || count(t, m.DB, `SELECT COUNT(*) FROM node_commands`) != 0 {
-			t.Fatal("failed transaction was not rolled back")
-		}
-		delete(f.fail, "i1")
-		advanceJobs(t, m)
-		if count(t, m.DB, `SELECT COUNT(*) FROM node_commands`) != 1 {
-			t.Fatal("expected successful retry")
+		if f.calls["i1"] != 1 || count(t, m.DB, `SELECT retry_count FROM upgrade_item_runs WHERE job_id=?`, j.ID) != 0 || count(t, m.DB, `SELECT COUNT(*) FROM node_commands`) != 0 {
+			t.Fatal("cancellation must roll back the command and not consume a retry", f.calls)
 		}
 	})
+	t.Run("online signal disagrees with enqueue", func(t *testing.T) {
+		m, _, f, now, req := upgradeFixture(t, 1)
+		j := submitJob(t, m, req)
+		f.fail["i1"] = apierr.Conflict("node_offline", "offline at enqueue")
+		advanceJobs(t, m)
+		*now = now.Add(offlineGrace)
+		advanceJobs(t, m)
+		wantItems(t, m, j, "failed", "node_offline")
+	})
+	t.Run("total deadline includes node queue", func(t *testing.T) {
+		m, _, f, now, req := upgradeFixture(t, 2)
+		j := submitJob(t, m, req)
+		advanceJobs(t, m)
+		*now = now.Add(queueTTL)
+		// A future retry must not postpone enforcing the total deadline.
+		execSQL(t, m.DB, `UPDATE upgrade_item_runs SET next_attempt_at=? WHERE instance_id='i2'`, store.Millis(now.Add(time.Minute)))
+		advanceJobs(t, m)
+		got, err := readJob(t.Context(), m.DB, j.ID)
+		if err != nil || got.Items[1].Status != "failed" || got.Items[1].ErrorCode != "expired" || f.calls["i2"] != 0 {
+			t.Fatal(got, err, f.calls)
+		}
+	})
+}
+
+type cancelingEnqueuer struct {
+	*fakeEnqueuer
+	cancel context.CancelFunc
+}
+
+func (f cancelingEnqueuer) Upgrade(ctx context.Context, q store.Querier, job, iid, v string) (string, error) {
+	_, _ = f.fakeEnqueuer.Upgrade(ctx, q, job, iid, v)
+	f.cancel()
+	return "", ctx.Err()
 }
 
 func TestConcurrentCreateAuditRollbackPinnedSHAAndInstanceRemoval(t *testing.T) {
@@ -537,4 +653,29 @@ func TestLatestOutcomeIncludesInstanceAndSurvivesHistoryPrune(t *testing.T) {
 	if count(t, m.DB, `SELECT COUNT(*) FROM upgrade_jobs WHERE id=?`, j.ID) != 0 || count(t, m.DB, `SELECT COUNT(*) FROM upgrade_jobs WHERE id=?`, latest.ID) != 1 {
 		t.Fatal("history retention did not preserve latest outcome")
 	}
+}
+
+func TestLatestOutcomeAfterClockRollback(t *testing.T) {
+	m, _, _, now, req := upgradeFixture(t, 1)
+	previous := submitJob(t, m, req)
+	advanceJobs(t, m)
+	execSQL(t, m.DB, `UPDATE node_commands SET status='failed',error_code='interrupted',finished_at=? WHERE id=?`, store.Millis(*now), previous.ID+"-i1")
+	advanceJobs(t, m)
+	previousTime := now.Truncate(time.Millisecond)
+	*now = now.Add(-time.Hour)
+	queued := submitJob(t, m, req)
+	advanceJobs(t, m)
+	execSQL(t, m.DB, `UPDATE node_commands SET status='succeeded',finished_at=? WHERE id=?`, store.Millis(*now), queued.ID+"-i1")
+	advanceJobs(t, m)
+	wantLatest := func(j upgradeJob, at time.Time) {
+		t.Helper()
+		out, err := m.UpgradeOutcomes(t.Context())
+		if err != nil || len(out) != 1 || out[0].ID != j.ID || out[0].Status != "succeeded" || !out[0].FinishedAt.Equal(at) {
+			t.Fatal(out, err)
+		}
+	}
+	wantLatest(queued, previousTime.Add(time.Millisecond))
+	execSQL(t, m.DB, `UPDATE instances SET desired_version='0.73.0',actual_version='0.73.0'`)
+	immediate := submitJob(t, m, req)
+	wantLatest(immediate, previousTime.Add(2*time.Millisecond))
 }

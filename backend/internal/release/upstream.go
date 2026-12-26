@@ -446,20 +446,23 @@ func (m *Module) refresh(ctx context.Context, manual bool) (refreshState, error)
 		return s, s.upstreamError()
 	}
 	before := s
-	var changed []string
+	var changed, invalid []string
 	err = m.DB.Tx(workCtx, func(tx *sql.Tx) error {
 		var partial bool
 		var retryAt int64
 		for _, f := range items {
 			if f.failure != nil {
+				if f.failure.status == "invalid_response" {
+					invalid = append(invalid, f.entry.Version)
+				}
 				partial = true
 				retryAt = max(retryAt, f.failure.retryAt)
 			}
-			quarantined, err := m.saveRelease(workCtx, tx, f)
+			checksumChanged, err := m.saveRelease(workCtx, tx, f)
 			if err != nil {
 				return err
 			}
-			if quarantined {
+			if checksumChanged {
 				changed = append(changed, f.entry.Version)
 			}
 		}
@@ -486,10 +489,17 @@ func (m *Module) refresh(ctx context.Context, manual bool) (refreshState, error)
 	if err != nil {
 		return before, err
 	}
+	for _, v := range invalid {
+		m.Log.Warn("frp 发布元数据无效，未替换已验证资产", "version", v)
+	}
 	for _, v := range changed {
-		m.Log.Warn("frp 官方校验值变化，已禁止安装", "version", v)
+		status := "blocked"
+		if v == minimumFRP {
+			status = "baseline"
+		}
+		m.Log.Warn("frp 官方校验值变化，继续使用固定校验值", "version", v, "support", status)
 		if m.Bus != nil {
-			m.Bus.Publish(ReleaseChecksumChanged, v, map[string]string{"version": v, "support": "blocked", "reason": "checksum_changed"})
+			m.Bus.Publish(ReleaseChecksumChanged, v, map[string]string{"version": v, "support": status, "reason": "checksum_changed"})
 		}
 	}
 	return s, nil
@@ -497,15 +507,19 @@ func (m *Module) refresh(ctx context.Context, manual bool) (refreshState, error)
 
 func (m *Module) saveRelease(ctx context.Context, tx *sql.Tx, f fetchedRelease) (bool, error) {
 	e := f.entry
+	baseline := e.Version == minimumFRP
+	if baseline {
+		e.Prerelease, e.Support = false, "baseline"
+	}
 	var published any
 	if e.PublishedAt != nil {
 		published = store.Millis(*e.PublishedAt)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO frp_releases(version,published_at,prerelease,support,notes_url,fetched_at) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(version) DO UPDATE SET published_at=COALESCE(excluded.published_at,frp_releases.published_at),
-		prerelease=excluded.prerelease,support=CASE WHEN EXISTS(SELECT 1 FROM frp_release_issues i WHERE i.version=excluded.version AND i.reason='checksum_changed')
-			THEN 'blocked' ELSE excluded.support END, notes_url=excluded.notes_url, fetched_at=excluded.fetched_at`,
-		e.Version, published, e.Prerelease, e.Support, e.NotesURL, store.Millis(m.now()))
+		prerelease=excluded.prerelease,support=CASE WHEN NOT ? AND EXISTS(SELECT 1 FROM frp_release_issues i WHERE i.version=excluded.version AND i.reason='checksum_changed')
+			THEN 'blocked' ELSE excluded.support END, notes_url=excluded.notes_url, fetched_at=excluded.fetched_at WHERE ?`,
+		e.Version, published, e.Prerelease, e.Support, e.NotesURL, store.Millis(m.now()), baseline, f.failure == nil)
 	if err != nil {
 		return false, err
 	}
@@ -514,7 +528,7 @@ func (m *Module) saveRelease(ctx context.Context, tx *sql.Tx, f fetchedRelease) 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if oldIssue == "checksum_changed" {
+	if !baseline && oldIssue == "checksum_changed" {
 		return false, nil
 	} // 永久隔离；上游恢复旧值也不会自动解除。
 	mismatch := false
@@ -523,23 +537,29 @@ func (m *Module) saveRelease(ctx context.Context, tx *sql.Tx, f fetchedRelease) 
 		if sum == "" && digest == "" {
 			continue
 		}
-		var old string
-		err := tx.QueryRowContext(ctx, `SELECT sha256 FROM frp_release_assets WHERE version=? AND os='linux' AND arch=?`, e.Version, arch).Scan(&old)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return false, err
-		}
-		if old != "" && ((sum != "" && sum != old) || (digest != "" && digest != old)) {
-			mismatch = true
-		}
-		if e.Version == version.BaselineFRP {
-			if pinned, ok := m.baselineAsset("linux", arch); ok && ((sum != "" && sum != pinned.SHA256) || (digest != "" && digest != pinned.SHA256)) {
-				mismatch = true
+		var pinned string
+		if baseline {
+			if a, ok := m.baselineAsset("linux", arch); ok {
+				pinned = a.SHA256
 			}
+		} else {
+			err := tx.QueryRowContext(ctx, `SELECT sha256 FROM frp_release_assets WHERE version=? AND os='linux' AND arch=?`, e.Version, arch).Scan(&pinned)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+		}
+		if pinned != "" && ((sum != "" && sum != pinned) || (digest != "" && digest != pinned)) {
+			mismatch = true
 		}
 	}
 	if mismatch {
-		if _, err := tx.ExecContext(ctx, `UPDATE frp_releases SET support='blocked' WHERE version=?`, e.Version); err != nil {
-			return false, err
+		if oldIssue == "checksum_changed" {
+			return false, nil
+		}
+		if !baseline {
+			if _, err := tx.ExecContext(ctx, `UPDATE frp_releases SET support='blocked' WHERE version=?`, e.Version); err != nil {
+				return false, err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO frp_release_issues(version,reason) VALUES(?,'checksum_changed') ON CONFLICT(version) DO UPDATE SET reason=excluded.reason`, e.Version); err != nil {
 			return false, err
@@ -552,12 +572,27 @@ func (m *Module) saveRelease(ctx context.Context, tx *sql.Tx, f fetchedRelease) 
 		return true, nil
 	}
 	if f.failure != nil {
-		if f.failure.status == "invalid_response" {
-			_, err := tx.ExecContext(ctx, `INSERT INTO frp_release_issues(version,reason) VALUES(?,'invalid_release') ON CONFLICT(version) DO UPDATE SET reason=excluded.reason`, e.Version)
+		if f.failure.status == "invalid_response" && !baseline {
+			// 只有从未成功验证过资产的版本才因元数据异常标为不可安装。
+			_, err := tx.ExecContext(ctx, `INSERT INTO frp_release_issues(version,reason)
+				SELECT ?,'invalid_release' WHERE NOT EXISTS (SELECT 1 FROM frp_release_assets WHERE version=?)
+				ON CONFLICT(version) DO UPDATE SET reason=excluded.reason`, e.Version, e.Version)
 			return false, err
 		}
 		// 对临时传输问题保留可用缓存；未曾验证的版本没有可安装资产。
 		return false, nil
+	}
+	if baseline && oldIssue == "checksum_changed" {
+		// 只有重新验证通过的内置平台才能清除基准版的警告。
+		verified := false
+		for arch := range f.assets {
+			if _, ok := m.baselineAsset("linux", arch); ok {
+				verified = true
+			}
+		}
+		if !verified {
+			return false, nil
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM frp_release_issues WHERE version=?`, e.Version); err != nil {
 		return false, err
