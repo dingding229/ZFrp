@@ -255,7 +255,7 @@ func (s *Service) pollLive(ctx context.Context, src Source, l *live) error {
 	if err != nil {
 		return err
 	}
-	if snap.activeOnly && l.posEpoch != snap.posEpoch {
+	if snap.activeOnly && (l.posEpoch != snap.posEpoch || l.epoch != snap.epoch) {
 		// Rebuilding level and PEM state requires the preceding archives,
 		// even if the active inode itself has not changed.
 		snap.close()
@@ -286,7 +286,28 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 		l.epochChanged, l.resetNotice = false, true
 		return nil
 	}
-	if l.posEpoch != snap.posEpoch {
+	rebased := l.posEpoch != snap.posEpoch
+	if rebased && !l.skipPartial {
+		// Recompute once, from the full snapshot supplied by pollLive. Do not
+		// commit the epoch or discard pending rows until seeding succeeds, so
+		// a failed seed is retried with archive context on the next poll.
+		for _, f := range snap.files {
+			if f.Number != l.gen {
+				continue
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Now().Add(historyScanTime)
+			}
+			state, err := seedContext(ctx, snap.files, position{l.gen, l.scan.start}, deadline, nil)
+			if err != nil {
+				return err
+			}
+			l.state = state
+			break
+		}
+	}
+	if rebased {
 		// Pending old-epoch rows cannot be sent under the new ordering. A
 		// separate marker also notifies quiet subscriptions of the change.
 		l.drop(len(l.queued))
@@ -318,18 +339,7 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 			break
 		}
 	}
-	if found && l.epochChanged && !l.skipPartial {
-		// The newly inserted archive can change the inherited line context.
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(historyScanTime)
-		}
-		state, err := seedContext(ctx, snap.files, position{l.gen, l.scan.start}, deadline, nil)
-		if err != nil {
-			return err
-		}
-		l.state = state
-	}
+
 	if !found && l.gen != 0 {
 		// After a chronological insertion, ID generations are no longer
 		// ordered. A pruned active inode must not make the tail read older

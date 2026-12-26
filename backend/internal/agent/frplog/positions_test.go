@@ -2,6 +2,7 @@ package frplog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -364,6 +365,13 @@ func TestPositionSubscriptionReconnectBackfillsOnlyThroughHistory(t *testing.T) 
 }
 
 func TestPositionRebaseFastPollPreservesCrossFilePEM(t *testing.T) {
+	for _, mode := range []string{"immediate", "unconfirmed", "send-failure", "seed-failure"} {
+		t.Run(mode, func(t *testing.T) { testPositionRebaseFastPoll(t, mode) })
+	}
+}
+
+func testPositionRebaseFastPoll(t *testing.T, mode string) {
+	t.Helper()
 	s, path, _ := fixture(t)
 	src := Source{Path: path}
 	put(t, path, "2026-01-03 01:00:00 [E] failed to load key\n-----BEGIN PRIVATE KEY-----\n")
@@ -395,10 +403,10 @@ func TestPositionRebaseFastPollPreservesCrossFilePEM(t *testing.T) {
 	}
 	put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "older archive\n")
 	const continuation = "short-PEM+abc"
-	appendTo(t, path, continuation+"\n")
-	expected := query(t, s, 1, "", "", "")
-	if expected.PosEpoch == l.posEpoch || len(expected.Lines) != 1 || expected.Lines[0].Level != "error" || expected.Lines[0].Text != redacted {
-		t.Fatal("fixture did not rebase a redacted continuation", expected)
+	oldEpoch := l.posEpoch
+	query(t, s, 1, "", "", "") // notice the insertion before the live poll
+	if mode == "immediate" || mode == "seed-failure" {
+		appendTo(t, path, continuation+"\n")
 	}
 	// Verify the exact trigger: the active-only snapshot would have no BEGIN
 	// (and the short fixture does not match the standalone armor heuristic).
@@ -410,8 +418,49 @@ func TestPositionRebaseFastPollPreservesCrossFilePEM(t *testing.T) {
 	if !snap.activeOnly || snap.posEpoch == l.posEpoch {
 		t.Fatal("fixture did not exercise the fast path")
 	}
+	if mode == "seed-failure" {
+		full, e := s.snapshot(t.Context(), src)
+		if e != nil {
+			t.Fatal(e)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if e = l.read(ctx, full, src); !errors.Is(e, context.Canceled) || l.posEpoch != oldEpoch || l.keep == nil {
+			t.Fatal("failed seed committed the new epoch", e)
+		}
+	}
 	if err = s.pollLive(t.Context(), src, l); err != nil {
 		t.Fatal(err)
+	}
+	if mode == "unconfirmed" || mode == "send-failure" {
+		if mode == "send-failure" {
+			failure := errors.New("injected send failure")
+			attempted := false
+			e := l.flush("key", func(_ context.Context, _ protocol.Type, p any) error {
+				attempted = true
+				c := p.(protocol.LogChunk)
+				if c.PosEpoch == oldEpoch || len(c.Lines) != 0 {
+					t.Fatal("expected empty rebase marker")
+				}
+				return failure
+			})
+			if !attempted || !errors.Is(e, failure) {
+				t.Fatal("fixture did not fail to send marker", e)
+			}
+		}
+		// An unacknowledged subscription has not flushed at all. In both
+		// cases the next poll has the new epoch but the notice is still pending.
+		if !l.epochChanged || l.posEpoch == oldEpoch {
+			t.Fatal("fixture did not keep the notice pending")
+		}
+		appendTo(t, path, continuation+"\n")
+		if err = s.pollLive(t.Context(), src, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected := query(t, s, 1, "", "", "")
+	if expected.PosEpoch == oldEpoch || len(expected.Lines) != 1 || expected.Lines[0].Level != "error" || expected.Lines[0].Text != redacted {
+		t.Fatal("fixture did not rebase a redacted continuation", expected)
 	}
 	var seen protocol.LogChunk
 	if err = l.flush("key", func(_ context.Context, _ protocol.Type, p any) error { seen = p.(protocol.LogChunk); return nil }); err != nil {
