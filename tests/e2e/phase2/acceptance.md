@@ -12,9 +12,9 @@
 | S4a 三种通知、重试、抖动、恢复与 SSRF | 通过（旧基线，模块集成） | `TestRealTransportsAndPersistentRetry` 用本地 SMTP/Telegram/Webhook 模拟接收端，`TestDebounceRecoveryRestart` 与 `TestPrivateTargets` 输出 PASS；新基线待回归。 |
 | G3 新页面操作及实时更新 | 未验证 | `browser-phase2` 在 `422fcb3` 的 1440/768/360 实测页面及选项卡鼠标点击、无横向溢出通过；日志、告警与版本页 tab 缺少无障碍语义，详见 issues。更完整操作及实时更新未验证。 |
 | S4b 错误备份、崩溃恢复和新面板接管 | 部分通过（旧基线） | `TestE2EStage3Restore`、`TestRestoreCrashRecovery` 等输出 PASS，测试层级为真实面板/agent 程序及模块；从实际 `d3f1553` 数据库迁移的独立测试已编写但未运行，新基线待回归。 |
-| G4 多宽度、无障碍 | 未验证 | **未通过**：`browser-phase2` 发现日志、告警与版本页标签没有角色或焦点属性，见 issues；鼠标操作的三种宽度无横向溢出。完整辅助技术检查未完成。 |
+| G4 多宽度、无障碍 | 未通过 |`browser-phase2` 发现日志、告警与版本页标签没有角色或焦点属性，见 issues；鼠标操作的三种宽度无横向溢出。完整辅助技术检查未完成。 |
 | 总览、系统信息与实时更新 | 部分通过（旧基线） | `overview` 五台真实 agent 独立核对总览节点数、空实例数及系统信息，旧入口收尾语法错误待重跑；`TestE2EStage3Restore` 核对有真实实例/隧道时的统计。WebSocket 自动重连及无需刷新页面更新待验证。 |
-| 配置导入 | 未验证 | 根据协调者补充，`browser-import` 在 `422fcb3` 实测 frps/frpc 预览、默认停止、手动启动和 TCP 真实流量通过；冲突提示断言在选目标步骤超时，是否需进入预览详情仍待核实，套件整体退出 1。 |
+| 配置导入 | 通过 | `browser-import`（`422fcb3`，驱动 `d9a1c48`）真实 frps/frpc 预览、默认停止、手动启动、TCP 流量及预览页端口冲突提示均通过，退出码 0，项目资源清理完成；桌面 1440px。 |
 
 补充：旧基线 `backend-all` 因容器缺少 curl/GNU wget 跳过 `TestInstallScript` 和 `TestInstallCommandRefusesDowngrade`，不应宣称无遗漏的全量回归。未完成项不能算通过。
 
