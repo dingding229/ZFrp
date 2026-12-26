@@ -41,14 +41,14 @@ export const useThemeStore = defineStore('theme', () => {
     const dark = isDark.value
     return {
       common: {
-        primaryColor: dark ? '#3b82f6' : '#2563eb',
-        primaryColorHover: dark ? '#60a5fa' : '#1d4ed8',
-        primaryColorPressed: dark ? '#2563eb' : '#1e40af',
-        primaryColorSuppl: dark ? '#3b82f6' : '#2563eb',
-        infoColor: dark ? '#38bdf8' : '#0284c7',
-        successColor: dark ? '#22c55e' : '#16a34a',
-        warningColor: dark ? '#f59e0b' : '#d97706',
-        errorColor: dark ? '#ef4444' : '#dc2626',
+        primaryColor: dark ? '#60a5fa' : '#2563eb',
+        primaryColorHover: dark ? '#93c5fd' : '#1d4ed8',
+        primaryColorPressed: dark ? '#3b82f6' : '#1e40af',
+        primaryColorSuppl: dark ? '#60a5fa' : '#2563eb',
+        infoColor: dark ? '#38bdf8' : '#0369a1',
+        successColor: dark ? '#4ade80' : '#15803d',
+        warningColor: dark ? '#fbbf24' : '#b45309',
+        errorColor: dark ? '#f87171' : '#dc2626',
         bodyColor: dark ? '#0b1120' : '#f8fafc',
         cardColor: dark ? '#111827' : '#ffffff',
         modalColor: dark ? '#111827' : '#ffffff',
@@ -81,6 +81,24 @@ export const useThemeStore = defineStore('theme', () => {
         thTextColor: dark ? '#cbd5e1' : '#334155',
         tdColorHover: dark ? '#1e293b' : '#f8fafc',
         borderColor: dark ? '#1f2937' : '#e2e8f0',
+      },
+      Menu: {
+        groupTextColor: dark ? '#94a3b8' : '#475569',
+      },
+      Tabs: {
+        tabTextColorActiveLine: dark ? '#60a5fa' : '#2563eb',
+        tabTextColorHoverLine: dark ? '#93c5fd' : '#1d4ed8',
+        barColor: dark ? '#60a5fa' : '#2563eb',
+      },
+      Button: {
+        colorPrimary: '#2563eb',
+        colorHoverPrimary: '#1d4ed8',
+        colorPressedPrimary: '#1e40af',
+        colorFocusPrimary: '#1d4ed8',
+        textColorPrimary: '#ffffff',
+        textColorHoverPrimary: '#ffffff',
+        textColorPressedPrimary: '#ffffff',
+        textColorFocusPrimary: '#ffffff',
       },
     }
   })

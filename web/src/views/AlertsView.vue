@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { ref, watch } from 'vue'
+import { defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
-import AlertChannelsPanel from './alerts/AlertChannelsPanel.vue'
 import AlertEventsPanel from './alerts/AlertEventsPanel.vue'
-import AlertRulesPanel from './alerts/AlertRulesPanel.vue'
+import type AlertRulesPanelType from './alerts/AlertRulesPanel.vue'
+
+const AlertChannelsPanel = defineAsyncComponent(() => import('./alerts/AlertChannelsPanel.vue'))
+const AlertRulesPanel = defineAsyncComponent(() => import('./alerts/AlertRulesPanel.vue'))
 
 type AlertTab = 'events' | 'rules' | 'channels'
 
 const route = useRoute()
 const router = useRouter()
-const rulesPanelRef = ref<InstanceType<typeof AlertRulesPanel> | null>(null)
+const rulesPanelRef = ref<InstanceType<typeof AlertRulesPanelType> | null>(null)
 
 function parseTab(raw: unknown): AlertTab {
   if (raw === 'rules' || raw === 'channels') return raw
@@ -49,8 +51,8 @@ function handleChannelsChanged() {
 <template>
   <section class="alerts-page">
     <PageHeader
-      title="告警中心"
-      subtitle="管理通知渠道、告警触发规则与告警投递历史记录。"
+      title="告警"
+      subtitle="管理告警记录、告警触发规则与通知渠道。"
     />
 
     <NTabs

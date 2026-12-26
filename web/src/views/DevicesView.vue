@@ -25,7 +25,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, getErrorMessage, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -39,15 +39,17 @@ import {
 } from '@/components'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
-import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
-import EnrollmentModal from './devices/EnrollmentModal.vue'
-import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
-import FrpcFormModal from './devices/FrpcFormModal.vue'
-import ImportConfigDrawer from './import/ImportConfigDrawer.vue'
+import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import {
   formatDeletingWait,
   formatOrphanRemoveError,
 } from './devices/instanceMeta'
+
+const DeviceDetailDrawer = defineAsyncComponent(() => import('./devices/DeviceDetailDrawer.vue'))
+const EnrollmentModal = defineAsyncComponent(() => import('./devices/EnrollmentModal.vue'))
+const FrpcDetailDrawer = defineAsyncComponent(() => import('./devices/FrpcDetailDrawer.vue'))
+const FrpcFormModal = defineAsyncComponent(() => import('./devices/FrpcFormModal.vue'))
+const ImportConfigDrawer = defineAsyncComponent(() => import('./import/ImportConfigDrawer.vue'))
 
 type NodeItem = Schemas['Node']
 type NodeRole = Schemas['NodeRole']
@@ -64,13 +66,12 @@ const router = useRouter()
 const message = useMessage()
 
 const importDrawerOpen = ref(false)
-const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawer> | null>(null)
+const importDrawerLoaded = ref(false)
+const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
 onBeforeRouteLeave(() => {
-  if (
-    importDrawerRef.value?.hasUncommitted() &&
-    !window.confirm('导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？')
-  ) {
+  const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
+  if (guardMsg && !window.confirm(guardMsg)) {
     return false
   }
   importDrawerRef.value?.clearSecrets()
@@ -126,19 +127,30 @@ const deleteNodeOrphanCount = ref<number | null>(null)
 
 // 弹窗与抽屉状态
 const enrollOpen = ref(false)
+const enrollLoaded = ref(false)
 const enrollTargetNode = ref<NodeItem | null>(null)
 const enrollDefaultRole = ref<NodeRole>('frpc')
 
 const frpcFormOpen = ref(false)
+const frpcFormLoaded = ref(false)
 const editingFrpc = ref<Frpc | null>(null)
 const defaultFrpcNodeId = ref('')
 const defaultFrpcFrpsId = ref('')
 
 const nodeDetailOpen = ref(false)
+const nodeDetailLoaded = ref(false)
 const selectedNodeId = ref<string | null>(null)
 
 const frpcDetailOpen = ref(false)
+const frpcDetailLoaded = ref(false)
 const selectedFrpcId = ref<string | null>(null)
+
+const staleTabs = reactive({
+  nodes: false,
+  frpc: false,
+  enrollments: false,
+  orphans: false,
+})
 
 // 删除确认
 const deleteNodeTarget = ref<NodeItem | null>(null)
@@ -402,22 +414,49 @@ function flushTopicRefresh() {
   pendingTopics.clear()
   if (topics.size === 0) return
 
-  const needNodes = topics.has('*') || topics.has('node.changed')
-  const needFrpc =
-    topics.has('*') ||
+  const isResync = topics.has('*')
+  const nodeTouched = isResync || topics.has('node.changed')
+  const frpcTouched =
+    isResync ||
     topics.has('node.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed')
-  const needEnrollments = topics.has('*') || topics.has('node.changed')
-  const needOrphans = needNodes || topics.has('instance.changed')
+  const enrollTouched = isResync || topics.has('node.changed')
+  const orphanTouched = isResync || topics.has('node.changed') || topics.has('instance.changed')
+
+  // 仅刷新当前正在查看的数据或标记非当前标签为待刷新，避免对单个事件扇出全量请求（尤其是 orphans 的 N+1 请求）
+  const needNodesNow =
+    nodeTouched &&
+    (isResync || activeTab.value === 'nodes' || activeTab.value === 'frpc' || activeTab.value === 'orphans' || nodeDetailOpen.value)
+  const needFrpcNow =
+    frpcTouched && (isResync || activeTab.value === 'frpc' || nodeDetailOpen.value || frpcDetailOpen.value)
+  const needEnrollmentsNow = enrollTouched && (isResync || activeTab.value === 'enrollments')
+  const needOrphansNow = orphanTouched && activeTab.value === 'orphans'
+
+  if (nodeTouched && !needNodesNow) staleTabs.nodes = true
+  if (frpcTouched && !needFrpcNow) staleTabs.frpc = true
+  if (enrollTouched && !needEnrollmentsNow) staleTabs.enrollments = true
+  if (orphanTouched && !needOrphansNow) staleTabs.orphans = true
 
   const tasks: Array<Promise<void>> = []
-  if (needNodes) tasks.push(loadNodes())
-  if (needFrpc) tasks.push(loadFrpcAndFrps())
-  if (needEnrollments) tasks.push(loadEnrollments())
+  if (needNodesNow) {
+    staleTabs.nodes = false
+    tasks.push(loadNodes())
+  }
+  if (needFrpcNow) {
+    staleTabs.frpc = false
+    tasks.push(loadFrpcAndFrps())
+  }
+  if (needEnrollmentsNow) {
+    staleTabs.enrollments = false
+    tasks.push(loadEnrollments())
+  }
 
   void Promise.all(tasks).then(() => {
-    if (needOrphans) return loadOrphans()
+    if (needOrphansNow) {
+      staleTabs.orphans = false
+      return loadOrphans()
+    }
   })
   if (topics.has('node.event') && nodeDetailOpen.value) {
     eventRefreshTick.value += 1
@@ -441,12 +480,14 @@ function scheduleTopicRefresh(topic: string) {
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
+  enrollLoaded.value = true
   enrollTargetNode.value = targetNode
   enrollDefaultRole.value = role
   enrollOpen.value = true
 }
 
 function openConnectFrps(node?: NodeItem, frpsId?: string) {
+  frpcFormLoaded.value = true
   editingFrpc.value = null
   defaultFrpcNodeId.value = node?.id ?? ''
   defaultFrpcFrpsId.value = frpsId ?? ''
@@ -454,11 +495,13 @@ function openConnectFrps(node?: NodeItem, frpsId?: string) {
 }
 
 function openEditFrpc(frpc: Frpc) {
+  frpcFormLoaded.value = true
   editingFrpc.value = frpc
   frpcFormOpen.value = true
 }
 
 function openNodeDetail(node: NodeItem) {
+  nodeDetailLoaded.value = true
   selectedNodeSeq += 1
   selectedNodeId.value = node.id
   cachedSelectedNode.value = node
@@ -466,10 +509,16 @@ function openNodeDetail(node: NodeItem) {
 }
 
 function openFrpcDetail(frpc: Frpc) {
+  frpcDetailLoaded.value = true
   selectedFrpcSeq += 1
   selectedFrpcId.value = frpc.id
   cachedSelectedFrpc.value = frpc
   frpcDetailOpen.value = true
+}
+
+function openImportDrawer() {
+  importDrawerLoaded.value = true
+  importDrawerOpen.value = true
 }
 
 async function handleRedeployFrpc(frpc: Frpc) {
@@ -1071,6 +1120,22 @@ watch(
   { immediate: true },
 )
 
+watch(activeTab, (tab) => {
+  if (tab === 'nodes' && staleTabs.nodes) {
+    staleTabs.nodes = false
+    void loadNodes()
+  } else if (tab === 'frpc' && staleTabs.frpc) {
+    staleTabs.frpc = false
+    void loadFrpcAndFrps()
+  } else if (tab === 'enrollments' && staleTabs.enrollments) {
+    staleTabs.enrollments = false
+    void loadEnrollments()
+  } else if (tab === 'orphans' && staleTabs.orphans) {
+    staleTabs.orphans = false
+    void loadOrphans()
+  }
+})
+
 useRealtimeSubscription(['node.changed', 'instance.changed', 'revision.changed', 'node.event'], {
   onEvent: (ev) => {
     scheduleTopicRefresh(ev.topic)
@@ -1109,7 +1174,7 @@ onUnmounted(() => {
           </template>
           刷新
         </NButton>
-        <NButton secondary @click="importDrawerOpen = true">
+        <NButton secondary @click="openImportDrawer">
           <template #icon>
             <NIcon :component="Upload" aria-hidden="true" />
           </template>
@@ -1623,6 +1688,7 @@ onUnmounted(() => {
     </NTabs>
 
     <EnrollmentModal
+      v-if="enrollLoaded || enrollOpen"
       v-model:show="enrollOpen"
       :target-node="enrollTargetNode"
       :default-role="enrollDefaultRole"
@@ -1631,6 +1697,7 @@ onUnmounted(() => {
     />
 
     <FrpcFormModal
+      v-if="frpcFormLoaded || frpcFormOpen"
       v-model:show="frpcFormOpen"
       :editing="editingFrpc"
       :default-node-id="defaultFrpcNodeId"
@@ -1639,6 +1706,7 @@ onUnmounted(() => {
     />
 
     <DeviceDetailDrawer
+      v-if="nodeDetailLoaded || nodeDetailOpen"
       v-model:show="nodeDetailOpen"
       :node="selectedNode"
       :frpc-list="frpcList"
@@ -1652,6 +1720,7 @@ onUnmounted(() => {
     />
 
     <FrpcDetailDrawer
+      v-if="frpcDetailLoaded || frpcDetailOpen"
       v-model:show="frpcDetailOpen"
       :frpc="selectedFrpc"
       :node-name="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).name : ''"
@@ -1738,6 +1807,7 @@ onUnmounted(() => {
     />
 
     <ImportConfigDrawer
+      v-if="importDrawerLoaded || importDrawerOpen"
       ref="importDrawerRef"
       v-model:show="importDrawerOpen"
       default-entry="devices"

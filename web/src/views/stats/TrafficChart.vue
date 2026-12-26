@@ -1,15 +1,5 @@
 <script setup lang="ts">
-import {
-  CategoryScale,
-  Chart,
-  Legend,
-  LinearScale,
-  LineController,
-  LineElement,
-  PointElement,
-  Tooltip,
-  type ChartConfiguration,
-} from 'chart.js'
+import type { Chart as ChartInstance, ChartConfiguration } from 'chart.js'
 import { NButton, NCard, NTag, type DataTableColumns } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { EmptyState, ResponsiveTable } from '@/components'
@@ -18,15 +8,24 @@ import { useThemeStore } from '@/stores/theme'
 import { formatBytes } from '@/utils/format'
 import type { TrafficBucket } from './trafficTime'
 
-Chart.register(
-  LineController,
-  LineElement,
-  PointElement,
-  CategoryScale,
-  LinearScale,
-  Tooltip,
-  Legend,
-)
+let chartCtorPromise: Promise<typeof import('chart.js').Chart> | null = null
+async function getChartConstructor(): Promise<typeof import('chart.js').Chart> {
+  if (!chartCtorPromise) {
+    chartCtorPromise = import('chart.js').then((mod) => {
+      mod.Chart.register(
+        mod.LineController,
+        mod.LineElement,
+        mod.PointElement,
+        mod.CategoryScale,
+        mod.LinearScale,
+        mod.Tooltip,
+        mod.Legend,
+      )
+      return mod.Chart
+    })
+  }
+  return chartCtorPromise
+}
 
 const props = defineProps<{
   buckets: TrafficBucket[]
@@ -42,8 +41,10 @@ const trafficCanvasRef = ref<HTMLCanvasElement | null>(null)
 const connsCanvasRef = ref<HTMLCanvasElement | null>(null)
 const showTable = ref(false)
 
-let trafficChart: Chart<'line', Array<number | null>, string> | null = null
-let connsChart: Chart<'line', Array<number | null>, string> | null = null
+let trafficChart: ChartInstance<'line', Array<number | null>, string> | null = null
+let connsChart: ChartInstance<'line', Array<number | null>, string> | null = null
+let renderSeq = 0
+let unmounted = false
 
 const hasAnyPoint = computed(() => props.buckets.some((b) => !b.missing))
 const missingCount = computed(() => props.buckets.filter((b) => b.missing).length)
@@ -267,7 +268,8 @@ function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, st
   }
 }
 
-function renderCharts() {
+async function renderCharts() {
+  const seq = ++renderSeq
   if (!props.hasLoaded || !hasAnyPoint.value) {
     trafficChart?.destroy()
     trafficChart = null
@@ -276,13 +278,18 @@ function renderCharts() {
     return
   }
 
+  const ChartCtor = await getChartConstructor()
+  if (unmounted || seq !== renderSeq || !props.hasLoaded || !hasAnyPoint.value) {
+    return
+  }
+
   if (trafficCanvasRef.value) {
     trafficChart?.destroy()
-    trafficChart = new Chart(trafficCanvasRef.value, buildTrafficConfig())
+    trafficChart = new ChartCtor(trafficCanvasRef.value, buildTrafficConfig())
   }
   if (connsCanvasRef.value) {
     connsChart?.destroy()
-    connsChart = new Chart(connsCanvasRef.value, buildConnsConfig())
+    connsChart = new ChartCtor(connsCanvasRef.value, buildConnsConfig())
   }
 }
 
@@ -316,16 +323,18 @@ const tableColumns: DataTableColumns<TrafficBucket> = [
 watch(
   [() => props.buckets, () => props.hasLoaded, () => theme.isDark, isMobile],
   () => {
-    renderCharts()
+    void renderCharts()
   },
   { flush: 'post' },
 )
 
 onMounted(() => {
-  renderCharts()
+  void renderCharts()
 })
 
 onUnmounted(() => {
+  unmounted = true
+  renderSeq += 1
   trafficChart?.destroy()
   trafficChart = null
   connsChart?.destroy()

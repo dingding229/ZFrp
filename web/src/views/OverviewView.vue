@@ -33,7 +33,7 @@ let loadSeq = 0
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let refreshWindowStart = 0
 
-// 当 /overview 尚未实现（如返回 501）时，分别记录各个接口是否成功，失败项不视为 0
+// 当 /overview 返回异常时，分别记录各个接口是否成功，失败项不视为 0
 const fallbackCounts = ref<{
   nodesTotal: number
   nodesOnline: number
@@ -92,38 +92,36 @@ async function loadFallbackCounts(seq: number) {
   }
 }
 
-async function loadAll() {
+async function loadOverviewOnly() {
   const seq = ++loadSeq
   loading.value = true
   overviewError.value = null
-  systemInfoError.value = null
-
-  const [ovResult, sysResult] = await Promise.allSettled([
-    unwrap(api.GET('/overview')),
-    unwrap(api.GET('/system/info')),
-  ])
-
-  if (seq !== loadSeq) return
-
-  if (ovResult.status === 'fulfilled') {
-    overview.value = ovResult.value
-  } else {
-    overview.value = null
-    overviewError.value = ovResult.reason
-    await loadFallbackCounts(seq)
+  try {
+    overview.value = await unwrap(api.GET('/overview'))
+  } catch (err) {
     if (seq !== loadSeq) return
+    overview.value = null
+    overviewError.value = err
+    await loadFallbackCounts(seq)
+  } finally {
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
+}
 
-  if (sysResult.status === 'fulfilled') {
-    systemInfo.value = sysResult.value
-  } else {
+async function loadSystemInfo() {
+  systemInfoError.value = null
+  try {
+    systemInfo.value = await unwrap(api.GET('/system/info'))
+  } catch (err) {
     systemInfo.value = null
-    systemInfoError.value = sysResult.reason
+    systemInfoError.value = err
   }
+}
 
-  if (seq === loadSeq) {
-    loading.value = false
-  }
+async function loadAll() {
+  await Promise.all([loadOverviewOnly(), loadSystemInfo()])
 }
 
 function scheduleRefresh() {
@@ -135,7 +133,7 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(() => {
     refreshTimer = null
     refreshWindowStart = 0
-    void loadAll()
+    void loadOverviewOnly()
   }, delay)
 }
 
@@ -175,7 +173,12 @@ useRealtimeSubscription(
       scheduleRefresh()
     },
     onResync: () => {
-      scheduleRefresh()
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+      refreshWindowStart = 0
+      void loadAll()
     },
   },
 )
@@ -191,7 +194,7 @@ onUnmounted(() => {
 
 <template>
   <div class="overview-page">
-    <PageHeader title="总览" subtitle="节点、服务端、隧道运行状态与接入引导">
+    <PageHeader title="总览" subtitle="设备、服务端、客户端、隧道运行状态与接入引导">
       <template #actions>
         <NButton secondary :loading="loading" @click="loadAll">
           <template #icon>
@@ -217,7 +220,7 @@ onUnmounted(() => {
       <div v-if="overview" class="metrics-grid">
         <NCard size="small" class="metric-card">
           <div class="metric-top">
-            <span class="metric-label">节点</span>
+            <span class="metric-label">设备</span>
             <NIcon :component="Cpu" :size="18" class="metric-icon" aria-hidden="true" />
           </div>
           <div class="metric-value">
@@ -266,7 +269,7 @@ onUnmounted(() => {
 
         <NCard size="small" class="metric-card">
           <div class="metric-top">
-            <span class="metric-label">设备连接（frpc）</span>
+            <span class="metric-label">客户端（frpc）</span>
             <NIcon :component="Cpu" :size="18" class="metric-icon" aria-hidden="true" />
           </div>
           <div class="metric-value">
@@ -367,9 +370,9 @@ onUnmounted(() => {
     </NSpin>
 
     <div class="bottom-grid">
-      <NCard size="small" title="最近节点与实例事件" class="events-card">
+      <NCard size="small" title="最近设备与实例事件" class="events-card">
         <template #header-extra>
-          <RouterLink to="/logs" class="metric-link">
+          <RouterLink :to="{ name: 'logs', query: { tab: 'events' } }" class="metric-link">
             查看日志与事件
             <NIcon :component="ArrowRight" :size="14" aria-hidden="true" />
           </RouterLink>
@@ -378,11 +381,22 @@ onUnmounted(() => {
         <EmptyState
           v-if="overview && overview.recent_events.length === 0"
           title="暂无最近事件"
-          description="节点连接、配置下发或实例异常等事件会在此显示。"
+          description="设备连接、配置下发或实例异常等事件会在此显示。"
           compact
         />
         <div v-else-if="overview" class="event-list">
-          <div v-for="ev in overview.recent_events" :key="ev.id" class="event-item">
+          <RouterLink
+            v-for="ev in overview.recent_events"
+            :key="ev.id"
+            :to="{
+              name: 'logs',
+              query: {
+                tab: 'events',
+                node_id: ev.node_id || undefined,
+              },
+            }"
+            class="event-item event-item-link"
+          >
             <div class="event-head">
               <div class="event-badges">
                 <StatusBadge kind="level" :value="ev.level" />
@@ -394,7 +408,7 @@ onUnmounted(() => {
               </span>
             </div>
             <p class="event-msg">{{ ev.message }}</p>
-          </div>
+          </RouterLink>
         </div>
         <EmptyState
           v-else-if="!loading"
@@ -520,7 +534,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--zfrp-accent);
+  color: var(--zfrp-link);
   text-decoration: none;
   font-weight: 500;
   min-height: 24px;
@@ -528,6 +542,23 @@ onUnmounted(() => {
 
 .metric-link:hover {
   text-decoration: underline;
+}
+
+.event-item-link {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  border-radius: 6px;
+  transition: background-color 0.15s ease;
+}
+
+.event-item-link:hover {
+  background-color: var(--zfrp-surface-muted);
+}
+
+.event-item-link:focus-visible {
+  outline: 2px solid var(--zfrp-focus-ring);
+  outline-offset: 2px;
 }
 
 .bottom-grid {
@@ -554,16 +585,11 @@ onUnmounted(() => {
 }
 
 .event-item {
-  padding: 10px 0;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--zfrp-border);
 }
 
-.event-item:first-child {
-  padding-top: 0;
-}
-
 .event-item:last-child {
-  padding-bottom: 0;
   border-bottom: none;
 }
 

@@ -14,7 +14,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -29,9 +29,6 @@ import {
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
-import TunnelDetailDrawer from './tunnels/TunnelDetailDrawer.vue'
-import TunnelFormModal from './tunnels/TunnelFormModal.vue'
-import VisitorFormModal from './tunnels/VisitorFormModal.vue'
 import {
   formatTrafficCompact,
   getTunnelTypeMeta,
@@ -39,6 +36,10 @@ import {
   type TunnelType,
   TUNNEL_TYPES,
 } from './tunnels/tunnelMeta'
+
+const TunnelDetailDrawer = defineAsyncComponent(() => import('./tunnels/TunnelDetailDrawer.vue'))
+const TunnelFormModal = defineAsyncComponent(() => import('./tunnels/TunnelFormModal.vue'))
+const VisitorFormModal = defineAsyncComponent(() => import('./tunnels/VisitorFormModal.vue'))
 
 type Frpc = Schemas['Frpc']
 type Frps = Schemas['Frps']
@@ -253,6 +254,15 @@ async function loadAll() {
   await Promise.all([loadTunnels(), loadRefs(), loadVisitors()])
 }
 
+const staleTabs = reactive({
+  tunnels: false,
+  visitors: false,
+})
+
+const tunnelFormLoaded = ref(false)
+const detailLoaded = ref(false)
+const visitorFormLoaded = ref(false)
+
 function flushTopicRefresh() {
   if (refreshTimer !== null) {
     clearTimeout(refreshTimer)
@@ -264,25 +274,40 @@ function flushTopicRefresh() {
   if (topics.size === 0) return
 
   if (topics.has('*')) {
+    staleTabs.tunnels = false
+    staleTabs.visitors = false
     void loadAll()
     return
   }
-  const needTunnels =
+  const tunnelsTouched =
     topics.has('traffic.updated') ||
     topics.has('tunnel.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed') ||
     topics.has('node.changed')
-  const needVisitors =
+  const visitorsTouched =
     topics.has('tunnel.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed') ||
     topics.has('node.changed')
-  const needRefs =
-    topics.has('instance.changed') || topics.has('node.changed')
+  const needRefs = topics.has('instance.changed') || topics.has('node.changed')
 
-  if (needTunnels) void loadTunnels()
-  if (needVisitors) void loadVisitors()
+  if (tunnelsTouched) {
+    if (activeTab.value === 'tunnels' || detailOpen.value) {
+      staleTabs.tunnels = false
+      void loadTunnels()
+    } else {
+      staleTabs.tunnels = true
+    }
+  }
+  if (visitorsTouched) {
+    if (activeTab.value === 'visitors') {
+      staleTabs.visitors = false
+      void loadVisitors()
+    } else {
+      staleTabs.visitors = true
+    }
+  }
   if (needRefs) void loadRefs()
 }
 
@@ -308,17 +333,20 @@ function applyFilters() {
 }
 
 function openCreateTunnel(frpcId = '') {
+  tunnelFormLoaded.value = true
   editingTunnel.value = null
   defaultTunnelFrpcId.value = frpcId
   tunnelFormOpen.value = true
 }
 
 function openEditTunnel(tunnel: Tunnel) {
+  tunnelFormLoaded.value = true
   editingTunnel.value = tunnel
   tunnelFormOpen.value = true
 }
 
 function openDetail(tunnel: Tunnel) {
+  detailLoaded.value = true
   selectedTunnelSeq += 1
   selectedTunnelId.value = tunnel.id
   cachedSelectedTunnel.value = tunnel
@@ -326,6 +354,7 @@ function openDetail(tunnel: Tunnel) {
 }
 
 function openCreateVisitor(tunnel?: Tunnel) {
+  visitorFormLoaded.value = true
   editingVisitor.value = null
   defaultVisitorTunnelId.value = tunnel?.id ?? ''
   defaultVisitorTunnel.value = tunnel ?? null
@@ -333,6 +362,7 @@ function openCreateVisitor(tunnel?: Tunnel) {
 }
 
 function openEditVisitor(visitor: Visitor) {
+  visitorFormLoaded.value = true
   editingVisitor.value = visitor
   defaultVisitorTunnel.value = null
   visitorFormOpen.value = true
@@ -712,6 +742,16 @@ watch(
   },
   { immediate: true },
 )
+
+watch(activeTab, (tab) => {
+  if (tab === 'tunnels' && staleTabs.tunnels) {
+    staleTabs.tunnels = false
+    void loadTunnels()
+  } else if (tab === 'visitors' && staleTabs.visitors) {
+    staleTabs.visitors = false
+    void loadVisitors()
+  }
+})
 
 useRealtimeSubscription(
   ['tunnel.changed', 'instance.changed', 'revision.changed', 'node.changed', 'traffic.updated'],
@@ -1104,6 +1144,7 @@ onUnmounted(() => {
     </NTabs>
 
     <TunnelFormModal
+      v-if="tunnelFormLoaded || tunnelFormOpen"
       v-model:show="tunnelFormOpen"
       :editing="editingTunnel"
       :frpc-list="frpcList"
@@ -1113,6 +1154,7 @@ onUnmounted(() => {
     />
 
     <TunnelDetailDrawer
+      v-if="detailLoaded || detailOpen"
       v-model:show="detailOpen"
       :tunnel="selectedTunnel"
       :visitors="visitors"
@@ -1122,6 +1164,7 @@ onUnmounted(() => {
     />
 
     <VisitorFormModal
+      v-if="visitorFormLoaded || visitorFormOpen"
       v-model:show="visitorFormOpen"
       :editing="editingVisitor"
       :default-tunnel-id="defaultVisitorTunnelId"

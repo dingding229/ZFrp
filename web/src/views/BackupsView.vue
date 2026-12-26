@@ -1,26 +1,37 @@
 <script setup lang="ts">
 import { HelpCircle, Plus } from 'lucide-vue-next'
 import { NAlert, NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { PageHeader } from '@/components'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import BackupListPanel from './backups/BackupListPanel.vue'
-import BackupRestorePanel, { type RestoreBannerState } from './backups/BackupRestorePanel.vue'
-import BackupSchedulePanel from './backups/BackupSchedulePanel.vue'
-import CreateBackupModal from './backups/CreateBackupModal.vue'
+import type { RestoreBannerState } from './backups/BackupRestorePanel.vue'
+import type BackupRestorePanelType from './backups/BackupRestorePanel.vue'
+import type BackupSchedulePanelType from './backups/BackupSchedulePanel.vue'
+import type CreateBackupModalType from './backups/CreateBackupModal.vue'
+
+const BackupRestorePanel = defineAsyncComponent(() => import('./backups/BackupRestorePanel.vue'))
+const BackupSchedulePanel = defineAsyncComponent(() => import('./backups/BackupSchedulePanel.vue'))
+const CreateBackupModal = defineAsyncComponent(() => import('./backups/CreateBackupModal.vue'))
 
 const TAB_NAMES = ['list', 'schedule', 'restore'] as const
 
 const activeTab = ref<string>('list')
 const createModalOpen = ref(false)
+const createModalLoaded = ref(false)
 const restoreBannerState = ref<RestoreBannerState>('none')
 
 const listPanelRef = ref<InstanceType<typeof BackupListPanel> | null>(null)
-const schedulePanelRef = ref<InstanceType<typeof BackupSchedulePanel> | null>(null)
-const restorePanelRef = ref<InstanceType<typeof BackupRestorePanel> | null>(null)
-const createModalRef = ref<InstanceType<typeof CreateBackupModal> | null>(null)
+const schedulePanelRef = ref<InstanceType<typeof BackupSchedulePanelType> | null>(null)
+const restorePanelRef = ref<InstanceType<typeof BackupRestorePanelType> | null>(null)
+const createModalRef = ref<InstanceType<typeof CreateBackupModalType> | null>(null)
+
+function openCreateBackupModal() {
+  createModalLoaded.value = true
+  createModalOpen.value = true
+}
 
 const topBannerMeta = computed(() => {
   switch (restoreBannerState.value) {
@@ -117,7 +128,7 @@ onUnmounted(() => {
       subtitle="管理面板加密备份、配置定时自动备份策略，或从已有备份文件恢复数据。"
     >
       <template #actions>
-        <NButton type="primary" @click="createModalOpen = true">
+        <NButton type="primary" @click="openCreateBackupModal">
           <template #icon>
             <NIcon :component="Plus" />
           </template>
@@ -155,7 +166,7 @@ onUnmounted(() => {
       >
         <BackupListPanel
           ref="listPanelRef"
-          @create="createModalOpen = true"
+          @create="openCreateBackupModal"
         />
       </NTabPane>
 
@@ -189,6 +200,7 @@ onUnmounted(() => {
     </NTabs>
 
     <CreateBackupModal
+      v-if="createModalLoaded || createModalOpen"
       ref="createModalRef"
       v-model:show="createModalOpen"
       @created="handleBackupCreated"

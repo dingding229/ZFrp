@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { ref, watch } from 'vue'
+import { defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
-import AuditLogsPanel from './logs/AuditLogsPanel.vue'
 import InstanceLogsPanel from './logs/InstanceLogsPanel.vue'
-import NodeEventsPanel from './logs/NodeEventsPanel.vue'
+
+const AuditLogsPanel = defineAsyncComponent(() => import('./logs/AuditLogsPanel.vue'))
+const NodeEventsPanel = defineAsyncComponent(() => import('./logs/NodeEventsPanel.vue'))
 
 type LogTab = 'instance' | 'events' | 'audit'
 
@@ -41,8 +42,8 @@ function handleTabChange(next: string) {
 <template>
   <section class="logs-page">
     <PageHeader
-      title="日志与审计"
-      subtitle="查看设备端 frp 实例实时与历史日志、节点状态事件及管理员操作审计记录。"
+      title="日志"
+      subtitle="查看设备端 frp 实例实时与历史日志、设备状态事件及管理员操作审计记录。"
     />
 
     <NTabs

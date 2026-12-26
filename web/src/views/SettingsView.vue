@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { ref } from 'vue'
+import { defineAsyncComponent, ref } from 'vue'
 import { PageHeader } from '@/components'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import GeneralSettingsPanel from './settings/GeneralSettingsPanel.vue'
-import SecuritySettingsPanel from './settings/SecuritySettingsPanel.vue'
-import SessionsPanel from './settings/SessionsPanel.vue'
-import SystemInfoPanel from './settings/SystemInfoPanel.vue'
+import type SessionsPanelType from './settings/SessionsPanel.vue'
+
+const SecuritySettingsPanel = defineAsyncComponent(() => import('./settings/SecuritySettingsPanel.vue'))
+const SessionsPanel = defineAsyncComponent(() => import('./settings/SessionsPanel.vue'))
+const SystemInfoPanel = defineAsyncComponent(() => import('./settings/SystemInfoPanel.vue'))
 
 const TAB_NAMES = ['general', 'security', 'sessions', 'system'] as const
 
 const activeTab = ref<string>('general')
-const sessionsPanelRef = ref<InstanceType<typeof SessionsPanel> | null>(null)
+const sessionsPanelRef = ref<InstanceType<typeof SessionsPanelType> | null>(null)
 const { getTabProps, getTabId, getPanelId } = useTabKeyboard(TAB_NAMES, activeTab, {
   idPrefix: 'settings-tab',
   label: '系统与安全设置分类',
@@ -25,8 +27,8 @@ function handleSessionsInvalidated() {
 <template>
   <section class="settings-page">
     <PageHeader
-      title="系统与安全设置"
-      subtitle="配置面板访问地址、数据保留策略、管理员密码、两步验证及活跃会话。"
+      title="设置"
+      subtitle="系统与安全设置：配置面板访问地址、数据保留策略、管理员密码、两步验证及活跃会话。"
     />
 
     <NTabs v-model:value="activeTab" type="line" animated class="settings-tabs">

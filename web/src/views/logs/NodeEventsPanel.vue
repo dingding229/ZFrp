@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { RefreshCw } from 'lucide-vue-next'
 import { NButton, NDatePicker, NIcon, NSelect, type DataTableColumns, type SelectOption } from 'naive-ui'
-import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api, createTimeoutSignal, isNotImplemented, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
@@ -27,9 +28,33 @@ const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
 
-const nodeFilter = ref<string | null>(null)
-const levelFilter = ref<string>('all')
+const route = useRoute()
+
+const nodeFilter = ref<string | null>(
+  typeof route.query.node_id === 'string' && route.query.node_id ? route.query.node_id : null,
+)
+const levelFilter = ref<string>(
+  route.query.level === 'info' || route.query.level === 'warning' || route.query.level === 'error'
+    ? route.query.level
+    : 'all',
+)
 const timeRange = ref<[number, number] | null>(null)
+
+watch(
+  () => [route.query.node_id, route.query.level] as const,
+  ([nextNodeId, nextLevel]) => {
+    const resolvedNode = typeof nextNodeId === 'string' && nextNodeId ? nextNodeId : null
+    const resolvedLevel =
+      nextLevel === 'info' || nextLevel === 'warning' || nextLevel === 'error'
+        ? nextLevel
+        : 'all'
+    if (resolvedNode !== nodeFilter.value || resolvedLevel !== levelFilter.value) {
+      nodeFilter.value = resolvedNode
+      levelFilter.value = resolvedLevel
+      resetAndFetch()
+    }
+  },
+)
 
 let eventThrottleTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false

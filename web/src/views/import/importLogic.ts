@@ -287,6 +287,41 @@ export function canSubmitImportConfirmState(state: {
   return canProceedFromStep3State(state)
 }
 
+export function decodeStrictUtf8Bytes(
+  buffer: ArrayBuffer,
+): { ok: true; text: string } | { ok: false; error: string } {
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer)
+    return { ok: true, text }
+  } catch {
+    return {
+      ok: false,
+      error: '文件不是有效的 UTF-8 编码，请先将配置文件转为 UTF-8 后再导入',
+    }
+  }
+}
+
+/**
+ * 比较首次预览请求与识别出类型后的请求参数是否一致（不含 tunnels 细节），
+ * 防止按入口猜错 kind 时预览漏传 frps_id / public_host / bind_port。
+ */
+export function areImportPreviewParamsConsistent(
+  sentReq: Schemas['ConfigImportRequest'],
+  reconciledReq: Schemas['ConfigImportRequest'],
+  resolvedKind: 'frps' | 'frpc' | null | undefined,
+): boolean {
+  if (!resolvedKind) return true
+  if ((sentReq.node_id ?? null) !== (reconciledReq.node_id ?? null)) return false
+  if ((sentReq.name ?? '') !== (reconciledReq.name ?? '')) return false
+  if (resolvedKind === 'frps') {
+    return (
+      (sentReq.public_host ?? '') === (reconciledReq.public_host ?? '') &&
+      (sentReq.bind_port ?? null) === (reconciledReq.bind_port ?? null)
+    )
+  }
+  return (sentReq.frps_id ?? null) === (reconciledReq.frps_id ?? null)
+}
+
 export function getUtf8ByteSize(text: string): number {
   return new TextEncoder().encode(text || '').length
 }

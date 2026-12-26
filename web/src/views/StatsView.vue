@@ -15,13 +15,14 @@ import {
   NStatistic,
   type SelectOption,
 } from 'naive-ui'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, PageHeader } from '@/components'
 import { formatBytes, formatDateTime } from '@/utils/format'
-import TrafficChart from './stats/TrafficChart.vue'
-import TrafficTopPanel from './stats/TrafficTopPanel.vue'
+
+const TrafficChart = defineAsyncComponent(() => import('./stats/TrafficChart.vue'))
+const TrafficTopPanel = defineAsyncComponent(() => import('./stats/TrafficTopPanel.vue'))
 import {
   addDaysInZoneMs,
   alignTrafficBounds,
@@ -393,8 +394,8 @@ onUnmounted(() => {
 <template>
   <section class="stats-page">
     <PageHeader
-      title="流量统计"
-      subtitle="查看入站/出站流量曲线、并发连接峰值与各维度流量排行。"
+      title="流量"
+      subtitle="查看入站/出站流量统计曲线、并发连接峰值与各维度流量排行。"
     >
       <template #actions>
         <NButton size="small" :loading="loading" @click="refreshAll">

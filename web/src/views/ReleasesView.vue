@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { onMounted, ref, watch } from 'vue'
+import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, PageHeader } from '@/components'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
-import UpgradeConfirmModal from './releases/UpgradeConfirmModal.vue'
-import UpgradeJobsPanel from './releases/UpgradeJobsPanel.vue'
+import type UpgradeJobsPanelType from './releases/UpgradeJobsPanel.vue'
 import type {
   FrpReleaseListPayload,
   ReleaseCacheStatus,
   ReleaseErrorReason,
 } from './releases/releaseMeta'
+
+const UpgradeConfirmModal = defineAsyncComponent(() => import('./releases/UpgradeConfirmModal.vue'))
+const UpgradeJobsPanel = defineAsyncComponent(() => import('./releases/UpgradeJobsPanel.vue'))
 
 type ReleaseTab = 'catalog' | 'jobs'
 
@@ -36,9 +38,10 @@ const instances = ref<Schemas['Instance'][]>([])
 const nodesMap = ref<Record<string, Schemas['Node']>>({})
 
 const confirmOpen = ref(false)
+const confirmModalLoaded = ref(false)
 const selectedRelease = ref<Schemas['FrpRelease'] | null>(null)
 const focusJobId = ref<string | null>(null)
-const jobsPanelRef = ref<InstanceType<typeof UpgradeJobsPanel> | null>(null)
+const jobsPanelRef = ref<InstanceType<typeof UpgradeJobsPanelType> | null>(null)
 
 watch(
   () => route.query.tab,
@@ -112,6 +115,7 @@ async function fetchInstancesAndNodes() {
 }
 
 function openUpgradeModal(release: Schemas['FrpRelease']) {
+  confirmModalLoaded.value = true
   selectedRelease.value = release
   confirmOpen.value = true
   void fetchInstancesAndNodes()
@@ -132,7 +136,7 @@ onMounted(() => {
 <template>
   <section class="releases-page">
     <PageHeader
-      title="frp 版本管理"
+      title="frp 版本"
       subtitle="查看官方 frp 版本与支持等级，批量升级或降级实例并追踪切换进度与自动回退状态。"
     />
 
@@ -165,6 +169,7 @@ onMounted(() => {
     </NTabs>
 
     <UpgradeConfirmModal
+      v-if="confirmModalLoaded || confirmOpen"
       v-model:show="confirmOpen"
       :release="selectedRelease"
       :instances="instances"
