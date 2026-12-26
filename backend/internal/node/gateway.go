@@ -209,6 +209,9 @@ func (m *Module) serve(ctx context.Context, ws *websocket.Conn, p httpapi.Princi
 		log.Warn("登记连接前凭证已失效")
 		c.close(protocol.CloseCredentialRevoked, "credential revoked")
 		return
+	case err != nil && c.ctx.Err() != nil:
+		log.Debug("登记前连接已结束", "error", err)
+		return
 	case err != nil:
 		log.Error("核对凭证失败", "error", err)
 		c.close(websocket.StatusInternalError, "internal error")
@@ -349,7 +352,7 @@ func (m *Module) unregister(c *conn) {
 		return
 	}
 	// 与下一个连接的登记互斥，避免迟到的离线记录覆盖新连接的状态。
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), m.timing.closeGrace)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), m.timing.offline)
 	defer cancel()
 	defer context.AfterFunc(m.stopping, cancel)()
 	unlock, err := m.lockNode(ctx, nodeID)
@@ -363,22 +366,33 @@ func (m *Module) unregister(c *conn) {
 	}
 	closing := m.closing
 	m.mu.Unlock()
-	if !wasCurrent || closing || err != nil {
+	if !wasCurrent || closing {
+		return
+	}
+	defer m.publishNode(nodeID)
+	if err != nil {
+		m.Log.Error("等待记录离线状态失败", "node_id", nodeID, "error", err)
 		return
 	}
 	if _, err := m.DB.ExecContext(ctx, `UPDATE nodes SET last_seen_at = MAX(COALESCE(last_seen_at, 0), ?) WHERE id = ?`, c.lastMessage.Load(), nodeID); err != nil {
 		m.Log.Error("更新最后在线时间失败", "node_id", nodeID, "error", err)
 	}
-	m.recordOffline(ctx, nodeID)
-	m.publishNode(nodeID)
+	if err := m.recordOffline(ctx, nodeID); err != nil {
+		m.Log.Error("记录离线事件失败", "node_id", nodeID, "error", err)
+	}
 }
 
 // recordOffline 记录离线事件；节点刚被删除时没有可关联的行，直接跳过。
-func (m *Module) recordOffline(ctx context.Context, nodeID string) {
-	if _, err := m.node(ctx, m.DB, nodeID); err != nil {
-		return
+func (m *Module) recordOffline(ctx context.Context, nodeID string) error {
+	var exists int
+	err := m.DB.QueryRowContext(ctx, `SELECT 1 FROM nodes WHERE id = ?`, nodeID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	m.recordEvent(ctx, nodeID, protocol.LevelWarning, "node.offline", "节点已断开")
+	if err != nil {
+		return err
+	}
+	return m.RecordEvent(ctx, nodeID, protocol.Event{Level: protocol.LevelWarning, Type: "node.offline", Message: "节点已断开"})
 }
 
 // cancelRevoked 必须在作废凭证的写事务中调用，不等待节点锁。
@@ -510,6 +524,9 @@ func (c *conn) process() {
 	err = c.reconcile()
 	unlock()
 	if err != nil {
+		if !c.active() {
+			return
+		}
 		c.m.Log.Error("对账失败，断开后重试", "node_id", c.principal.NodeID, "error", err)
 		c.close(websocket.StatusInternalError, "reconcile failed")
 		return
@@ -527,25 +544,30 @@ func (c *conn) process() {
 }
 
 func (c *conn) reconcile() error {
-	ctx, leave := c.enter("on_connect")
-	defer leave()
 	for _, h := range c.m.onConnect {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if c.retired.Load() {
+		if !c.active() {
 			return errNotCurrent
 		}
-		err := guard(func() error { return h(ctx, c.principal.NodeID, c.hello) })
+		err := c.reconcileOne(h)
+		if !c.active() {
+			return errNotCurrent
+		}
 		if _, ok := errors.AsType[optionalError](err); ok {
-			if c.ctx.Err() == nil {
-				c.m.Log.Error("非核心模块对账失败，下次连接时重试", "node_id", c.principal.NodeID, "error", err)
-			}
+			c.m.Log.Error("非核心模块对账失败", "node_id", c.principal.NodeID, "error", err)
 			continue
 		}
 		if err != nil {
 			return err
 		}
+	}
+	return c.ctx.Err()
+}
+
+func (c *conn) reconcileOne(h ConnectHandler) error {
+	ctx, leave := c.enter("on_connect")
+	defer leave()
+	if err := guard(func() error { return h(ctx, c.principal.NodeID, c.hello) }); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
