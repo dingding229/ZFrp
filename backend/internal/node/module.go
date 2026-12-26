@@ -116,9 +116,12 @@ type timing struct {
 	fence      time.Duration // 让凭证失效之前，等待在途处理函数退出的上限
 }
 
+// DefaultCommandResultRetry is the delay before requesting a saved result again after a handler error.
+const DefaultCommandResultRetry = 30 * time.Second
+
 var defaultTiming = timing{
 	hello: protocol.HelloTimeout, heartbeat: 15 * time.Second, write: 30 * time.Second, probe: 3 * time.Second,
-	offline: 30 * time.Second, closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute, fence: 5 * time.Second, handler: handlerTimeout, shutdown: handlerTimeout + 5*time.Second,
+	offline: 30 * time.Second, closeGrace: 2 * time.Second, retry: DefaultCommandResultRetry, call: 30 * time.Second, sweep: 5 * time.Minute, fence: 5 * time.Second, handler: handlerTimeout, shutdown: handlerTimeout + 5*time.Second,
 }
 
 type Module struct {
