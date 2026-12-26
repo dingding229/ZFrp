@@ -125,6 +125,26 @@ export function describeBackupError(row: BackupItem): {
         text: '恢复前或恢复包校验超时（restore_validation_timeout），请检查磁盘 I/O 与面板日志。',
         downloadHint: '校验超时，可尝试下载排查',
       }
+    case 'interrupted':
+      return {
+        text: '备份执行期间面板重启或进程中断（interrupted），归档未完成，请重新创建备份。',
+        downloadHint: '任务已中断，请勿用于恢复',
+      }
+    case 'key_unavailable':
+      return {
+        text: '备份所需的加密主密钥不可用或未就绪（key_unavailable），请检查面板数据目录与密钥状态。',
+        downloadHint: '密钥不可用，可尝试下载排查',
+      }
+    case 'deadline_exceeded':
+      return {
+        text: '备份执行超出服务端时间限制被中止（deadline_exceeded），请检查磁盘读写性能与数据库体积。',
+        downloadHint: '执行超时，归档可能不完整',
+      }
+    case 'backup_io_failed':
+      return {
+        text: '写入或校验备份目录时发生存储 I/O 错误（backup_io_failed），请检查服务器磁盘健康与可用空间。',
+        downloadHint: '存储读写失败，下载可能异常',
+      }
     default: {
       if (!row.error) {
         return {

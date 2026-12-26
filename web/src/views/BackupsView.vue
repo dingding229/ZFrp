@@ -42,6 +42,12 @@ const topBannerMeta = computed(() => {
         title: '恢复请求已受理（202），页面已暂停自动登出',
         body: '面板此前已返回 202 受理恢复并暂停自动跳转；若旧会话失效或服务正在重启，当前列表请求可能受影响，请切回“从备份恢复”查看探测进展或重新登录。',
       }
+    case 'session_still_valid':
+      return {
+        type: 'warning' as const,
+        title: '恢复探测已到期，旧会话仍有效（已恢复正常登录校验）',
+        body: '此前收到的 202 恢复请求在探测时限内旧会话仍有效，恢复可能未生效，当前页面已恢复正常的 401 会话校验。请切回“从备份恢复”查看异常排查建议、继续探测或检查面板日志。',
+      }
     default:
       return null
   }
@@ -79,7 +85,7 @@ useRealtimeSubscription(['backup.changed'], {
 })
 
 // 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留同一页面内的恢复状态探测与暂停保护；
-// 从恢复页切回备份列表时始终强制重新加载列表，避免旧缓存误导结果核实。
+// 从恢复页切回备份列表时始终重置到第 1 页并强制重新加载，避免分页或旧缓存遗漏最新备份。
 watch(activeTab, (newTab, oldTab) => {
   if (oldTab === 'schedule') {
     schedulePanelRef.value?.clearSecrets()
@@ -87,7 +93,7 @@ watch(activeTab, (newTab, oldTab) => {
     restorePanelRef.value?.clearUnsubmittedSecrets()
   }
   if (newTab === 'list' && oldTab === 'restore') {
-    refreshListView()
+    void listPanelRef.value?.refresh({ resetPage: true, fromRestore: true })
   }
 })
 

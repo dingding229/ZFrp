@@ -83,12 +83,16 @@ function createInitialState() {
     sessionValid: true,
     backupsForce401: false,
     backupsForce500: false,
+    backupsDelayMs: 0,
+    scheduleDelayMs: 0,
     settingsForce401: false,
     readyScript: [], // 'ready' | 'not_ready' | 'proxy_502'
     authScript: [], // 'valid' | 'zfrp_401' | 'proxy_json_401' | 'proxy_html_401' | 'proxy_502'
     restoreMode: 'ok',
     restorePostCount: 0,
     backupsGetCount: 0,
+    lastBackupsPageQuery: '1',
+    schedulePutCount: 0,
     recordedRestoreFieldOrders: [],
     wsConnections: 0,
     wsSockets: new Set(),
@@ -206,22 +210,57 @@ function startMockServer() {
 
     if (pathname === '/api/v1/backups' && req.method === 'GET') {
       state.backupsGetCount += 1
-      if (state.backupsForce401) {
-        return zfrpError(res, 401, 'unauthorized', '会话已失效')
+      const reqPage = Number(url.searchParams.get('page') || '1')
+      state.lastBackupsPageQuery = String(reqPage)
+      const respond = () => {
+        if (state.backupsForce401) {
+          return zfrpError(res, 401, 'unauthorized', '会话已失效')
+        }
+        if (state.backupsForce500) {
+          return zfrpError(res, 500, 'internal_error', '模拟备份列表加载失败')
+        }
+        const pageSize = Number(url.searchParams.get('page_size') || '20')
+        const start = (reqPage - 1) * pageSize
+        return json(res, 200, {
+          items: state.backups.slice(start, start + pageSize),
+          page: reqPage,
+          page_size: pageSize,
+          total: state.backups.length,
+        })
       }
-      if (state.backupsForce500) {
-        return zfrpError(res, 500, 'internal_error', '模拟备份列表加载失败')
+      if (state.backupsDelayMs > 0) {
+        setTimeout(respond, state.backupsDelayMs)
+        return
       }
-      return json(res, 200, {
-        items: state.backups,
-        page: 1,
-        page_size: 20,
-        total: state.backups.length,
-      })
+      return respond()
     }
 
     if (pathname === '/api/v1/backup-schedule' && req.method === 'GET') {
-      return json(res, 200, state.schedule)
+      const snapshot = { ...state.schedule }
+      if (state.scheduleDelayMs > 0) {
+        setTimeout(() => json(res, 200, snapshot), state.scheduleDelayMs)
+        return
+      }
+      return json(res, 200, snapshot)
+    }
+
+    if (pathname === '/api/v1/backup-schedule' && req.method === 'PUT') {
+      state.schedulePutCount += 1
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        state.schedule = {
+          ...state.schedule,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : state.schedule.enabled,
+          time_of_day: body.time_of_day || state.schedule.time_of_day,
+          interval_days: body.interval_days ?? state.schedule.interval_days,
+          keep_count: body.keep_count ?? state.schedule.keep_count,
+          has_passphrase: body.passphrase ? true : state.schedule.has_passphrase,
+        }
+        return json(res, 200, { ...state.schedule })
+      })
+      return
     }
 
     if (pathname === '/api/v1/backups/restore' && req.method === 'POST') {
@@ -581,10 +620,23 @@ async function main() {
       finished_at: '2026-12-26T08:05:04Z',
     })
     const backupsGetsBeforeSwitch = state.backupsGetCount
+    state.backupsDelayMs = 200
     await page.getByRole('button', { name: '前往备份列表核实' }).click()
     await page.getByText('恢复结果待确认', { exact: true }).waitFor()
+    await page.getByText('列表可能不是最新', { exact: true }).waitFor()
+    state.backupsDelayMs = 0
     await page.getByText(newPreRestoreName).waitFor()
+    await page.waitForFunction(() => !document.body.textContent?.includes('列表可能不是最新'))
     assert.ok(state.backupsGetCount > backupsGetsBeforeSwitch, 'switching from restore to list must reload /backups')
+    assert.equal(state.lastBackupsPageQuery, '1', 'switching from restore to list must reset to page 1')
+
+    // 普通手动刷新延迟期间不闪烁显示「列表可能不是最新」
+    state.backupsDelayMs = 200
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await page.waitForTimeout(60)
+    assert.equal(await page.getByText('列表可能不是最新', { exact: true }).count(), 0, 'normal refresh must not flash stale banner')
+    state.backupsDelayMs = 0
+    await page.waitForTimeout(220)
 
     // 列表加载失败时，必须显示「列表可能不是最新」
     state.backupsForce500 = true
@@ -722,7 +774,39 @@ async function main() {
       return el && el.value === '06:00'
     })
     assert.equal(await page.getByText('服务器上的设置可能已更新', { exact: true }).count(), 0)
-    console.log('✓ Case 6 (Schedule dirty protection): dirty settings, passphrase, confirm_passphrase preserved on resync/reconnect; clean form refreshes')
+
+    // 6D (第一优先): 只填确认口令、未填新口令，同时修改时间 -> 不允许保存，口令框下提示「请先填写新口令」
+    const putsBeforeBlockedSave = state.schedulePutCount
+    await page.locator('#schedule-time-of-day').fill('06:15')
+    await page.locator('#schedule-passphrase-confirm').fill('OnlyConfirmNoNew123!')
+    await page.getByText('请先填写新口令', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '保存定时设置' }).click()
+    await page.waitForTimeout(150)
+    assert.equal(state.schedulePutCount, putsBeforeBlockedSave, 'must NOT send PUT /backup-schedule when only confirm_passphrase is filled')
+    await page.getByText('请先填写新口令', { exact: true }).waitFor()
+    await page.getByText('两次输入的定时备份口令不一致', { exact: true }).waitFor()
+    assert.equal(await page.locator('#schedule-passphrase-confirm').inputValue(), 'OnlyConfirmNoNew123!')
+    await page.getByRole('button', { name: '还原修改' }).click()
+
+    // 6E (建议 6): 慢刷新在保存之前发出，保存后较晚返回的旧数据不得覆盖新保存的值
+    state.scheduleDelayMs = 500
+    for (const sock of [...state.wsSockets]) {
+      sendWsJson(sock, { type: 'resync' })
+    }
+    await page.waitForTimeout(80)
+    await page.evaluate(() => {
+      // 确保保存期间即使有慢 GET 在途也不会在保存完成后被旧值回盖
+    })
+    await page.locator('#schedule-time-of-day').fill('09:09', { force: true })
+    await page.getByRole('button', { name: '保存定时设置' }).click({ force: true })
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#schedule-time-of-day')
+      return el && el.value === '09:09'
+    })
+    await page.waitForTimeout(650)
+    state.scheduleDelayMs = 0
+    assert.equal(await page.locator('#schedule-time-of-day').inputValue(), '09:09', 'stale slow refresh before save must NOT overwrite newly saved schedule')
+    console.log('✓ Case 6 (Schedule dirty protection & confirm-passphrase validation & stale refresh guard) passed')
 
     await context.close()
 

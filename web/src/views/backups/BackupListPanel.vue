@@ -20,7 +20,7 @@ const message = useMessage()
 
 const loading = ref(false)
 const loadError = ref<unknown>(null)
-const hasLoadedOnce = ref(false)
+const reloadingFromRestore = ref(false)
 const items = ref<BackupItem[]>([])
 const page = ref(1)
 const pageSize = ref(20)
@@ -43,16 +43,16 @@ const showSingleVisibleSucceededReminder = computed(() => {
 })
 
 const isStaleList = computed(
-  () => loadError.value !== null || (loading.value && hasLoadedOnce.value),
+  () => loadError.value !== null || (loading.value && reloadingFromRestore.value),
 )
 
 const staleListMessage = computed(() => {
   if (loadError.value !== null) {
-    return hasLoadedOnce.value
+    return items.value.length > 0
       ? '重新加载备份列表失败，下方当前显示的是之前缓存的记录，列表可能不是最新，请点击重试刷新。'
       : '未能从服务器获取最新备份列表，无法确认最新状态，请点击重试刷新。'
   }
-  return '正在从服务器重新加载最新备份列表，当前显示的是先前缓存的数据，列表可能不是最新…'
+  return '正在从服务器重新加载第 1 页最新备份列表，当前显示的是先前缓存的数据，列表可能不是最新…'
 })
 
 function syncRunningPolling() {
@@ -72,9 +72,17 @@ watch(hasRunningBackup, () => {
   syncRunningPolling()
 })
 
-async function fetchBackups(options?: { silent?: boolean }) {
+async function fetchBackups(options?: {
+  silent?: boolean
+  resetPage?: boolean
+  fromRestore?: boolean
+}) {
+  if (options?.resetPage) {
+    page.value = 1
+  }
   if (!options?.silent) {
     loading.value = true
+    reloadingFromRestore.value = Boolean(options?.fromRestore)
   }
   loadError.value = null
   try {
@@ -92,12 +100,12 @@ async function fetchBackups(options?: { silent?: boolean }) {
     page.value = res.page
     pageSize.value = res.page_size
     total.value = res.total
-    hasLoadedOnce.value = true
   } catch (err) {
     loadError.value = err
   } finally {
     if (!options?.silent) {
       loading.value = false
+      reloadingFromRestore.value = false
     }
   }
 }
@@ -267,7 +275,7 @@ onUnmounted(() => {
 })
 
 defineExpose({
-  refresh: () => fetchBackups(),
+  refresh: (options?: { resetPage?: boolean; fromRestore?: boolean }) => fetchBackups(options),
 })
 </script>
 

@@ -65,22 +65,30 @@ const rules: FormRules = {
   passphrase: [
     {
       validator: (_rule, value: string) => {
+        if (!value && form.confirm_passphrase.length > 0) {
+          return new Error('请先填写新口令')
+        }
         const mustProvide = form.enabled && !original.value?.has_passphrase
         if (!value) return !mustProvide
-        return [...value].length >= 10 && getUtf8ByteLength(value) <= 4096
+        if ([...value].length < 10 || getUtf8ByteLength(value) > 4096) {
+          return new Error('首次启用定时备份时必须设置口令；口令至少 10 个字符且不超过 4096 字节')
+        }
+        return true
       },
-      message:
-        '首次启用定时备份时必须设置口令；口令至少 10 个字符且不超过 4096 字节',
       trigger: ['blur', 'input'],
     },
   ],
   confirm_passphrase: [
     {
       validator: (_rule, value: string) => {
-        if (!form.passphrase) return true
-        return value === form.passphrase
+        if (value.length > 0 && value !== form.passphrase) {
+          return new Error('两次输入的定时备份口令不一致')
+        }
+        if (form.passphrase.length > 0 && value !== form.passphrase) {
+          return new Error('两次输入的定时备份口令不一致')
+        }
+        return true
       },
-      message: '两次输入的定时备份口令不一致',
       trigger: ['blur', 'input'],
     },
   ],
@@ -92,6 +100,11 @@ const isKeepCountReduced = computed(() => {
 })
 
 const serverUpdatedNotice = ref(false)
+let scheduleRequestSeq = 0
+
+const passphraseMissingForConfirm = computed(
+  () => form.passphrase.length === 0 && form.confirm_passphrase.length > 0,
+)
 
 const hasChanges = computed(() => {
   const base = original.value
@@ -126,10 +139,14 @@ async function fetchSchedule(options?: { fromSync?: boolean }) {
     serverUpdatedNotice.value = true
     return
   }
+  const seq = ++scheduleRequestSeq
   loading.value = true
   loadError.value = null
   try {
     const scheduleData = await unwrap(api.GET('/backup-schedule'))
+    if (seq !== scheduleRequestSeq) {
+      return
+    }
     if (options?.fromSync && (isDirty.value || saving.value)) {
       serverUpdatedNotice.value = true
       return
@@ -137,9 +154,13 @@ async function fetchSchedule(options?: { fromSync?: boolean }) {
     applySchedule(scheduleData)
     serverUpdatedNotice.value = false
   } catch (err) {
-    loadError.value = err
+    if (seq === scheduleRequestSeq) {
+      loadError.value = err
+    }
   } finally {
-    loading.value = false
+    if (seq === scheduleRequestSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -165,7 +186,13 @@ async function handleSave() {
   } catch {
     return
   }
+  if (!form.passphrase && form.confirm_passphrase.length > 0) {
+    fieldErrors.value = { ...fieldErrors.value, passphrase: '请先填写新口令' }
+    return
+  }
 
+  const seq = ++scheduleRequestSeq
+  loading.value = false
   const body: BackupScheduleUpdate = {
     enabled: form.enabled,
     time_of_day: form.time_of_day.trim(),
@@ -179,8 +206,10 @@ async function handleSave() {
   saving.value = true
   try {
     const updated = await unwrap(api.PUT('/backup-schedule', { body }))
-    applySchedule(updated)
-    serverUpdatedNotice.value = false
+    if (seq === scheduleRequestSeq) {
+      applySchedule(updated)
+      serverUpdatedNotice.value = false
+    }
     message.success('定时备份设置已保存')
   } catch (err) {
     saveError.value = err
@@ -365,12 +394,16 @@ defineExpose({
                   :label="original.has_passphrase ? '更换定时备份口令（留空表示不修改）' : '设置定时备份口令'"
                   path="passphrase"
                   :label-props="{ for: 'schedule-passphrase' }"
-                  :validation-status="fieldErrors.passphrase ? 'error' : undefined"
+                  :validation-status="
+                    fieldErrors.passphrase || passphraseMissingForConfirm ? 'error' : undefined
+                  "
                   :feedback="
                     fieldErrors.passphrase ||
-                    (original.has_passphrase
-                      ? '已设置口令；留空将沿用原口令，输入新口令则覆盖'
-                      : '至少 10 个字符，启用定时备份时必填')
+                    (passphraseMissingForConfirm
+                      ? '请先填写新口令'
+                      : original.has_passphrase
+                        ? '已设置口令；留空将沿用原口令，输入新口令则覆盖'
+                        : '至少 10 个字符，启用定时备份时必填')
                   "
                 >
                   <NInput

@@ -60,7 +60,12 @@ import {
 } from './backupApi'
 import { createRecoveryEvaluator } from './restoreState'
 
-export type RestoreBannerState = 'none' | 'uncertain' | 'expired_401' | 'relogin_required'
+export type RestoreBannerState =
+  | 'none'
+  | 'uncertain'
+  | 'expired_401'
+  | 'relogin_required'
+  | 'session_still_valid'
 
 const emit = defineEmits<{
   switchToList: []
@@ -324,10 +329,12 @@ const restoreBannerState = computed<RestoreBannerState>(() => {
   if (isUncertainState.value) {
     return 'uncertain'
   }
+  if (phase.value === 'session_still_valid') {
+    return 'session_still_valid'
+  }
   if (
     phase.value === 'recovered' ||
     phase.value === 'probe_timeout' ||
-    phase.value === 'session_still_valid' ||
     (phase.value === 'probing' && has202.value)
   ) {
     return 'relogin_required'
@@ -1140,7 +1147,7 @@ defineExpose({
           </p>
           <ul class="error-tips">
             <li>点击下方“核实面板状态”，检测 ZFrp 面板当前是否可连通；</li>
-            <li>前往“备份列表”查看是否新生成了“恢复前（<span class="mono">pre_restore</span>）”自动备份——请注意：出现新的“恢复前”备份只表示处理到了自动备份这一步，不能证明恢复已执行；没有出现也不能证明没有执行。是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准。</li>
+            <li>前往“备份列表”查看是否新生成了“恢复前（<span class="mono">pre_restore</span>）”自动备份——请注意：出现新的“恢复前”备份只表示处理到了自动备份这一步，不能证明恢复已执行；没有出现也不能证明没有执行。是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准（以前的恢复也会遗留 <span class="mono">restore-previous-*</span>，请留意目录创建时间）。</li>
           </ul>
         </NAlert>
 
@@ -1286,7 +1293,7 @@ defineExpose({
               前往“备份列表”查看是否出现新的“恢复前（<span class="mono">pre_restore</span>）”备份：出现新的“恢复前”备份<strong>只表示处理到了自动备份这一步，不能证明恢复已执行</strong>；没有出现也不能证明没有执行；
             </li>
             <li>
-              是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准；
+              是否执行，请以服务器面板日志和数据目录中的 <span class="mono">restore-pending</span>、<span class="mono">restore-previous-*</span> 为准（注意：以前的恢复也会保留 <span class="mono">restore-previous-*</span> 目录，核实请结合目录创建时间确认是否为本次生成）；
             </li>
             <li>确认结果后如需再次恢复，请先离开备份页面（如切换至其他菜单页）再重新进入，以清空本次待确认状态并释放保护。</li>
           </ul>
