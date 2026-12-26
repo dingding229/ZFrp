@@ -45,6 +45,9 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 			if isPrivate(t.Type) && t.Secrets.SecretKey == "" {
 				t.Secrets.SecretKey = freshKey()
 			}
+			if err := m.requireWritableClient(ctx, tx, t.FrpcID); err != nil {
+				return err
+			}
 			c, err := m.Clients.Get(ctx, tx, t.FrpcID)
 			if err != nil {
 				return err
@@ -60,6 +63,11 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 				return err
 			}
 			t = previous
+			if action != "tunnel.delete" {
+				if err := m.requireWritableClient(ctx, tx, t.FrpcID); err != nil {
+					return err
+				}
+			}
 			if p != nil {
 				if p.ExpectedUpdatedAt.set && !store.FromMillis(previous.UpdatedAt).Equal(p.ExpectedUpdatedAt.value) {
 					return apierr.Conflict("stale_object", "隧道已被其他请求修改，请重新加载后再提交")
@@ -118,6 +126,9 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 
 				if reflect.DeepEqual(groupFields(old), groupFields(*next)) {
 					continue
+				}
+				if err := m.requireWritableClient(ctx, tx, next.FrpcID); err != nil {
+					return err
 				}
 				if err := m.persistMutation(ctx, tx, old, next, false, toDeploy, changedIDs); err != nil {
 					return err
@@ -319,8 +330,32 @@ func (m *Module) dependentVisitors(ctx context.Context, q store.Querier, target 
 	}
 	return nil
 }
+
+// The instance lookup must share the write transaction with the child mutation,
+// so it is serialized with frpc deletion and its check for dependent rows.
+func (m *Module) requireWritableClient(ctx context.Context, q store.Querier, id string) error {
+	inst, err := m.lookupInstance(ctx, q, id)
+	if err != nil {
+		return err
+	}
+	if inst.Deleting {
+		return apierr.Conflict("deleting", "frpc 正在删除")
+	}
+	return nil
+}
+
 func (m *Module) commitEffects(ctx context.Context, q store.Querier, action, target, id, name, typ, frpcID string, toDeploy map[string]bool) error {
 	for _, c := range slices.Sorted(maps.Keys(toDeploy)) {
+		if action == "tunnel.delete" || action == "visitor.delete" {
+			inst, err := m.lookupInstance(ctx, q, c)
+			if err != nil {
+				return err
+			}
+			if inst.Deleting {
+				// Removing stale dependents must not require deploying to an instance being removed.
+				continue
+			}
+		}
 		if err := m.Instances.RequestDeploy(ctx, q, c, action); err != nil {
 			return err
 		}
@@ -344,6 +379,9 @@ func (m *Module) visitorMutation(ctx context.Context, action, visitorID string, 
 			if in.FrpcID == "" || in.TunnelID == "" {
 				return invalid("tunnel_id", "请选择 frpc 和目标隧道")
 			}
+			if err := m.requireWritableClient(ctx, tx, in.FrpcID); err != nil {
+				return err
+			}
 			c, err := m.Clients.Get(ctx, tx, in.FrpcID)
 			if err != nil {
 				return err
@@ -363,6 +401,11 @@ func (m *Module) visitorMutation(ctx context.Context, action, visitorID string, 
 				return err
 			}
 			v = previous
+			if action != "visitor.delete" {
+				if err := m.requireWritableClient(ctx, tx, v.FrpcID); err != nil {
+					return err
+				}
+			}
 			if p != nil && !p.apply(&v) {
 				return invalid("body", "至少填写一个要修改的字段")
 			}
