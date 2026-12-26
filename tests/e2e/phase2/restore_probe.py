@@ -82,7 +82,7 @@ def restore():
                 seen.add(node['id'])
                 kind = 'restarted-frpc' if node['id'] == meta['frpc_node'] else 'other-agent'
                 print(f'ONLINE {kind} {time.monotonic()-started:.1f}s', flush=True)
-        return len(seen) == 5
+        return len([n for n in found if n['id'] in meta['nodes'] and n['online']]) == 5
     wait('existing identities reconnect to new panel', online, 180 if mode == 'isolated' else 1100)
     print(f'PASS: all five agents online after {time.monotonic()-started:.1f}s ({mode})', flush=True)
     wait('traffic after restore', traffic, 180)

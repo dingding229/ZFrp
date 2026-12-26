@@ -277,7 +277,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
       agent=$(timeout 10s "${A[@]}" ps -q "$service")
       [[ -n $agent && $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
       agent_ids+=("$agent")
-      if [[ $E2E_SUITE == portable-isolated ]]; then run_bounded 20s docker network disconnect "$network" "$agent"; fi
+      if [[ $E2E_SUITE != portable-wait ]]; then run_bounded 20s docker network disconnect "$network" "$agent"; fi
     done
     run_bounded 90s "${A[@]}" up -d panel2
     if [[ $E2E_SUITE == portable-wait ]]; then
