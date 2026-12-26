@@ -15,6 +15,6 @@ tests/e2e/phase2/remote-run.sh <产品提交> portable-isolated
 tests/e2e/phase2/remote-run.sh <产品提交> portable-wait
 ```
 
-`build-server.sh` 后续调整为共享构建锁排队时不持有 T2 套件锁，该调整尚待下次镜像构建验证。
+`build-server.sh` 的锁排队已在服务器验证：共享构建锁占用时 T2 套件锁可用；T2 套件锁占用时共享构建锁可用，取消等待后临时资源已清理；正式镜像构建亦通过。
 
 `backend-known` 显式跳过协调者交由他人排查的 `TestE2EO4Upgrade`，不能当作无遗漏全量回归。`portable-wait` 需要完整等待约 15 分钟，启动一个低资源模块测试并行执行，另有总看门狗及标签校验清理；它不应与其他额外套件手工并发运行。测试结果以实际退出、日志和清理核验为准。`remote-run.sh` 运行时不要修改它自身：本机 shell 的读取和收尾可能受到影响。
