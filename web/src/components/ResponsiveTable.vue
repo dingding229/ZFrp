@@ -8,7 +8,17 @@ import {
   type DataTableBaseColumn,
   type DataTableColumns,
 } from 'naive-ui'
-import { computed, defineComponent, type PropType, type VNodeChild } from 'vue'
+import {
+  computed,
+  defineComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type PropType,
+  type VNodeChild,
+} from 'vue'
 import { useViewport } from '@/composables/useViewport'
 import EmptyState from './EmptyState.vue'
 
@@ -30,6 +40,7 @@ const props = withDefaults(
     scrollX?: number
     emptyTitle?: string
     emptyDescription?: string
+    ariaLabel?: string
   }>(),
   {
     loading: false,
@@ -46,6 +57,191 @@ const emit = defineEmits<{
 }>()
 
 const { isMobile } = useViewport()
+const rootRef = ref<HTMLElement | null>(null)
+const desktopWrapRef = ref<HTMLElement | null>(null)
+const effectiveScrollX = computed(() => (props.data.length > 0 ? props.scrollX : undefined))
+const scrollRegionLabel = computed(() =>
+  props.ariaLabel ? `${props.ariaLabel}（可横向滚动）` : '表格内容（可横向滚动）',
+)
+
+const managedOriginalTabindex = new WeakMap<HTMLElement, string | null>()
+let resizeObserver: ResizeObserver | null = null
+let mutationObserver: MutationObserver | null = null
+let syncRafId: number | null = null
+let applyingScrollAttrs = false
+
+function isElementScrollable(el: HTMLElement): boolean {
+  const style = window.getComputedStyle(el)
+  const canScrollX =
+    (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+    el.clientWidth > 0 &&
+    el.scrollWidth > el.clientWidth + 1
+  const canScrollY =
+    (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+    el.clientHeight > 0 &&
+    el.scrollHeight > el.clientHeight + 1
+  return canScrollX || canScrollY
+}
+
+function collectScrollCandidates(root: HTMLElement): HTMLElement[] {
+  const candidates: HTMLElement[] = [root]
+  for (const node of root.querySelectorAll<HTMLElement>(
+    '.n-scrollbar-container, .n-data-table-base-table-body, .n-data-table-base-table-header',
+  )) {
+    candidates.push(node)
+  }
+  return candidates
+}
+
+function syncSelectionAndPaginationA11y(container: HTMLElement) {
+  for (const checkbox of container.querySelectorAll<HTMLElement>(
+    '.n-data-table-th--selection .n-checkbox[role="checkbox"], .n-data-table-td--selection .n-checkbox[role="checkbox"]',
+  )) {
+    const labelledBy = checkbox.getAttribute('aria-labelledby')
+    const labelText = labelledBy
+      ? (document.getElementById(labelledBy)?.textContent?.trim() ?? '')
+      : ''
+    if (!checkbox.getAttribute('aria-label') && !labelText) {
+      if (labelledBy) checkbox.removeAttribute('aria-labelledby')
+      const isHeader = Boolean(checkbox.closest('.n-data-table-th--selection'))
+      checkbox.setAttribute('aria-label', isHeader ? '全选本页' : '选择此行')
+    }
+  }
+
+  for (const input of container.querySelectorAll<HTMLInputElement>(
+    '.responsive-table-pagination input',
+  )) {
+    if (!input.getAttribute('aria-label') && !input.getAttribute('aria-labelledby')) {
+      input.setAttribute('aria-label', '跳转到页码')
+    }
+  }
+}
+
+function syncScrollAccessibility() {
+  const tableRoot = rootRef.value
+  if (!tableRoot) return
+
+  applyingScrollAttrs = true
+  try {
+    syncSelectionAndPaginationA11y(tableRoot)
+
+    const root = desktopWrapRef.value
+    if (!root || isMobile.value) return
+
+    const label = scrollRegionLabel.value
+    for (const el of collectScrollCandidates(root)) {
+      if (isElementScrollable(el)) {
+        if (!managedOriginalTabindex.has(el)) {
+          managedOriginalTabindex.set(el, el.getAttribute('tabindex'))
+        }
+        if (el.getAttribute('tabindex') !== '0') el.setAttribute('tabindex', '0')
+        if (el.getAttribute('role') !== 'region') el.setAttribute('role', 'region')
+        if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label)
+      } else if (managedOriginalTabindex.has(el)) {
+        const orig = managedOriginalTabindex.get(el) ?? null
+        if (orig === null) el.removeAttribute('tabindex')
+        else el.setAttribute('tabindex', orig)
+        el.removeAttribute('role')
+        el.removeAttribute('aria-label')
+        managedOriginalTabindex.delete(el)
+      }
+    }
+  } finally {
+    applyingScrollAttrs = false
+  }
+}
+
+function observeScrollTargets() {
+  if (!resizeObserver || !desktopWrapRef.value) return
+  resizeObserver.disconnect()
+  resizeObserver.observe(desktopWrapRef.value)
+  for (const el of desktopWrapRef.value.querySelectorAll<HTMLElement>(
+    '.n-scrollbar-container, .n-data-table-base-table-body table',
+  )) {
+    resizeObserver.observe(el)
+  }
+}
+
+function scheduleSyncScrollAccessibility() {
+  if (typeof window === 'undefined') return
+  if (syncRafId !== null) {
+    window.cancelAnimationFrame(syncRafId)
+  }
+  syncRafId = window.requestAnimationFrame(() => {
+    syncRafId = null
+    observeScrollTargets()
+    syncScrollAccessibility()
+  })
+}
+
+watch(
+  () => [rootRef.value, desktopWrapRef.value, isMobile.value] as const,
+  async ([tableRoot, wrap, mobile]) => {
+    mutationObserver?.disconnect()
+    resizeObserver?.disconnect()
+    if (tableRoot) {
+      await nextTick()
+      if (wrap && !mobile) {
+        observeScrollTargets()
+      }
+      mutationObserver?.observe(tableRoot, { childList: true, subtree: true })
+      syncScrollAccessibility()
+    }
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      scheduleSyncScrollAccessibility()
+    })
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    mutationObserver = new MutationObserver(() => {
+      if (applyingScrollAttrs) return
+      scheduleSyncScrollAccessibility()
+    })
+  }
+  if (rootRef.value) {
+    void nextTick().then(() => {
+      if (desktopWrapRef.value && !isMobile.value) {
+        observeScrollTargets()
+      }
+      if (rootRef.value) {
+        mutationObserver?.observe(rootRef.value, { childList: true, subtree: true })
+      }
+      syncScrollAccessibility()
+    })
+  }
+})
+
+watch(
+  () => [
+    props.data.length,
+    props.columns,
+    props.loading,
+    props.scrollX,
+    props.ariaLabel,
+    props.pagination,
+  ],
+  () => {
+    void nextTick().then(() => {
+      scheduleSyncScrollAccessibility()
+    })
+  },
+)
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined' && syncRafId !== null) {
+    window.cancelAnimationFrame(syncRafId)
+    syncRafId = null
+  }
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  mutationObserver?.disconnect()
+  mutationObserver = null
+})
 
 const hasSelection = computed(() => props.checkedRowKeys !== undefined)
 
@@ -130,20 +326,24 @@ function readCellText(row: T, key: string): string {
 </script>
 
 <template>
-  <div class="responsive-table">
+  <div ref="rootRef" class="responsive-table">
     <div v-if="$slots.toolbar" class="responsive-table-toolbar">
       <slot name="toolbar" />
     </div>
 
     <template v-if="!isMobile">
-      <div class="desktop-table-wrap">
+      <div
+        ref="desktopWrapRef"
+        class="desktop-table-wrap"
+        :class="{ 'desktop-table-wrap--empty': data.length === 0 }"
+      >
         <NDataTable
           :columns="columns"
           :data="data"
           :row-key="rowKey"
           :loading="loading"
           :checked-row-keys="checkedRowKeys"
-          :scroll-x="scrollX"
+          :scroll-x="effectiveScrollX"
           :row-props="rowProps"
           :bordered="true"
           :single-line="false"
@@ -248,6 +448,16 @@ function readCellText(row: T, key: string): string {
 .desktop-table-wrap {
   width: 100%;
   overflow-x: auto;
+}
+
+.desktop-table-wrap--empty :deep(table) {
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+.desktop-table-wrap--empty :deep(col) {
+  width: auto !important;
+  min-width: 0 !important;
 }
 
 .mobile-card-list {

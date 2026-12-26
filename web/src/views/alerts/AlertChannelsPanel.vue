@@ -442,13 +442,13 @@ onMounted(() => {
         <NSpace size="small">
           <NButton size="small" :loading="loading" @click="fetchChannels">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新
           </NButton>
           <NButton size="small" type="primary" @click="openCreate">
             <template #icon>
-              <NIcon :component="Plus" />
+              <NIcon :component="Plus" aria-hidden="true" />
             </template>
             新建渠道
           </NButton>

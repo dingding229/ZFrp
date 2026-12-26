@@ -1435,7 +1435,7 @@ onUnmounted(() => {
           <template #card-actions="{ item }">
             <NButton size="small" secondary @click="openNodeDetail(item)">
               <template #icon>
-                <NIcon :component="Eye" />
+                <NIcon :component="Eye" aria-hidden="true" />
               </template>
               详情
             </NButton>
@@ -1447,7 +1447,7 @@ onUnmounted(() => {
               @click="openConnectFrps(item)"
             >
               <template #icon>
-                <NIcon :component="Link2" />
+                <NIcon :component="Link2" aria-hidden="true" />
               </template>
               连接 frps
             </NButton>
@@ -1458,7 +1458,7 @@ onUnmounted(() => {
               @click="openDeleteNode(item)"
             >
               <template #icon>
-                <NIcon :component="Trash2" />
+                <NIcon :component="Trash2" aria-hidden="true" />
               </template>
               删除
             </NButton>
@@ -1559,7 +1559,7 @@ onUnmounted(() => {
           <template #card-actions="{ item }">
             <NButton size="small" secondary @click="openFrpcDetail(item)">
               <template #icon>
-                <NIcon :component="Eye" />
+                <NIcon :component="Eye" aria-hidden="true" />
               </template>
               详情
             </NButton>
@@ -1579,7 +1579,7 @@ onUnmounted(() => {
               @click="openEditFrpc(item)"
             >
               <template #icon>
-                <NIcon :component="Edit3" />
+                <NIcon :component="Edit3" aria-hidden="true" />
               </template>
               编辑
             </NButton>
@@ -1600,7 +1600,7 @@ onUnmounted(() => {
               @click="(deleteFrpcError = null), (deleteFrpcTarget = item)"
             >
               <template #icon>
-                <NIcon :component="Trash2" />
+                <NIcon :component="Trash2" aria-hidden="true" />
               </template>
               {{ item.instance.deleting ? '重试删除' : '删除' }}
             </NButton>
@@ -1633,7 +1633,7 @@ onUnmounted(() => {
               <template #actions>
                 <NButton type="primary" @click="openEnrollModal(null, 'frpc')">
                   <template #icon>
-                    <NIcon :component="KeyRound" />
+                    <NIcon :component="KeyRound" aria-hidden="true" />
                   </template>
                   创建注册码
                 </NButton>
@@ -1810,7 +1810,7 @@ onUnmounted(() => {
               :disabled="item.removing || Boolean(item.detached_at)"
               @click="(deleteOrphanError = null), (deleteOrphanTarget = item)"
             >
-              <template #icon><NIcon :component="Trash2" /></template>
+              <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
               {{
                 item.detached_at
                   ? '等待重新接入'

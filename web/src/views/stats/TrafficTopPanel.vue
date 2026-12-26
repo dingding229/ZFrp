@@ -236,6 +236,7 @@ onUnmounted(() => {
       :loading="loading"
       :scroll-x="720"
       empty-title="暂无流量排行数据"
+      aria-label="流量排行"
     >
       <template #card="{ item, index }">
         <div class="top-card">
