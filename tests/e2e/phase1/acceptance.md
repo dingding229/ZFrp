@@ -57,3 +57,4 @@
 - 隧道 `traffic`：**通过（真实程序，非独立多容器）**。预编译 `tunnel` 全部测试通过，包括官方 frpc verify 的八种类型、端口并发争抢、冲突和分组等；`TestE2ES2TunnelBinaries` 用正式镜像提取的面板/agent 及官方 frp 验证 TCP、UDP、HTTP、STCP/访问端真实双向流量，修改/启停/删除，PID 不变，面板离线设备重启及另一设备连接持续。退出码 0，资源清理检查通过；官方 verify 不是 HTTPS、XTCP 真实流量证明。
 - 独立容器真实流量 `traffic-real`：**通过（XTCP 除外）**。正式面板镜像、五个真实 agent 和官方 frp 验证 TCP、UDP、HTTP、HTTPS TLS、STCP 访问端的有效载荷；端口/域名冲突、组共享及整组改端口、非法修改后旧流量、批量停用时不能转发、启用恢复及删除通过。退出码 0，项目资源清理检查通过；XTCP 没有执行真实打洞，不能计为通过。
 - 离线与解除管理 `cross`：**通过（真实程序）**。节点模块全部预编译测试通过；`TestE2EHybridDetach` 在同一真实 hybrid agent 上同时运行官方 frps 和 frpc，离线解除管理、拒绝旧凭证、重新接入后保留两项遗留实例，管理员逐一确认后才删除。退出码 0，资源清理检查通过。
+- 敏感信息 `secrets`：**已检查范围通过**。用真实面板和 agent 建立使用随机 token 的官方 frps，检查密码、一次性注册码、会话 cookie、agent 凭证与该 token 不在指定只读接口、SQLite 数据库/WAL 和采集的面板及 agent 容器日志中；frps 创建响应也未回显 token。退出码 0，资源清理检查通过；未覆盖所有接口、frps 进程独立日志或全部类型凭证，不能声称全面扫描完成。
