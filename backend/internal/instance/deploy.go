@@ -98,13 +98,19 @@ func (m *Module) deployAll(ctx context.Context) error {
 		}
 		if note != r.note || failed != r.failed {
 			// 其间又有新的改动时，这个结论属于旧的目标，不写入。
-			_, err := m.DB.ExecContext(ctx, `UPDATE instances SET deploy_note = ?1, deploy_failed = ?2,
+			res, err := m.DB.ExecContext(ctx, `UPDATE instances SET deploy_note = ?1, deploy_failed = ?2,
 				deploy_result_at = CASE WHEN ?2 <> deploy_failed THEN MAX(COALESCE(deploy_result_at, 0), ?3) ELSE deploy_result_at END
 				WHERE id = ?4 AND deploy_requested_at IS NOT NULL AND deploy_request = ?5`, note, failed, store.Millis(time.Now()), r.ID, r.request)
 			if err != nil {
 				return err
 			}
-			m.Bus.Publish(events.InstanceChanged, r.ID, nil)
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				m.Bus.Publish(events.InstanceChanged, r.ID, nil)
+			}
 		}
 	}
 	return nil

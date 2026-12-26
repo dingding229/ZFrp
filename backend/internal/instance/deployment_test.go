@@ -9,6 +9,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/instance"
 )
 
@@ -144,9 +145,16 @@ func TestOutdatedFailureIsDropped(t *testing.T) {
 	p.call("POST", "/instances/"+id+"/redeploy", nil, 202)
 	<-entered
 	p.call("POST", "/instances/"+id+"/redeploy", nil, 202)
+	sub := p.inst.Bus.Subscribe(16)
+	defer sub.Close()
 	result <- apierr.Conflict("asset_unavailable", "旧目标的失败")
 	<-entered // 已在处理新的登记，上一轮的结论写入完毕
 	d, sync := p.deployment(id), p.get(id).Sync
+	for len(sub.C) > 0 {
+		if e := <-sub.C; e.Topic == events.InstanceChanged && e.EntityID == id {
+			t.Error("旧目标的失败没有写入数据库，不应通知实例发生变化")
+		}
+	}
 	assets.hook.Store(nil)
 	result <- nil
 	if d.State != instance.DeploymentPending || sync.Error != "" {
