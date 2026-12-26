@@ -303,12 +303,13 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
         run_bounded 45s docker restart "${agent_ids[2]}" >/dev/null
         echo ok > "$E2E_WORK/restart-agent.ack"
       fi
-      if [[ $mode == wait && -f $E2E_WORK/restart-agent.ack && $parallel_checked == 0 ]]; then
+      if [[ $mode == wait && -f $E2E_WORK/parallel-check.request && $parallel_checked == 0 ]]; then
         run_bounded 120s docker run --rm --network none --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
           --cpus 0.2 --memory 256m --memory-swap 256m -v "$src:/src:ro" -v "$artifact:/artifacts:ro" \
           -w /src/backend/internal/overview golang:1.27-alpine \
           /artifacts/tests/github.com_dingding229_ZFrp_backend_internal_overview.test -test.v -test.run '^TestOverviewCountsAndCivilDay$' -test.timeout=90s
         parallel_checked=1
+        echo ok > "$E2E_WORK/parallel-check.ack"
       fi
       sleep 2
     done

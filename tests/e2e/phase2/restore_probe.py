@@ -71,7 +71,7 @@ def restore():
     meta = json.loads((work / 'portable.json').read_text())
     mode = sys.argv[2]
     started = time.monotonic()
-    signal = 'reconnect' if mode == 'isolated' else 'restart-agent'
+    signal = 'reconnect' if mode == 'isolated' else 'parallel-check'
     (work / (signal + '.request')).write_text('ready')
     wait(signal + ' fixture acknowledgement', lambda: (work / (signal + '.ack')).exists(), 90)
     seen = set()
@@ -80,12 +80,20 @@ def restore():
         for node in found:
             if node['id'] in meta['nodes'] and node['online'] and node['id'] not in seen:
                 seen.add(node['id'])
-                kind = 'restarted-frpc' if node['id'] == meta['frpc_node'] else 'other-agent'
+                kind = 'frpc' if node['id'] == meta['frpc_node'] else 'other-agent'
                 print(f'ONLINE {kind} {time.monotonic()-started:.1f}s', flush=True)
         return len([n for n in found if n['id'] in meta['nodes'] and n['online']]) == 5
     wait('existing identities reconnect to new panel', online, 180 if mode == 'isolated' else 1100)
     print(f'PASS: all five agents online after {time.monotonic()-started:.1f}s ({mode})', flush=True)
     wait('traffic after restore', traffic, 180)
+    if mode == 'wait':
+        restart_started = time.monotonic()
+        (work / 'restart-agent.request').write_text('ready')
+        wait('restart acknowledgement', lambda: (work / 'restart-agent.ack').exists(), 90)
+        def restarted_online():
+            return any(n['id'] == meta['frpc_node'] and n['online'] for n in expect(c, 'GET', '/nodes?page=1&page_size=100', 200)['items'])
+        wait('restarted agent online', restarted_online, 90)
+        print(f'PASS: restarted device online after {time.monotonic()-restart_started:.1f}s', flush=True)
     expect(c, 'POST', '/instances/' + meta['client'] + '/control', 202, {'action': 'restart'})
     wait('restored agent responds to command', lambda: (v if (v := expect(c, 'GET', '/instances/' + meta['client'], 200))['state'] == 'running' and v['sync']['status'] == 'synced' else None), 180)
     wait('traffic after management command', traffic, 180)
