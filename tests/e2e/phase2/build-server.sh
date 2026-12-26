@@ -3,6 +3,8 @@
 set -Eeuo pipefail
 root=$1 src=$2 commit=$3
 [[ $commit =~ ^[0-9a-f]{40}$ && -f $root/.zfrp-test-root && ! -L $root/.build.lock ]] || exit 2
+image_only=${ZFRP_T2_IMAGE_ONLY:-0}
+[[ $image_only == 0 || $image_only == 1 ]] || exit 2
 short=${commit:0:12}
 run=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 [[ $run =~ ^[0-9a-f]{32}$ ]] || exit 2
@@ -66,17 +68,26 @@ while :; do
 done
 # Outer timeout bounds the entire locked build. Its EXIT trap removes named
 # containers/builder even if Docker continues after its client is terminated.
-export root src commit short run artifact builder compiler extractor image
+export root src commit short run artifact builder compiler extractor image image_only
 set +e
 timeout --signal=TERM --kill-after=15s 1800s bash -Eeuo pipefail <<'BUILD'
 printf '%s\n' "$run" > "$artifact/.builder-attempted"
-docker buildx create --name "$builder" --driver docker-container --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
+docker buildx create --name "$builder" --driver docker-container --driver-opt memory=1g --driver-opt memory-swap=1g --driver-opt cpu-period=100000 --driver-opt cpu-quota=75000 >/dev/null
 printf '%s\n' "$run" > "$artifact/.builder-created"
 docker buildx build --builder "$builder" --load --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" -t "$image" -f "$src/deploy/Dockerfile" "$src"
+# Release the build worker before starting any compiler container: resource
+# ceilings apply to the aggregate, including idle builder containers.
+docker buildx rm -f "$builder" >/dev/null
+rm -f -- "$artifact/.builder-created" "$artifact/.builder-attempted"
+if [[ $image_only == 1 ]]; then
+  printf '%s\n' "$commit" > "$artifact/IMAGE_ONLY"
+  printf '%s\n' "$commit" > "$artifact/COMPLETE"
+  exit 0
+fi
 docker create --name "$extractor" --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" "$image" >/dev/null
 docker cp "$extractor:/usr/local/bin/zfrp" "$artifact/zfrp"
 docker rm "$extractor" >/dev/null
-docker run --name "$compiler" --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" --cpus 2 --memory 3g --memory-swap 3g \
+docker run --name "$compiler" --label "zfrp.t2.owner=$commit" --label "zfrp.t2.run=$run" --cpus .75 --memory 1g --memory-swap 1g -e GOMAXPROCS=1 -e GOFLAGS=-p=1 \
   -v "$src:/src:ro" -v "$artifact:/out" -v zfrp-gocache:/cache -w /src/backend \
   -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 golang:1.27-alpine sh -euc '
     mkdir /out/tests
@@ -95,4 +106,8 @@ rc=$?
 set -e
 ((rc == 0)) || exit "$rc"
 flock -u 8; flock -u 9
-echo "PASS: built image $image and agent/test executables for $commit"
+if [[ $image_only == 1 ]]; then
+  echo "PASS: built image only $image for $commit"
+else
+  echo "PASS: built image $image and agent/test executables for $commit"
+fi

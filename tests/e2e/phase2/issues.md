@@ -30,13 +30,25 @@ PR #35 `f170ab0` 实测：未初始化后离线恢复和先初始化后在线恢
 - 证据：失败时收集了面板及两台 agent 的日志，并主动发送 SIGQUIT 取得 goroutine 栈（这是诊断动作，并非产品自行崩溃）；历史查询为 200，但没有目标标记。进一步同时读取测试专用活动文件和轮转文件，目标标记均不存在，说明不能将该次失败归因为已在磁盘的日志从通道丢失；原始排障日志和栈保存在本机私有临时目录，不纳入仓库。
 - 根因：官方 frp 0.72.1 所用 golib v0.8.2 的新建轮转文件路径使用 `O_TRUNC|O_WRONLY` 而不带 `O_APPEND`，测试以独立 `O_APPEND` 句柄写入后，frp 的已有句柄仍按自己的旧偏移写，可能覆盖测试标记。`6155a87` 仅修改测试：先让 frp 以已存在文件重开，并且每次写前暂停本测试 agent 的 frp 子进程、核对其活动文件 inode 和 `/proc` 打开标志确有 `O_APPEND`，写完恢复；若中途发生轮转导致新文件不满足条件则明确失败，不能误报通过。非 Linux 不做不安全的伪写入。包含最新产品主线 `4dafb8b` 的测试构建 `6155a87` 在 0.35 核、2 GiB 连续 20/20 次通过，退出码 0，资源清理成功；未延长实时读取超时。
 
-## P2：768px 告警记录表格滚动区域缺少键盘入口（待修复）
+## P2：768px 告警记录表格滚动区域缺少键盘入口（#39 候选已复测，待合并）
 
 - 版本：产品 `4dafb8b`；真实面板、真实 frps/frpc 和浏览器；`browser-final`，axe-core 4.10。
 - 复现：将浏览器设为 768px，登录后打开“告警”默认的“告警记录”页；在没有告警数据时运行 axe 扫描。
 - 实际：`scrollable-region-focusable` 为 serious；目标为空表格内 `.desktop-table-wrap .n-data-table-base-table-body .n-scrollbar-container`，宽 494px、滚动宽 1040px，`tabIndex=-1`、没有可聚焦子元素。标签本身的角色、焦点和方向键切换已通过，但该横向滚动区域缺少键盘焦点入口。
-- 预期：有滚动内容的区域可由键盘访问并滚动，或通过同等可访问方式呈现表格内容；需修复后复测，不将该扫描判为通过。
+- 候选 `ffbd6a9` 复测：768px 空表和有数据告警页均未再出现该 axe 规则，且有数据隧道表焦点保持两秒，方向键使横向 scrollLeft 从 0 增至 200。该候选尚未合并，且存在下述独立阻塞，不应将当前 main 判为已修复。
 
-## P3：页面标题区域不在 landmark 内（待评估）
+## P3：页面标题区域不在 landmark 内（#39 候选已复测，待合并）
 
-产品 `4dafb8b` 的 `/logs`、`/alerts`、`/releases` 在 1440、768、360px 的 axe 扫描均报告 moderate 的 `region`，目标为公共头部（桌面 `.header-left`，360px 为 `.header-page-title`）。页面标题应位于可供辅助技术定位的适当 landmark 内；该项为自动扫描结果，需结合实际辅助技术评估。
+产品 `4dafb8b` 的 `/logs`、`/alerts`、`/releases` 在 1440、768、360px 的 axe 扫描均报告 moderate 的 `region`，目标为公共头部（桌面 `.header-left`，360px 为 `.header-page-title`）。候选 `ffbd6a9` 三种宽度对应扫描不再出现该 region 规则；尚未合并，亦未进行屏幕阅读器实机验证。
+
+
+## P2：#39 候选 ResizeObserver 在页面空闲时持续自触发（阻塞）
+
+- 版本：`ffbd6a9`，`web/src/components/ResponsiveTable.vue:154-173,194-198`；真实面板、真实设备及 Chromium。
+- 复现：打开桌面宽度的隧道页，停止操作并统计 ResizeObserver 回调及观察变更三秒。1440px 空表为 163 次回调、163 次 disconnect、489 次 observe；有数据时为 182、182、546；768px 空表为 182、182、546，有数据时为 156、156、468。
+- 原因：回调安排下一动画帧，动画帧无条件 disconnect 并重新 observe，后者又产生初始通知。每帧还遍历选择框和读取滚动区域布局；大表及高频刷新性能风险未单独量化。
+- 预期：只在观察目标集合发生变化时调整观察，空闲状态不循环；卸载后不保留观察，增补空闲和卸载回归。#39 尚不能合并。
+
+## P2：全页扫描发现其他 serious 无障碍问题（待修复或评估）
+
+候选 `ffbd6a9`，三种宽度真实后端和 Chromium，axe-core 4.10。初始化与登录页的 `.n-icon-slot > .n-icon[role="img"]` 无可访问名称（`role-img-alt`）；空数据总览 `.next-step-label` 色彩对比不足（`color-contrast`）；真实版本切换任务的 `.n-progress` 无可访问名称（`aria-progressbar-name`，三种宽度），360px 有数据流量页也有该规则；360px 有数据服务端和隧道移动卡片操作图标另有 `role-img-alt`。第三方 NCard 标题缺 `aria-level` 为已知例外，未与这些额外问题混同。这些问题在候选上复现，但尚未对 `4dafb8b` 逐项实测对照，不断言全部由 #39 新引入。

@@ -96,6 +96,9 @@ done
 setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
+if [[ -f $artifact/IMAGE_ONLY && $E2E_SUITE != browser-a11y39 ]]; then
+  echo 'Image-only artifact cannot run binary or other suites' >&2; exit 1
+fi
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t2.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
 if [[ $E2E_SUITE == logs-limited ]]; then
   for i in $(seq 1 20); do
@@ -195,12 +198,12 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-upgrade-ui ]]; then
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 || $E2E_SUITE == browser-upgrade-ui ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
   export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0 E2E_STATUS_REAL=0
-  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final ]]; then
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 ]]; then
     E2E_FULL=1
     if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
     if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
@@ -210,13 +213,14 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
     if [[ $E2E_SUITE == browser-status-real ]]; then E2E_STATUS_REAL=1; fi
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
     if [[ $E2E_SUITE == browser-final ]]; then B+=(-f browser-final.compose.yml); fi
+    if [[ $E2E_SUITE == browser-a11y39 ]]; then B+=(-f browser-a11y39.compose.yml); fi
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
   fi
   widths=(1440 360)
   [[ $E2E_SUITE != browser-phase2 && $E2E_SUITE != browser-upgrade-ui ]] || widths=(1440 768 360)
   [[ $E2E_SUITE != browser-import ]] || widths=(1440)
-  [[ $E2E_SUITE != browser-monitor && $E2E_SUITE != browser-final ]] || widths=(1440 768 360)
+  [[ $E2E_SUITE != browser-monitor && $E2E_SUITE != browser-final && $E2E_SUITE != browser-a11y39 ]] || widths=(1440 768 360)
   browser_width_failures=0
   for E2E_WIDTH in "${widths[@]}"; do
     export E2E_WIDTH
@@ -239,7 +243,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
       set -a; . "$E2E_WORK/ui-codes.env"; set +a
       run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
-      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 ]]; then
+      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 || $E2E_SUITE == browser-a11y39 ]]; then
         agent=$(timeout 10s "${B[@]}" ps -q frpc1)
         server=$(timeout 10s "${B[@]}" ps -q frps1)
         [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
@@ -275,7 +279,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
       timeout 30s docker logs "$id" || true
       if [[ $result != 0 ]]; then
         echo "Browser width=$E2E_WIDTH exited $result" >&2
-        if [[ $E2E_SUITE == browser-final ]]; then browser_width_failures=$((browser_width_failures+1)); else exit 1; fi
+        if [[ $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 ]]; then browser_width_failures=$((browser_width_failures+1)); else exit 1; fi
       fi
     fi
     run_bounded 60s "${B[@]}" down --volumes --remove-orphans
