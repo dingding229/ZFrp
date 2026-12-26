@@ -78,6 +78,7 @@ export async function offlineFlow(page, get) {
   await deleteDialog.getByRole('button', { name: '确认删除', exact: true }).click()
   expect((await removed).status()).toBe(204)
   await expect.poll(async () => (await nodes())?.items?.some(n => n.id === nodeId)).toBe(false)
+  expect(await page.evaluate(async id => (await fetch(`/api/v1/nodes/${id}/orphans`)).status, nodeId)).toBe(404)
   await signal('process-check2'); await ack('process-check2')
   console.log('browser: node deletion warning matched orphan removal and running frpc')
 }
