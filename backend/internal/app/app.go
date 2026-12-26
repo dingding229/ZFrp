@@ -19,6 +19,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/backup"
 	"github.com/dingding229/ZFrp/backend/internal/config"
+	"github.com/dingding229/ZFrp/backend/internal/configimport"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/frpc"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
@@ -198,7 +199,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, s
 		return nil, nil, nil, err
 	}
 
-	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov}, nil
+	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov, configimport.New(db, fs, fc, tu, au)}, nil
 }
 
 func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h http.Handler, modules []httpapi.Module, log *slog.Logger) error {
