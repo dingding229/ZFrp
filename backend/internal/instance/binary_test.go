@@ -24,20 +24,32 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
 // 在隔离的 Linux 测试容器中运行：先构建 ./cmd/zfrp 到临时路径，再用
-// ZFRP_O2_E2E_BINARY=<binary> go test -count=1 -run ^TestO2Binaries$ ./internal/instance。
+// ZFRP_E2E_BINARY=<binary> go test -count=1 -run ^TestE2EO2$ ./internal/instance。
 // 只启动本测试的子进程和回环端口；面板及 agent 都使用发布用的 CLI 入口。
-func TestO2Binaries(t *testing.T) {
-	bin := os.Getenv("ZFRP_O2_E2E_BINARY")
+func TestE2EO2(t *testing.T) {
+	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
-		t.Skip("设置 ZFRP_O2_E2E_BINARY 运行进程级联调")
+		t.Skip("设置 ZFRP_E2E_BINARY 运行进程级联调")
 	}
 	b := &binarySite{t: t, bin: bin, panelDir: t.TempDir(), serverDir: t.TempDir(), clientDir: t.TempDir()}
+	// 复用 Go 测试使用的官方安装包缓存；每个 agent 仍校验自己的安装目录。
+	asset := frptest.Asset(t)
+	for _, dir := range []string{b.serverDir, b.clientDir} {
+		versions, err := frpbin.New(filepath.Join(dir, "versions"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := versions.Ensure(t.Context(), asset, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
 	b.addr = fmt.Sprintf("127.0.0.1:%d", frptest.Port(t))
 	jar, _ := cookiejar.New(nil)
 	b.http = &http.Client{Jar: jar, Timeout: 3 * time.Second}
@@ -86,7 +98,9 @@ func TestO2Binaries(t *testing.T) {
 	b.synced(clientID)
 	t.Log("断网补发成功；面板停机时 SIGKILL 后重启 agent，frpc 已重新登录，面板重启后双方重新对账")
 
-	// 扣住真实 agent 已执行且写入本地日志的结果，确认吊销后连接断开、面板不接收该结果。
+	// 扣住真实 agent 已持久化的结果。吊销会关闭面板一端，因此放行时该帧没有到达面板；
+	// 这里只验证断连与新凭证重放。已到达面板的旧消息由 node 的 TestRevokedReplyRejected、
+	// TestOldCredentialCannotWriteAfterFenceTimeout 及本包 TestCancelledHandlerWritesNothing 覆盖。
 	held := relay.holdResult()
 	b.call("POST", "/instances/"+clientID+"/control", obj{"action": "restart"}, 202)
 	var cmd string
@@ -111,7 +125,7 @@ func TestO2Binaries(t *testing.T) {
 	device = b.agent(b.clientDir, relay.URL, b.code(obj{"node_id": clientNode}))
 	b.waitOnline(clientNode, true)
 	frptest.Eventually(t, "重新接入后重放已执行的结果", func() bool { return b.commandStatus(cmd) == "succeeded" })
-	t.Log("吊销阻止旧连接的成功结果；通过新凭证重新接入后，真实 agent 重发已持久化的结果")
+	t.Log("吊销断开旧结果的传输；通过新凭证重新接入后，真实 agent 重发已持久化的结果")
 
 	b.call("DELETE", "/frpc/"+clientID, nil, 202)
 	frptest.Eventually(t, "在线删除后移除记录和目录", func() bool {
