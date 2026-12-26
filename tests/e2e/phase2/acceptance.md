@@ -11,7 +11,7 @@
 | S3 流量与跨日 | 通过（真实程序及模块） | `422fcb3` 的 `TestE2ES3Traffic` 实际 TCP/HTTP 字节比对、跨日、断线补报、面板重启及 agent 强杀输出 PASS；累计与乱序等另由 stats 模块测试覆盖。 |
 | S4a 三种通知、重试、抖动、恢复与 SSRF | 通过（模块集成） | `422fcb3` 的 `TestRealTransportsAndPersistentRetry` 用本地 SMTP/Telegram/Webhook 模拟接收端，`TestDebounceRecoveryRestart` 与 `TestPrivateTargets` 输出 PASS。 |
 | G3 新页面操作及实时更新 | 未验证 | `browser-phase2` 在 `422fcb3` 的 1440/768/360 实测页面及选项卡鼠标点击、无横向溢出通过；日志、告警与版本页 tab 缺少无障碍语义，详见 issues。`browser-monitor`（`422fcb3`）在三种宽度实际操作日志暂停/继续、过滤/历史、流量维度、告警规则弹窗、版本任务及页面发起备份；升级进度与回退原因的页面实场展示仍未验证。 |
-| S4b 错误备份、崩溃恢复和新面板接管 | 部分通过 | `422fcb3` 的 `TestE2EStage3Restore`、`TestRestoreCrashRecovery` 等 PASS，测试层级为真实面板/agent 程序及模块；`migration` 在真实 `d3f1553` 初始化数据库并写入设置后替换成 `422fcb3` 面板，校验账号、设置和成功登记的自动迁移前备份，退出码 0；恢复至全新面板后持续管理设备还需单独验证。 |
+| S4b 错误备份、崩溃恢复和新面板接管 | 部分通过 | `422fcb3` 的 `TestE2EStage3Restore`、`TestRestoreCrashRecovery` 等 PASS，测试层级为真实面板/agent 程序及模块；`migration` 在真实 `d3f1553` 初始化数据库并写入设置后替换成 `422fcb3` 面板，校验账号、设置和成功登记的自动迁移前备份，退出码 0；`portable-isolated` 在恢复前隔离设备，恢复后接通网络，五台设备 22 秒内重新上线，真实管理命令与 TCP 流量通过；非隔离时确认最长约 15 分钟重连问题，详见 issues。 |
 | G4 多宽度、无障碍 | 未通过 | `browser-phase2` 发现日志、告警与版本页标签没有角色或焦点属性，见 issues；主导航全部页面鼠标操作在 1440/768/360 无横向溢出（`browser-phase2`，驱动 `1f441c3`）；完整辅助技术检查未完成。 |
 | 总览、系统信息与实时更新 | 部分通过（旧基线） | `TestE2EStage3Restore` 在 `422fcb3` 核对真实实例、隧道和总览；`browser-phase2` 在真实面板上验证 WebSocket 人为断开后重连、API 创建备份后页面无需刷新出现、注销后连接关闭。`overview` 在 `422fcb3` 的独立五 agent 环境核对节点计数、空实例和系统信息，退出码 0。 |
 | 配置导入 | 通过 | `browser-import`（`422fcb3`，驱动 `d9a1c48`）真实 frps/frpc 预览、默认停止、手动启动、TCP 流量及预览页端口冲突提示均通过，退出码 0，项目资源清理完成；桌面 1440px。 |
