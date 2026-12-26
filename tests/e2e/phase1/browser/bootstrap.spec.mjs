@@ -82,7 +82,8 @@ test('fresh setup, two-factor login and session return without secret leakage', 
     await page.getByRole('button', { name: '登录', exact: true }).click()
     await page.locator('#login-totp').fill(recovery)
     await page.getByRole('button', { name: '验证并登录' }).click()
-    await expect(page).toHaveURL(/\/tunnels(?:[?#]|$)/)
+    await expect.poll(() => new URL(page.url()).pathname).toBe('/tunnels')
+    expect(await page.evaluate(async () => (await fetch('/api/v1/auth/me')).status)).toBe(200)
     await fits(page)
     if (process.env.E2E_FULL === '1') { console.log('browser: starting device flow'); await fullFlow(page, context, secrets) }
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage }, url: location.href }))
@@ -93,7 +94,7 @@ test('fresh setup, two-factor login and session return without secret leakage', 
   } catch (error) {
     const sanitize = value => secrets.reduce((text, secret) => text.split(secret).join('[redacted]'), value)
     console.log('browser diagnostic URL:', sanitize(page.url()))
-    console.log('browser diagnostic body:', sanitize((await page.locator('body').innerText().catch(() => '')).slice(0, 3000)))
+    console.log('browser diagnostic headings:', sanitize((await page.locator('h1, h2, h3').allInnerTexts()).join(' | ')))
     console.log('browser diagnostic errors:', sanitize(visible.slice(-10).join(' | ')))
     throw error
   } finally {
