@@ -52,39 +52,14 @@ export async function listImportFrps(): Promise<ImportFrpsItem[]> {
   return data.items
 }
 
-export async function previewConfigImport(
-  body: ConfigImportRequest,
+async function runWithRejectedIssues<T>(
+  exec: () => Promise<{ data?: T; error?: unknown; response: Response }>,
   signal?: AbortSignal,
-): Promise<ConfigImportPreview> {
-  try {
-    return await unwrap(
-      api.POST('/config-import/preview', {
-        body,
-        signal,
-      }),
-    )
-  } catch (err) {
-    if (signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError')
-    }
-    throw err
-  }
-}
-
-export async function confirmConfigImport(
-  body: ConfigImportRequest & { node_id: string },
-  signal?: AbortSignal,
-): Promise<ConfigImportCreated> {
-  type ConfirmBody = NonNullable<
-    operations['confirmConfigImport']['requestBody']
-  >['content']['application/json']
+): Promise<T> {
   let capturedIssues: ConfigImportIssue[] = []
 
   const requestPromise = (async () => {
-    const res = await api.POST('/config-import/confirm', {
-      body: body as unknown as ConfirmBody,
-      signal,
-    })
+    const res = await exec()
     const errBody = res.error as Partial<Schemas['ConfigImportRejected']> | undefined
     if (errBody?.error && 'issues' in errBody.error && Array.isArray(errBody.error.issues)) {
       capturedIssues = errBody.error.issues
@@ -95,9 +70,43 @@ export async function confirmConfigImport(
   try {
     return await unwrap(requestPromise)
   } catch (err) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     if (err instanceof ApiError && capturedIssues.length > 0) {
       throw new ConfigImportRejectedError(err, capturedIssues)
     }
     throw err
   }
+}
+
+export async function previewConfigImport(
+  body: ConfigImportRequest,
+  signal?: AbortSignal,
+): Promise<ConfigImportPreview> {
+  return runWithRejectedIssues(
+    () =>
+      api.POST('/config-import/preview', {
+        body,
+        signal,
+      }),
+    signal,
+  )
+}
+
+export async function confirmConfigImport(
+  body: ConfigImportRequest & { node_id: string },
+  signal?: AbortSignal,
+): Promise<ConfigImportCreated> {
+  type ConfirmBody = NonNullable<
+    operations['confirmConfigImport']['requestBody']
+  >['content']['application/json']
+  return runWithRejectedIssues(
+    () =>
+      api.POST('/config-import/confirm', {
+        body: body as unknown as ConfirmBody,
+        signal,
+      }),
+    signal,
+  )
 }

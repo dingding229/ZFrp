@@ -36,6 +36,7 @@ function createMockServer() {
   const state = {
     previewCalls: [],
     previewDelayByNode: {},
+    previewForce422: false,
     confirmMode: 'ok',
     confirmPayloads: [],
     nodes: [
@@ -144,6 +145,23 @@ function createMockServer() {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         state.previewCalls.push(body)
+        if (state.previewForce422) {
+          return json(res, 422, {
+            error: {
+              code: 'validation_failed',
+              message: 'TOML 结构超过限制',
+              request_id: `req_422_${Date.now()}`,
+              issues: [
+                {
+                  severity: 'error',
+                  code: 'toml_structure_limit',
+                  message: 'TOML 键与表头总数超出 4096 上限，请拆分为多份配置分批导入',
+                  line: 88,
+                },
+              ],
+            },
+          })
+        }
         const isFrps = body.kind === 'frps' || String(body.content || '').includes('bindPort')
         const delayMs = state.previewDelayByNode[body.node_id] || 0
 
@@ -152,7 +170,7 @@ function createMockServer() {
         const sshPort = sshEdit?.remote_port ?? 6022
         const sshName = sshEdit?.name || 'ssh'
         const sshSelected = Boolean(sshEdit)
-        const hasConflict = sshSelected && sshPort === 6022
+        const hasConflict = !isFrps && sshSelected && sshPort === 6022
 
         const payload = {
           kind: isFrps ? 'frps' : 'frpc',
@@ -318,7 +336,19 @@ async function main() {
       'remotePort = 6022',
     ].join('\n')
 
+    // 预览返回 422（结构超限）：回到内容输入处展示 error.issues 中文原因，保留用户已填内容
+    state.previewForce422 = true
     await page.locator('#import-raw-textarea').fill(secretConfig)
+    await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await page.getByText('TOML 键与表头总数超出 4096 上限，请拆分为多份配置分批导入').waitFor()
+    await page.getByText('[第 88 行]').waitFor()
+    assert.equal(
+      await page.locator('#import-raw-textarea').inputValue(),
+      secretConfig,
+      'preview 422 must preserve raw config content',
+    )
+    state.previewForce422 = false
+
     await page.getByRole('button', { name: '取消' }).click()
     await page.getByText('确认放弃未提交的配置？').waitFor()
     await page.getByRole('button', { name: '继续编辑' }).click()
@@ -404,15 +434,14 @@ async function main() {
     await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "ssh"\nremotePort = 6022')
     await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
 
-    // 触发慢请求 (node_frps_1: 450ms) 后快速切到快请求 (node_frpc_1: 0ms)，慢响应绝不能覆盖新预览结果
-    state.previewDelayByNode = { node_frps_1: 450 }
+    // 触发慢请求 (node_frps_1: 800ms) 后快速切到快请求 (node_frpc_1: 0ms)，慢响应绝不能覆盖新预览结果
+    state.previewDelayByNode = { node_frps_1: 800 }
     await desktopPage.locator('#import-node-select').click()
     await desktopPage.locator('.n-base-select-option', { hasText: 'gw-hk-01' }).click()
-    await desktopPage.waitForTimeout(300) // 等防抖发出 node_frps_1（此时处于 previewLoading 中，用 force 立即切换设备）
-    await desktopPage.locator('#import-node-select').click({ force: true })
+    await desktopPage.waitForTimeout(300) // 等防抖发出 node_frps_1（仍在途）
+    await desktopPage.locator('#import-node-select').click()
     await desktopPage.locator('.n-base-select-option', { hasText: 'edge-bj-01' }).click()
-    await desktopPage.waitForTimeout(350) // node_frpc_1 返回
-    await desktopPage.waitForTimeout(350) // 等慢请求落地确认未覆盖
+    await desktopPage.waitForTimeout(950) // 等 node_frpc_1 完成且超过 node_frps_1 返回时刻，验证旧响应未覆盖
     await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
     const instanceDesc = await desktopPage.locator('.n-drawer').textContent()
     assert.ok(instanceDesc?.includes('imported-node_frpc_1'), 'stale slow preview must NOT overwrite newer node_frpc_1 preview')
@@ -423,6 +452,7 @@ async function main() {
     assert.equal(await desktopPage.getByRole('button', { name: /下一步：确认导入/ }).isDisabled(), false)
 
     // 切到 frps 流程并验证深色模式下打开无溢出/报错
+    state.previewDelayByNode = {}
     await desktopPage.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
     await desktopPage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
     await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
@@ -432,7 +462,13 @@ async function main() {
     await desktopPage.locator('.n-base-select-option', { hasText: 'gw-hk-01' }).click()
     await desktopPage.locator('#import-public-host').fill('203.0.113.88')
     await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
-    await desktopPage.getByRole('button', { name: /下一步：确认导入/ }).click()
+    const nextConfirmBtn = desktopPage.getByRole('button', { name: /下一步：确认导入/ })
+    await desktopPage.waitForFunction(() => {
+      const btns = [...document.querySelectorAll('button')]
+      const target = btns.find((b) => b.textContent?.includes('下一步：确认导入'))
+      return Boolean(target && !target.disabled)
+    })
+    await nextConfirmBtn.click()
     await desktopPage.getByText('关于 token 被更换的影响').waitFor()
     await desktopPage.getByText('我已确认：导入后实例为停止状态').click()
     await desktopPage.getByRole('button', { name: '确认并执行导入' }).click()

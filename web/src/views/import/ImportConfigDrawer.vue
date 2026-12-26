@@ -36,9 +36,11 @@ import {
 } from 'naive-ui'
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ApiError } from '@/api/client'
 import { ConfirmDialog, ErrorAlert } from '@/components'
 import { useViewport } from '@/composables/useViewport'
 import {
+  ConfigImportRejectedError,
   confirmConfigImport,
   listImportFrps,
   listImportNodes,
@@ -103,6 +105,7 @@ const frpsList = ref<ImportFrpsItem[]>([])
 // 预览状态
 const previewLoading = ref(false)
 const previewError = ref<unknown>(null)
+const previewRejectedIssues = ref<ConfigImportIssue[]>([])
 const previewData = ref<ConfigImportPreview | null>(null)
 
 // 定位状态
@@ -127,8 +130,10 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
   onStart: () => {
     previewLoading.value = true
     previewError.value = null
+    previewRejectedIssues.value = []
   },
   onSuccess: (res) => {
+    previewRejectedIssues.value = []
     previewData.value = res
     if (res.kind === 'frps' && !draft.publicHost) {
       const parsedHost = res.instance?.fields?.public_host
@@ -142,6 +147,17 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
   },
   onError: (err) => {
     previewError.value = err
+    if (err instanceof ConfigImportRejectedError) {
+      previewRejectedIssues.value = err.issues
+    }
+    const is422 =
+      (err instanceof ConfigImportRejectedError || err instanceof ApiError) &&
+      err.status === 422
+    if (is422) {
+      // 预览 422（例如 TOML 结构超限）：保留全部已填内容并回到内容输入处展示原因
+      previewData.value = null
+      draft.step = 1
+    }
   },
   onSettled: () => {
     previewLoading.value = false
@@ -315,6 +331,8 @@ async function handleFileSelect(event: Event) {
     draft.fileName = file.name
     draft.fileSizeBytes = file.size
     draft.rawText = text
+    previewError.value = null
+    previewRejectedIssues.value = []
     previewData.value = null
     draft.itemEdits = {}
   } catch {
@@ -324,6 +342,8 @@ async function handleFileSelect(event: Event) {
 
 function handleTextChange(val: string) {
   fileReadError.value = ''
+  previewError.value = null
+  previewRejectedIssues.value = []
   draft.rawText = val
   if (!val) {
     draft.fileName = ''
@@ -340,6 +360,7 @@ function clearRawInput() {
   fileReadError.value = ''
   previewData.value = null
   previewError.value = null
+  previewRejectedIssues.value = []
   draft.itemEdits = {}
 }
 
@@ -532,6 +553,7 @@ function clearSecrets() {
   fileReadError.value = ''
   previewLoading.value = false
   previewError.value = null
+  previewRejectedIssues.value = []
   previewData.value = null
   highlightedLine.value = null
   highlightedEntryIndex.value = null
@@ -738,6 +760,25 @@ defineExpose({
 
           <NAlert v-if="fileReadError" type="error">{{ fileReadError }}</NAlert>
 
+          <ErrorAlert
+            v-if="previewError && previewRejectedIssues.length === 0"
+            :error="previewError"
+            title="配置内容未能通过预扫描"
+          />
+
+          <NAlert
+            v-if="previewRejectedIssues.length > 0"
+            type="error"
+            title="配置内容超出限制或存在结构错误（已保留您的输入）"
+          >
+            <ul class="risk-list">
+              <li v-for="(issue, idx) in previewRejectedIssues" :key="`prev-iss-${idx}`">
+                <span v-if="issue.line" class="mono">[第 {{ issue.line }} 行]</span>
+                {{ issue.message }}
+              </li>
+            </ul>
+          </NAlert>
+
           <div class="import-footer">
             <NButton @click="handleDrawerUpdateShow(false)">取消</NButton>
             <NButton type="primary" :disabled="!textValidation.ok" @click="goNextFromStep1">
@@ -754,20 +795,25 @@ defineExpose({
           <ErrorAlert :error="resourcesError" retryable @retry="loadPanelResources" />
           <ErrorAlert :error="previewError" />
 
-          <NAlert v-if="previewData?.kind || previewData?.format" type="info">
-            已识别为
-            <strong>{{ previewData.kind ?? resolvedKind }}</strong>
-            （格式：<span class="mono">{{ (previewData.format || draft.format).toUpperCase() }}</span>）
-            <template v-if="previewData.instance?.source_server?.host">
-              · 原配置服务端：
-              <span class="mono">
-                {{ previewData.instance.source_server.host }}:{{ previewData.instance.source_server.port ?? '' }}
-              </span>
+          <NAlert v-if="previewData?.kind || previewData?.format || previewLoading" type="info">
+            <template v-if="previewData?.kind || previewData?.format">
+              已识别为
+              <strong>{{ previewData.kind ?? resolvedKind }}</strong>
+              （格式：<span class="mono">{{ (previewData.format || draft.format).toUpperCase() }}</span>）
+              <template v-if="previewData.instance?.source_server?.host">
+                · 原配置服务端：
+                <span class="mono">
+                  {{ previewData.instance.source_server.host }}:{{ previewData.instance.source_server.port ?? '' }}
+                </span>
+              </template>
+              。每次调整以下选项都会自动合并请求并刷新预览结果。
             </template>
-            。每次调整以下选项都会自动合并请求并刷新预览结果。
+            <template v-else>
+              正在解析配置并加载预览…
+            </template>
           </NAlert>
 
-          <NSpin :show="resourcesLoading || previewLoading">
+          <NSpin :show="resourcesLoading">
             <NForm label-placement="top" class="import-target-form">
               <NFormItem label="配置类型 / 格式覆盖" path="kind">
                 <div class="import-mode-grid">
