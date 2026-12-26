@@ -45,7 +45,7 @@ def seed():
     with c.open(urllib.request.Request(BASE + '/backups/' + backup['id'] + '/download'), timeout=20) as r:
         assert r.status == 200
         (work / 'portable.zfrpbak').write_bytes(r.read())
-    (work / 'portable.json').write_text(json.dumps({'nodes': [n['id'] for n in ns.values()], 'server': server['id'], 'client': fc['id'], 'tunnel': t['id']}))
+    (work / 'portable.json').write_text(json.dumps({'nodes': [n['id'] for n in ns.values()], 'server': server['id'], 'client': fc['id'], 'tunnel': t['id'], 'frpc_node': ns['frpc1']['id']}))
     print('PASS: old panel backup captured from managed agents and live TCP tunnel', flush=True)
 
 def restore():
@@ -69,10 +69,22 @@ def restore():
             return cc
     c = wait('restored panel login', old_login, 180)
     meta = json.loads((work / 'portable.json').read_text())
+    mode = sys.argv[2]
+    started = time.monotonic()
+    signal = 'reconnect' if mode == 'isolated' else 'restart-agent'
+    (work / (signal + '.request')).write_text('ready')
+    wait(signal + ' fixture acknowledgement', lambda: (work / (signal + '.ack')).exists(), 90)
+    seen = set()
     def online():
         found = expect(c, 'GET', '/nodes?page=1&page_size=100', 200)['items']
-        return len([x for x in found if x['id'] in meta['nodes'] and x['online']]) == 5
-    wait('existing identities reconnect to new panel', online, 180)
+        for node in found:
+            if node['id'] in meta['nodes'] and node['online'] and node['id'] not in seen:
+                seen.add(node['id'])
+                kind = 'restarted-frpc' if node['id'] == meta['frpc_node'] else 'other-agent'
+                print(f'ONLINE {kind} {time.monotonic()-started:.1f}s', flush=True)
+        return len(seen) == 5
+    wait('existing identities reconnect to new panel', online, 180 if mode == 'isolated' else 1100)
+    print(f'PASS: all five agents online after {time.monotonic()-started:.1f}s ({mode})', flush=True)
     wait('traffic after restore', traffic, 180)
     expect(c, 'POST', '/instances/' + meta['client'] + '/control', 202, {'action': 'restart'})
     wait('restored agent responds to command', lambda: (v if (v := expect(c, 'GET', '/instances/' + meta['client'], 200))['state'] == 'running' and v['sync']['status'] == 'synced' else None), 180)

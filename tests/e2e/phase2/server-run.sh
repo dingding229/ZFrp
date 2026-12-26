@@ -249,12 +249,12 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore ]]; then A+=(-f traffic.compose.yml); fi
-  if [[ $E2E_SUITE == portable-restore ]]; then A+=(-f restore.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then A+=(-f restore.compose.yml); fi
   if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
@@ -265,12 +265,55 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
-  if [[ $E2E_SUITE == portable-restore ]]; then
+  if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then
     run_bounded 90s "${A[@]}" up -d target
     run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py seed
     run_bounded 60s "${A[@]}" stop panel
+    network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
+    [[ -n $network && $network != *$'\n'* ]]
+    [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+    agent_ids=()
+    for service in frps1 frps2 frpc1 frpc2 frpc3; do
+      agent=$(timeout 10s "${A[@]}" ps -q "$service")
+      [[ -n $agent && $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+      agent_ids+=("$agent")
+      if [[ $E2E_SUITE == portable-isolated ]]; then run_bounded 20s docker network disconnect "$network" "$agent"; fi
+    done
     run_bounded 90s "${A[@]}" up -d panel2
-    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py restore
+    if [[ $E2E_SUITE == portable-wait ]]; then
+      deadline=$((SECONDS + 90))
+      for agent in "${agent_ids[@]}"; do
+        until timeout 10s docker logs "$agent" 2>&1 | grep -q '15m0s'; do
+          ((SECONDS < deadline)) || { echo 'Agent did not exhibit invalid-credential backoff' >&2; exit 1; }
+          sleep 2
+        done
+      done
+      mode=wait
+    else mode=isolated; fi
+    id=$(run_bounded 120s "${A[@]}" run -d --no-deps probe python -u /tests/restore_probe.py restore "$mode")
+    deadline=$((SECONDS + 1500)); parallel_checked=0
+    while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
+      ((SECONDS < deadline)) || { echo 'Portable restore timed out' >&2; exit 124; }
+      if [[ -f $E2E_WORK/reconnect.request && ! -f $E2E_WORK/reconnect.ack ]]; then
+        for agent in "${agent_ids[@]}"; do run_bounded 20s docker network connect "$network" "$agent"; done
+        echo ok > "$E2E_WORK/reconnect.ack"
+      fi
+      if [[ -f $E2E_WORK/restart-agent.request && ! -f $E2E_WORK/restart-agent.ack ]]; then
+        run_bounded 45s docker restart "${agent_ids[2]}" >/dev/null
+        echo ok > "$E2E_WORK/restart-agent.ack"
+      fi
+      if [[ $mode == wait && -f $E2E_WORK/restart-agent.ack && $parallel_checked == 0 ]]; then
+        run_bounded 120s docker run --rm --network none --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+          --cpus 0.2 --memory 256m --memory-swap 256m -v "$src:/src:ro" -v "$artifact:/artifacts:ro" \
+          -w /src/backend/internal/overview golang:1.27-alpine \
+          /artifacts/tests/github.com_dingding229_ZFrp_backend_internal_overview.test -test.v -test.run '^TestOverviewCountsAndCivilDay$' -test.timeout=90s
+        parallel_checked=1
+      fi
+      sleep 2
+    done
+    result=$(run_bounded 30s docker wait "$id")
+    timeout 30s docker logs "$id" || true
+    [[ $result == 0 ]] || { echo "Portable restore probe exited $result" >&2; exit 1; }
     exit 0
   fi
   if [[ $E2E_SUITE == overview ]]; then
