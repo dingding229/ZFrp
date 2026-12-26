@@ -203,10 +203,18 @@ const effectiveFrpcList = computed(() =>
 
 const frpcOptions = computed<SelectOption[]>(() =>
   effectiveFrpcList.value.map((c) => ({
-    label: `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
+    label: c.instance.deleting
+      ? `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name} · 正在删除，不可选用）`
+      : `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
     value: c.id,
+    disabled: Boolean(c.instance.deleting),
   })),
 )
+
+const selectedFrpc = computed(
+  () => effectiveFrpcList.value.find((c) => c.id === form.frpc_id) ?? null,
+)
+const selectedFrpcDeleting = computed(() => Boolean(selectedFrpc.value?.instance.deleting))
 
 const typeOptions = computed<SelectOption[]>(() =>
   TUNNEL_TYPES.map((t) => ({
@@ -468,12 +476,21 @@ async function loadFrpcList() {
     allFrpcList.value = res.items
     frpcLoaded.value = true
     if (!isEdit.value) {
-      const ids = new Set(res.items.map((c) => c.id))
-      if (!form.frpc_id || !ids.has(form.frpc_id)) {
-        if (props.defaultFrpcId && ids.has(props.defaultFrpcId)) {
+      const usable = res.items.filter((c) => !c.instance.deleting)
+      const usableIds = new Set(usable.map((c) => c.id))
+      if (props.defaultFrpcId && !usableIds.has(props.defaultFrpcId)) {
+        const hit = res.items.find((c) => c.id === props.defaultFrpcId)
+        if (hit?.instance.deleting) {
+          submitError.value = new Error(
+            `所属 frpc 连接「${hit.name}」正在删除中，无法为其新建隧道，请改选其他可用连接`,
+          )
+        }
+      }
+      if (!form.frpc_id || !usableIds.has(form.frpc_id)) {
+        if (props.defaultFrpcId && usableIds.has(props.defaultFrpcId)) {
           form.frpc_id = props.defaultFrpcId
         } else {
-          form.frpc_id = res.items[0]?.id ?? ''
+          form.frpc_id = usable[0]?.id ?? ''
         }
       }
     }
@@ -1213,6 +1230,11 @@ const crtKeyHalfFilled = computed(
 
 function validateBasicFields(): string | null {
   if (!isEdit.value && !form.frpc_id) return '请选择所属 frpc 连接'
+  if (selectedFrpcDeleting.value) {
+    return isEdit.value
+      ? '所属 frpc 连接正在删除中，无法保存修改或切换启停状态'
+      : '所选 frpc 连接正在删除中，不能为其新建隧道，请改选其他连接'
+  }
   if (!form.name.trim()) return '请填写隧道名称'
   if (!effectiveUsePlugin.value) {
     if (!form.local_port) {
@@ -1502,6 +1524,16 @@ async function handleSubmit(forceApplyToGroup = false) {
       void fetchLatestAndMerge(true)
       return
     }
+    if (err instanceof ApiError && err.code === 'deleting') {
+      const affectedIds = err.fields.map((f) => f.field).filter(Boolean)
+      const suffix = affectedIds.length > 0 ? `（涉及：${affectedIds.join('、')}）` : ''
+      submitError.value = new Error(
+        isEdit.value
+          ? `无法保存修改：涉及的 frpc 连接（含整组同步影响的组员）正在删除中，仅修改启停状态也会被拒绝；您的输入已保留${suffix}。`
+          : `无法创建隧道：所选 frpc 连接正在删除中，请改选其他可用连接；您的输入已保留${suffix}。`,
+      )
+      return
+    }
     if (err instanceof ApiError && err.code === 'lb_group_mismatch') {
       lbGroupMismatchPeers.value = err.fields.map((f) => ({
         id: f.field,
@@ -1554,6 +1586,14 @@ function goConnectFrps() {
           <span>请先在「设备」页面让一台内网设备连接到 frps 服务端，再为其新建隧道。</span>
           <NButton size="small" type="primary" secondary @click="goConnectFrps">去连接 frps</NButton>
         </div>
+      </NAlert>
+
+      <NAlert
+        v-if="selectedFrpcDeleting"
+        type="warning"
+        title="所属 frpc 连接正在删除中"
+      >
+        该 frpc 实例正在等待设备确认移除，期间不允许新建隧道、修改配置或切换启停状态（仍可在隧道列表执行删除）。
       </NAlert>
 
       <NAlert
@@ -1735,7 +1775,7 @@ function goConnectFrps() {
               v-model:value="form.frpc_id"
               :options="frpcOptions"
               :loading="frpcLoading"
-              :disabled="isEdit || busy"
+              :disabled="isEdit || formDisabled"
               placeholder="选择设备连接"
               filterable
             />
@@ -1747,7 +1787,7 @@ function goConnectFrps() {
             :validation-status="fieldErrors.type ? 'error' : undefined"
             :feedback="fieldErrors.type || (isEdit ? '创建后不可修改类型' : typeMeta.description)"
           >
-            <NSelect v-model:value="form.type" :options="typeOptions" :disabled="isEdit || busy" />
+            <NSelect v-model:value="form.type" :options="typeOptions" :disabled="isEdit || formDisabled" />
           </NFormItem>
         </div>
 

@@ -795,7 +795,12 @@ onUnmounted(() => {
     >
       <ul class="batch-fail-list">
         <li v-for="item in batchResult.failed" :key="item.id">
-          <span class="mono">{{ item.id }}</span>（{{ item.code }}）：{{ item.message }}
+          <span class="mono">{{ tunnels.find((t) => t.id === item.id)?.name || item.id }}</span>
+          （{{ item.code }}）：{{
+            item.code === 'deleting'
+              ? `${item.message}（所属 frpc 正在删除，不可批量启停；批量删除仍允许）`
+              : item.message
+          }}
         </li>
       </ul>
     </NAlert>
