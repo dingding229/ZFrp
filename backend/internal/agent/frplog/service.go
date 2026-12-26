@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -45,6 +46,7 @@ type Sender func(context.Context, protocol.Type, any) error
 
 type Service struct {
 	resolve          Resolver
+	writeIndex       func(string, index) error
 	poll             time.Duration
 	readFailureLimit time.Duration
 	files            sync.Map // resolved directory -> *fileState; unrelated instances never wait
@@ -54,7 +56,7 @@ type Service struct {
 }
 
 func New(resolve Resolver) *Service {
-	return &Service{resolve: resolve, poll: defaultPoll, readFailureLimit: 30 * time.Second, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
+	return &Service{resolve: resolve, writeIndex: saveIndex, poll: defaultPoll, readFailureLimit: 30 * time.Second, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
 }
 func randomEpoch() string { var b [12]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func invalid() *protocol.Error {
@@ -82,9 +84,36 @@ func (s *Service) source(ctx context.Context, id string) (Source, error) {
 }
 
 type fileState struct {
-	gate chan struct{}
-	idx  index
-	disk os.FileInfo
+	gate  chan struct{}
+	idx   index
+	disk  os.FileInfo
+	retry time.Time // nonzero only when disk capacity prevented persistence
+}
+
+func sameIndexFile(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (s *Service) persist(dir string, state *fileState, idx index, changed bool) error {
+	if !changed && state.retry.IsZero() || time.Now().Before(state.retry) {
+		return nil
+	}
+	if err := s.writeIndex(dir, idx); err != nil {
+		if !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+			return err
+		}
+		if state.retry.IsZero() {
+			slog.Warn("frp log generation index could not be persisted: storage full")
+		}
+		state.retry = time.Now().Add(5 * time.Second)
+	} else {
+		state.retry = time.Time{}
+	}
+	state.disk, _ = activeInfo(filepath.Join(dir, indexName))
+	return nil
 }
 
 func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (snapshot, error) {
@@ -99,7 +128,7 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 	}
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		state.idx = index{}
-		state.disk = nil
+		state.disk, state.retry = nil, time.Time{}
 		return snapshot{}, nil
 	} else if err != nil {
 		return snapshot{}, err
@@ -108,9 +137,11 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 	if err != nil {
 		return snapshot{}, err
 	}
-	if disk == nil || state.disk == nil || !os.SameFile(disk, state.disk) || disk.Size() != state.disk.Size() || !disk.ModTime().Equal(state.disk.ModTime()) {
+	if !sameIndexFile(disk, state.disk) {
 		state.idx = index{}
+		state.retry = time.Time{}
 	}
+	state.disk = disk
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return snapshot{}, err
@@ -167,20 +198,14 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 						}
 						return snapshot{}, e
 					}
-					if g.Length == 0 {
-						copyIdx := idx
-						copyIdx.Files = append([]generation(nil), idx.Files...)
-						copyIdx.Files[j] = active.generation
-						if e = saveIndex(dir, copyIdx); e != nil {
-							f.Close()
-							return snapshot{}, e
-						}
-					}
-					if g.Length == 0 {
-						state.disk, _ = activeInfo(filepath.Join(dir, indexName))
-					}
-					state.idx.Files[j] = active.generation
+					idx.Files = append([]generation(nil), idx.Files...)
+					idx.Files[j] = active.generation
 				}
+				if e = s.persist(dir, state, idx, g.Length == 0 && active.Length > 0); e != nil {
+					f.Close()
+					return snapshot{}, e
+				}
+				state.idx = idx
 				return snapshot{epoch: idx.Epoch, files: []*file{active}}, nil
 			}
 		}
@@ -200,11 +225,9 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 			out.close()
 			continue
 		}
-		if changed || fresh {
-			if err := saveIndex(dir, idx); err != nil {
-				out.close()
-				return snapshot{}, err
-			}
+		if err := s.persist(dir, state, idx, changed); err != nil {
+			out.close()
+			return snapshot{}, err
 		}
 		state.idx = idx
 		state.disk, _ = activeInfo(filepath.Join(dir, indexName))

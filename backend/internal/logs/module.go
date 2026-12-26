@@ -43,7 +43,8 @@ type Module struct {
 	wired        bool
 	running      int
 	history      chan struct{}
-	querying     map[string]struct{}
+	querying     map[string]chan struct{}
+	historyWait  chan struct{}
 	active       map[string]*stream
 	byID         map[string]*stream
 	unknown      map[string]time.Time
@@ -54,6 +55,7 @@ type Module struct {
 const (
 	maxStreams       = 128
 	callTimeout      = 5 * time.Second
+	queryWait        = 350 * time.Millisecond
 	maxChunkBytes    = 256 << 10
 	maxPendingBytes  = maxChunkBytes
 	maxPendingChunks = 16
@@ -75,7 +77,7 @@ type listener struct{ notify func(realtime.LogNotice) }
 var _ realtime.LogStreamer = (*Module)(nil)
 
 func New(d Deps) *Module {
-	return &Module{Deps: d, history: make(chan struct{}, 16), querying: make(map[string]struct{}), active: make(map[string]*stream), byID: make(map[string]*stream), unknown: make(map[string]time.Time), unknownSlots: make(chan struct{}, 8)}
+	return &Module{Deps: d, history: make(chan struct{}, 16), querying: make(map[string]chan struct{}), historyWait: make(chan struct{}, 16), active: make(map[string]*stream), byID: make(map[string]*stream), unknown: make(map[string]time.Time), unknownSlots: make(chan struct{}, 8)}
 }
 
 // WireGateway is called once by app before starting gateway or HTTP handling.
@@ -173,25 +175,65 @@ func validLevel(s string) bool {
 	}
 	return false
 }
+
+// A pending request waits briefly for the instance, without occupying an
+// active query slot. Keep pending requests globally bounded too.
+func (m *Module) acquireQuery(ctx context.Context, id string) (func(), error) {
+	var deadline *time.Timer
+	defer func() {
+		if deadline != nil {
+			deadline.Stop()
+			<-m.historyWait
+		}
+	}()
+	limited := func() error { return apierr.New(429, "rate_limited", "该实例的日志查询仍在进行") }
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		running := m.querying[id]
+		if running == nil {
+			done := make(chan struct{})
+			m.querying[id] = done
+			m.mu.Unlock()
+			return func() { m.mu.Lock(); delete(m.querying, id); close(done); m.mu.Unlock() }, nil
+		}
+		m.mu.Unlock()
+		if deadline == nil {
+			select {
+			case m.historyWait <- struct{}{}:
+				deadline = time.NewTimer(queryWait)
+			default:
+				return nil, limited()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, limited()
+		case <-running:
+		}
+	}
+}
+
 func (m *Module) query(w http.ResponseWriter, r *http.Request) error {
 	q, err := parseQuery(r)
 	if err != nil {
 		return err
 	}
+	release, err := m.acquireQuery(r.Context(), q.InstanceID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	select {
 	case m.history <- struct{}{}:
 		defer func() { <-m.history }()
 	default:
 		return apierr.New(429, "rate_limited", "查询过多")
 	}
-	m.mu.Lock()
-	if _, busy := m.querying[q.InstanceID]; busy {
-		m.mu.Unlock()
-		return apierr.New(429, "rate_limited", "该实例的日志查询仍在进行")
-	}
-	m.querying[q.InstanceID] = struct{}{}
-	m.mu.Unlock()
-	defer func() { m.mu.Lock(); delete(m.querying, q.InstanceID); m.mu.Unlock() }()
 	in, err := m.locate(r.Context(), q.InstanceID)
 	if err != nil {
 		return err

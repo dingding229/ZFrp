@@ -114,6 +114,27 @@ func (r *reverseReader) load() error {
 	r.lo, r.hi = lo, r.off
 	return nil
 }
+
+// lineAt reads only the timestamp/level prefix when an oversized row was
+// resumed mid-line. Charge it to the same budget; on exhaustion the iterator
+// still points at this row and can resume without losing it.
+func (r *reverseReader) lineAt(raw []byte) (rawLine, error) {
+	f := r.files[r.i]
+	size := r.tail - r.off
+	if r.resume {
+		n := min(int64(maxLine), size-1)
+		if n > r.read.left {
+			return rawLine{}, errScanBudget
+		}
+		raw = make([]byte, n)
+		if _, err := f.ReadAt(raw, r.off); err != nil {
+			return rawLine{}, err
+		}
+		r.read.left -= n
+	}
+	return rawLine{position{f.Number, r.off}, raw, size, r.resume || size > maxLine+1}, nil
+}
+
 func (r *reverseReader) next() (rawLine, error) {
 	var raw []byte
 	for r.i >= 0 {
@@ -122,7 +143,10 @@ func (r *reverseReader) next() (rawLine, error) {
 		}
 		if r.off == 0 {
 			if r.tail > 0 {
-				row := rawLine{position{r.files[r.i].Number, 0}, raw, r.tail, r.resume || r.tail > maxLine+1}
+				row, err := r.lineAt(raw)
+				if err != nil {
+					return rawLine{}, err
+				}
 				r.priorFile()
 				return row, nil
 			}
@@ -155,12 +179,15 @@ func (r *reverseReader) next() (rawLine, error) {
 		}
 		r.off = r.lo + int64(j)
 		if j > 0 {
-			end, oversize := r.tail, r.resume
-			r.tail, r.resume = 0, false
-			if end > 0 {
-				sz := end - r.off
-				return rawLine{position{r.files[r.i].Number, r.off}, raw, sz, oversize || sz > maxLine+1}, nil
+			if r.tail > 0 {
+				row, err := r.lineAt(raw)
+				if err != nil {
+					return rawLine{}, err
+				}
+				r.tail, r.resume = 0, false
+				return row, nil
 			}
+			r.tail, r.resume = 0, false
 		}
 	}
 	return rawLine{}, io.EOF
@@ -211,12 +238,12 @@ func seedContext(ctx context.Context, files []*file, before position, deadline t
 			text := string(terminalText(trimCR(row.raw)))
 			body := strings.TrimSpace(normalize(text[textBody(text):]))
 			if body != "" {
-				_, state.pending = replaceFields(body)
+				state.pending = assignments(body, nil)
 				state.sincePending = dist
 				pendingKnown = true
 			}
 		}
-		if !row.long && state.level == "" && len(row.raw) > 20 && (row.raw[0] < 32 || row.raw[0] >= '0' && row.raw[0] <= '9') {
+		if state.level == "" && len(row.raw) > 20 && (row.raw[0] < 32 || row.raw[0] >= '0' && row.raw[0] <= '9') {
 			levelTime(terminalText(row.raw), &state.level)
 			if state.level != "" {
 				state.sinceLevel = dist

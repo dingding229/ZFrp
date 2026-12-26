@@ -396,7 +396,57 @@ func TestHistoryCancelAndPerInstanceAdmission(t *testing.T) {
 		t.Fatal(err, w.Body.String())
 	}
 	cancel()
+	// Do not wait for the cancelled request's goroutine to release its slot.
+	// A replacement request should get the slot even if it has to queue.
+	replacement := make(chan error, 1)
+	go func() { replacement <- m.query(httptest.NewRecorder(), request(t.Context(), "first")) }()
+	r := take(t, g.calls)
+	if r.data.(protocol.LogsQuery).InstanceID != "first" {
+		t.Fatal(r)
+	}
+	r.reply <- answer{envelope: e}
+	if err = take(t, replacement); err != nil {
+		t.Fatal(err)
+	}
 	if err = take(t, done); err == nil {
 		t.Fatal("cancellation did not reach gateway call")
 	}
+}
+
+func TestHistoryQueueWaitsAndHonorsRequestCancellation(t *testing.T) {
+	m, _ := fixture(t)
+	release, err := m.acquireQuery(t.Context(), "instance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queued := make(chan error, 1)
+	go func() {
+		r, err := m.acquireQuery(ctx, "instance")
+		if r != nil {
+			r()
+		}
+		queued <- err
+	}()
+	limit := time.Now().Add(time.Second)
+	for len(m.historyWait) == 0 && time.Now().Before(limit) {
+		select {
+		case err := <-queued:
+			t.Fatalf("did not wait: %v", err)
+		default:
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(m.historyWait) != 1 {
+		t.Fatal("did not observe queued query")
+	}
+	cancel()
+	if err := take(t, queued); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if len(m.historyWait) != 0 {
+		t.Fatal("waiting slot leaked")
+	}
+	release()
 }
