@@ -39,6 +39,7 @@ const consecutivePollFailures = ref(0)
 const lastUpdatedAt = ref<string | null>(null)
 
 const LIST_REQUEST_TIMEOUT_MS = 15_000
+const SINGLE_REQUEST_TIMEOUT_MS = 10_000
 
 let listFetchSeq = 0
 let listAbortCtrl: AbortController | null = null
@@ -146,10 +147,13 @@ async function refreshSingleJob(jobId: string) {
   inFlightSingle.add(jobId)
   const startEpoch = listEpoch
   refreshingId.value = jobId
+  const controller = new AbortController()
+  const timeoutTimer = setTimeout(() => controller.abort(), SINGLE_REQUEST_TIMEOUT_MS)
   try {
     const updated = await unwrap(
       api.GET('/upgrades/{id}', {
         params: { path: { id: jobId } },
+        signal: controller.signal,
       }),
     )
     if (listEpoch !== startEpoch || isUnmounted) return
@@ -164,12 +168,17 @@ async function refreshSingleJob(jobId: string) {
   } catch (err) {
     if (!isUnmounted) error.value = err
   } finally {
+    clearTimeout(timeoutTimer)
     inFlightSingle.delete(jobId)
     if (refreshingId.value === jobId) {
       refreshingId.value = null
     }
-    if (!isUnmounted && queuedSingle.delete(jobId) && listEpoch === startEpoch) {
-      void refreshSingleJob(jobId)
+    if (!isUnmounted && queuedSingle.delete(jobId)) {
+      if (listEpoch === startEpoch) {
+        void refreshSingleJob(jobId)
+      } else {
+        void fetchJobs(true, true)
+      }
     }
   }
 }

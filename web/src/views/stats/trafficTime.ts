@@ -89,7 +89,15 @@ export function startOfCalendarDayInZoneMs(
     const p = getDatePartsInZone(guess, timeZone)
     const shownUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
     const diff = shownUtc - targetUtc
-    if (diff === 0) return guess
+    if (diff === 0) {
+      // 夏令时回拨发生在午夜时存在两个 00:00，检查前一小时是否仍处于同一自然日的 00:00
+      const earlier = guess - 3_600_000
+      const ep = getDatePartsInZone(earlier, timeZone)
+      if (ep.year === y && ep.month === m && ep.day === d && ep.hour === 0 && ep.minute === 0) {
+        return earlier
+      }
+      return guess
+    }
     const nextGuess = guess - diff
     // 在午夜切换夏令时的时区（如 Africa/Cairo），00:00 不存在时迭代会在前后两小时震荡，不收敛时取较晚候选值
     if (i > 0 && nextGuess === prevGuess) {

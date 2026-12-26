@@ -48,6 +48,7 @@ const MAX_LINES_OPTIONS: SelectOption[] = [
 ]
 
 const SUB_CONFIRM_TIMEOUT_MS = 10_000
+const HISTORY_REQUEST_TIMEOUT_MS = 15_000
 
 const route = useRoute()
 const router = useRouter()
@@ -78,11 +79,18 @@ let subConfirmTimer: ReturnType<typeof setTimeout> | null = null
 let initialQueryHandled = false
 let unmounted = false
 
+interface HistoryRequestControllerEntry {
+  controller: AbortController
+  timedOut: boolean
+  abortedBySession: boolean
+}
+
 // 100ms 高频实时块批处理缓冲（按 sessionId 隔离）
 let pendingRawChunks: Array<{ sessionId: number; chunk: SessionLogChunk }> = []
 let overflowDroppedCount = 0
 let flushTimer: ReturnType<typeof setTimeout> | null = null
-const activeControllers = new Map<number, AbortController>()
+const activeControllers = new Map<string, HistoryRequestControllerEntry>()
+const makeControllerKey = (sessionId: number, requestId: number) => `${sessionId}:${requestId}`
 
 const sessionState = shallowRef<LogSessionState>(
   createLogSession({
@@ -153,6 +161,7 @@ const truncatedAtTop = computed(() => sessionState.value.truncatedAtTop)
 const nextCursor = computed(() => sessionState.value.nextCursor)
 const loadingLogs = computed(() => sessionState.value.loadingLogs)
 const loadingMore = computed(() => sessionState.value.loadingMore)
+const tailGapWarning = computed(() => sessionState.value.tailGapWarning)
 const displayItems = computed<LogDisplayItem[]>(() => sessionState.value.displayItems)
 
 const lineCount = computed(
@@ -205,10 +214,20 @@ function armSubConfirmTimer(sid: number) {
 }
 
 function abortAllRequests() {
-  for (const controller of activeControllers.values()) {
-    controller.abort()
+  for (const entry of activeControllers.values()) {
+    entry.abortedBySession = true
+    entry.controller.abort()
   }
   activeControllers.clear()
+}
+
+function abortSingleRequest(sessionId: number, requestId: number) {
+  const key = makeControllerKey(sessionId, requestId)
+  const entry = activeControllers.get(key)
+  if (!entry) return
+  entry.abortedBySession = true
+  entry.controller.abort()
+  activeControllers.delete(key)
 }
 
 function clearPendingRawChunks() {
@@ -259,6 +278,9 @@ function flushPendingChunksForSession(targetSessionId: number) {
 function applyEffects(effects: LogSessionEffect[]) {
   for (const effect of effects) {
     switch (effect.type) {
+      case 'abort_request':
+        abortSingleRequest(effect.sessionId, effect.requestId)
+        break
       case 'abort_requests':
         abortAllRequests()
         break
@@ -337,8 +359,17 @@ async function executeHistoryFetch(
   const targetId = session.instanceId
   if (session.sessionId !== sessionId || !targetId || !session.nodeOnline) return
 
-  const controller = new AbortController()
-  activeControllers.set(requestId, controller)
+  const key = makeControllerKey(sessionId, requestId)
+  const entry: HistoryRequestControllerEntry = {
+    controller: new AbortController(),
+    timedOut: false,
+    abortedBySession: false,
+  }
+  activeControllers.set(key, entry)
+  const timeoutTimer = setTimeout(() => {
+    entry.timedOut = true
+    entry.controller.abort()
+  }, HISTORY_REQUEST_TIMEOUT_MS)
 
   try {
     const res = await unwrap(
@@ -355,11 +386,14 @@ async function executeHistoryFetch(
             q: session.keyword.trim() || undefined,
           },
         },
-        signal: controller.signal,
+        signal: entry.controller.signal,
       }),
     )
-    activeControllers.delete(requestId)
-    if (unmounted || controller.signal.aborted || sessionState.value.sessionId !== sessionId) {
+    clearTimeout(timeoutTimer)
+    if (activeControllers.get(key) === entry) {
+      activeControllers.delete(key)
+    }
+    if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) {
       return
     }
     flushPendingChunksForSession(sessionId)
@@ -375,16 +409,23 @@ async function executeHistoryFetch(
       nextCursor: res.next_cursor,
     })
   } catch (err) {
-    activeControllers.delete(requestId)
-    // unwrap 会将 AbortError 包装为 ApiError(request_timeout)，须优先核对 controller.signal.aborted 与会话编号
-    if (unmounted || controller.signal.aborted || sessionState.value.sessionId !== sessionId) {
+    clearTimeout(timeoutTimer)
+    if (activeControllers.get(key) === entry) {
+      activeControllers.delete(key)
+    }
+    // 主动切换会话/取消的请求直接丢弃；请求超时则转成当前请求的失败事件，释放补齐槽并保留缺口
+    if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) {
       return
     }
+    const isOffline = !entry.timedOut && err instanceof ApiError && err.code === 'node_offline'
+    const message = entry.timedOut
+      ? '历史日志请求超时（15 秒），请重试'
+      : err instanceof Error
+        ? err.message
+        : '加载日志失败'
     if (kind === 'initial' || kind === 'earlier') {
-      logsRawError.value = err
+      logsRawError.value = entry.timedOut ? new Error(message) : err
     }
-    const isOffline = err instanceof ApiError && err.code === 'node_offline'
-    const message = err instanceof Error ? err.message : '加载日志失败'
     dispatchEvent({
       type: 'history_failure',
       sessionId,
@@ -443,6 +484,10 @@ function clearDisplay() {
 
 function loadEarlierLogs() {
   dispatchEvent({ type: 'load_earlier', sessionId: sessionState.value.sessionId })
+}
+
+function retryGapFill() {
+  dispatchEvent({ type: 'retry_gap_fill', sessionId: sessionState.value.sessionId })
 }
 
 async function retrySubscription() {
@@ -769,6 +814,17 @@ onUnmounted(() => {
       <div class="sub-alert-row">
         <span>日志订阅失败：{{ subErrorDetail }}</span>
         <NButton size="small" type="error" secondary @click="retrySubscription">重试订阅</NButton>
+      </div>
+    </NAlert>
+
+    <NAlert
+      v-if="tailGapWarning && subState === 'subscribed' && tailGapWarning.includes('失败')"
+      type="warning"
+      class="truncated-alert"
+    >
+      <div class="sub-alert-row">
+        <span>{{ tailGapWarning }}</span>
+        <NButton size="small" type="warning" secondary @click="retryGapFill">重试补齐</NButton>
       </div>
     </NAlert>
 
