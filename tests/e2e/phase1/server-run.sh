@@ -110,7 +110,7 @@ if [[ $E2E_SUITE == typecheck ]]; then
     '
   exit 0
 fi
-if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security ]]; then
+if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security || $E2E_SUITE == backend-all ]]; then
   # The test process runs inside one named, label-checked, resource-limited
   # container; a timeout cannot leave children running on the host.
   run_bounded 1500s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \

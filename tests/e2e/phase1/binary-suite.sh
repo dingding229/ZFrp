@@ -10,6 +10,18 @@ run() {
   "$binary" -test.v -test.count=1 -test.timeout=20m -test.run "$pattern"
 }
 case "$E2E_SUITE" in
+  backend-all)
+    prefix_path=github.com/dingding229/ZFrp/backend/
+    while IFS= read -r pkg; do
+      [ -n "$pkg" ] || continue
+      rel=${pkg#"$prefix_path"}
+      [ "$rel" != "$pkg" ] || { echo "Unexpected package $pkg" >&2; exit 1; }
+      cd "/src/backend/$rel"
+      name=$(printf %s "$pkg" | tr / _)
+      echo "Running $pkg"
+      "/artifacts/tests/$name.test" -test.v -test.count=1 -test.timeout=20m
+    done < /artifacts/packages
+    ;;
   lifecycle)
     run agent/frpbin '.'
     run agent/supervisor '.'
