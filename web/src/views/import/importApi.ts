@@ -34,17 +34,25 @@ export class ConfigImportRejectedError extends Error {
 }
 
 export async function listImportNodes(): Promise<ImportNodeItem[]> {
-  const data = await unwrap(
-    api.GET('/nodes', {
-      params: {
-        query: {
-          page: 1,
-          page_size: 200,
+  const pageSize = 100
+  const allItems: ImportNodeItem[] = []
+  for (let page = 1; page <= 100; page += 1) {
+    const data = await unwrap(
+      api.GET('/nodes', {
+        params: {
+          query: {
+            page,
+            page_size: pageSize,
+          },
         },
-      },
-    }),
-  )
-  return data.items
+      }),
+    )
+    allItems.push(...data.items)
+    if (allItems.length >= data.total || data.items.length < pageSize) {
+      break
+    }
+  }
+  return allItems
 }
 
 export async function listImportFrps(): Promise<ImportFrpsItem[]> {

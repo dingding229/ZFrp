@@ -62,14 +62,16 @@ import {
   countBlockingIssues,
   createEmptyImportDraft,
   createPreviewCoordinator,
+  formatImportIssueMessage,
   formatNonSecretValue,
   groupImportIssues,
   hasUncommittedImportState,
   ISSUE_GROUP_META,
   ISSUE_GROUP_ORDER,
-  maskSensitiveConfigLine,
   MAX_IMPORT_BYTES,
+  supportsAutoRemotePort,
   validateImportConfigText,
+  validateSelectedEntryEdits,
   type ImportIssueGroupKey,
   type NormalizedImportIssue,
 } from './importLogic'
@@ -102,27 +104,34 @@ const resourcesError = ref<unknown>(null)
 const nodes = ref<ImportNodeItem[]>([])
 const frpsList = ref<ImportFrpsItem[]>([])
 
-// 预览状态
+// 预览状态（previewPending 在防抖等待和请求期间均为 true，防止抢先点下一步/提交）
+const previewPending = ref(false)
 const previewLoading = ref(false)
 const previewError = ref<unknown>(null)
 const previewRejectedIssues = ref<ConfigImportIssue[]>([])
 const previewData = ref<ConfigImportPreview | null>(null)
 
-// 定位状态
+// 定位状态（仅记录行号、字段名与条目索引，绝不渲染或留存原文片段）
 const highlightedLine = ref<number | null>(null)
+const highlightedField = ref('')
 const highlightedEntryIndex = ref<number | null>(null)
 
 // 确认提交状态
 const confirming = ref(false)
 const confirmResult = ref<ConfigImportCreated | null>(null)
 const confirmResolvedKind = ref<'frps' | 'frpc'>('frpc')
+const completedSkippedSummary = ref<{ unimportedCount: number; unimportedFields: string[] }>({
+  unimportedCount: 0,
+  unimportedFields: [],
+})
 const confirmRejectedError = ref<unknown>(null)
 const confirmRejectedIssues = ref<ConfigImportIssue[]>([])
 const confirmRejectedFields = ref<Array<{ field: string; message: string }>>([])
 const confirmUncertainMessage = ref('')
 
-// 关闭确认对话框
+// 关闭确认与结果待确认核对跳转弹窗
 const discardConfirmOpen = ref(false)
+const uncertainNavTarget = ref<'frps' | 'devices' | 'tunnels' | null>(null)
 
 const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigImportPreview>({
   delayMs: 250,
@@ -133,6 +142,7 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
     previewRejectedIssues.value = []
   },
   onSuccess: (res) => {
+    previewPending.value = false
     previewRejectedIssues.value = []
     previewData.value = res
     if (res.kind === 'frps' && !draft.publicHost) {
@@ -146,6 +156,7 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
     }
   },
   onError: (err) => {
+    previewPending.value = false
     previewError.value = err
     if (err instanceof ConfigImportRejectedError) {
       previewRejectedIssues.value = err.issues
@@ -154,8 +165,9 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
       (err instanceof ConfigImportRejectedError || err instanceof ApiError) &&
       err.status === 422
     if (is422) {
-      // 预览 422（例如 TOML 结构超限）：保留全部已填内容并回到内容输入处展示原因
+      // 预览 422（例如 TOML 结构超限）：作废旧预览与条目编辑，保留已填文本并回到第 1 步展示原因
       previewData.value = null
+      draft.itemEdits = {}
       draft.step = 1
     }
   },
@@ -191,6 +203,17 @@ const textValidation = computed(() =>
 const groupedIssues = computed(() => groupImportIssues(previewData.value?.issues))
 const blockingIssueCount = computed(() => countBlockingIssues(groupedIssues.value))
 
+// 第 1 步需展示的解析阻断问题（422 issues，或未能识别类型时来自预览诊断的非目标类错误）
+const step1ParseIssues = computed<ConfigImportIssue[]>(() => {
+  if (previewRejectedIssues.value.length > 0) {
+    return previewRejectedIssues.value
+  }
+  if (!previewData.value || previewData.value.kind) {
+    return []
+  }
+  return previewData.value.issues.filter((i) => i.severity === 'error' || i.severity === 'conflict')
+})
+
 const instanceFieldRows = computed(() =>
   buildPreviewFieldRows(previewData.value?.instance?.fields, previewData.value?.secrets_set),
 )
@@ -200,6 +223,54 @@ const proxyEntries = computed(() =>
 )
 const visitorEntries = computed(() =>
   (previewData.value?.tunnels ?? []).filter((item) => item.kind === 'visitor'),
+)
+const importableProxyCount = computed(() => proxyEntries.value.filter((e) => e.importable).length)
+const importableVisitorCount = computed(
+  () => visitorEntries.value.filter((e) => e.importable).length,
+)
+
+const entryEditErrors = computed(() => validateSelectedEntryEdits(draft, previewData.value))
+const hasEntryEditErrors = computed(() => Object.keys(entryEditErrors.value).length > 0)
+
+const currentSkippedSummary = computed(() => {
+  const entries = previewData.value?.tunnels ?? []
+  let unimportedCount = 0
+  for (const entry of entries) {
+    if (!entry.importable) {
+      unimportedCount += 1
+      continue
+    }
+    const edit = draft.itemEdits[entry.index]
+    const selected = edit?.selected ?? true
+    if (!selected) {
+      unimportedCount += 1
+    }
+  }
+
+  const fieldNames = new Set<string>()
+  for (const issue of [...groupedIssues.value.unsupported, ...groupedIssues.value.ignored]) {
+    const label = issue.field ? `${issue.field}（${issue.message}）` : issue.message
+    if (label) fieldNames.add(label)
+  }
+
+  return {
+    unimportedCount,
+    unimportedFields: [...fieldNames],
+  }
+})
+
+const hasTokenReplaced = computed(() =>
+  (previewData.value?.issues ?? []).some((i) => i.code === 'token_replaced'),
+)
+const hasTokenChanged = computed(() =>
+  (previewData.value?.issues ?? []).some((i) => i.code === 'token_changed'),
+)
+
+const confirmBlockingIssues = computed(() =>
+  confirmRejectedIssues.value.filter((i) => i.severity === 'error' || i.severity === 'conflict'),
+)
+const confirmNoticeIssues = computed(() =>
+  confirmRejectedIssues.value.filter((i) => i.severity !== 'error' && i.severity !== 'conflict'),
 )
 
 const nodeOptions = computed<SelectOption[]>(() => {
@@ -259,9 +330,7 @@ const frpsOptions = computed<SelectOption[]>(() => {
 })
 
 function isPortEditableEntry(entry: ConfigImportTunnelItem): boolean {
-  if (entry.kind === 'visitor') return true
-  const t = String(entry.fields?.type || '').toLowerCase()
-  return t === 'tcp' || t === 'udp'
+  return supportsAutoRemotePort(entry) || entry.kind === 'visitor'
 }
 
 function getEffectiveEntryState(entry: ConfigImportTunnelItem): {
@@ -270,7 +339,7 @@ function getEffectiveEntryState(entry: ConfigImportTunnelItem): {
   port: number | null
 } {
   const edit = draft.itemEdits[entry.index]
-  const rawName = typeof entry.fields?.name === 'string' ? entry.fields.name : `item-${entry.index}`
+  const rawName = typeof entry.fields?.name === 'string' ? entry.fields.name : ''
   const defaultPort =
     entry.kind === 'visitor'
       ? typeof entry.fields?.bind_port === 'number'
@@ -282,15 +351,33 @@ function getEffectiveEntryState(entry: ConfigImportTunnelItem): {
 
   return {
     selected: entry.importable ? (edit?.selected ?? true) : false,
-    name: edit?.name ?? rawName,
+    name: edit?.name !== undefined ? edit.name : rawName,
     port: edit?.port !== undefined ? edit.port : defaultPort,
   }
 }
 
-function schedulePreview(immediate = false) {
-  if (!textValidation.value.ok) return
+/**
+ * 原文变更或第 1 步改格式/类型时，统一作废在途预览并清除旧预览、条目修改与勾选状态。
+ */
+function invalidatePreviewState() {
+  previewCoordinator.reset()
+  previewPending.value = false
+  previewLoading.value = false
+  previewData.value = null
+  previewError.value = null
+  previewRejectedIssues.value = []
+  draft.itemEdits = {}
+  highlightedLine.value = null
+  highlightedField.value = ''
+  highlightedEntryIndex.value = null
+  draft.acknowledgedRisk = false
+}
+
+function schedulePreview(immediate = false): Promise<ConfigImportPreview | null> {
+  if (!textValidation.value.ok) return Promise.resolve(null)
+  previewPending.value = true
   const req = buildConfigImportRequest(draft, previewData.value)
-  void previewCoordinator.schedule(req, { immediate })
+  return previewCoordinator.schedule(req, { immediate })
 }
 
 async function loadPanelResources() {
@@ -313,6 +400,7 @@ function triggerFilePicker() {
 
 async function handleFileSelect(event: Event) {
   fileReadError.value = ''
+  invalidatePreviewState()
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
@@ -331,10 +419,6 @@ async function handleFileSelect(event: Event) {
     draft.fileName = file.name
     draft.fileSizeBytes = file.size
     draft.rawText = text
-    previewError.value = null
-    previewRejectedIssues.value = []
-    previewData.value = null
-    draft.itemEdits = {}
   } catch {
     fileReadError.value = '读取文件文本失败，请确认文件为 UTF-8 纯文本配置'
   }
@@ -342,8 +426,7 @@ async function handleFileSelect(event: Event) {
 
 function handleTextChange(val: string) {
   fileReadError.value = ''
-  previewError.value = null
-  previewRejectedIssues.value = []
+  invalidatePreviewState()
   draft.rawText = val
   if (!val) {
     draft.fileName = ''
@@ -358,10 +441,7 @@ function clearRawInput() {
   draft.fileName = ''
   draft.fileSizeBytes = 0
   fileReadError.value = ''
-  previewData.value = null
-  previewError.value = null
-  previewRejectedIssues.value = []
-  draft.itemEdits = {}
+  invalidatePreviewState()
 }
 
 function updateEntryEdit(
@@ -373,70 +453,57 @@ function updateEntryEdit(
     ...draft.itemEdits,
     [entry.index]: {
       selected: patch.selected ?? current.selected,
-      name: patch.name ?? current.name,
+      name: patch.name !== undefined ? patch.name : current.name,
       port: patch.port !== undefined ? patch.port : current.port,
     },
   }
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onFormatChange(val: string) {
   draft.format = val as ConfigImportFormat
+  invalidatePreviewState()
 }
 
 function onKindChange(val: string) {
   draft.kind = val as ConfigImportKind
+  invalidatePreviewState()
 }
 
 function onStep2FormatChange(val: string) {
   draft.format = val as ConfigImportFormat
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onStep2KindChange(val: string) {
   draft.kind = val as ConfigImportKind
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onNodeChange(val: string | null) {
   draft.nodeId = val
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onFrpsChange(val: string | null) {
   draft.frpsId = val
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onPublicHostChange(val: string) {
   draft.publicHost = val
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onInstanceNameChange(val: string) {
   draft.instanceName = val
-  schedulePreview(false)
+  void schedulePreview(false)
 }
 
 function onBindPortChange(val: number | null) {
   draft.bindPort = val
-  schedulePreview(false)
+  void schedulePreview(false)
 }
-
-const maskedConfigLines = computed(() => {
-  if (!draft.rawText) return []
-  return draft.rawText.split(/\r?\n/).map((line, idx) => ({
-    num: idx + 1,
-    text: maskSensitiveConfigLine(line),
-  }))
-})
-
-const lineSnippetRange = computed(() => {
-  if (!highlightedLine.value) return []
-  const start = Math.max(1, highlightedLine.value - 2)
-  const end = Math.min(maskedConfigLines.value.length, highlightedLine.value + 2)
-  return maskedConfigLines.value.slice(start - 1, end)
-})
 
 function findEntryTitleByIndex(index: number): string {
   const entry = previewData.value?.tunnels.find((t) => t.index === index)
@@ -447,14 +514,15 @@ function findEntryTitleByIndex(index: number): string {
 
 async function locateIssue(issue: NormalizedImportIssue) {
   highlightedLine.value = issue.line
+  highlightedField.value = issue.field
   highlightedEntryIndex.value = issue.index
   await nextTick()
   if (issue.index !== null) {
     const el = document.getElementById(`import-entry-${issue.index}`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  } else if (issue.line) {
-    const lineEl = document.getElementById('import-line-viewer')
-    lineEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  } else if (issue.line || issue.field) {
+    const locEl = document.getElementById('import-locate-banner')
+    locEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 }
 
@@ -471,31 +539,51 @@ const step2Valid = computed(() => {
   return true
 })
 
+const canProceedStep2 = computed(
+  () =>
+    step2Valid.value &&
+    Boolean(previewData.value?.kind) &&
+    !previewPending.value &&
+    !previewLoading.value &&
+    !previewError.value,
+)
+
 const canProceedStep3 = computed(() => {
-  if (!previewData.value || previewLoading.value) return false
-  if (!step2Valid.value) return false
-  if (blockingIssueCount.value > 0) return false
+  if (!previewData.value || previewPending.value || previewLoading.value || previewError.value) {
+    return false
+  }
+  if (!step2Valid.value || hasEntryEditErrors.value || blockingIssueCount.value > 0) {
+    return false
+  }
   return previewData.value.can_confirm
 })
 
-function goNextFromStep1() {
+const canSubmitConfirm = computed(
+  () =>
+    draft.acknowledgedRisk &&
+    !confirmUncertainMessage.value &&
+    !previewPending.value &&
+    !previewLoading.value &&
+    !previewError.value &&
+    !hasEntryEditErrors.value,
+)
+
+async function goNextFromStep1() {
   if (!textValidation.value.ok) {
     fileReadError.value = textValidation.value.error
     return
   }
-  draft.step = 2
-  if (nodes.value.length === 0 && frpsList.value.length === 0) {
-    void loadPanelResources()
+  const res = await schedulePreview(true)
+  // 第 1 步遇到语法/解析错误或未能识别配置类型时停留在第 1 步直接展示原因
+  if (!res || !res.kind) {
+    return
   }
-  schedulePreview(true)
+  draft.step = 2
 }
 
 function goNextFromStep2() {
-  if (!step2Valid.value) return
+  if (!canProceedStep2.value) return
   draft.step = 3
-  if (!previewData.value && !previewLoading.value) {
-    schedulePreview(true)
-  }
 }
 
 function goNextFromStep3() {
@@ -508,7 +596,7 @@ function goNextFromStep3() {
 }
 
 async function submitConfirm() {
-  if (!draft.acknowledgedRisk || confirming.value || !draft.nodeId) return
+  if (!canSubmitConfirm.value || confirming.value || !draft.nodeId) return
   confirming.value = true
   confirmRejectedError.value = null
   confirmRejectedIssues.value = []
@@ -521,11 +609,13 @@ async function submitConfirm() {
     node_id: draft.nodeId,
   }
   const kindBeforeReset = resolvedKind.value
+  const skippedBeforeReset = { ...currentSkippedSummary.value }
 
   try {
     const result = await confirmConfigImport(payload)
     confirmResult.value = result
     confirmResolvedKind.value = kindBeforeReset
+    completedSkippedSummary.value = skippedBeforeReset
     // 导入完成后立即清空配置原文与口令状态
     draft.rawText = ''
     draft.fileName = ''
@@ -548,22 +638,18 @@ async function submitConfirm() {
 }
 
 function clearSecrets() {
-  previewCoordinator.reset()
+  invalidatePreviewState()
   Object.assign(draft, createEmptyImportDraft(props.defaultEntry))
   fileReadError.value = ''
-  previewLoading.value = false
-  previewError.value = null
-  previewRejectedIssues.value = []
-  previewData.value = null
-  highlightedLine.value = null
-  highlightedEntryIndex.value = null
   confirming.value = false
   confirmResult.value = null
+  completedSkippedSummary.value = { unimportedCount: 0, unimportedFields: [] }
   confirmRejectedError.value = null
   confirmRejectedIssues.value = []
   confirmRejectedFields.value = []
   confirmUncertainMessage.value = ''
   discardConfirmOpen.value = false
+  uncertainNavTarget.value = null
 }
 
 function hasUncommitted(): boolean {
@@ -587,6 +673,31 @@ function handleDrawerUpdateShow(nextOpen: boolean) {
 function confirmDiscardAndClose() {
   clearSecrets()
   emit('update:show', false)
+}
+
+function requestUncertainListNav(target: 'frps' | 'devices' | 'tunnels') {
+  uncertainNavTarget.value = target
+}
+
+function openUncertainTargetInNewTab() {
+  if (!uncertainNavTarget.value) return
+  const target = uncertainNavTarget.value
+  const loc =
+    target === 'frps'
+      ? { name: 'frps' }
+      : target === 'devices'
+        ? { name: 'devices', query: { tab: 'frpc' } }
+        : { name: 'tunnels' }
+  const resolved = router.resolve(loc)
+  window.open(resolved.href, '_blank', 'noopener')
+  uncertainNavTarget.value = null
+}
+
+async function confirmClearAndNavigateUncertain() {
+  const target = uncertainNavTarget.value
+  if (!target) return
+  uncertainNavTarget.value = null
+  await navigateAfterImport(target)
 }
 
 async function navigateAfterImport(target: 'instance' | 'tunnels' | 'visitors' | 'frps' | 'devices') {
@@ -632,9 +743,7 @@ watch(
   (open) => {
     if (open) {
       draft.entry = props.defaultEntry
-      if (nodes.value.length === 0 && frpsList.value.length === 0) {
-        void loadPanelResources()
-      }
+      void loadPanelResources()
     }
   },
 )
@@ -761,27 +870,33 @@ defineExpose({
           <NAlert v-if="fileReadError" type="error">{{ fileReadError }}</NAlert>
 
           <ErrorAlert
-            v-if="previewError && previewRejectedIssues.length === 0"
+            v-if="previewError && step1ParseIssues.length === 0"
             :error="previewError"
             title="配置内容未能通过预扫描"
           />
 
           <NAlert
-            v-if="previewRejectedIssues.length > 0"
+            v-if="step1ParseIssues.length > 0"
             type="error"
-            title="配置内容超出限制或存在结构错误（已保留您的输入）"
+            title="配置解析存在以下错误（已保留您填写的内容）"
           >
             <ul class="risk-list">
-              <li v-for="(issue, idx) in previewRejectedIssues" :key="`prev-iss-${idx}`">
+              <li v-for="(issue, idx) in step1ParseIssues" :key="`step1-iss-${idx}`">
                 <span v-if="issue.line" class="mono">[第 {{ issue.line }} 行]</span>
-                {{ issue.message }}
+                <span v-if="issue.field" class="mono">[{{ issue.field }}]</span>
+                {{ formatImportIssueMessage(issue) }}
               </li>
             </ul>
           </NAlert>
 
           <div class="import-footer">
             <NButton @click="handleDrawerUpdateShow(false)">取消</NButton>
-            <NButton type="primary" :disabled="!textValidation.ok" @click="goNextFromStep1">
+            <NButton
+              type="primary"
+              :loading="previewLoading"
+              :disabled="!textValidation.ok || previewLoading"
+              @click="goNextFromStep1"
+            >
               下一步：选择目标设备
               <template #icon>
                 <NIcon :component="ArrowRight" />
@@ -795,22 +910,27 @@ defineExpose({
           <ErrorAlert :error="resourcesError" retryable @retry="loadPanelResources" />
           <ErrorAlert :error="previewError" />
 
-          <NAlert v-if="previewData?.kind || previewData?.format || previewLoading" type="info">
-            <template v-if="previewData?.kind || previewData?.format">
-              已识别为
-              <strong>{{ previewData.kind ?? resolvedKind }}</strong>
-              （格式：<span class="mono">{{ (previewData.format || draft.format).toUpperCase() }}</span>）
-              <template v-if="previewData.instance?.source_server?.host">
-                · 原配置服务端：
-                <span class="mono">
-                  {{ previewData.instance.source_server.host }}:{{ previewData.instance.source_server.port ?? '' }}
-                </span>
-              </template>
-              。每次调整以下选项都会自动合并请求并刷新预览结果。
+          <NAlert v-if="previewData?.kind" type="info">
+            已识别为
+            <strong>{{ previewData.kind }}</strong>
+            <template v-if="previewData.format">
+              （格式：<span class="mono">{{ previewData.format.toUpperCase() }}</span>）
             </template>
-            <template v-else>
-              正在解析配置并加载预览…
+            <template v-if="previewData.instance?.source_server?.host">
+              · 原配置服务端：
+              <span class="mono">
+                {{ previewData.instance.source_server.host }}:{{ previewData.instance.source_server.port ?? '' }}
+              </span>
             </template>
+            。{{ previewPending || previewLoading ? '正在同步预览…' : '每次调整以下选项都会自动合并请求并刷新预览结果。' }}
+          </NAlert>
+
+          <NAlert v-else-if="previewPending || previewLoading" type="info">
+            正在解析配置并加载预览…
+          </NAlert>
+
+          <NAlert v-else-if="previewData && !previewData.kind" type="warning">
+            未能识别配置类型，请核对配置原文或手动指定类型与格式后刷新预览。
           </NAlert>
 
           <NSpin :show="resourcesLoading">
@@ -934,7 +1054,7 @@ defineExpose({
                 </template>
                 立即刷新预览
               </NButton>
-              <NButton type="primary" :disabled="!step2Valid" @click="goNextFromStep2">
+              <NButton type="primary" :disabled="!canProceedStep2" @click="goNextFromStep2">
                 下一步：查看预览明细
                 <template #icon>
                   <NIcon :component="ArrowRight" />
@@ -1002,7 +1122,7 @@ defineExpose({
                             </span>
                           </div>
                           <NButton
-                            v-if="issue.line || issue.index !== null"
+                            v-if="issue.line || issue.index !== null || issue.field"
                             size="tiny"
                             secondary
                             @click="locateIssue(issue)"
@@ -1018,22 +1138,24 @@ defineExpose({
                   </template>
                 </div>
 
-                <!-- 行定位代码片段（已对敏感字段值做脱敏遮蔽） -->
-                <div
-                  v-if="highlightedLine && lineSnippetRange.length > 0"
-                  id="import-line-viewer"
-                  class="line-viewer"
+                <!-- 仅展示行号与字段名，绝不展示配置原文片段 -->
+                <NAlert
+                  v-if="highlightedLine || highlightedField || highlightedEntryIndex !== null"
+                  id="import-locate-banner"
+                  type="info"
+                  closable
+                  class="locate-banner"
+                  @close="() => { highlightedLine = null; highlightedField = ''; highlightedEntryIndex = null }"
                 >
-                  <div class="line-viewer-head">
-                    <span>第 {{ highlightedLine }} 行附近（敏感值已脱敏）</span>
-                    <NButton size="tiny" quaternary @click="highlightedLine = null">收起</NButton>
-                  </div>
-                  <pre class="line-viewer-pre mono"><div
-                    v-for="item in lineSnippetRange"
-                    :key="item.num"
-                    :class="['line-code-row', { 'line-code-active': item.num === highlightedLine }]"
-                  ><span class="line-no">{{ item.num }}</span><span>{{ item.text }}</span></div></pre>
-                </div>
+                  已定位：
+                  <span v-if="highlightedLine" class="mono">第 {{ highlightedLine }} 行</span>
+                  <span v-if="highlightedField" class="mono">
+                    {{ highlightedLine ? ' · ' : '' }}字段 {{ highlightedField }}
+                  </span>
+                  <span v-if="highlightedEntryIndex !== null" class="mono">
+                    {{ highlightedLine || highlightedField ? ' · ' : '' }}{{ findEntryTitleByIndex(highlightedEntryIndex) }}
+                  </span>
+                </NAlert>
               </NCard>
 
               <!-- 可导入实例字段（敏感字段仅显示“已填写”） -->
@@ -1058,7 +1180,7 @@ defineExpose({
               <NCard
                 v-if="proxyEntries.length > 0"
                 size="small"
-                :title="`可导入隧道（${proxyEntries.length}）`"
+                :title="`隧道列表（可导入 ${importableProxyCount} / 共 ${proxyEntries.length}）`"
               >
                 <div class="entry-list">
                   <div
@@ -1112,13 +1234,17 @@ defineExpose({
                           :value="getEffectiveEntryState(entry).name"
                           size="small"
                           :disabled="!getEffectiveEntryState(entry).selected"
+                          :status="entryEditErrors[entry.index]?.nameError ? 'error' : undefined"
                           :input-props="{ id: `tunnel-name-${entry.index}` }"
                           @update:value="(v: string) => updateEntryEdit(entry, { name: v })"
                         />
+                        <span v-if="entryEditErrors[entry.index]?.nameError" class="entry-field-error">
+                          {{ entryEditErrors[entry.index]?.nameError }}
+                        </span>
                       </div>
                       <div v-if="isPortEditableEntry(entry)" class="import-field">
                         <label :for="`tunnel-port-${entry.index}`" class="import-field-label">
-                          远程端口（0 表示自动分配）
+                          远程端口（留空或填 0 自动分配）
                         </label>
                         <NInputNumber
                           :value="getEffectiveEntryState(entry).port"
@@ -1126,6 +1252,8 @@ defineExpose({
                           :min="0"
                           :max="65535"
                           :precision="0"
+                          clearable
+                          placeholder="留空自动分配"
                           style="width: 100%"
                           :disabled="!getEffectiveEntryState(entry).selected"
                           :input-props="{ id: `tunnel-port-${entry.index}` }"
@@ -1141,7 +1269,7 @@ defineExpose({
               <NCard
                 v-if="visitorEntries.length > 0"
                 size="small"
-                :title="`可导入访问端（${visitorEntries.length}）`"
+                :title="`访问端列表（可导入 ${importableVisitorCount} / 共 ${visitorEntries.length}）`"
               >
                 <div class="entry-list">
                   <div
@@ -1173,6 +1301,9 @@ defineExpose({
                         <NTag v-if="entry.secrets_set?.length" size="small" type="info" bordered>
                           敏感字段已填写
                         </NTag>
+                        <NTag v-if="!entry.importable" size="small" type="warning" bordered>
+                          不可导入
+                        </NTag>
                       </NSpace>
                     </div>
 
@@ -1185,9 +1316,13 @@ defineExpose({
                           :value="getEffectiveEntryState(entry).name"
                           size="small"
                           :disabled="!getEffectiveEntryState(entry).selected"
+                          :status="entryEditErrors[entry.index]?.nameError ? 'error' : undefined"
                           :input-props="{ id: `visitor-name-${entry.index}` }"
                           @update:value="(v: string) => updateEntryEdit(entry, { name: v })"
                         />
+                        <span v-if="entryEditErrors[entry.index]?.nameError" class="entry-field-error">
+                          {{ entryEditErrors[entry.index]?.nameError }}
+                        </span>
                       </div>
                       <div class="import-field">
                         <label :for="`visitor-port-${entry.index}`" class="import-field-label">
@@ -1199,11 +1334,17 @@ defineExpose({
                           :min="1"
                           :max="65535"
                           :precision="0"
+                          clearable
+                          placeholder="须填 1–65535"
                           style="width: 100%"
                           :disabled="!getEffectiveEntryState(entry).selected"
+                          :status="entryEditErrors[entry.index]?.portError ? 'error' : undefined"
                           :input-props="{ id: `visitor-port-${entry.index}` }"
                           @update:value="(v: number | null) => updateEntryEdit(entry, { port: v })"
                         />
+                        <span v-if="entryEditErrors[entry.index]?.portError" class="entry-field-error">
+                          {{ entryEditErrors[entry.index]?.portError }}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1212,11 +1353,16 @@ defineExpose({
             </div>
           </NSpin>
 
-          <NAlert v-if="previewData && !canProceedStep3 && !previewLoading" type="error">
+          <NAlert
+            v-if="previewData && !canProceedStep3 && !previewLoading && !previewPending && !previewError"
+            type="error"
+          >
             {{
-              blockingIssueCount > 0
-                ? `存在 ${blockingIssueCount} 项“必须处理”或“冲突”问题，请修改对应名称/端口、取消勾选冲突条目或返回调整后再继续。`
-                : '当前预览条件未就绪（请核对必填字段或未解决诊断问题）。'
+              hasEntryEditErrors
+                ? '部分已勾选条目的名称或必填端口为空，请补充填写或取消勾选后再继续。'
+                : blockingIssueCount > 0
+                  ? `存在 ${blockingIssueCount} 项“必须处理”或“冲突”问题，请调整对应配置或取消勾选冲突条目后再继续。`
+                  : '当前预览条件未就绪，请核对目标设置或诊断提醒。'
             }}
           </NAlert>
 
@@ -1247,14 +1393,34 @@ defineExpose({
                 <strong>导入后新实例为停止状态：</strong>
                 为避免与设备上正在运行的旧进程争抢端口，导入后不会自动启动。请<strong>先停掉设备上原有的 frp 进程</strong>，再在面板手动启动新实例，否则会抢端口失败。
               </li>
-              <li v-if="resolvedKind === 'frps' || (previewData?.secrets_set?.length ?? 0) > 0">
-                <strong>关于 token 被更换的影响：</strong>
-                若导入的 <span class="mono">frps</span> 或操作更换了认证 token，同一服务端下的<strong>其他所有 <span class="mono">frpc</span> 实例都要同步更新 token</strong> 并重新下发，否则旧节点会鉴权失败。
+              <li v-if="hasTokenReplaced">
+                <strong>将生成新 token：</strong>
+                原配置未提供符合面板要求的长度凭证，导入时将由面板生成新 <span class="mono">auth_token</span>；同一服务端下的<strong>其他所有 <span class="mono">frpc</span> 实例均须同步更新此新 token</strong> 才能连接。
+              </li>
+              <li v-if="hasTokenChanged">
+                <strong>将改用面板保存的 token：</strong>
+                原配置中的 token 与所选面板 <span class="mono">frps</span> 不同，导入后该 <span class="mono">frpc</span> 将改用面板保存的 token 与服务端通信。
               </li>
             </ul>
           </NAlert>
 
-          <!-- 结果不明：不自动重试，提示先到列表核对 -->
+          <NAlert
+            v-if="currentSkippedSummary.unimportedCount > 0 || currentSkippedSummary.unimportedFields.length > 0"
+            type="info"
+            title="本次不会导入的条目与字段说明"
+          >
+            <ul class="risk-list">
+              <li>
+                共有 <strong>{{ currentSkippedSummary.unimportedCount }}</strong> 条配置条目（不可导入或未勾选）不会写入面板。
+              </li>
+              <li v-if="currentSkippedSummary.unimportedFields.length > 0">
+                以下不支持或由面板接管的字段不会导入：
+                <span class="mono">{{ currentSkippedSummary.unimportedFields.join('；') }}</span>
+              </li>
+            </ul>
+          </NAlert>
+
+          <!-- 结果不明：不自动重试，提示先核对，离开确认前保留全部输入 -->
           <NAlert
             v-if="confirmUncertainMessage"
             type="warning"
@@ -1265,36 +1431,50 @@ defineExpose({
             </template>
             <p class="confirm-alert-text">{{ confirmUncertainMessage }}</p>
             <NSpace wrap>
-              <NButton size="small" type="primary" @click="navigateAfterImport('frps')">
+              <NButton size="small" type="primary" @click="requestUncertainListNav('frps')">
                 前往服务端列表核对
               </NButton>
-              <NButton size="small" secondary @click="navigateAfterImport('devices')">
+              <NButton size="small" secondary @click="requestUncertainListNav('devices')">
                 前往设备列表核对
               </NButton>
-              <NButton size="small" secondary @click="navigateAfterImport('tunnels')">
+              <NButton size="small" secondary @click="requestUncertainListNav('tunnels')">
                 前往隧道列表核对
               </NButton>
             </NSpace>
           </NAlert>
 
-          <!-- 明确失败：保留全部输入并逐条展示原因 -->
+          <!-- 明确失败：保留全部输入，错误/冲突与提醒分开展示 -->
           <template v-if="confirmRejectedError">
             <ErrorAlert :error="confirmRejectedError" title="导入未完成（已保留全部配置与勾选状态）" />
             <NAlert
-              v-if="confirmRejectedIssues.length > 0 || confirmRejectedFields.length > 0"
+              v-if="confirmBlockingIssues.length > 0 || confirmRejectedFields.length > 0"
               type="error"
               title="逐条失败原因"
             >
               <ul class="risk-list">
-                <li v-for="(issue, idx) in confirmRejectedIssues" :key="`iss-${idx}`">
+                <li v-for="(issue, idx) in confirmBlockingIssues" :key="`iss-${idx}`">
                   <span v-if="issue.index !== undefined" class="mono">
                     [{{ findEntryTitleByIndex(issue.index) }}]
                   </span>
                   <span v-if="issue.line" class="mono">（第 {{ issue.line }} 行）</span>
-                  {{ issue.message }}
+                  {{ formatImportIssueMessage(issue) }}
                 </li>
                 <li v-for="(item, idx) in confirmRejectedFields" :key="`fld-${idx}`">
                   <span class="mono">{{ item.field || '通用' }}</span>：{{ item.message }}
+                </li>
+              </ul>
+            </NAlert>
+            <NAlert
+              v-if="confirmNoticeIssues.length > 0"
+              type="info"
+              title="附加提醒与忽略项"
+            >
+              <ul class="risk-list">
+                <li v-for="(issue, idx) in confirmNoticeIssues" :key="`note-${idx}`">
+                  <span v-if="issue.index !== undefined" class="mono">
+                    [{{ findEntryTitleByIndex(issue.index) }}]
+                  </span>
+                  {{ formatImportIssueMessage(issue) }}
                 </li>
               </ul>
             </NAlert>
@@ -1314,7 +1494,7 @@ defineExpose({
             <NButton
               type="primary"
               :loading="confirming"
-              :disabled="!draft.acknowledgedRisk || Boolean(confirmUncertainMessage)"
+              :disabled="!canSubmitConfirm"
               @click="submitConfirm"
             >
               确认并执行导入
@@ -1337,6 +1517,21 @@ defineExpose({
             <p class="confirm-alert-text">
               当前状态为<strong>已停止（{{ confirmResult?.desired_state }}）</strong>，请先停掉设备上原有 frp 进程后再于面板启动。
             </p>
+            <ul
+              v-if="
+                completedSkippedSummary.unimportedCount > 0 ||
+                completedSkippedSummary.unimportedFields.length > 0
+              "
+              class="risk-list"
+            >
+              <li>
+                未导入条目：{{ completedSkippedSummary.unimportedCount }} 条。
+              </li>
+              <li v-if="completedSkippedSummary.unimportedFields.length > 0">
+                未导入或忽略字段：
+                <span class="mono">{{ completedSkippedSummary.unimportedFields.join('；') }}</span>
+              </li>
+            </ul>
           </NAlert>
 
           <NSpace wrap class="complete-actions">
@@ -1382,6 +1577,28 @@ defineExpose({
       </NAlert>
     </template>
   </ConfirmDialog>
+
+  <ConfirmDialog
+    :show="uncertainNavTarget !== null"
+    title="结果待确认：离开前请确认是否保留当前输入"
+    description="当前抽屉内仍保留着您填写的配置原文和调整内容；直接在本页跳转将会清空这些输入（若服务实际未导入需要重新填写）。"
+    confirm-text="清空输入并跳转"
+    cancel-text="保留输入并留在当前页"
+    danger
+    @update:show="(v) => !v && (uncertainNavTarget = null)"
+    @confirm="confirmClearAndNavigateUncertain"
+  >
+    <template #default>
+      <NSpace vertical :size="8">
+        <NAlert type="warning">
+          推荐在新标签页打开列表核对，这样不会丢失当前已填写的原文和修改。
+        </NAlert>
+        <NButton size="small" secondary @click="openUncertainTargetInNewTab">
+          新标签页打开列表核对（保留当前输入）
+        </NButton>
+      </NSpace>
+    </template>
+  </ConfirmDialog>
 </template>
 
 <style scoped>
@@ -1390,6 +1607,15 @@ defineExpose({
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+
+.import-drawer-body :deep(.n-card-header) {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.issue-summary-tags {
+  margin-bottom: 10px;
 }
 
 .import-steps {
@@ -1443,6 +1669,11 @@ defineExpose({
   font-size: 13px;
   font-weight: 500;
   color: var(--zfrp-text);
+}
+
+.entry-field-error {
+  font-size: 12px;
+  color: var(--zfrp-danger);
 }
 
 .preview-stack {
@@ -1514,46 +1745,8 @@ defineExpose({
   border: 1px solid var(--zfrp-border);
 }
 
-.line-viewer {
-  margin-top: 12px;
-  border: 1px solid var(--zfrp-border);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.line-viewer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px;
-  font-size: 12px;
-  background: var(--zfrp-surface-muted);
-  border-bottom: 1px solid var(--zfrp-border);
-}
-
-.line-viewer-pre {
-  margin: 0;
-  padding: 8px 0;
-  overflow-x: auto;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.line-code-row {
-  display: flex;
-  gap: 10px;
-  padding: 1px 10px;
-}
-
-.line-code-active {
-  background: color-mix(in srgb, var(--zfrp-warning) 18%, transparent);
-  font-weight: 600;
-}
-
-.line-no {
-  min-width: 28px;
-  color: var(--zfrp-text-muted);
-  user-select: none;
+.locate-banner {
+  margin-top: 10px;
 }
 
 .entry-list {
@@ -1621,15 +1814,6 @@ defineExpose({
   gap: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--zfrp-border);
-}
-
-.import-drawer-body :deep(.n-card-header) {
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.issue-summary-tags {
-  margin-bottom: 10px;
 }
 
 @media (max-width: 767px) {

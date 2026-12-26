@@ -77,6 +77,27 @@ const INSTANCE_FIELD_LABELS: Record<string, string> = {
   options: '高级选项',
 }
 
+const ISSUE_CODE_DESCRIPTIONS: Record<string, string> = {
+  already_connected: '该设备已连接所选 frps 服务端，同一设备不能重复接入同一台 frps（请更换设备或换另一台 frps）',
+  name_conflict: '名称与面板现有实例、隧道或同批次其他条目重名，请修改名称',
+  port_conflict: '端口与同节点或同 frps 下的其他实例/隧道冲突（TCP/UDP 隧道可留空自动分配，或改用其他端口）',
+  port_not_allowed: '远程端口不在目标 frps 允许的端口范围内，请修改端口或取消勾选',
+  port_reserved: '该端口为面板系统保留端口，请更换其他端口',
+  domain_conflict: '自定义域名或子域名已被其他隧道占用，请修改或取消勾选',
+  domain_not_allowed: '不允许使用该域名或目标 frps 未配置对应 subdomain_host',
+  tunnels_affected: '目标端口与同节点已有访问端或隧道发生冲突，请修改端口',
+  lb_group_mismatch: '同负载均衡组的端口、域名或路由选项与现有组员不一致',
+  frps_required: '未选择面板中的目标 frps 服务端',
+  ambiguous_frps: '面板存在多台匹配的 frps，请明确选择其中一台',
+  node_required: '请选择要运行该实例的目标设备',
+  public_host_required: '导入 frps 时必须填写供外部连接的对外访问地址（public_host）',
+}
+
+const GENERIC_BACKEND_MESSAGES = new Set([
+  '与面板现有配置或本次选择冲突，请调整对应字段',
+  '配置与面板要求不符，请检查对应字段',
+])
+
 const SENSITIVE_FIELD_KEYS = new Set([
   'auth_token',
   'token',
@@ -213,13 +234,18 @@ export function formatNonSecretValue(value: unknown): string {
   return String(value)
 }
 
-export function formatPreviewFieldValue(field: {
-  key?: string
-  name?: string
-  value?: unknown
-  sensitive?: boolean
-  has_value?: boolean
-} | null | undefined): string {
+export function formatPreviewFieldValue(
+  field:
+    | {
+        key?: string
+        name?: string
+        value?: unknown
+        sensitive?: boolean
+        has_value?: boolean
+      }
+    | null
+    | undefined,
+): string {
   if (!field) return '—'
   const sensitive = Boolean(field.sensitive) || isSensitiveFieldKey(field.key || field.name || '')
   if (sensitive) {
@@ -271,17 +297,6 @@ export function buildPreviewFieldRows(
 }
 
 /**
- * 展示源配置行定位片段时，遮蔽 auth.token / token / secretKey / sk / password 等值。
- */
-export function maskSensitiveConfigLine(lineText: string): string {
-  if (!lineText) return ''
-  return String(lineText).replace(
-    /^(\s*(?:[\w.]*(?:token|secret|password|passphrase|credential|private_key|api_key)|sk)\s*[:=]\s*)(.+)$/i,
-    '$1***（已脱敏）',
-  )
-}
-
-/**
  * 归一化 ConfigImportIssue.severity 到页面 5 组。
  */
 export function normalizeIssueGroup(rawSeverity?: string): ImportIssueGroupKey {
@@ -294,6 +309,26 @@ export function normalizeIssueGroup(rawSeverity?: string): ImportIssueGroupKey {
   if (sev === 'ignored') return 'ignored'
   if (sev === 'error' || sev === 'must_fix' || sev === 'blocking') return 'must_fix'
   return 'warning'
+}
+
+/**
+ * 按错误代码将通用冲突/校验提示补充为具体的中文说明，避免诸如 already_connected 等原因不明确。
+ */
+export function formatImportIssueMessage(
+  issue: Pick<Schemas['ConfigImportIssue'], 'code' | 'message'>,
+): string {
+  const code = String(issue.code || '').trim()
+  const rawMessage = String(issue.message || '').trim()
+  const specific = code ? ISSUE_CODE_DESCRIPTIONS[code] : ''
+  if (specific && (!rawMessage || GENERIC_BACKEND_MESSAGES.has(rawMessage))) {
+    return `${specific}（${code}）`
+  }
+  if (rawMessage) {
+    return code && GENERIC_BACKEND_MESSAGES.has(rawMessage)
+      ? `${rawMessage}（${code}）`
+      : rawMessage
+  }
+  return specific ? `${specific}（${code}）` : '配置项需要注意'
 }
 
 /**
@@ -328,7 +363,7 @@ export function groupImportIssues(
       id: `issue_${i}_${groupKey}`,
       group: groupKey,
       code: item.code || '',
-      message: item.message || '配置项需要注意',
+      message: formatImportIssueMessage(item),
       field: item.field || '',
       index,
       line,
@@ -342,9 +377,59 @@ export function countBlockingIssues(grouped: GroupedImportIssues | null | undefi
   return (grouped.must_fix?.length || 0) + (grouped.conflict?.length || 0)
 }
 
+export function supportsAutoRemotePort(entry: {
+  kind?: string
+  fields?: Record<string, unknown>
+}): boolean {
+  if (entry.kind !== 'proxy') return false
+  const t = String(entry.fields?.type || '').toLowerCase()
+  return t === 'tcp' || t === 'udp'
+}
+
+/**
+ * 校验用户已勾选条目的本地名称与必填端口编辑，防止清空后静默提交原值。
+ */
+export function validateSelectedEntryEdits(
+  draft: ImportDraftState,
+  previewData: Schemas['ConfigImportPreview'] | null | undefined,
+): Record<number, { nameError: string; portError: string }> {
+  const errors: Record<number, { nameError: string; portError: string }> = {}
+  if (!previewData || !Array.isArray(previewData.tunnels)) return errors
+
+  for (const entry of previewData.tunnels) {
+    if (!entry.importable) continue
+    const edit = draft.itemEdits?.[entry.index]
+    const selected = edit?.selected ?? true
+    if (!selected) continue
+
+    const rawName =
+      edit?.name !== undefined ? edit.name : String(entry.fields?.name ?? '')
+    const nameError = rawName.trim().length === 0 ? '名称不能为空，请填写或取消勾选' : ''
+
+    let portError = ''
+    if (entry.kind === 'visitor') {
+      const portVal =
+        edit?.port !== undefined
+          ? edit.port
+          : typeof entry.fields?.bind_port === 'number'
+            ? entry.fields.bind_port
+            : null
+      if (portVal === null || !Number.isFinite(portVal) || portVal < 1 || portVal > 65535) {
+        portError = '本地绑定端口须为 1–65535'
+      }
+    }
+
+    if (nameError || portError) {
+      errors[entry.index] = { nameError, portError }
+    }
+  }
+  return errors
+}
+
 /**
  * 根据预览结果和用户本地编辑，生成 ConfigImportRequest payload：
  * - 未勾选导入（或 importable=false）的条目不放进 tunnels，不参与冲突判断
+ * - TCP/UDP 清空端口时显式传递 remote_port: 0 请求后端自动分配（避免静默保存原值）
  * - 尚无预览数据时省略 tunnels（交由后端默认选中全部可导入条目）
  */
 export function buildConfigImportRequest(
@@ -392,23 +477,19 @@ export function buildConfigImportRequest(
         const itemPayload: NonNullable<Schemas['ConfigImportRequest']['tunnels']>[number] = {
           index: entry.index,
         }
-        const editedName = String(edit?.name ?? entry.fields?.name ?? '').trim()
+        const editedName = String(
+          edit?.name !== undefined ? edit.name : (entry.fields?.name ?? ''),
+        ).trim()
         if (editedName) {
           itemPayload.name = editedName
         }
 
-        if (entry.kind === 'proxy') {
-          const proxyType = String(entry.fields?.type || '').toLowerCase()
-          if (proxyType === 'tcp' || proxyType === 'udp') {
-            const portVal =
-              edit?.port !== undefined
-                ? edit.port
-                : typeof entry.fields?.remote_port === 'number'
-                  ? entry.fields.remote_port
-                  : null
-            if (portVal !== null && Number.isFinite(portVal)) {
-              itemPayload.remote_port = portVal
-            }
+        if (supportsAutoRemotePort(entry)) {
+          if (edit?.port !== undefined) {
+            itemPayload.remote_port =
+              edit.port === null || !Number.isFinite(edit.port) ? 0 : edit.port
+          } else if (typeof entry.fields?.remote_port === 'number') {
+            itemPayload.remote_port = entry.fields.remote_port
           }
         } else if (entry.kind === 'visitor') {
           const portVal =
