@@ -255,12 +255,13 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized || $E2E_SUITE == installed-agent ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
   if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then A+=(-f traffic.compose.yml); fi
   if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then A+=(-f restore.compose.yml); fi
+  if [[ $E2E_SUITE == installed-agent ]]; then A+=(-f install-agent.compose.yml); fi
   if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
@@ -268,6 +269,16 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   set -a
   . "$E2E_WORK/codes.env"
   set +a
+  if [[ $E2E_SUITE == installed-agent ]]; then
+    run_bounded 90s "${A[@]}" up -d frpc1
+    run_bounded 240s "${A[@]}" run --rm probe python -u /tests/install_probe.py
+    agent=$(timeout 10s "${A[@]}" ps -q frpc1)
+    [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+    binary=$(timeout 10s docker exec "$agent" readlink /proc/1/exe)
+    [[ $binary == /work/install/usr/local/bin/zfrp ]] || { echo 'Unexpected installed agent binary path' >&2; exit 1; }
+    echo 'PASS: running PID 1 is the script-installed agent'
+    exit 0
+  fi
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
