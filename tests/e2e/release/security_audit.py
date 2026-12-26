@@ -21,8 +21,12 @@ root=flow.root
 port=int(flow.port)
 base='http://127.0.0.1:'+str(port)+'/api/v1'
 password=(root/'password').read_text()
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 jar=http.cookiejar.CookieJar()
-opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),urllib.request.HTTPCookieProcessor(jar))
 
 def request(method,path,obj=None,headers=None,use_session=True):
     data=json.dumps(obj).encode() if obj is not None else None
@@ -30,7 +34,7 @@ def request(method,path,obj=None,headers=None,use_session=True):
     h.update(headers or {})
     req=urllib.request.Request(base+path,data=data,headers=h,method=method)
     try:
-        with (opener if use_session else urllib.request.build_opener(urllib.request.ProxyHandler({}))).open(req,timeout=6) as r:
+        with (opener if use_session else urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())).open(req,timeout=6) as r:
             return r.status,dict(r.headers),r.read(65536)
     except urllib.error.HTTPError as e:
         return e.code,dict(e.headers),e.read(65536)
@@ -44,7 +48,7 @@ def use_saved_session():
     global jar,opener
     jar=http.cookiejar.MozillaCookieJar(str(root/'cookies'))
     jar.load(ignore_discard=True,ignore_expires=True)
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),urllib.request.HTTPCookieProcessor(jar))
     if request('GET','/auth/me')[0]!=200: raise RuntimeError('preserved setup session unavailable')
 
 def operations():
@@ -52,14 +56,19 @@ def operations():
     out=[]
     for ln in (root/'source/api/openapi.yaml').read_text().splitlines():
         m=re.match(r'^  (/[^:]+):$',ln)
-        if m: path=m.group(1)
+        if m:
+            if method:raise RuntimeError('OpenAPI operation missing x-access')
+            path=m.group(1)
         m=re.match(r'^    (get|post|put|patch|delete):$',ln)
-        if m: method=m.group(1).upper();operation=None
+        if m:
+            if method:raise RuntimeError('OpenAPI operation missing x-access')
+            method=m.group(1).upper();operation=None
         m=re.match(r'^      operationId: (\S+)',ln)
         if m: operation=m.group(1)
         m=re.match(r'^      x-access: (\S+)',ln)
         if m and method:
             out.append((method,path,operation,m.group(1)));method=None
+    if method:raise RuntimeError('OpenAPI operation missing x-access')
     return out
 
 def endpoint(path): return re.sub(r'\{[^}]+\}','nonexistent',path)
@@ -83,11 +92,23 @@ def handshake(path,headers):
 
 def cookie(): return '; '.join(c.name+'='+c.value for c in jar)
 
+def require_status(actual, allowed, label):
+    if actual not in allowed:
+        if 200 <= actual < 300 or actual == 101:
+            print('HIGH: unexpected successful protected operation',file=sys.stderr,flush=True)
+            sys.exit(42)
+        raise RuntimeError(f'{label}: unexpected status {actual}')
+
+def require_unchanged_config(before, after, accepted):
+    if accepted and before != after:
+        raise RuntimeError('accepted display name changed generated configuration')
+
 def matrix():
     headers=login()
     sc=headers.get('Set-Cookie','').lower()
     print('# 安全测试私有明细\n\n## Cookie 与基础头')
     print('HttpOnly:', 'httponly' in sc, 'SameSite=Strict:', 'samesite=strict' in sc, 'Secure(HTTP):', 'secure' in sc)
+    if 'httponly' not in sc or 'samesite=strict' not in sc:raise RuntimeError('session cookie security attributes missing')
     status,h,_=request('GET','/auth/me')
     for k in ('Content-Security-Policy','X-Frame-Options','X-Content-Type-Options','Referrer-Policy','Cache-Control'):
         print(k+': '+str(h.get(k)))
@@ -105,11 +126,10 @@ def matrix():
             status,_,_=request(method,actual,{} if is_write else None,{'Authorization':bearer},False)
             dev=str(status)
             if status in (401,403): totals['device_denied']+=1
-            if 200<=status<300:
-                print(f'| {method} | {path} | {access} | {status} | - | - | - | - |',flush=True)
-                print('HIGH: valid device credential admitted to administrative endpoint',file=sys.stderr,flush=True);sys.exit(42)
+            require_status(status,(401,403),'device credential: '+method+' '+path)
             status,_,_=request(method,actual,{} if is_write else None,{},False);anon=str(status)
             if status in (401,403): totals['anonymous_denied']+=1
+            require_status(status,(401,403),'anonymous: '+method+' '+path)
         if is_write:
             totals['writes']+=1
             for col,header,key in [('origin',{'Origin':'https://outside.invalid'},'origin_denied'),('cross',{'Sec-Fetch-Site':'cross-site'},'cross_denied'),('same',{'Sec-Fetch-Site':'same-site'},'same_denied')]:
@@ -118,17 +138,23 @@ def matrix():
                 elif col=='cross':cross=str(status)
                 else:same=str(status)
                 if status==403:totals[key]+=1
-                elif 200<=status<300:
-                    print(f'| {method} | {path} | {access} | {dev} | {anon} | {origin} | {cross} | {same} |',flush=True)
-                    print('HIGH: cross-site write accepted',file=sys.stderr,flush=True);sys.exit(42)
+                require_status(status,(403,),col+': '+method+' '+path)
         print(f'| {method} | {path} | {access} | {dev} | {anon} | {origin} | {cross} | {same} |',flush=True)
     print('\n统计：',json.dumps(totals,ensure_ascii=False),flush=True)
     status,_,_=request('POST','/config-import/preview',{'content':'bindPort = 7000'})
     print('无 Origin 且无 Sec-Fetch-Site、有效会话、安全预览 POST:',status)
-    print('设备凭证 WebSocket 正向握手:',handshake('/agent/ws',{'Authorization':bearer}))
-    print('浏览器会话访问设备 WebSocket:',handshake('/agent/ws',{'Cookie':cookie()}))
-    print('浏览器 WebSocket 外站 Origin:',handshake('/ws',{'Cookie':cookie(),'Origin':'https://outside.invalid'}))
-    print('设备 WebSocket 外站 Origin:',handshake('/agent/ws',{'Authorization':bearer,'Origin':'https://outside.invalid'}))
+    if status!=200:raise RuntimeError('same-origin-free preview did not succeed')
+    checks=[('设备凭证 WebSocket 正向握手',handshake('/agent/ws',{'Authorization':bearer}),(101,)),
+            ('浏览器会话访问设备 WebSocket',handshake('/agent/ws',{'Cookie':cookie()}),(401,403)),
+            ('浏览器 WebSocket 外站 Origin',handshake('/ws',{'Cookie':cookie(),'Origin':'https://outside.invalid'}),(401,403)),
+            ('设备 WebSocket 外站 Origin',handshake('/agent/ws',{'Authorization':bearer,'Origin':'https://outside.invalid'}),(401,403))]
+    for label,got,allowed in checks:
+        print(label+':',got,flush=True)
+        if allowed==(101,):
+            if got!=101:raise RuntimeError(label+': expected 101')
+        else:require_status(got,allowed,label)
+    if not totals['admin'] or not totals['writes'] or any(totals[k]!=totals['admin'] for k in ('device_denied','anonymous_denied')) or any(totals[k]!=totals['writes'] for k in ('origin_denied','cross_denied','same_denied')):
+        raise RuntimeError('API coverage or rejection count mismatch')
 
 
 def enroll_body(code, digest):
@@ -197,9 +223,9 @@ def revoked():
         status,_,_=request(method,endpoint(path),{} if write else None,{'Authorization':bearer},False)
         print('吊销凭证',method,path,status,flush=True)
         if status in (401,403):denied+=1
-        elif 200<=status<300:
-            print('HIGH: revoked credential admitted',file=sys.stderr,flush=True);sys.exit(42)
+        require_status(status,(401,403),'revoked credential: '+method+' '+path)
     print('吊销凭证访问管理接口:',denied,'/',total,flush=True)
+    if ws not in (401,403) or not total or denied!=total:raise RuntimeError('revoked coverage mismatch')
 
 def expired_session():
     login(); saved=cookie()
@@ -214,9 +240,9 @@ def expired_session():
         status,_,_=request(method,endpoint(path),{} if write else None,{'Cookie':saved},False)
         print('已退出会话',method,path,status,flush=True)
         if status in (401,403):denied+=1
-        elif 200<=status<300:
-            print('HIGH: expired session admitted',file=sys.stderr,flush=True);sys.exit(42)
+        require_status(status,(401,403),'expired session: '+method+' '+path)
     print('已退出会话访问管理接口:',denied,'/',total,flush=True)
+    if not total or denied!=total:raise RuntimeError('expired session coverage mismatch')
 
 def ws_send(s, obj):
     raw=json.dumps(obj,separators=(',',':')).encode(); mask=os.urandom(4)
@@ -319,6 +345,7 @@ def input_regression():
     if changed[0] not in (200,422):raise RuntimeError('unexpected tunnel name status')
     time.sleep(3);after=json.loads(config.read_text())
     print('配置作为 JSON 正常解析，名称修改前后字段一致:',before==after,flush=True)
+    require_unchanged_config(before,after,changed[0]==200)
     binaries=flow.cmd('docker','exec','zfrp-t3-frpc-agent-1','sh','-c','find /var/lib/zfrp-agent/versions -type f -name frpc | head -1')
     if not binaries:raise RuntimeError('official frpc not found')
     path='/var/lib/zfrp-agent/instances/'+instance+'/current/config.json'
@@ -375,13 +402,14 @@ def secrets_regression():
     for path in ('/auth/me','/nodes?page=1&page_size=100','/frps','/frpc','/tunnels','/events','/audit-logs?page=1&page_size=100','/instances/'+instance+'/logs?limit=1000'):
         status,_,body=request('GET',path)
         sources[path]=body
-        if status!=200: print('源未覆盖:',path,status,flush=True)
+        if status!=200: raise RuntimeError('secret scan source failed: '+path+' status '+str(status))
     for name in ('zfrp-t3-doc-panel-1','zfrp-t3-frpc-agent-1','zfrp-t3-script'):
         p=subprocess.run(['docker','logs',name],capture_output=True,timeout=20)
         if p.returncode:raise RuntimeError('failed to read own container logs')
         sources['container:'+name]=p.stdout+p.stderr
     injected=secrets.token_hex(24)
     status,_,body=request('POST','/config-import/preview',{'content':'bindPort=7000\nauth.token="'+injected+'"'})
+    if status!=200:raise RuntimeError('secret scan config preview failed: '+str(status))
     sources['config-preview']=body;markers['config_preview_token']=injected
     status,_,body=request('PATCH','/nodes/'+ident['node_id'],{'name':password+'\u0001'})
     if status!=422:raise RuntimeError('invalid input did not return validation error')

@@ -38,7 +38,8 @@ def prepare():
     lines=[line for line in env.read_text().splitlines() if not line.startswith(('ZFRP_PUBLIC_URL=','ZFRP_TRUSTED_PROXIES='))]
     lines += ['ZFRP_PUBLIC_URL=https://panel.t3.invalid',f'ZFRP_TRUSTED_PROXIES={subnet.network_address+2}/32']
     env.write_text('\n'.join(lines)+'\n')
-    compose=['docker','compose','-p','zfrp-t3-doc','-f',str(flow.source/'compose.yaml'),'-f',str(root/'limits.yaml'),'-f',str(root/'restore.yaml')]
+    compose=['docker','compose','-p','zfrp-t3-doc','-f',str(flow.source/'compose.yaml'),'-f',str(root/'limits.yaml')]
+    if (root/'restore.yaml').exists():compose+=['-f',str(root/'restore.yaml')]
     cmd(*compose,'up','-d','--no-build',timeout=90)
     cmd('docker','network','connect','--ip',str(subnet.network_address+10),'--alias','panel',net,'zfrp-t3-doc-panel-1')
     cmd('docker','network','connect','--ip',str(subnet.network_address+4),net,'zfrp-t3-script')
@@ -47,6 +48,11 @@ def prepare():
     cmd('docker','exec','zfrp-t3-script','sh','-c',"cat /tmp/t3-ca.pem >> /etc/ssl/certs/ca-certificates.crt; sed -i 's|^ZFRP_PANEL_URL=.*|ZFRP_PANEL_URL=https://panel.t3.invalid|' /etc/zfrp-agent/agent.env")
     print('PASS: private proxy network and trusted test CA configured',flush=True)
 
+
+def require_nginx_limit_log(stdout, stderr):
+    lines=(stdout+'\n'+stderr).splitlines()
+    if not any('limiting requests' in line and 'zfrp_agent_bootstrap' in line for line in lines):
+        raise RuntimeError('nginx rate limit log evidence absent')
 
 def up(kind):
     subnet=ipaddress.ip_network((root/'proxy-subnet').read_text())
@@ -101,8 +107,10 @@ http {
     finally:
         cmd('docker','start',*names,timeout=90)
     if kind=='nginx':
-        logs=cmd('docker','logs',proxy_name)
-        # Rate-limit messages are normally written to stderr; browser already asserted HTTP 429.
+        logs=subprocess.run(['docker','logs',proxy_name],capture_output=True,text=True,timeout=30)
+        if logs.returncode:raise RuntimeError('unable to read nginx logs')
+        require_nginx_limit_log(logs.stdout,logs.stderr)
+        print('PASS: nginx limit log confirmed',flush=True)
     print('PASS:',kind,'reverse proxy',flush=True)
 
 

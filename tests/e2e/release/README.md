@@ -17,13 +17,19 @@
 ## 文档可理解性及限制
 
 - 面板初始化、使用恢复码、加密备份及离线恢复的文档步骤在上述范围内可完成，未观察到产品阻塞缺陷。
-- 文档的设备示例默认 HTTPS、Compose agent 使用 host 网络；在同机隔离测试中需要额外设置私有网络以及 HTTP 的显式不安全开关。脚本自身的 `--help` 说明了该开关，但安装文档的设备示例未给出隔离 HTTP 接入的完整命令；本测试不建议在公网使用明文。自签证书作为测试 CA 安装到测试设备，仅用于隔离环境。
+- 文档的设备示例默认 HTTPS、Compose agent 使用 host 网络；在同机隔离测试中需要额外设置私有网络以及 HTTP 的显式不安全开关。脚本自身的 `--help` 与环境示例说明了该开关，生产安装文档默认 HTTPS 和 host 网络属于有意的安全默认值，不将隔离测试额外步骤记为文档缺陷；本测试不建议在公网使用明文。自签证书作为测试 CA 安装到测试设备，仅用于隔离环境。
 - 容器没有 systemd，脚本按提示手动运行，尚不能推断 systemd 启停、升级或卸载行为。代理证书为临时自签，未验证公网 DNS、正式 CA 颁发或多层代理。
 - 对 OpenAPI 无会话/失效会话扫描以及日志等待修改已重跑通过；通过人为设定错误的预期状态，确认扫描脚本返回非零。该负向自检验证测试框架，不是产品漏洞。
 - 安全回归仅覆盖独立 T3 环境，表中路径参数为不存在的值、写请求为空对象；无 Origin 且无 Fetch-Site 的合法请求只验证一项无副作用操作，不能外推全部有效业务载荷。Cookie 实测为 HttpOnly、SameSite=Strict，HTTPS 的 Secure 属性在前一批通过；未验证不支持 SameSite 的旧浏览器。
 - 特殊字符在名称、备注、域名、测试日志与生成配置的选定场景已验证，浏览器文本显示和官方 frpc 校验通过；日志为明确构造的测试文件夹具，非自然业务日志。超限测试为配置导入内容，不代表覆盖全部上传入口；秘密扫描仅覆盖本次测试产生的指定日志、审计、错误及部分响应。
 - 下列仓库既有单元测试在相同产品源码上远端运行并通过：通知地址策略 `TestPrivateTargets`、`TestSMTPAddressPolicy`；恢复输入与停滞 `TestRejectInvalidBeforeSafetyCopy`、`TestRestoreAuthorizationAndWarning`、`TestUploadOrderAndStallDoNotHoldBackupGate`；frp 归档解压限制与路径 `TestExtractLimits`、`TestEnsureRejectsUnsafeInput`。其中 frp 解压用例不等同备份压缩炸弹端到端实测；这些测试不替代其他未运行的边界用例。
 
+## 审查修正后的复核
+
+- 经核对，审查提出的三项测试脚本断言缺口均属实：部分状态只统计不失败、秘密扫描源失败与配置差异只打印、Nginx 日志未由脚本断言。此前 Nginx 限流日志还曾单独实测核对；此次脚本已同时检查浏览器响应与 Nginx 自身限流日志。
+- 修正后在隔离环境重跑管理接口矩阵、无来源头安全请求、设备与浏览器 WebSocket、已注销会话、凭证轮换与吊销、配置一致性和秘密扫描，原实测结论保持不变；非预期响应和扫描源失败均使脚本非零退出。八组远端断言自检还验证错误状态、缺失证据或配置改变确实会使相应检查失败，不将这些自检当作产品端到端测试。
+- 已将单元测试容器加入按标签核对的清理清单；两套历史扫描仍有部分重叠，留待后续整理，不影响本次校验。
+
 ## 复现与清理
 
-填写本机忽略的 `deploy/test/.env` 并设置任务为 `t3`。`remote-run.sh` 按顺序执行 `install`、`setup`、`security`、`security-selftest`（此项设计为返回非零）、`push`、`agents`、`traffic`、`restore`、`proxy-prepare`、`proxy-nginx`、`proxy-down`、`proxy-caddy`、`uninstall`、`clean`。必要时 `verify` 重新读取隔离端口验证通流。脚本创建的 T3 面板、设备、代理、网络、卷及镜像已按归属标签清理；共享镜像和缓存没有清理。试用环境是另外的独立部署，按要求保留运行。测试失败时必须先检查资源归属和现场，不可盲目再次运行创建或清理操作。
+填写本机忽略的 `deploy/test/.env` 并设置任务为 `t3`。`remote-run.sh` 按顺序执行 `install`、`setup`、`security`、`security-selftest`（此项设计为返回非零）、`push`、`assertion-selftest`、`agents`、`traffic`、`restore`、`proxy-prepare`、`proxy-nginx`、`proxy-down`、`proxy-caddy`、`uninstall`、`clean`。必要时 `verify` 重新读取隔离端口验证通流。脚本创建的 T3 面板、设备、代理、网络、卷及镜像已按归属标签清理；共享镜像和缓存没有清理。试用环境是另外的独立部署，按要求保留运行。测试失败时必须先检查资源归属和现场，不可盲目再次运行创建或清理操作。

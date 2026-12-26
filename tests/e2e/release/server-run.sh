@@ -140,6 +140,10 @@ audit-matrix|audit-enroll-prepare|audit-enroll-expired|audit-credentials|audit-r
   check_dir
   T3_DIR="$dir" timeout 1200 python3 "$dir/suite/security_audit.py" "${action#audit-}"
   ;;
+assertion-selftest)
+  check_dir
+  T3_DIR="$dir" timeout 120 python3 "$dir/suite/assertion_selftest.py"
+  ;;
 audit-resume)
   check_dir
   for name in zfrp-t3-doc-panel-1 zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target; do
@@ -180,7 +184,7 @@ status)
   ;;
 clean)
   check_dir; cd "$dir/source/deploy"
-  for name in zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target zfrp-t3-proxy zfrp-t3-browser; do
+  for name in zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target zfrp-t3-proxy zfrp-t3-browser zfrp-t3-unit; do
     if timeout 10 docker container inspect "$name" >/dev/null 2>&1; then
       [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo "Container owner mismatch" >&2; exit 1; }
       timeout 45 docker rm -f "$name" >/dev/null
