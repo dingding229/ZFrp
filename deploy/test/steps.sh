@@ -424,7 +424,6 @@ check_backend() {
     go mod tidy -diff
     go vet ./...
     go build ./...
-    sh /src/tests/load/build.sh check
     # TestE2E 前缀为真实二进制联调，模块可在自己的目录添加。临时路径每次不同，
     # 读取该变量的包不复用联调结果缓存，未读取的普通测试仍可复用缓存。
     e2e_dir=$(mktemp -d)
@@ -466,9 +465,15 @@ check_all() { # 接口校验先行；后端与前端在同一次持锁内并行�
   web=$!
   wait "$backend" || { echo "失败：backend" >&2; rc=1; }
   wait "$web" || { echo "失败：web" >&2; rc=1; }
+  rm -f -- "$dir/o6-check.log"
+  if [ "$rc" = 0 ]; then
+    set_limits 2 3g
+    in_go 'sh /src/tests/load/build.sh check' >"$dir/o6-check.log" 2>&1 || rc=1
+  fi
   unlock_build
   echo "-- backend"; cat "$dir/backend.log"
   echo "-- web"; cat "$dir/web.log"
+  if [ -f "$dir/o6-check.log" ]; then echo '-- O6 simulator'; cat "$dir/o6-check.log"; fi
   return "$rc"
 }
 
