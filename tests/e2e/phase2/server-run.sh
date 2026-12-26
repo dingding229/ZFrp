@@ -300,7 +300,15 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
         echo ok > "$E2E_WORK/reconnect.ack"
       fi
       if [[ -f $E2E_WORK/restart-agent.request && ! -f $E2E_WORK/restart-agent.ack ]]; then
+        restart_start=$SECONDS
+        restart_since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         run_bounded 45s docker restart "${agent_ids[2]}" >/dev/null
+        restart_deadline=$((SECONDS + 90))
+        until timeout 10s docker logs --since "$restart_since" "${agent_ids[2]}" 2>&1 | grep -q '已连接面板'; do
+          ((SECONDS < restart_deadline)) || { echo 'Restarted agent did not reconnect' >&2; exit 1; }
+          sleep 2
+        done
+        echo "PASS: device restart completed real panel reconnect in $((SECONDS - restart_start))s"
         echo ok > "$E2E_WORK/restart-agent.ack"
       fi
       if [[ $mode == wait && -f $E2E_WORK/parallel-check.request && $parallel_checked == 0 ]]; then
