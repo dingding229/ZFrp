@@ -249,11 +249,12 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == portable-restore ]]; then A+=(-f restore.compose.yml); fi
   if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
@@ -264,6 +265,14 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
+  if [[ $E2E_SUITE == portable-restore ]]; then
+    run_bounded 90s "${A[@]}" up -d target
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py seed
+    run_bounded 60s "${A[@]}" stop panel
+    run_bounded 90s "${A[@]}" up -d panel2
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py restore
+    exit 0
+  fi
   if [[ $E2E_SUITE == overview ]]; then
     run_bounded 120s "${A[@]}" run --rm probe python -u /tests/overview_probe.py
     exit 0
