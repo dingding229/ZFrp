@@ -31,8 +31,11 @@ const (
 
 // content 是 config_revisions.content_enc 解密后的内容。
 type content struct {
-	Config    string `json:"config"`
-	AuthToken string `json:"auth_token"`
+	Config          string `json:"config"`
+	AuthToken       string `json:"auth_token"`
+	AssetSHA256     string `json:"asset_sha256,omitempty"`
+	Seq             int64  `json:"seq,omitempty"`
+	PreviousVersion string `json:"previous_version,omitempty"`
 }
 
 func contentContext(instanceID string, rev int64) string {
@@ -82,7 +85,7 @@ func (m *Module) deployAll(ctx context.Context) error {
 		return err
 	}
 	for _, r := range pending { // frps 在前，frpc 可能要等它
-		if r.last.open() || !m.Gateway.Online(r.NodeID) {
+		if r.last.open() || (r.last.Reason == reasonUpgrade && r.last.Status == revSuperseded && r.control != "") || !m.Gateway.Online(r.NodeID) {
 			continue
 		}
 		note, failed := "", false
@@ -125,7 +128,7 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 	if !slices.Contains(n.Capabilities, string(r.Kind)) {
 		return apierr.Conflict("unsupported", "该节点的 agent 不支持运行 "+string(r.Kind))
 	}
-	asset, err := m.resolve(ctx, r.DesiredVersion, n) // 可能访问网络，不能放在事务中
+	asset, pin, err := m.resolveDeployment(ctx, r, n) // 解析器可能访问网络，不能放在写事务中
 	if err != nil {
 		return err
 	}
@@ -137,8 +140,15 @@ func (m *Module) deploy(ctx context.Context, r row) error {
 		if err != nil {
 			return err
 		}
-		if !cur.requested || cur.Deleting || cur.last.open() || cur.DesiredVersion != asset.Version {
+		if !cur.requested || cur.Deleting || cur.last.open() || cur.DesiredVersion != asset.Version ||
+			(cur.last.Reason == reasonUpgrade && cur.last.Status == revSuperseded && cur.control != "") {
 			return nil // 情况已变化，下一轮再处理
+		}
+		if pin != "" {
+			currentPin, err := m.currentPin(ctx, tx, cur)
+			if err != nil || currentPin != pin || cur.AppliedRevision != r.AppliedRevision {
+				return err // 上报在解析后变化，下轮重新按严格路径判定。
+			}
 		}
 		out, err := m.renderers[cur.Kind].Render(ctx, tx, cur.ID)
 		if err != nil {
@@ -174,33 +184,46 @@ func (s Sync) applied(last revision) bool {
 }
 
 func (m *Module) createRevision(ctx context.Context, tx store.Querier, cur row, asset protocol.Asset, out Rendered, digest string) (int64, error) {
-	rev := cur.LatestRevision + 1
-	raw, err := json.Marshal(content{Config: out.Config, AuthToken: out.AuthToken})
+	rev, _, err := m.enqueueRevision(ctx, tx, cur, asset, out, digest, "")
 	if err != nil {
 		return 0, err
 	}
+	return rev, clearRequest(ctx, tx, cur.ID)
+}
+
+func (m *Module) enqueueRevision(ctx context.Context, tx store.Querier, cur row, asset protocol.Asset, out Rendered, digest, job string) (int64, string, error) {
+	rev := cur.LatestRevision + 1
 	seq, err := nextSeq(ctx, tx, cur.ID)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	cmd, err := m.Gateway.Enqueue(ctx, tx, cur.NodeID, protocol.TypeInstanceApply, protocol.InstanceApply{
-		InstanceID: cur.ID, Seq: seq, Kind: cur.Kind, Revision: rev, Digest: digest, DesiredState: cur.DesiredState,
-		Asset: asset, Config: out.Config, AuthToken: out.AuthToken,
-	})
+	data := content{Config: out.Config, AuthToken: out.AuthToken, AssetSHA256: asset.SHA256, Seq: seq}
+	apply := protocol.InstanceApply{InstanceID: cur.ID, Seq: seq, Kind: cur.Kind, Revision: rev, Digest: digest,
+		DesiredState: cur.DesiredState, Asset: asset, Config: out.Config, AuthToken: out.AuthToken}
+	typ, reason, payload := protocol.TypeInstanceApply, cur.reason, any(apply)
+	if job != "" {
+		data.PreviousVersion = cur.DesiredVersion
+		typ, reason, payload = protocol.TypeInstanceUpgrade, reasonUpgrade, protocol.InstanceUpgrade{JobID: job, Apply: apply}
+	}
+	raw, err := json.Marshal(data)
 	if err != nil {
-		return 0, err
+		return 0, "", err
+	}
+	cmd, err := m.Gateway.Enqueue(ctx, tx, cur.NodeID, typ, payload)
+	if err != nil {
+		return 0, "", err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO config_revisions
 		(instance_id, revision, content_enc, content_sha256, frp_version, reason, status, command_id, link_key, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-		cur.ID, rev, m.Secrets.Seal(contentContext(cur.ID, rev), raw), digest, asset.Version, cur.reason, cmd, out.LinkKey, store.Millis(time.Now()))
+		cur.ID, rev, m.Secrets.Seal(contentContext(cur.ID, rev), raw), digest, asset.Version, reason, cmd, out.LinkKey, store.Millis(time.Now()))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE instances SET latest_revision = ? WHERE id = ?`, rev, cur.ID); err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return rev, errors.Join(clearRequest(ctx, tx, cur.ID), prune(ctx, tx, cur.ID, cur.AppliedRevision))
+	return rev, cmd, prune(ctx, tx, cur.ID, cur.AppliedRevision)
 }
 
 func clearRequest(ctx context.Context, q store.Querier, id string) error {
@@ -263,7 +286,11 @@ func (m *Module) resolve(ctx context.Context, version string, n node.Node) (prot
 	if n.OS == "" || n.Arch == "" {
 		return protocol.Asset{}, apierr.Conflict("node_unknown", "尚不清楚该节点的系统类型")
 	}
-	a, err := m.assets.Resolve(ctx, version, n.OS, n.Arch)
+	var a protocol.Asset
+	err := error(apierr.NotImplemented("release.resolve"))
+	if m.assets != nil {
+		a, err = m.assets.Resolve(ctx, version, n.OS, n.Arch)
+	}
 	if err == nil || apierr.From(err).Status != http.StatusNotImplemented {
 		return a, err
 	}

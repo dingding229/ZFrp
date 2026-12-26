@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
-	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -102,8 +101,9 @@ type Service interface {
 	// Upgrade 切换 frp 版本，进度通过 events.UpgradeChanged 与 node.Gateway 上报。
 	// 在调用方的事务中写入设备命令并返回其 ID，供升级任务对应命令结果。命令有效期 1 小时。
 	//
-	// desired_version 由本模块维护：写入成功的升级结果时在同一事务中更新，失败、回退或过期时不变。
+	// desired_version 由本模块维护：写入成功结果时在同一事务中更新；失败、回退或过期结果不直接改它。
 	// 调用方不得自行修改它，否则之后的普通下发会使用没有验证过的版本。
+	CheckUpgrade(ctx context.Context) error
 	Upgrade(ctx context.Context, q store.Querier, jobID, instanceID, version string) (commandID string, err error)
 
 	// 以下仅在启动阶段调用。
@@ -123,9 +123,10 @@ type Deps struct {
 
 type Module struct {
 	Deps
-	renderers map[protocol.Kind]Renderer
-	assets    AssetResolver
-	wake      chan struct{}
+	renderers     map[protocol.Kind]Renderer
+	assets        AssetResolver
+	atomicUpgrade bool
+	wake          chan struct{}
 
 	mu     sync.Mutex
 	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
@@ -139,15 +140,17 @@ func New(d Deps) *Module {
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)
 	d.Gateway.OnConnect(m.onConnect)
+	if registrar, ok := d.Gateway.(interface {
+		HandleUpgradeResult(node.UpgradeResultHandler)
+	}); ok {
+		registrar.HandleUpgradeResult(m.onUpgradeResult)
+		m.atomicUpgrade = true
+	}
 	return m
 }
 
 func (m *Module) RegisterRenderer(kind protocol.Kind, r Renderer) { m.renderers[kind] = r }
 func (m *Module) RegisterAssets(a AssetResolver)                  { m.assets = a }
-
-func (m *Module) Upgrade(context.Context, store.Querier, string, string, string) (string, error) {
-	return "", apierr.NotImplemented("instance.upgrade")
-}
 
 func (m *Module) Routes(r httpapi.Router) {
 	r.Handle("GET /instances", httpapi.Admin, m.handleList)
