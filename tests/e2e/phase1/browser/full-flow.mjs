@@ -93,8 +93,9 @@ export async function fullFlow(page, context, secrets, clipboardPage) {
   await expect(page.getByText(/ui\.t1\.invalid:18080/).first()).toBeVisible()
   if (clipboardPage) {
     const button = page.getByRole('button', { name: '复制访问地址' }).first()
+    const expectedAddress = (await button.locator('..').locator('span.mono').innerText()).trim()
     await button.click()
-    expect(await readClipboard()).toContain('ui.t1.invalid:18080')
+    expect((await readClipboard()).trim()).toBe(expectedAddress)
     console.log('matrix: access address copied through HTTP fallback')
   }
   const remote = await context.newPage()
