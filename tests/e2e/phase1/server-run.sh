@@ -59,14 +59,14 @@ cleanup() {
     done
   done
   local image_owner
-  image_owner=$(docker image inspect --format '{{ index .Config.Labels "zfrp.e2e.owner" }}' "$E2E_IMAGE" 2>/dev/null || true)
+  image_owner=$(timeout 10s docker image inspect --format '{{ index .Config.Labels "zfrp.e2e.owner" }}' "$E2E_IMAGE" 2>/dev/null || true)
   if [[ -n $image_owner ]]; then
-    [[ $image_owner == "$COMPOSE_PROJECT_NAME" ]] && docker image rm "$E2E_IMAGE" >/dev/null || failed=1
-  elif docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then
+    [[ $image_owner == "$COMPOSE_PROJECT_NAME" ]] && timeout 30s docker image rm "$E2E_IMAGE" >/dev/null || failed=1
+  elif timeout 10s docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then
     echo 'FAIL: refusing unowned test image' >&2; failed=1
   fi
-  if docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then echo "FAIL: test image remains" >&2; failed=1; fi
-  docker buildx rm "$builder" >/dev/null 2>&1 || true
+  if timeout 10s docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then echo "FAIL: test image remains" >&2; failed=1; fi
+  timeout 30s docker buildx rm "$builder" >/dev/null 2>&1 || true
   local stable=0 deadline=$((SECONDS + 90)) pass
   while ((SECONDS < deadline && stable < 5)); do
     pass=1
@@ -84,7 +84,7 @@ cleanup() {
     ((stable >= 5)) || sleep 2
   done
   if ((stable < 5)); then echo 'FAIL: project resource cleanup not confirmed' >&2; failed=1; fi
-  if docker buildx inspect "$builder" >/dev/null 2>&1; then echo 'FAIL: builder remains' >&2; failed=1; fi
+  if timeout 10s docker buildx inspect "$builder" >/dev/null 2>&1; then echo 'FAIL: builder remains' >&2; failed=1; fi
   if ((failed == 0)); then touch "$src/.cleanup-ok"; else rc=1; fi
   exit "$rc"
 }
@@ -137,11 +137,11 @@ if [[ $E2E_SUITE == agents ]]; then
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
   # Derive and verify IDs before touching either object.
-  container=$("${A[@]}" ps -q frpc1)
-  network=$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+  container=$(timeout 10s "${A[@]}" ps -q frpc1)
+  network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
   [[ -n $container && -n $network && $network != *$'\n'* ]] || { echo 'ambiguous fixture IDs' >&2; exit 1; }
-  [[ $(docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container") == "$COMPOSE_PROJECT_NAME" ]]
-  [[ $(docker network inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+  [[ $(timeout 10s docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container") == "$COMPOSE_PROJECT_NAME" ]]
+  [[ $(timeout 10s docker network inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
   run_bounded 30s docker network disconnect "$network" "$container"
   probe wait frpc1
   run_bounded 30s docker network connect "$network" "$container"
