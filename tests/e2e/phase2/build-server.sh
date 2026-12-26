@@ -38,6 +38,10 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
+# Do not overlap a T2 image build with this task's running suites.
+[[ ! -L $root/.zfrp-t2-suite.lock ]] || exit 1
+exec 7>>"$root/.zfrp-t2-suite.lock"
+while ! flock -w 10800 7; do echo 'T2 suite lock wait expired; rejoining queue'; done
 exec 9>>"$root/.build.lock" 8>>/run/lock/zfrp-test/build.lock
 while ! flock -w 10800 9; do echo 'Root build lock wait expired; rejoining queue'; done
 while ! flock -w 10800 8; do echo 'Host build lock wait expired; rejoining queue'; done
