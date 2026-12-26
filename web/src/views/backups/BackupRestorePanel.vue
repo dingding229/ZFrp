@@ -171,7 +171,9 @@ const credentialsRules: FormRules = {
   ],
 }
 
-const canConfirmFinal = computed(() => finalConfirmInput.value.trim() === '确认恢复')
+const canConfirmFinal = computed(
+  () => acknowledgedImpact.value && finalConfirmInput.value.trim() === '确认恢复',
+)
 
 const stepStatus = computed<'process' | 'finish' | 'error' | 'wait'>(() => {
   if (phase.value === 'error') return 'error'
@@ -415,6 +417,12 @@ async function nextFromStep3() {
   currentStep.value = 4
 }
 
+function clearWizardConfirmations() {
+  finalConfirmInput.value = ''
+  credentials.totp_code = ''
+  acknowledgedImpact.value = false
+}
+
 function mapValidationFields(err: ApiError): boolean {
   const mapped: Record<string, string> = {}
   for (const item of err.fields) {
@@ -428,11 +436,13 @@ function mapValidationFields(err: ApiError): boolean {
   fieldErrors.value = mapped
 
   if (mapped.admin_password || mapped.totp_code || mapped.passphrase) {
+    clearWizardConfirmations()
     phase.value = 'wizard'
     currentStep.value = 3
     return true
   }
   if (mapped.file) {
+    clearWizardConfirmations()
     phase.value = 'wizard'
     currentStep.value = 1
     return true
@@ -616,18 +626,9 @@ function cancelOrStopWaiting() {
 function retryFromError(targetStep: number) {
   restoreError.value = null
   fieldErrors.value = {}
+  clearWizardConfirmations()
   phase.value = 'wizard'
   currentStep.value = targetStep
-}
-
-function resetWizardToStart() {
-  restoreError.value = null
-  fieldErrors.value = {}
-  has202.value = false
-  activeEvaluator = null
-  acknowledgedImpact.value = false
-  phase.value = 'wizard'
-  currentStep.value = 1
 }
 
 function reloadPage() {
@@ -950,6 +951,12 @@ defineExpose({
             点击“开始恢复”后将先断开实时连接，并按顺序上传校验备份包。整个过程中页面不会自动登出或跳转。
           </NAlert>
 
+          <div v-if="!acknowledgedImpact" class="impact-ack-box">
+            <NCheckbox v-model:checked="acknowledgedImpact">
+              我已重新确认恢复影响（自动备份当前数据、全员重登、旧凭证与任务失效、节点可能重连）
+            </NCheckbox>
+          </div>
+
           <NFormItem
             label="请输入“确认恢复”以激活执行按钮"
             :label-props="{ for: 'restore-final-confirm' }"
@@ -1032,8 +1039,8 @@ defineExpose({
         </NAlert>
 
         <div class="status-actions">
-          <NButton type="primary" @click="retryFromError(needsTotp ? 3 : 4)">
-            {{ needsTotp ? '返回重新输入验证码后重试' : '返回最终确认' }}
+          <NButton type="primary" @click="retryFromError(2)">
+            返回确认恢复影响
           </NButton>
           <NButton quaternary @click="retryFromError(1)">重新选择文件</NButton>
         </div>
@@ -1119,12 +1126,12 @@ defineExpose({
             <NButton
               v-if="errorGuidance.kind !== 'invalid_backup'"
               secondary
-              @click="retryFromError(needsTotp ? 3 : 4)"
+              @click="retryFromError(2)"
             >
               <template #icon>
                 <NIcon :component="RotateCcw" />
               </template>
-              {{ needsTotp ? '返回核对验证码并重试' : '返回最终确认重试' }}
+              返回向导重新确认
             </NButton>
             <NButton quaternary @click="retryFromError(3)">修改密码或口令</NButton>
           </template>
@@ -1191,25 +1198,29 @@ defineExpose({
           </template>
           <p class="error-summary">
             面板当前可以连通，但由于此前未收到服务端返回的 202 受理确认，前端无法确认本次恢复是否已被执行或已回退，页面不会自动登出或跳转。
+            <strong>请先到备份列表和面板日志确认上一次恢复是否已执行；确认后如需重新发起恢复，请离开备份页面再重新进入。</strong>
           </p>
           <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
             <li>前往“备份列表”核实是否生成了新的“恢复前（<span class="mono">pre_restore</span>）”自动备份，或列表数据是否已变为备份文件中的数据；</li>
             <li>登录服务器查看面板日志及数据目录中是否存在 <span class="mono">restore-pending</span> 或 <span class="mono">restore-previous-*</span> 目录；</li>
-            <li>若怀疑会话状态已变化，可手动点击下方按钮刷新页面或前往登录页。</li>
+            <li>确认结果后如需再次恢复，请先离开备份页面（如切换至其他菜单页）再重新进入，以清空本次待确认状态并释放保护。</li>
           </ul>
         </NAlert>
 
         <div class="status-actions">
           <NButton type="primary" @click="emit('switchToList')">前往备份列表核实</NButton>
-          <NButton secondary @click="reloadPage">
+          <NButton
+            secondary
+            @click="beginHealthPolling({ has202: false, timeoutMs: 30_000, continueObservations: true })"
+          >
             <template #icon>
               <NIcon :component="RefreshCw" />
             </template>
-            刷新页面
+            核实面板状态
           </NButton>
+          <NButton secondary @click="reloadPage">刷新页面</NButton>
           <NButton secondary @click="goLoginManually">手动前往登录页</NButton>
-          <NButton quaternary @click="resetWizardToStart">返回恢复向导</NButton>
         </div>
       </div>
     </NCard>

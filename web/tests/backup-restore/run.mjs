@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 
 const requireFrom = process.env.PW_DIR
@@ -85,6 +86,7 @@ function createInitialState() {
     readyScript: [], // 'ready' | 'not_ready' | 'proxy_502'
     authScript: [], // 'valid' | 'zfrp_401' | 'proxy_json_401' | 'proxy_html_401' | 'proxy_502'
     restoreMode: 'ok',
+    restorePostCount: 0,
     recordedRestoreFieldOrders: [],
     wsConnections: 0,
     wsSockets: new Set(),
@@ -202,6 +204,7 @@ function startMockServer() {
     }
 
     if (pathname === '/api/v1/backups/restore' && req.method === 'POST') {
+      state.restorePostCount += 1
       const chunks = []
       let aborted = false
       req.on('aborted', () => {
@@ -358,7 +361,8 @@ async function main() {
   const consoleErrors = []
   const pageErrors = []
 
-  const tmpBakPath = '/tmp/test-restore-suite.zfrpbak'
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zfrp-backup-restore-'))
+  const tmpBakPath = path.join(tmpDir, 'test-restore-suite.zfrpbak')
   fs.writeFileSync(tmpBakPath, Buffer.alloc(64 * 1024, 0x44))
 
   try {
@@ -446,7 +450,7 @@ async function main() {
     assert.equal(await page.getByRole('button', { name: '前往登录页' }).count(), 1)
     console.log('✓ Case 3: Verified POST 401 -> no WS reconnect, no auto-redirect, manual login button shown')
 
-    // 3) 明确 422 拒绝：释放暂停并重连全局实时连接
+    // 3) 明确 422 拒绝：释放暂停、重连 WS，且回到向导后清空确认文字、验证码与影响勾选
     await page.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
     await page.waitForTimeout(200)
     const wsCountBefore422 = state.wsConnections
@@ -457,11 +461,25 @@ async function main() {
     await page.getByText('备份校验失败', { exact: true }).waitFor()
     await page.waitForTimeout(300)
     assert.ok(state.wsConnections > wsCountBefore422, 'WS must reconnect after definitive 422 rejection')
-    console.log('✓ WS reconnected after definitive 422 rejection')
 
-    // 4) 失去 202，核实时旧登录有效 -> 切到「备份列表」仍保留待确认提示 -> WS 4401 与后台 401 均不跳转 -> 离开页面后其他页真实 401 跳回登录
+    // 回到向导并验证确认文字、验证码与影响勾选均已清空，不重新输入不能提交
+    await page.getByRole('button', { name: '修改备份口令' }).click()
+    assert.equal(await page.locator('#restore-totp-code').inputValue(), '', 'returning to wizard must clear totp_code')
+    await page.locator('#restore-totp-code').fill('654321')
+    await page.getByRole('button', { name: /下一步：最终确认/ }).click()
+    assert.equal(await page.locator('#restore-final-confirm').inputValue(), '', 'returning to wizard must clear final confirm text')
+    const submitBtnAfterReject = page.getByRole('button', { name: '开始恢复' })
+    assert.equal(await submitBtnAfterReject.isDisabled(), true, 'submit must stay disabled until re-confirmed')
+    await page.locator('#restore-final-confirm').fill('确认恢复')
+    assert.equal(await submitBtnAfterReject.isDisabled(), true, 'submit must stay disabled without re-checking impact ack')
+    await page.getByText('我已重新确认恢复影响').click()
+    assert.equal(await submitBtnAfterReject.isDisabled(), false, 'submit enables only after re-checking impact and typing confirmation')
+    console.log('✓ WS reconnected & wizard confirmations cleared after definitive 422 rejection')
+
+    // 4) 失去 202，核实时旧登录有效 -> 无返回向导入口，切标签来回仍是待确认，POST 总数保持 1，WS 4401 与后台 401 均不跳转，离开后正常跳登录
     await page.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
     await page.waitForTimeout(200)
+    const postCountBeforeNo202 = state.restorePostCount
     await page.locator('#backups-tab-restore').click()
     await prepareWizardToStep3(page, tmpBakPath)
     state.restoreMode = 'hold_pending'
@@ -475,18 +493,26 @@ async function main() {
     await page.getByRole('button', { name: '停止等待响应' }).click()
     await page.getByText('结果待确认：无法确定服务端是否已受理或执行恢复').waitFor()
 
-    // 失去 202 核实：旧登录暂时仍有效 (200) -> 提示无法确认，允许重连 WS，但绝不释放暂停句柄
+    // 失去 202 核实：旧登录暂时仍有效 (200) -> 提示无法确认，无「返回恢复向导」，保留「核实面板状态」与「手动前往登录页」
     state.readyScript = ['ready']
     state.authScript = ['valid']
     const wsCountBeforeUnverified = state.wsConnections
     await page.getByRole('button', { name: '核实面板状态' }).click()
     await page.getByText('无法确认恢复是否执行', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '返回恢复向导' }).count(), 0, 'connected_unverified must NOT offer return-to-wizard')
+    assert.equal(await page.getByRole('button', { name: '核实面板状态' }).count(), 1)
+    assert.equal(await page.getByRole('button', { name: '手动前往登录页' }).count(), 1)
     await page.waitForTimeout(250)
     assert.ok(state.wsConnections > wsCountBeforeUnverified, 'WS may reconnect when session is momentarily valid in unverified state')
 
-    // 切到「备份列表」标签，依然属于同一页面：保留「恢复结果待确认」提示并继续暂停 401 自动登出
+    // 切到「备份列表」标签，再切回恢复状态页，仍保持待确认且 POST 总数始终为 1
     await page.getByRole('button', { name: '前往备份列表核实' }).click()
     await page.getByText('恢复结果待确认', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '返回恢复状态' }).click()
+    await page.getByText('无法确认恢复是否执行', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '前往备份列表核实' }).click()
+    await page.getByText('恢复结果待确认', { exact: true }).waitFor()
+    assert.equal(state.restorePostCount, postCountBeforeNo202 + 1, 'POST count must remain 1 across uncertain flow')
 
     // 触发 WS 4401 关闭以及列表刷新后台请求 401（去除 main.ts 暂停判断会导致此处立即跳到 /login）
     state.authScript = ['zfrp_401']
@@ -498,6 +524,7 @@ async function main() {
     await page.waitForTimeout(400)
     assert.ok(page.url().endsWith('/backups'), 'WS 4401 and background 401 MUST NOT redirect while on uncertain /backups')
     await page.getByText('恢复结果待确认', { exact: true }).waitFor()
+    assert.equal(state.restorePostCount, postCountBeforeNo202 + 1, 'POST count must remain 1 after 401s')
 
     // 真正离开备份页面到「设置」后，释放句柄，其他页面的真实 401 正常跳回 /login
     state.backupsForce401 = false
@@ -538,6 +565,7 @@ async function main() {
     await clockPage.addInitScript(() => {
       const OrigXHR = window.XMLHttpRequest
       window.__mockRestoreXhr = null
+      window.__mockThrowOnSend = false
       window.XMLHttpRequest = function MockableXHR() {
         const real = new OrigXHR()
         let url = ''
@@ -564,6 +592,9 @@ async function main() {
           send(body) {
             if (!url.includes('/api/v1/backups/restore')) {
               return real.send(body)
+            }
+            if (window.__mockThrowOnSend) {
+              throw new Error('sync send failure')
             }
             window.__mockRestoreXhr = wrapper
           },
@@ -629,6 +660,20 @@ async function main() {
     await clockPage.getByText(/等待服务端校验与安全备份处理已超过 20 分钟上限/).waitFor()
     console.log('✓ Case 5: Injected clock 14m+10m succeeds & >20m post-upload enters outcome_uncertain')
 
+    // 5C. xhr.send() 同步抛错：立即清理计时器、进入待确认，推进时钟不发生二次中止且无未捕获异常
+    await clockPage.goto(`${baseUrl}/backups`, { waitUntil: 'networkidle' })
+    await clockPage.locator('#backups-tab-restore').click()
+    await prepareWizardToStep3(clockPage, tmpBakPath)
+    await clockPage.evaluate(() => {
+      window.__mockThrowOnSend = true
+    })
+    await submitRestoreStep3To4(clockPage)
+    await clockPage.getByText('结果待确认：无法确定服务端是否已受理或执行恢复').waitFor()
+    await clockPage.getByText(/发送恢复请求失败：sync send failure/).waitFor()
+    await clockPage.clock.fastForward(21 * 60 * 1000)
+    await clockPage.getByText('结果待确认：无法确定服务端是否已受理或执行恢复').waitFor()
+    console.log('✓ Case 5C: Synchronous xhr.send() throw clears timers & stays outcome_uncertain')
+
     await clockCtx.close()
 
     assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`)
@@ -637,6 +682,7 @@ async function main() {
   } finally {
     await browser.close()
     server.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 }
 
