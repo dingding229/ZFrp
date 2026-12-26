@@ -9,6 +9,7 @@ services:
       E2E_PASSWORD: ${E2E_PASSWORD:?}
       E2E_WIDTH: ${E2E_WIDTH:?}
       E2E_FULL: ${E2E_FULL:-0}
+      E2E_OPERATIONS: ${E2E_OPERATIONS:-0}
     volumes:
       - .:/tests:ro
       - ${E2E_WORK:?}:/work

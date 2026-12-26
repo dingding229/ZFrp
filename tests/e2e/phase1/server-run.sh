@@ -105,13 +105,14 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full ]]; then
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
-  export E2E_FULL=0
-  if [[ $E2E_SUITE == browser-full ]]; then
+  export E2E_FULL=0 E2E_OPERATIONS=0
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops ]]; then
     E2E_FULL=1
+    if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
