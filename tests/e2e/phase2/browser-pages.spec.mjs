@@ -4,6 +4,13 @@ test.setTimeout(180000)
 test('new pages and their primary tabs are usable without horizontal overflow', async ({ browser }) => {
   const width = Number(process.env.E2E_WIDTH)
   const context = await browser.newContext({ viewport: { width, height: 900 } })
+  await context.addInitScript(() => {
+    const Native = window.WebSocket
+    window.__testSockets = []
+    window.WebSocket = class extends Native {
+      constructor(...args) { super(...args); window.__testSockets.push(this) }
+    }
+  })
   const page = await context.newPage()
   page.setDefaultTimeout(15000)
   try {
@@ -33,6 +40,33 @@ test('new pages and their primary tabs are usable without horizontal overflow', 
       }
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), path).toBeLessThanOrEqual(1)
       console.log(`PASS: ${path} primary navigation and tabs at ${width}px`)
+    }
+    if (width === 1440) {
+      await page.goto(new URL('/backups', process.env.E2E_BASE_URL).href)
+      await expect.poll(() => page.evaluate(() => window.__testSockets.filter(s => s.readyState === WebSocket.OPEN).length), { timeout: 30000 }).toBeGreaterThan(0)
+      const firstCount = await page.evaluate(() => window.__testSockets.length)
+      await page.evaluate(() => window.__testSockets.findLast(s => s.readyState === WebSocket.OPEN).close())
+      await expect.poll(() => page.evaluate(() => window.__testSockets.length), { timeout: 30000 }).toBeGreaterThan(firstCount)
+      await expect.poll(() => page.evaluate(() => window.__testSockets.filter(s => s.readyState === WebSocket.OPEN).length), { timeout: 30000 }).toBeGreaterThan(0)
+      // Wait for the page's subscription to settle, then create through its real API.
+      await page.waitForTimeout(1500)
+      const response = await page.evaluate(async () => {
+        const r = await fetch('/api/v1/backups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ passphrase: 'T2-live-backup-test-passphrase' }) })
+        return { status: r.status, data: await r.json() }
+      })
+      expect(response.status).toBe(202)
+      let filename
+      await expect.poll(async () => {
+        const backups = await page.evaluate(async () => (await fetch('/api/v1/backups?page=1&page_size=100')).json())
+        const found = backups.items.find(x => x.id === response.data.id && x.status === 'succeeded')
+        filename = found?.file_name
+        return filename || ''
+      }, { timeout: 60000, intervals: [1000] }).not.toBe('')
+      await expect(page.getByText(filename, { exact: true }).first()).toBeVisible({ timeout: 30000 })
+      const sockets = await page.evaluate(() => window.__testSockets.length)
+      expect(await page.evaluate(async () => (await fetch('/api/v1/auth/logout', { method: 'POST' })).status)).toBe(204)
+      await expect.poll(() => page.evaluate(n => window.__testSockets.slice(0, n).every(s => s.readyState === WebSocket.CLOSED), sockets), { timeout: 30000 }).toBe(true)
+      console.log('PASS: WebSocket reconnect, live backup update and session invalidation')
     }
   } finally { await context.close() }
 })
