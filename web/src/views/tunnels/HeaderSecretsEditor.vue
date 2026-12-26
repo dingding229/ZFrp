@@ -84,7 +84,7 @@ function removePair(idx: number) {
                 :disabled="disabled"
                 @click="setAction(String(name), 'override')"
               >
-                <template #icon><NIcon :component="Edit3" /></template>
+                <template #icon><NIcon :component="Edit3" aria-hidden="true" /></template>
                 {{ existingCleared ? '重设新值' : '覆盖' }}
               </NButton>
               <NButton
@@ -95,7 +95,7 @@ function removePair(idx: number) {
                 :disabled="disabled"
                 @click="setAction(String(name), 'delete')"
               >
-                <template #icon><NIcon :component="Trash2" /></template>
+                <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
                 删除
               </NButton>
               <NButton
@@ -105,7 +105,7 @@ function removePair(idx: number) {
                 :disabled="disabled"
                 @click="setAction(String(name), 'keep')"
               >
-                <template #icon><NIcon :component="RotateCcw" /></template>
+                <template #icon><NIcon :component="RotateCcw" aria-hidden="true" /></template>
                 {{ existingCleared ? '取消重设' : '保留原值' }}
               </NButton>
             </div>
@@ -156,7 +156,7 @@ function removePair(idx: number) {
             aria-label="移除新增行"
             @click="removePair(idx)"
           >
-            <template #icon><NIcon :component="Trash2" /></template>
+            <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
           </NButton>
         </div>
         <div class="empty-opt-row">
@@ -174,7 +174,7 @@ function removePair(idx: number) {
 
       <div>
         <NButton size="small" secondary :disabled="disabled" @click="addPair">
-          <template #icon><NIcon :component="Plus" /></template>
+          <template #icon><NIcon :component="Plus" aria-hidden="true" /></template>
           添加头字段
         </NButton>
       </div>

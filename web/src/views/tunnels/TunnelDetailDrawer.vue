@@ -74,6 +74,7 @@ async function handleRedeploy() {
     :show="show"
     :width="drawerWidth"
     placement="right"
+    :aria-label="tunnel ? `隧道详情：${tunnel.name}` : '隧道详情'"
     @update:show="(v) => emit('update:show', v)"
   >
     <NDrawerContent :title="tunnel ? `隧道详情：${tunnel.name}` : '隧道详情'" closable>
@@ -118,11 +119,11 @@ async function handleRedeploy() {
               </p>
               <NSpace>
                 <NButton size="small" type="primary" :loading="redeploying" @click="handleRedeploy">
-                  <template #icon><NIcon :component="RefreshCw" /></template>
+                  <template #icon><NIcon :component="RefreshCw" aria-hidden="true" /></template>
                   重新下发
                 </NButton>
                 <NButton size="small" secondary @click="emit('edit', tunnel)">
-                  <template #icon><NIcon :component="Edit3" /></template>
+                  <template #icon><NIcon :component="Edit3" aria-hidden="true" /></template>
                   编辑隧道
                 </NButton>
               </NSpace>
@@ -143,7 +144,7 @@ async function handleRedeploy() {
               {{ tunnel.type.toUpperCase() }} 为私有安全隧道，无公开访问地址。需要在访问端设备创建「访问端（Visitor）」并在本地端口访问。
             </p>
             <NButton size="small" type="primary" secondary @click="emit('createVisitor', tunnel)">
-              <template #icon><NIcon :component="Plus" /></template>
+              <template #icon><NIcon :component="Plus" aria-hidden="true" /></template>
               为此隧道新建访问端
             </NButton>
           </div>

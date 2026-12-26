@@ -124,7 +124,7 @@ onMounted(() => {
         @click="theme.toggle()"
       >
         <template #icon>
-          <NIcon :component="theme.isDark ? Sun : Moon" :size="18" />
+          <NIcon :component="theme.isDark ? Sun : Moon" :size="18" aria-hidden="true" />
         </template>
       </NButton>
     </header>

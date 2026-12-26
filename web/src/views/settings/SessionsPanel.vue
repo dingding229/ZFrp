@@ -155,7 +155,7 @@ defineExpose({ refresh: fetchSessions })
         <div class="sessions-toolbar-actions">
           <NButton size="small" :loading="loading" @click="fetchSessions">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新
           </NButton>
@@ -167,7 +167,7 @@ defineExpose({ refresh: fetchSessions })
             @click="openRevokeAllDialog"
           >
             <template #icon>
-              <NIcon :component="LogOut" />
+              <NIcon :component="LogOut" aria-hidden="true" />
             </template>
             退出其他所有会话
           </NButton>

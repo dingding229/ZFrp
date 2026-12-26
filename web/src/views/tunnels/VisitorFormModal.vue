@@ -342,6 +342,7 @@ function close() {
     :show="show"
     preset="card"
     :title="isEdit ? `编辑访问端：${editing?.name}` : '新建访问端（Visitor）'"
+    :aria-label="isEdit ? `编辑访问端：${editing?.name}` : '新建访问端（Visitor）'"
     :mask-closable="!saving"
     :close-on-esc="!saving"
     :closable="!saving"
@@ -402,7 +403,7 @@ function close() {
           </NFormItem>
 
           <NFormItem label="启用状态">
-            <NSwitch v-model:value="form.enabled" />
+            <NSwitch v-model:value="form.enabled" aria-label="启用状态" />
           </NFormItem>
         </div>
 
@@ -438,17 +439,17 @@ function close() {
             @click="advancedExpanded = !advancedExpanded"
           >
             <template #icon>
-              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" aria-hidden="true" />
             </template>
             高级选项（加密、压缩、XTCP 参数）
           </NButton>
           <div v-show="advancedExpanded" id="visitor-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
-                <NSwitch v-model:value="form.use_encryption" />
+                <NSwitch v-model:value="form.use_encryption" aria-label="传输加密" />
               </NFormItem>
               <NFormItem label="传输压缩（use_compression）">
-                <NSwitch v-model:value="form.use_compression" />
+                <NSwitch v-model:value="form.use_compression" aria-label="传输压缩" />
               </NFormItem>
             </div>
 
@@ -458,7 +459,7 @@ function close() {
                   <NSelect v-model:value="form.protocol" :options="xtcpProtocolOptions" />
                 </NFormItem>
                 <NFormItem label="保持隧道常开（keep_tunnel_open）">
-                  <NSwitch v-model:value="form.keep_tunnel_open" />
+                  <NSwitch v-model:value="form.keep_tunnel_open" aria-label="保持隧道常开" />
                 </NFormItem>
               </div>
               <div class="form-row-2">

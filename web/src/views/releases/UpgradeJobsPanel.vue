@@ -360,6 +360,7 @@ defineExpose({
 
               <NProgress
                 type="line"
+                :aria-label="`${item.instance_name} 升级进度`"
                 :percentage="UPGRADE_ITEM_STEP_PERCENT[item.status]"
                 :status="progressStatus(item)"
                 :processing="
@@ -413,7 +414,8 @@ defineExpose({
         :page="page"
         :page-size="pageSize"
         :item-count="total"
-        :simple="isMobile"
+        :simple="false"
+        :page-slot="isMobile ? 5 : 7"
         @update:page="(p) => { page = p; void fetchJobs() }"
       />
     </div>

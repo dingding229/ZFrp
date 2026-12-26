@@ -11,6 +11,7 @@ import {
 import {
   computed,
   defineComponent,
+  h,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -19,7 +20,7 @@ import {
   type PropType,
   type VNodeChild,
 } from 'vue'
-import { useViewport } from '@/composables/useViewport'
+import { useSidebarCollapsed, useViewport } from '@/composables/useViewport'
 import EmptyState from './EmptyState.vue'
 
 export interface TablePagination {
@@ -57,193 +58,173 @@ const emit = defineEmits<{
 }>()
 
 const { isMobile } = useViewport()
-const rootRef = ref<HTMLElement | null>(null)
+const sidebarCollapsed = useSidebarCollapsed()
 const desktopWrapRef = ref<HTMLElement | null>(null)
 const effectiveScrollX = computed(() => (props.data.length > 0 ? props.scrollX : undefined))
 const scrollRegionLabel = computed(() =>
   props.ariaLabel ? `${props.ariaLabel}（可横向滚动）` : '表格内容（可横向滚动）',
 )
 
-const managedOriginalTabindex = new WeakMap<HTMLElement, string | null>()
-let resizeObserver: ResizeObserver | null = null
-let mutationObserver: MutationObserver | null = null
-let syncRafId: number | null = null
-let applyingScrollAttrs = false
-
-function isElementScrollable(el: HTMLElement): boolean {
-  const style = window.getComputedStyle(el)
-  const canScrollX =
-    (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
-    el.clientWidth > 0 &&
-    el.scrollWidth > el.clientWidth + 1
-  const canScrollY =
-    (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-    el.clientHeight > 0 &&
-    el.scrollHeight > el.clientHeight + 1
-  return canScrollX || canScrollY
+interface ManagedScrollAttrs {
+  tabindex: string | null
+  role: string | null
+  ariaLabel: string | null
 }
 
-function collectScrollCandidates(root: HTMLElement): HTMLElement[] {
-  const candidates: HTMLElement[] = [root]
-  for (const node of root.querySelectorAll<HTMLElement>(
-    '.n-scrollbar-container, .n-data-table-base-table-body, .n-data-table-base-table-header',
-  )) {
-    candidates.push(node)
-  }
-  return candidates
+const managedOriginals = new WeakMap<HTMLElement, ManagedScrollAttrs>()
+const managedElements = new Set<HTMLElement>()
+let resizeRafId: number | null = null
+
+function restoreManagedElement(el: HTMLElement) {
+  const orig = managedOriginals.get(el)
+  if (!orig) return
+  if (orig.tabindex === null) el.removeAttribute('tabindex')
+  else el.setAttribute('tabindex', orig.tabindex)
+  if (orig.role === null) el.removeAttribute('role')
+  else el.setAttribute('role', orig.role)
+  if (orig.ariaLabel === null) el.removeAttribute('aria-label')
+  else el.setAttribute('aria-label', orig.ariaLabel)
+  managedOriginals.delete(el)
+  managedElements.delete(el)
 }
 
-function syncSelectionAndPaginationA11y(container: HTMLElement) {
-  for (const checkbox of container.querySelectorAll<HTMLElement>(
-    '.n-data-table-th--selection .n-checkbox[role="checkbox"], .n-data-table-td--selection .n-checkbox[role="checkbox"]',
-  )) {
-    const labelledBy = checkbox.getAttribute('aria-labelledby')
-    const labelText = labelledBy
-      ? (document.getElementById(labelledBy)?.textContent?.trim() ?? '')
-      : ''
-    if (!checkbox.getAttribute('aria-label') && !labelText) {
-      if (labelledBy) checkbox.removeAttribute('aria-labelledby')
-      const isHeader = Boolean(checkbox.closest('.n-data-table-th--selection'))
-      checkbox.setAttribute('aria-label', isHeader ? '全选本页' : '选择此行')
-    }
+function clearAllManagedElements() {
+  for (const el of [...managedElements]) {
+    restoreManagedElement(el)
   }
+}
 
-  for (const input of container.querySelectorAll<HTMLInputElement>(
-    '.responsive-table-pagination input',
-  )) {
-    if (!input.getAttribute('aria-label') && !input.getAttribute('aria-labelledby')) {
-      input.setAttribute('aria-label', '跳转到页码')
-    }
-  }
+function findScrollContainer(wrap: HTMLElement): HTMLElement {
+  return (
+    wrap.querySelector<HTMLElement>('.n-data-table-base-table-body .n-scrollbar-container') ??
+    wrap.querySelector<HTMLElement>('.n-scrollbar-container') ??
+    wrap
+  )
 }
 
 function syncScrollAccessibility() {
-  const tableRoot = rootRef.value
-  if (!tableRoot) return
-
-  applyingScrollAttrs = true
-  try {
-    syncSelectionAndPaginationA11y(tableRoot)
-
-    const root = desktopWrapRef.value
-    if (!root || isMobile.value) return
-
-    const label = scrollRegionLabel.value
-    for (const el of collectScrollCandidates(root)) {
-      if (isElementScrollable(el)) {
-        if (!managedOriginalTabindex.has(el)) {
-          managedOriginalTabindex.set(el, el.getAttribute('tabindex'))
-        }
-        if (el.getAttribute('tabindex') !== '0') el.setAttribute('tabindex', '0')
-        if (el.getAttribute('role') !== 'region') el.setAttribute('role', 'region')
-        if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label)
-      } else if (managedOriginalTabindex.has(el)) {
-        const orig = managedOriginalTabindex.get(el) ?? null
-        if (orig === null) el.removeAttribute('tabindex')
-        else el.setAttribute('tabindex', orig)
-        el.removeAttribute('role')
-        el.removeAttribute('aria-label')
-        managedOriginalTabindex.delete(el)
-      }
-    }
-  } finally {
-    applyingScrollAttrs = false
+  const wrap = desktopWrapRef.value
+  const shouldFocusScroll = !isMobile.value && Boolean(props.scrollX) && props.data.length > 0
+  if (!wrap || !shouldFocusScroll) {
+    clearAllManagedElements()
+    return
   }
+
+  const target = findScrollContainer(wrap)
+  for (const el of [...managedElements]) {
+    if (el !== target) restoreManagedElement(el)
+  }
+
+  if (!managedOriginals.has(target)) {
+    managedOriginals.set(target, {
+      tabindex: target.getAttribute('tabindex'),
+      role: target.getAttribute('role'),
+      ariaLabel: target.getAttribute('aria-label'),
+    })
+  }
+  const label = scrollRegionLabel.value
+  if (target.getAttribute('tabindex') !== '0') target.setAttribute('tabindex', '0')
+  if (target.getAttribute('role') !== 'region') target.setAttribute('role', 'region')
+  if (target.getAttribute('aria-label') !== label) target.setAttribute('aria-label', label)
+  managedElements.add(target)
 }
 
-function observeScrollTargets() {
-  if (!resizeObserver || !desktopWrapRef.value) return
-  resizeObserver.disconnect()
-  resizeObserver.observe(desktopWrapRef.value)
-  for (const el of desktopWrapRef.value.querySelectorAll<HTMLElement>(
-    '.n-scrollbar-container, .n-data-table-base-table-body table',
-  )) {
-    resizeObserver.observe(el)
-  }
-}
-
-function scheduleSyncScrollAccessibility() {
+function handleWindowResize() {
   if (typeof window === 'undefined') return
-  if (syncRafId !== null) {
-    window.cancelAnimationFrame(syncRafId)
+  if (resizeRafId !== null) {
+    window.cancelAnimationFrame(resizeRafId)
   }
-  syncRafId = window.requestAnimationFrame(() => {
-    syncRafId = null
-    observeScrollTargets()
+  resizeRafId = window.requestAnimationFrame(() => {
+    resizeRafId = null
     syncScrollAccessibility()
   })
 }
 
-watch(
-  () => [rootRef.value, desktopWrapRef.value, isMobile.value] as const,
-  async ([tableRoot, wrap, mobile]) => {
-    mutationObserver?.disconnect()
-    resizeObserver?.disconnect()
-    if (tableRoot) {
-      await nextTick()
-      if (wrap && !mobile) {
-        observeScrollTargets()
-      }
-      mutationObserver?.observe(tableRoot, { childList: true, subtree: true })
-      syncScrollAccessibility()
-    }
-  },
-  { immediate: true },
-)
-
 onMounted(() => {
-  if (typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(() => {
-      scheduleSyncScrollAccessibility()
-    })
-  }
-  if (typeof MutationObserver !== 'undefined') {
-    mutationObserver = new MutationObserver(() => {
-      if (applyingScrollAttrs) return
-      scheduleSyncScrollAccessibility()
-    })
-  }
-  if (rootRef.value) {
-    void nextTick().then(() => {
-      if (desktopWrapRef.value && !isMobile.value) {
-        observeScrollTargets()
-      }
-      if (rootRef.value) {
-        mutationObserver?.observe(rootRef.value, { childList: true, subtree: true })
-      }
-      syncScrollAccessibility()
-    })
-  }
+  window.addEventListener('resize', handleWindowResize, { passive: true })
+  void nextTick().then(() => {
+    syncScrollAccessibility()
+  })
 })
 
 watch(
-  () => [
-    props.data.length,
-    props.columns,
-    props.loading,
-    props.scrollX,
-    props.ariaLabel,
-    props.pagination,
+  [
+    () => props.data,
+    () => props.data.length,
+    () => props.columns,
+    () => props.loading,
+    () => props.scrollX,
+    () => props.ariaLabel,
+    isMobile,
+    sidebarCollapsed,
   ],
   () => {
     void nextTick().then(() => {
-      scheduleSyncScrollAccessibility()
+      syncScrollAccessibility()
     })
   },
 )
 
 onBeforeUnmount(() => {
-  if (typeof window !== 'undefined' && syncRafId !== null) {
-    window.cancelAnimationFrame(syncRafId)
-    syncRafId = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', handleWindowResize)
+    if (resizeRafId !== null) {
+      window.cancelAnimationFrame(resizeRafId)
+      resizeRafId = null
+    }
   }
-  resizeObserver?.disconnect()
-  resizeObserver = null
-  mutationObserver?.disconnect()
-  mutationObserver = null
+  clearAllManagedElements()
 })
 
 const hasSelection = computed(() => props.checkedRowKeys !== undefined)
+
+function toggleSelectionGroup(rows: T[], checked: boolean) {
+  if (!props.checkedRowKeys) return
+  const set = new Set(props.checkedRowKeys)
+  for (const row of rows) {
+    const key = props.rowKey(row)
+    if (checked) set.add(key)
+    else set.delete(key)
+  }
+  emit('update:checkedRowKeys', [...set])
+}
+
+const desktopColumns = computed<DataTableColumns<T>>(() =>
+  props.columns.map((col) => {
+    if ('type' in col && col.type === 'selection' && col.multiple !== false) {
+      const selectable = props.data.filter((row) => !(col.disabled?.(row) ?? false))
+      const checkedCount = selectable.filter((row) => isRowChecked(row)).length
+      const allChecked = selectable.length > 0 && checkedCount === selectable.length
+      const indeterminate = checkedCount > 0 && checkedCount < selectable.length
+
+      const selectionCol: DataTableBaseColumn<T> = {
+        key: '__zfrp_selection',
+        width: col.width ?? 44,
+        fixed: col.fixed,
+        align: 'center',
+        titleAlign: 'center',
+        className: 'n-data-table-td--selection',
+        title: () =>
+          h(NCheckbox, {
+            checked: allChecked,
+            indeterminate,
+            disabled: selectable.length === 0,
+            'aria-label': '全选本页',
+            'onUpdate:checked': (checked: boolean) => toggleSelectionGroup(selectable, checked),
+          }),
+        render: (row: T) =>
+          h(NCheckbox, {
+            checked: isRowChecked(row),
+            disabled: col.disabled ? col.disabled(row) : false,
+            'aria-label': '选择此行',
+            'onUpdate:checked': (checked: boolean) => toggleRow(row, checked),
+          }),
+      }
+      return selectionCol
+    }
+    return col
+  }),
+)
 
 const displayColumns = computed(() => {
   return props.columns.filter(
@@ -326,7 +307,7 @@ function readCellText(row: T, key: string): string {
 </script>
 
 <template>
-  <div ref="rootRef" class="responsive-table">
+  <div class="responsive-table">
     <div v-if="$slots.toolbar" class="responsive-table-toolbar">
       <slot name="toolbar" />
     </div>
@@ -338,7 +319,7 @@ function readCellText(row: T, key: string): string {
         :class="{ 'desktop-table-wrap--empty': data.length === 0 }"
       >
         <NDataTable
-          :columns="columns"
+          :columns="desktopColumns"
           :data="data"
           :row-key="rowKey"
           :loading="loading"
@@ -421,7 +402,8 @@ function readCellText(row: T, key: string): string {
         :item-count="pagination.total"
         :page-sizes="pagination.pageSizes ?? [10, 20, 50, 100]"
         :show-size-picker="!isMobile"
-        :simple="isMobile"
+        :simple="false"
+        :page-slot="isMobile ? 5 : 7"
         @update:page="(p) => emit('update:page', p)"
         @update:page-size="(s) => emit('update:pageSize', s)"
       />

@@ -91,8 +91,19 @@ export const useThemeStore = defineStore('theme', () => {
         tabTextColorHoverLine: dark ? '#93c5fd' : '#1d4ed8',
         barColor: dark ? '#60a5fa' : '#2563eb',
       },
+      Steps: {
+        headerTextColorWait: dark ? '#94a3b8' : '#475569',
+        descriptionTextColorWait: dark ? '#94a3b8' : '#475569',
+        indicatorTextColorWait: dark ? '#94a3b8' : '#475569',
+        indicatorBorderColorWait: dark ? '#64748b' : '#64748b',
+        splitorColorWait: dark ? '#334155' : '#cbd5e1',
+      },
       Tag: {
+        textColorPrimary: dark ? '#93c5fd' : '#1e40af',
+        textColorInfo: dark ? '#7dd3fc' : '#075985',
         textColorSuccess: dark ? '#4ade80' : '#14532d',
+        textColorWarning: dark ? '#fcd34d' : '#92400e',
+        textColorError: dark ? '#fca5a5' : '#991b1b',
       },
       Empty: {
         textColor: dark ? '#94a3b8' : '#575d66',

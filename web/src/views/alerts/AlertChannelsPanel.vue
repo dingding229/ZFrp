@@ -495,6 +495,7 @@ onMounted(() => {
       :show="modalOpen"
       preset="card"
       :title="isEdit ? '编辑通知渠道' : '新建通知渠道'"
+      :aria-label="isEdit ? '编辑通知渠道' : '新建通知渠道'"
       :mask-closable="!saving"
       :closable="!saving"
       style="width: min(560px, calc(100vw - 24px))"
@@ -517,7 +518,7 @@ onMounted(() => {
         </NFormItem>
 
         <NFormItem label="启用状态">
-          <NSwitch v-model:value="form.enabled" />
+          <NSwitch v-model:value="form.enabled" aria-label="启用状态" />
         </NFormItem>
 
         <template v-if="form.type === 'telegram'">

@@ -337,6 +337,13 @@ async function handleDisableTotp() {
           ? '绑定身份验证器'
           : '保存一次性恢复码'
     "
+    :aria-label="
+      setupStep === 'password'
+        ? '验证管理员密码'
+        : setupStep === 'verify'
+          ? '绑定身份验证器'
+          : '保存一次性恢复码'
+    "
     :closable="setupStep !== 'recovery' && !setupLoading"
     :mask-closable="setupStep !== 'recovery' && !setupLoading"
     :close-on-esc="setupStep !== 'recovery' && !setupLoading"
@@ -432,6 +439,7 @@ async function handleDisableTotp() {
     v-model:show="disableModalOpen"
     preset="card"
     title="关闭两步验证"
+    aria-label="关闭两步验证"
     :closable="!disableLoading"
     :mask-closable="!disableLoading"
     :close-on-esc="!disableLoading"

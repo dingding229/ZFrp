@@ -272,7 +272,7 @@ defineExpose({
                 bordered
               >
                 <template #icon>
-                  <NIcon :component="ShieldCheck" />
+                  <NIcon :component="ShieldCheck" aria-hidden="true" />
                 </template>
                 {{ original.has_passphrase ? '已配置加密口令' : '未配置加密口令' }}
               </NTag>
@@ -367,7 +367,7 @@ defineExpose({
               class="schedule-alert"
             >
               <template #icon>
-                <NIcon :component="AlertTriangle" />
+                <NIcon :component="AlertTriangle" aria-hidden="true" />
               </template>
               保留份数从 {{ original.keep_count }} 份调小为 {{ form.keep_count }} 份后，
               在<strong>下一次定时备份执行成功时</strong>，受自动保留策略管理的定时归档中超出
@@ -449,13 +449,13 @@ defineExpose({
               :disabled="!hasChanges"
             >
               <template #icon>
-                <NIcon :component="Save" />
+                <NIcon :component="Save" aria-hidden="true" />
               </template>
               保存定时设置
             </NButton>
             <NButton :disabled="saving || !isDirty" @click="resetForm">
               <template #icon>
-                <NIcon :component="RotateCcw" />
+                <NIcon :component="RotateCcw" aria-hidden="true" />
               </template>
               还原修改
             </NButton>

@@ -276,6 +276,7 @@ onUnmounted(() => {
       :show="!!selectedDetail"
       preset="card"
       title="审计详情（已脱敏）"
+      aria-label="审计详情（已脱敏）"
       style="width: min(600px, calc(100vw - 24px))"
       @update:show="(val) => !val && (selectedDetail = null)"
     >

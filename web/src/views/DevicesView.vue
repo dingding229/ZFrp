@@ -1301,7 +1301,7 @@ onUnmounted(() => {
         <NButton size="small" type="primary" @click="goCreateTunnel(createdFrpcBanner)">
           去新建隧道
           <template #icon>
-            <NIcon :component="ArrowRight" />
+            <NIcon :component="ArrowRight" aria-hidden="true" />
           </template>
         </NButton>
       </div>

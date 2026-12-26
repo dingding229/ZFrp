@@ -315,6 +315,7 @@ async function viewRevisionConfig(rev: number) {
     :show="show"
     :width="drawerWidth"
     placement="right"
+    :aria-label="frps ? `服务端详情：${frps.name}` : '服务端详情'"
     @update:show="(v) => emit('update:show', v)"
   >
     <NDrawerContent :title="frps ? `服务端详情：${frps.name}` : '服务端详情'" closable>
@@ -386,7 +387,7 @@ async function viewRevisionConfig(rev: number) {
                   :loading="actionLoading"
                   @click="handleRetryDelete"
                 >
-                  <template #icon><NIcon :component="RotateCw" /></template>
+                  <template #icon><NIcon :component="RotateCw" aria-hidden="true" /></template>
                   重试删除
                 </NButton>
               </div>
@@ -427,7 +428,7 @@ async function viewRevisionConfig(rev: number) {
                   @click="handleRedeploy"
                 >
                   <template #icon>
-                    <NIcon :component="RefreshCw" />
+                    <NIcon :component="RefreshCw" aria-hidden="true" />
                   </template>
                   重新下发当前配置
                 </NButton>
@@ -448,7 +449,7 @@ async function viewRevisionConfig(rev: number) {
               @click="handleControl('start')"
             >
               <template #icon>
-                <NIcon :component="Play" />
+                <NIcon :component="Play" aria-hidden="true" />
               </template>
               启动
             </NButton>
@@ -460,7 +461,7 @@ async function viewRevisionConfig(rev: number) {
               @click="handleControl('restart')"
             >
               <template #icon>
-                <NIcon :component="RotateCw" />
+                <NIcon :component="RotateCw" aria-hidden="true" />
               </template>
               重启
             </NButton>
@@ -473,7 +474,7 @@ async function viewRevisionConfig(rev: number) {
               @click="handleControl('stop')"
             >
               <template #icon>
-                <NIcon :component="Square" />
+                <NIcon :component="Square" aria-hidden="true" />
               </template>
               停止
             </NButton>
@@ -485,7 +486,7 @@ async function viewRevisionConfig(rev: number) {
               @click="handleRedeploy"
             >
               <template #icon>
-                <NIcon :component="RefreshCw" />
+                <NIcon :component="RefreshCw" aria-hidden="true" />
               </template>
               重新下发
             </NButton>
@@ -497,7 +498,7 @@ async function viewRevisionConfig(rev: number) {
               @click="rotateOpen ? resetRotateState() : (rotateOpen = true)"
             >
               <template #icon>
-                <NIcon :component="KeyRound" />
+                <NIcon :component="KeyRound" aria-hidden="true" />
               </template>
               更换 token
             </NButton>
@@ -506,7 +507,7 @@ async function viewRevisionConfig(rev: number) {
           <div v-if="rotateOpen" class="rotate-box">
             <NAlert type="warning" title="更换 token 会短暂中断所有隧道">
               <template #icon>
-                <NIcon :component="AlertTriangle" />
+                <NIcon :component="AlertTriangle" aria-hidden="true" />
               </template>
               新 token 会同时下发给此 frps 和关联的 frpc；当前离线的设备需重连面板后才能恢复。
             </NAlert>
@@ -597,7 +598,7 @@ async function viewRevisionConfig(rev: number) {
                   </div>
                   <NButton size="small" secondary @click="viewRevisionConfig(rev.revision)">
                     <template #icon>
-                      <NIcon :component="Eye" />
+                      <NIcon :component="Eye" aria-hidden="true" />
                     </template>
                     查看配置
                   </NButton>
@@ -621,6 +622,7 @@ async function viewRevisionConfig(rev: number) {
     v-model:show="configModalOpen"
     preset="card"
     :title="revisionDetail ? `修订 #${revisionDetail.revision} 配置内容（已脱敏）` : '修订配置'"
+    :aria-label="revisionDetail ? `修订 #${revisionDetail.revision} 配置内容（已脱敏）` : '修订配置'"
     style="width: min(720px, calc(100vw - 24px))"
   >
     <ErrorAlert :error="configError" />
