@@ -443,7 +443,7 @@ check_web() {
   in_node 'cd web; pnpm install --frozen-lockfile --store-dir /cache/pnpm
     count=$(find src -type f -name "*.test.mjs" | wc -l)
     echo "前端测试文件：$count"
-    find src -type f -name "*.test.mjs" -exec node --test {} +
+    find src -type f -name "*.test.mjs" -exec node --test --test-timeout=60000 {} +
     npm run type-check; npm run build'
 }
 
