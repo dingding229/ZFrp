@@ -396,7 +396,12 @@ export interface paths {
          *     只是面板不再管理：**不会停止设备上的 frp，它可能仍在运行**，也不表示设备已清理；
          *     界面须明确说明，并提示更换相关 frps 的 token，否则该设备上的 frpc 仍能连接。
          *
-         *     吊销节点凭证，作废未执行的命令，把正在删除的实例转为“未记录的实例”并保留其 ID 与序号。
+         *     通常须先将本节点仍有记录的实例标为等待删除。若一台 frps 尚未标记删除，但至少有一个 frpc，且所有连接它的 frpc
+         *     都在本节点并已等待删除，这台 frps 可一并解除管理。没有 frpc 的 frps 仍须先正常删除。
+         *     若本节点的 frps 仍有其他节点上的 frpc 连接，或本节点仍有未标记删除的 frpc，则拒绝整个操作。
+         *     有隧道或访问端引用本次要解除管理的 frpc 时同样拒绝，须先删除对应的隧道或访问端。
+         *
+         *     吊销节点凭证，作废未执行的命令，把本次解除管理的实例转为“未记录的实例”并保留其 ID 与序号。
          *     设备以后重新接入时，它们需要管理员确认后才移除，不会自动恢复或删除。操作写入审计。
          */
         post: operations["detachNode"];
@@ -828,7 +833,7 @@ export interface paths {
         put?: never;
         /**
          * 批量启用、停用或删除
-         * @description 逐条处理，部分失败时其余仍生效。
+         * @description 逐条处理，部分失败时其余仍生效。批量启用或停用时，所属 frpc 正在删除的条目以 `deleting` 记入 `failed`；不影响批量删除。
          */
         post: operations["batchTunnels"];
         delete?: never;
@@ -2960,7 +2965,7 @@ export interface operations {
             };
             /**
              * @description - `node_online`：节点在线，应直接删除实例
-             *     - `instances_active`：仍有没有删除的 frps 或 frpc，`error.fields` 的 `field` 是实例 ID
+             *     - `instances_active`：仍有实例、隧道或访问端阻止解除管理，`error.fields` 的 `field` 是相关实例 ID；有依赖时同时指出需先删除的对象
              */
             409: {
                 headers: {
@@ -3756,7 +3761,7 @@ export interface operations {
                     "application/json": components["schemas"]["Tunnel"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3891,6 +3896,7 @@ export interface operations {
              *     - `lb_group_mismatch`：组名未变，但会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试。
              *       仅当没有其他冲突时使用；同时还有组外冲突时，错误码为 `port_conflict` 或 `domain_conflict`，`error.fields` 仍列出全部冲突
              *     - `stale_object`：隧道在读取之后已被修改，需重新加载
+             *     - `deleting`：修改涉及的 frpc 正在删除（包括整组修改影响的组员），仅修改启停状态也会被拒绝
              */
             409: {
                 headers: {
@@ -3951,7 +3957,7 @@ export interface operations {
                     "application/json": components["schemas"]["Visitor"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4031,7 +4037,7 @@ export interface operations {
                     "application/json": components["schemas"]["Visitor"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;

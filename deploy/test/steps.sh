@@ -11,6 +11,7 @@ set -euo pipefail
 go_image=golang:1.27-alpine
 node_image=node:24-alpine
 pnpm_version=12.30.1
+check_timeout=1800 # 持有构建锁的 Go / 前端检查容器，单位为秒
 port_first=27080 port_last=27179
 locks=${ZFRP_SELFTEST_LOCKS:-/run/lock/zfrp-test} # 主机级，所有测试根目录共用；与 remote.sh 一致，仅自检另设
 
@@ -144,7 +145,8 @@ lane=free # 当前持有的资源锁：build、light 或 free
 run_temp() { # 名称后缀 docker run 的其余参数……
   local record=$locks/cid.$lane.$run.$1 name=$prefix-$1
   shift
-  docker run --rm --cidfile "$record" --name "$name" "${labels[@]}" "$@"
+  # docker 客户端报错不等于容器已停止，由 stop_temp 确认并清理记录。
+  docker run --rm --cidfile "$record" --name "$name" "${labels[@]}" "$@" || return
   rm -f -- "$record"
 }
 
@@ -238,21 +240,46 @@ pull_images() {
 # Go 与 Node 的下载缓存由所有任务共用。npx 的目录不支持并发安装，两把锁各用一个。
 npm_cache=npm
 
+# 看门狗运行在检查容器内，不依赖 SSH 会话或 docker 客户端还在。到时让 PID 1 退出，
+# 容器内的检查及其子进程一起终止；docker run 将超时状态交还持锁脚本。
+run_temp_shell() { # 名称后缀、shell 命令、docker run 的其余参数（含镜像）
+  local name=$1 code=$2 rc=0
+  shift 2
+  if [ "$lane" != build ]; then
+    run_temp "$name" "$@" sh -euc "$code"
+    return
+  fi
+  run_temp "$name" "$@" sh -euc '
+    trap "exit 124" USR1
+    (sleep "$1"; kill -USR1 "$$") &
+    sh -euc "$2" &
+    rc=0
+    wait "$!" || rc=$?
+    # 124 只留给看门狗；普通检查的非零状态仍使外层失败。
+    if [ "$rc" -eq 124 ]; then exit 1; fi
+    exit "$rc"
+  ' sh "$check_timeout" "$code" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "失败：$name 检查容器运行超时（${check_timeout} 秒）" >&2
+  fi
+  return "$rc"
+}
+
 in_go() {
-  run_temp go "${limits[@]}" \
+  run_temp_shell go "$1" "${limits[@]}" \
     -v zfrp-gocache:/cache -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 \
-    -v "$src:/src" -w /src/backend "$go_image" sh -euc "$1"
+    -v "$src:/src" -w /src/backend "$go_image"
 }
 
 in_node() { # node_modules 放在卷里，不写入源码目录
   ensure_volume "$prefix-web"
-  run_temp node "${limits[@]}" \
-    -v "$prefix-web:/work" -v zfrp-nodecache:/cache -e npm_config_cache=/cache/$npm_cache -e npm_config_update_notifier=false -e CI=true \
-    -v "$src:/src" -w /work "$node_image" sh -euc "
+  run_temp_shell node "
       pnpm() { npx -y pnpm@$pnpm_version \"\$@\"; }
       gen_types() { npx -y -p typescript@5.9.3 -p openapi-typescript@7.13.0 openapi-typescript /src/api/openapi.yaml -o \"\$1\"; }
       mkdir -p web; find web -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; cp -r /src/web/. web/
-      $1"
+      $1" "${limits[@]}" \
+    -v "$prefix-web:/work" -v zfrp-nodecache:/cache -e npm_config_cache=/cache/$npm_cache -e npm_config_update_notifier=false -e CI=true \
+    -v "$src:/src" -w /work "$node_image"
 }
 
 # ---------- 镜像构建器 ----------
@@ -404,6 +431,11 @@ check_backend() {
     cat "$e2e_dir/tests.log"
     count=$(grep -cE "^--- (PASS|FAIL): TestE2E" "$e2e_dir/tests.log" || true)
     echo "实际运行的 Go 二进制联调用例：$count"
+    skipped=$(sed -nE "s/^[[:blank:]]*--- SKIP: (TestE2E[^[:space:]]*).*/\1/p" "$e2e_dir/tests.log")
+    if [ -n "$skipped" ]; then
+      printf "%s\n%s\n" "失败：以下 Go 二进制联调用例被跳过：" "$skipped"
+      exit 1
+    fi
     test "$rc" -eq 0 && test "$count" -gt 0'
 }
 

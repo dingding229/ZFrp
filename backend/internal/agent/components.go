@@ -74,7 +74,9 @@ func (c *frpComponent) Run(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.reportChanges(ctx)
+		c.reportChanges(ctx, func() error {
+			return c.link.Send(protocol.TypeInstanceStatus, protocol.InstanceStatus{Instances: c.supervisor.Reports()})
+		})
 	}()
 	err := c.supervisor.Run(ctx)
 	cancel()
@@ -82,9 +84,12 @@ func (c *frpComponent) Run(ctx context.Context) error {
 	return err
 }
 
-const reportRetry = 200 * time.Millisecond
+const (
+	reportRetry    = 200 * time.Millisecond
+	maxReportRetry = 5 * time.Second
+)
 
-func (c *frpComponent) reportChanges(ctx context.Context) {
+func (c *frpComponent) reportChanges(ctx context.Context, send func() error) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -93,21 +98,35 @@ func (c *frpComponent) reportChanges(ctx context.Context) {
 		}
 		// hello 已取快照但尚未收到 welcome 时，Send 会返回 ErrOffline。
 		// 保留这次待发送的变化；每次重试取最新快照，离线期间不积累旧状态。
+		delay := reportRetry
 		for ctx.Err() == nil {
-			err := c.link.Send(protocol.TypeInstanceStatus, protocol.InstanceStatus{Instances: c.supervisor.Reports()})
+			err := send()
 			if err == nil {
 				break
 			}
 			if !errors.Is(err, link.ErrOffline) && ctx.Err() == nil {
 				c.log.Debug("上报实例状态失败，将重试", "error", err)
 			}
-			timer := time.NewTimer(reportRetry)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+			next := time.Now().Add(delay)
+			timer := time.NewTimer(time.Until(next))
+		wait:
+			for {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-c.changed:
+					// 合并新变化。重置退避，但不能把已安排的重试往后推。
+					delay = reportRetry
+					if soon := time.Now().Add(reportRetry); soon.Before(next) {
+						next = soon
+						timer.Reset(time.Until(next))
+					}
+				case <-timer.C:
+					break wait
+				}
 			}
+			delay = min(delay*2, maxReportRetry)
 		}
 	}
 }
