@@ -10,6 +10,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 - 注册码只能用一次。相同注册码加相同哈希的重试返回相同结果；哈希不同则返回 401。
 - 收到 401 时停止并提示更换注册码；网络错误按重连规则重试。
 - 注册成功后，agent 忽略 `ZFRP_ENROLL_CODE`，除非本地没有凭证。
+- Compose 部署用环境变量传入注册码，它会留在容器配置中；注册码短时有效、接入后即失效，
+  而且能查看容器配置的人本来就能管理那台机器，因此可以接受。更严格的方式是用安装脚本的 `--code-file` 从文件读取，接入后自动从本机配置中清除。安装脚本不接受以命令行参数传入注册码。
 
 ## 连接
 
@@ -45,6 +47,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   "type": "instance.apply",
   "reply_to": "",
   "sent_at": "2026-01-01T00:00:00Z",
+  "ttl_ms": 600000,
   "payload": {},
   "error": null
 }
@@ -52,6 +55,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 
 - `id` 由发送方生成，全局唯一，重发时不变。
 - `reply_to` 用于 `result`、`progress`、`ack`，指向原消息。
+- `ttl_ms` 仅用于持久命令，见“发送”。
 - `result` 有 `error` 即为失败。
 - 未知字段忽略。未知命令回复 `unsupported`；未知的其他消息忽略并记录日志。
 
@@ -93,7 +97,12 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 - 未结束的 `control`、`remove`、`upgrade` 是该实例的**合并屏障**：只有两条 `apply` 之间没有屏障时，前一条才能被取代。
   例如 `apply(A)`、`restart`、`apply(B)` 三条都要依次发送，否则重启的就不是排队时的配置。
 - 有效期 30 天，到期由面板生成错误码为 `expired` 的结果；`restart` 为 10 分钟，避免很久以后才意外重启。
-  过期只表示没有收到结果，不代表没有执行过，界面文字应如实说明。
+- 面板每次发送持久命令时附带 `ttl_ms`，即此刻的剩余有效期（毫秒）；不带表示不过期。用时长而非绝对时间，避免受两端时钟偏差影响。
+  剩余时间不大于 0 时不发送，直接记为 `expired`；**不得发送 0**，它与不带该字段相同。
+- agent 从收到时起按单调时钟计时，在交给处理函数之前检查：已有结果的仍返回原结果；到期且没有结果的不再执行，返回 `expired`。
+  这个 `expired` 与其他结果一样先写盘再发送，之后重发同一命令仍返回它，不因重新计算的 `ttl_ms` 而执行。已经开始执行的命令不受影响。
+- `expired` 只表示到期且没有结果：可能从未执行，也可能执行到一半时 agent 重启，甚至已经生效而来不及保存结果。
+  界面文字应如实说明；面板不得据此认为该 `seq` 已生效或没有生效，应以上报的实际状态为准。
 - `instance.upgrade` 未结束时，面板暂缓该实例的 `apply`；某条命令被暂缓时，同一实例其后的命令一并暂缓，
   保证 agent 按 `seq` 的顺序收到。其他实例不受影响。
 
@@ -102,6 +111,10 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 - 持久命令只凭 `result`（来自 agent，或由面板在上述情况下生成）结束，不根据对账推断：
   `restart` 前后摘要、期望状态和版本完全相同，无法推断是否执行过。
 - 面板只接受属于该节点、尚未结束的命令的 `result`，且必须来自该节点当前有效的连接，其他忽略。
+- 持久消息至少送达一次。每个处理函数必须幂等，在同一事务中使用收到的 ctx，使其业务写入完整生效或不生效。
+  业务写入提交与命令结束是两次提交；如果在两者之间断开，命令保持未结束，设备重发结果后，面板再次调用幂等处理函数并结束命令。
+- 吊销、重新接入、删除节点、启用新凭证时，面板最多等待在途处理函数 5 秒，并在作废凭证的写事务中取消使用该凭证的当前连接。
+  旧连接的业务事务只能在凭证作废前提交；尚未结束的命令不接受旧连接的结果。
 - `result` 失败时也可以带 `payload`，类型与成功时相同。
 
 ### 只执行一次
@@ -209,8 +222,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 /var/lib/zfrp-agent/
 ├── identity.json                 节点 ID、当前密钥、待启用密钥
 ├── commands.json                 持久命令的最终结果
-├── outbox/                       待确认的事件与样本
-├── streams.json                  各 frps 实例的 stream_id 与最后序号
+├── outbox/                       待确认的事件
+├── streams.json                  各 frps 实例的 stream_id、最后序号与待确认的样本，由流量采集模块维护
 ├── tombstones.json               正在移除和已移除实例的墓碑
 ├── versions/<版本>/{frps,frpc}
 └── instances/<实例 ID>/
@@ -260,7 +273,8 @@ agent 可同时持有当前密钥与待启用密钥（`identity.json` 的 `next`
 1. 面板创建 `credential.rotate`。已有未结束的更换时不创建第二个。
 2. agent 把新密钥、命令 ID 和 `confirmed=false` 一次写盘，**之后**才返回哈希。
 3. 面板在事务中确认来源凭证仍为 `active`、命令未结束且未过期，保存 `pending` 和命令 ID（`rotation_id`），再对该 `result` 回复 `ack`。命令**保持未结束**。
-4. agent 收到 `ack`，把 `confirmed` 置为真并写盘，然后断开重连。
+   同一命令再次返回不同的哈希时，本次更换失败，不替换已保存的 `pending`。
+4. agent 收到 `ack`，把 `confirmed` 置为真并写盘，然后断开重连；写盘失败也断开重连，由面板重发命令再次确认。
 5. agent 用新密钥连接，面板在 `hello` 的同一事务中依次执行，任何一步失败则全部回滚，不回复 `welcome`：
    1. 确认本连接的凭证仍为 `pending`，且 `rotation_id` 对应的命令未结束、未过期；
    2. 旧的 `active` 改为 `revoked`（必须先撤旧，唯一索引不允许同时有两个 `active`）；

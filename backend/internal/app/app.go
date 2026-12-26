@@ -68,7 +68,7 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	applied, err := db.Migrate(ctx)
+	applied, err := migrate(ctx, log, db, nil) // 备份模块合并后在此传入它的迁移前备份函数
 	if err != nil {
 		return err
 	}
@@ -96,6 +96,25 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	return serve(ctx, cancel, cfg.Listen, handler, modules, log)
 }
 
+// migrate 执行待执行的迁移。已有数据的数据库先调用 backup，失败则不迁移，面板退出并报告原因。
+func migrate(ctx context.Context, log *slog.Logger, db *store.DB, backup func(context.Context) error) (int, error) {
+	upgrade, err := db.NeedsUpgrade(ctx)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case !upgrade:
+	case backup == nil:
+		log.Warn("数据库即将升级，但当前版本尚不支持迁移前自动备份")
+	default:
+		log.Info("数据库需要升级，先备份")
+		if err := backup(ctx); err != nil {
+			return 0, fmt.Errorf("迁移前备份失败，数据库未升级: %w", err)
+		}
+	}
+	return db.Migrate(ctx)
+}
+
 func loadSecrets(cfg config.Server) (*secret.Box, error) {
 	_, err := os.Stat(cfg.DatabasePath())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -115,7 +134,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 
 	au := auth.New(auth.Deps{Log: l("auth"), DB: db, Secrets: box, Bus: bus, SetupToken: cfg.SetupToken, PublicURL: cfg.PublicURL})
 	se := settings.New(settings.Deps{Log: l("settings"), DB: db, Audit: au, PublicURL: cfg.PublicURL})
-	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se})
+	no := node.New(node.Deps{Log: l("node"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se, AgentBinDir: cfg.AgentBinDir})
 	in := instance.New(instance.Deps{Log: l("instance"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Gateway: no})
 	fs := frps.New(frps.Deps{Log: l("frps"), DB: db, Secrets: box, Audit: au, Nodes: no, Instances: in})
 	fc := frpc.New(frpc.Deps{Log: l("frpc"), DB: db, Audit: au, Nodes: no, Instances: in, Servers: fs})

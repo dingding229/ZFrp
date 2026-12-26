@@ -582,7 +582,7 @@ paths:
       operationId: enrollAgent
       summary: 用注册码接入
       description: |
-        用相同注册码和相同 `secret_sha256` 重试会返回相同结果。
+        注册码未过期、原凭证仍有效且 `secret_sha256` 相同时，重试返回同一节点；否则视为注册码已使用。
       x-access: public
       security: []
       requestBody:
@@ -621,7 +621,7 @@ paths:
       operationId: getInstallScript
       summary: agent 安装脚本
       description: |
-        脚本不含任何凭证；注册码由用户在命令行传入。
+        脚本不含任何凭证；运行时在终端提示输入注册码，自动化可用文件或环境变量提供。
       x-access: public
       security: []
       responses:
@@ -1992,14 +1992,15 @@ components:
         role: {$ref: '#/components/schemas/NodeRole'}
         node_id: {type: string}
         expires_in_minutes: {type: integer, minimum: 5, maximum: 1440, default: 30}
+        allow_insecure: {type: boolean, default: false, description: 面板地址为 http:// 时，允许生成明文传输凭证的安装命令}
     EnrollmentCreated:
       type: object
       required: [enrollment, code, install_command, compose]
       properties:
         enrollment: {$ref: '#/components/schemas/Enrollment'}
         code: {type: string}
-        install_command: {type: string, description: 单文件安装命令}
-        compose: {type: string, description: Docker Compose 示例}
+        install_command: {type: string, description: '单文件安装命令，不含注册码，运行时提示输入。面板地址为 http:// 且未允许明文时，只是一行以 # 开头的说明'}
+        compose: {type: string, description: Docker Compose 示例，注册码从环境变量 ZFRP_ENROLL_CODE 读取}
     AgentEnrollRequest:
       type: object
       required: [code, secret_sha256, hostname, os, arch, agent_version]

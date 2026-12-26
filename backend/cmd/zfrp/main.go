@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent"
+	"github.com/dingding229/ZFrp/backend/internal/agent/link"
 	"github.com/dingding229/ZFrp/backend/internal/app"
 	"github.com/dingding229/ZFrp/backend/internal/config"
 	"github.com/dingding229/ZFrp/backend/internal/logging"
@@ -26,6 +27,9 @@ const usage = `用法：zfrp <命令>
 
 所有选项通过环境变量设置，见 docs/architecture.md。
 `
+
+// exitNeedsEnrollment 告诉服务管理器不要反复重启：没有新的注册码，重试不会成功。
+const exitNeedsEnrollment = 78
 
 func main() {
 	if len(os.Args) != 2 {
@@ -51,6 +55,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：", err)
+		if errors.Is(err, link.ErrNeedsEnrollment) {
+			os.Exit(exitNeedsEnrollment)
+		}
 		os.Exit(1)
 	}
 }

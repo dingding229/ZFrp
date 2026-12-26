@@ -450,7 +450,7 @@ export interface paths {
         put?: never;
         /**
          * 用注册码接入
-         * @description 用相同注册码和相同 `secret_sha256` 重试会返回相同结果。
+         * @description 注册码未过期、原凭证仍有效且 `secret_sha256` 相同时，重试返回同一节点；否则视为注册码已使用。
          */
         post: operations["enrollAgent"];
         delete?: never;
@@ -488,7 +488,7 @@ export interface paths {
         };
         /**
          * agent 安装脚本
-         * @description 脚本不含任何凭证；注册码由用户在命令行传入。
+         * @description 脚本不含任何凭证；运行时在终端提示输入注册码，自动化可用文件或环境变量提供。
          */
         get: operations["getInstallScript"];
         put?: never;
@@ -1458,13 +1458,18 @@ export interface components {
             node_id?: string;
             /** @default 30 */
             expires_in_minutes: number;
+            /**
+             * @description 面板地址为 http:// 时，允许生成明文传输凭证的安装命令
+             * @default false
+             */
+            allow_insecure: boolean;
         };
         EnrollmentCreated: {
             enrollment: components["schemas"]["Enrollment"];
             code: string;
-            /** @description 单文件安装命令 */
+            /** @description 单文件安装命令，不含注册码，运行时提示输入。面板地址为 http:// 且未允许明文时，只是一行以 # 开头的说明 */
             install_command: string;
-            /** @description Docker Compose 示例 */
+            /** @description Docker Compose 示例，注册码从环境变量 ZFRP_ENROLL_CODE 读取 */
             compose: string;
         };
         AgentEnrollRequest: {
