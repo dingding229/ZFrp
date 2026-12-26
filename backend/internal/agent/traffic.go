@@ -46,13 +46,13 @@ type trafficComponent struct {
 	link        *link.Link
 	acks        chan trafficAck
 	supervisor  *supervisor.Supervisor
-	disableOnce sync.Once
+	disabled    chan struct{}
 	warnMu      sync.Mutex
 	lastWarn    time.Time
 }
 
 func newTrafficComponent(dir state.Dir, s *supervisor.Supervisor, log *slog.Logger) *trafficComponent {
-	c := &trafficComponent{log: log, acks: make(chan trafficAck, 128), supervisor: s}
+	c := &trafficComponent{log: log, acks: make(chan trafficAck, 128), disabled: make(chan struct{}, 1), supervisor: s}
 	q, err := collector.Open(dir.Path())
 	if err != nil {
 		log.Error("流量采集已停用：无法打开队列", "error", err)
@@ -107,10 +107,25 @@ func (c *trafficComponent) Register(l *link.Link) {
 }
 
 func (c *trafficComponent) Run(ctx context.Context) error {
+	var running sync.WaitGroup
 	if c.collector == nil {
 		c.reportDisabled()
-		return nil
+	} else {
+		running.Go(func() { c.runCollection(ctx) })
 	}
+	defer running.Wait()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-c.disabled:
+		c.persistDisabled(ctx, c.link.PersistEvent, time.Minute)
+	}
+	// A durable event was queued. Ignore repeat notices for this agent run.
+	<-ctx.Done()
+	return nil
+}
+
+func (c *trafficComponent) runCollection(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -124,7 +139,6 @@ func (c *trafficComponent) Run(ctx context.Context) error {
 	defer func() { cancel(); <-done }()
 	defer c.recover("send")
 	c.sendTraffic(ctx)
-	return nil
 }
 
 func (c *trafficComponent) sendTraffic(ctx context.Context) {
@@ -189,9 +203,28 @@ func (c *trafficComponent) sendTraffic(ctx context.Context) {
 }
 
 func (c *trafficComponent) reportDisabled() {
-	c.disableOnce.Do(func() {
-		c.link.Emit(protocol.Event{Level: protocol.LevelWarning, Type: "stats.collection_disabled", Message: "此设备的流量采集已停用；请检查设备日志"})
-	})
+	select {
+	case c.disabled <- struct{}{}:
+	default:
+	}
+}
+
+func (c *trafficComponent) persistDisabled(ctx context.Context, persist func(protocol.Event) error, retry time.Duration) {
+	e := protocol.Event{Level: protocol.LevelWarning, Type: "stats.collection_disabled", Message: "此设备的流量采集已停用；请检查设备日志", OccurredAt: time.Now().UTC()}
+	for ctx.Err() == nil {
+		err := persist(e)
+		if err == nil {
+			return
+		}
+		c.log.Warn("保存流量停用事件失败，将重试", "error", err)
+		wait := time.NewTimer(retry)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+		}
+	}
 }
 
 func (c *trafficComponent) warnQueue(err error) {

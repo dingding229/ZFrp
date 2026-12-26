@@ -305,3 +305,17 @@ func TestPruneRemovedAndPartialHelloWhenFull(t *testing.T) {
 		t.Fatalf("清理后仍无法宣告新流: %+v %v", bound, err)
 	}
 }
+
+func TestProductionSamplingIntervalAndE2EOverride(t *testing.T) {
+	if got := configuredInterval(e2eSampleInterval); got != 30*time.Second {
+		t.Fatalf("normal build sample interval = %s, want 30s", got)
+	}
+	for _, value := range []string{"", "invalid", "0s", "-5s"} {
+		if got := configuredInterval(value); got != 30*time.Second {
+			t.Errorf("sample interval for %q = %s, want 30s", value, got)
+		}
+	}
+	if got := configuredInterval("5s"); got != 5*time.Second {
+		t.Errorf("E2E sample interval = %s, want 5s", got)
+	}
+}

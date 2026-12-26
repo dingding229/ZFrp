@@ -116,6 +116,10 @@ func TestE2ES3Traffic(t *testing.T) {
 	if item["id"] != tcp1 || !ok || amount["bytes_in"] != float64(want1.BytesIn) || amount["bytes_out"] != float64(want1.BytesOut) {
 		t.Fatalf("隧道列表今日流量与实测不同: %+v", item["traffic_today"])
 	}
+	detail := b.call("GET", "/tunnels/"+tcp1, nil, 200)["traffic_today"]
+	if value, ok := detail.(map[string]any); !ok || value["bytes_in"] != float64(want1.BytesIn) || value["bytes_out"] != float64(want1.BytesOut) {
+		t.Fatalf("隧道详情今日流量与实测不同: %+v", detail)
+	}
 	t.Logf("第二台 frps 新建后入账，HTTP 本地传输字节精确一致，两台 frps 不串数据，关闭后约 %s 入账", time.Since(closedHTTP).Round(time.Second))
 
 	if !time.Now().Before(oldMidnight) {

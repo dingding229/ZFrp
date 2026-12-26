@@ -87,7 +87,22 @@ func (m *Module) showTunnel(w http.ResponseWriter, r *http.Request, t tunnelRow,
 	if err != nil {
 		return err
 	}
+	v.TrafficToday = m.lookupTrafficToday(ctx, []string{v.ID})[v.ID]
 	return httpapi.WriteJSON(w, status, v)
+}
+
+func (m *Module) lookupTrafficToday(ctx context.Context, ids []string) map[string]*TrafficAmount {
+	if m.trafficToday == nil || len(ids) == 0 {
+		return nil
+	}
+	amounts, err := m.trafficToday(ctx, ids)
+	if err != nil {
+		if m.Log != nil && ctx.Err() == nil {
+			m.Log.Warn("读取隧道今日流量失败", "error", err)
+		}
+		return nil
+	}
+	return amounts
 }
 func (m *Module) listTunnels(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -164,13 +179,9 @@ func (m *Module) listTunnels(w http.ResponseWriter, r *http.Request) error {
 		for i, item := range out.Items {
 			ids[i] = item.ID
 		}
-		amounts, err := m.trafficToday(ctx, ids)
-		if err == nil {
-			for i, id := range ids {
-				out.Items[i].TrafficToday = amounts[id]
-			}
-		} else if m.Log != nil && ctx.Err() == nil {
-			m.Log.Warn("读取隧道今日流量失败", "error", err)
+		amounts := m.lookupTrafficToday(ctx, ids)
+		for i, id := range ids {
+			out.Items[i].TrafficToday = amounts[id]
 		}
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, out)

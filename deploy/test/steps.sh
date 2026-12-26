@@ -424,7 +424,8 @@ check_backend() {
     # 读取该变量的包不复用联调结果缓存，未读取的普通测试仍可复用缓存。
     e2e_dir=$(mktemp -d)
     trap "rm -rf -- \"$e2e_dir\"" EXIT
-    go build -o "$e2e_dir/zfrp" ./cmd/zfrp
+    # Only the dedicated E2E executable samples faster; release builds keep 30s.
+    go build -ldflags "-X github.com/dingding229/ZFrp/backend/internal/agent/collector.e2eSampleInterval=5s" -o "$e2e_dir/zfrp" ./cmd/zfrp
     export ZFRP_E2E_BINARY="$e2e_dir/zfrp"
     rc=0
     go test -v ./... >"$e2e_dir/tests.log" 2>&1 || rc=$?
