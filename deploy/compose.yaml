@@ -9,6 +9,7 @@ services:
       dockerfile: deploy/Dockerfile
     command: [server]
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       # 默认只监听本机，请在前面放置提供 HTTPS 的反向代理。
       - "${ZFRP_BIND:-127.0.0.1:8080}:8080"
@@ -21,7 +22,7 @@ services:
     volumes:
       - data:/data
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
