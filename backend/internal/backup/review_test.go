@@ -123,6 +123,38 @@ func TestPublishedRestoreReturnsAcceptedOnDirectorySyncFailure(t *testing.T) {
 	scalar(t, db, `SELECT value FROM settings WHERE key='new'`, "1")
 }
 
+func TestOnlineRestorePanicClearsAvailabilityGate(t *testing.T) {
+	src, dst := fixture(t), fixture(t)
+	archive := portable(t, src)
+	dst.SensitiveOperationConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string, string, string, string) error { return nil })
+	restarted := false
+	dst.Restart = func() { restarted = true }
+	const injected = "panic before publication"
+	dst.publicationSync = func(string) error {
+		if !dst.Restoring() {
+			t.Error("agent connections were not gated during staging")
+		}
+		panic(injected)
+	}
+	func() {
+		defer func() {
+			if got := recover(); got != injected {
+				t.Fatalf("stage panic not propagated: %v", got)
+			}
+		}()
+		_ = dst.restore(httptest.NewRecorder(), upload(t, archive, "current-password", ""))
+	}()
+	if dst.Restoring() || restarted {
+		t.Fatal("panic left the gate set or requested a restart")
+	}
+	dst.publicationSync = nil
+	w := httptest.NewRecorder()
+	must(t, dst.restore(w, upload(t, archive, "current-password", "")))
+	if !dst.Restoring() || !restarted || w.Code != http.StatusAccepted {
+		t.Fatalf("subsequent restore was not kept gated until restart: %d", w.Code)
+	}
+}
+
 func TestRestoreKeepsRetentionRevocationsAndTOTPReplayBarrier(t *testing.T) {
 	src, dst := fixture(t), fixture(t)
 	sqlExec(t, src.DB, `INSERT INTO backup_schedule (id,enabled,time_of_day,interval_days,keep_count,last_run_at,passphrase_enc,updated_at) VALUES (1,1,'01:00',1,1,1,?,1)`, src.Secrets.Seal(scheduleContext, []byte(testPhrase)))

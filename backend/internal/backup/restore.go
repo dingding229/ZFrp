@@ -742,9 +742,7 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	if err := m.requireNoPending(); err != nil {
 		return err
 	}
-	m.restoring.Store(true)
-	if err := m.stage(r.Context(), spool, passphrase); err != nil {
-		m.restoring.Store(false)
+	if err := m.stageOnline(r.Context(), spool, passphrase); err != nil {
 		_ = m.audit(r.Context(), m.DB, restoreAction, "", true)
 		if errors.Is(err, errInvalidBackup) {
 			return apierr.New(422, "invalid_backup", "备份口令错误、文件损坏或数据库版本不兼容")
@@ -756,6 +754,21 @@ func (m *Module) restore(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer m.Restart()
 	return httpapiRestoreAccepted(w)
+}
+
+// Unlike a successfully published restore, a failed or panicking stage must
+// not leave new agent connections gated until an unrelated restart.
+func (m *Module) stageOnline(ctx context.Context, upload io.Reader, passphrase []byte) error {
+	m.restoring.Store(true)
+	staged := false
+	defer func() {
+		if !staged {
+			m.restoring.Store(false)
+		}
+	}()
+	err := m.stage(ctx, upload, passphrase)
+	staged = err == nil
+	return err
 }
 
 func restoreFailure(err error) error {
