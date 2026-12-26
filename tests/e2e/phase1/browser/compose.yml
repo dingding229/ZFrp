@@ -1,15 +1,17 @@
 services:
   browser:
     image: mcr.microsoft.com/playwright:v1.53.2-noble
-    cpus: 0.75
-    mem_limit: 1152m
+    cpus: 0.65
+    mem_limit: 1024m
     environment:
       E2E_BASE_URL: http://panel:8080
       E2E_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
       E2E_PASSWORD: ${E2E_PASSWORD:?}
       E2E_WIDTH: ${E2E_WIDTH:?}
+      E2E_FULL: ${E2E_FULL:-0}
     volumes:
       - .:/tests:ro
+      - ${E2E_WORK:?}:/work
     networks: [isolated, egress]
     working_dir: /tmp/e2e
     entrypoint: [sh, -ec]

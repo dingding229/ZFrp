@@ -105,14 +105,42 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser ]]; then
-  # Only panel + one browser at a time: 1.5 CPUs and 1920 MiB total.
-  B=(docker compose -f compose.yml -f browser/compose.yml)
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full ]]; then
+  export E2E_WORK="$src/browser-work"
+  mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
+  export E2E_FULL=0
+  if [[ $E2E_SUITE == browser-full ]]; then
+    E2E_FULL=1
+    B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
+  else
+    B=(docker compose -f compose.yml -f browser/compose.yml)
+  fi
   for E2E_WIDTH in 1440 360; do
     export E2E_WIDTH
+    rm -f "$E2E_WORK/ui-codes.env"
     run_bounded 90s "${B[@]}" up -d panel
-    run_bounded 600s "${B[@]}" run --rm browser
+    if [[ $E2E_FULL == 0 ]]; then
+      run_bounded 900s "${B[@]}" run --rm browser
+    else
+      id=$(run_bounded 120s "${B[@]}" run -d --no-deps browser)
+      deadline=$((SECONDS + 600))
+      until [[ -s $E2E_WORK/ui-codes.env ]]; do
+        if [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") != true || $SECONDS -ge $deadline ]]; then
+          timeout 30s docker logs "$id" || true
+          echo 'Browser did not generate device codes' >&2; exit 1
+        fi
+        sleep 3
+      done
+      [[ $(wc -l < "$E2E_WORK/ui-codes.env") == 2 ]] &&
+        grep -Eq '^E2E_CODE_FRPS1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" &&
+        grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
+      set -a; . "$E2E_WORK/ui-codes.env"; set +a
+      run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
+      result=$(run_bounded 900s docker wait "$id")
+      timeout 30s docker logs "$id" || true
+      [[ $result == 0 ]] || { echo "Browser exited $result" >&2; exit 1; }
+    fi
     run_bounded 60s "${B[@]}" down --volumes --remove-orphans
   done
   exit 0
