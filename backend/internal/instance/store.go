@@ -184,9 +184,12 @@ func (m *Module) Create(ctx context.Context, q store.Querier, in NewInstance) (I
 	if !frpbin.ValidVersion(in.Version) {
 		return Instance{}, apierr.Validation(apierr.FieldError{Field: "frp_version", Code: "invalid", Message: "版本号格式应为 0.72.1"})
 	}
+	if in.InitialState == "" {
+		in.InitialState = protocol.DesiredRunning
+	}
 	insID, now := id.New(id.Instance), store.Millis(time.Now())
-	_, err := q.ExecContext(ctx, `INSERT INTO instances (id, node_id, kind, name, desired_version, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, insID, in.NodeID, in.Kind, in.Name, in.Version, now, now)
+	_, err := q.ExecContext(ctx, `INSERT INTO instances (id, node_id, kind, name, desired_version, desired_state, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, insID, in.NodeID, in.Kind, in.Name, in.Version, in.InitialState, now, now)
 	if err != nil {
 		return Instance{}, nameConflict(err)
 	}
@@ -209,6 +212,9 @@ func nameConflict(err error) error {
 
 // RequestDeploy 只登记改动，由 Run 合并后生成修订。登记与业务改动在同一事务，不会丢失。
 func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID, reason string) error {
+	if IsPreview(ctx) {
+		return nil
+	}
 	res, err := q.ExecContext(ctx, `UPDATE instances SET
 		deploy_reason = CASE WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
 		deploy_requested_at = COALESCE(deploy_requested_at, ?4), deploy_note = '', deploy_failed = 0,
@@ -220,7 +226,7 @@ func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID,
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return errors.Join(err, errNotFound)
 	}
-	m.poke()
+	AfterCommit(ctx, m.poke)
 	return nil
 }
 

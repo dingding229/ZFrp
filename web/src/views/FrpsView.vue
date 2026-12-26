@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ArrowRight, Edit3, Eye, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { ArrowRight, Edit3, Eye, Plus, RefreshCw, Trash2, Upload } from 'lucide-vue-next'
 import { NAlert, NButton, NIcon, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import {
@@ -17,6 +17,7 @@ import {
 import { useConfirm } from '@/composables/useConfirm'
 import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
 import FrpsFormModal from './frps/FrpsFormModal.vue'
+import ImportConfigDrawer from './import/ImportConfigDrawer.vue'
 import { formatDeletingWait } from './devices/instanceMeta'
 
 type Frps = Schemas['Frps']
@@ -49,6 +50,19 @@ const deleting = ref(false)
 const deleteError = ref<unknown>(null)
 
 const nextStepFrps = ref<Frps | null>(null)
+
+const importDrawerOpen = ref(false)
+const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawer> | null>(null)
+
+onBeforeRouteLeave(() => {
+  if (
+    importDrawerRef.value?.hasUncommitted() &&
+    !window.confirm('导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？')
+  ) {
+    return false
+  }
+  importDrawerRef.value?.clearSecrets()
+})
 
 const nodeMap = computed(() => {
   const map = new Map<string, NodeItem>()
@@ -406,6 +420,12 @@ onUnmounted(() => {
           </template>
           刷新
         </NButton>
+        <NButton secondary @click="importDrawerOpen = true">
+          <template #icon>
+            <NIcon :component="Upload" aria-hidden="true" />
+          </template>
+          导入现有配置
+        </NButton>
         <NButton type="primary" @click="openCreate">
           <template #icon>
             <NIcon :component="Plus" aria-hidden="true" />
@@ -601,6 +621,13 @@ onUnmounted(() => {
       :error="deleteError"
       @update:show="(v) => !v && (deleteTarget = null)"
       @confirm="confirmDelete"
+    />
+
+    <ImportConfigDrawer
+      ref="importDrawerRef"
+      v-model:show="importDrawerOpen"
+      default-entry="frps"
+      @imported="loadAll"
     />
   </div>
 </template>

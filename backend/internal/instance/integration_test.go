@@ -326,6 +326,10 @@ func (g *gateway) Get(_ context.Context, id string) (node.Node, error) {
 	}
 	return node.Node{}, apierr.NotFound("节点")
 }
+func (g *gateway) GetInTx(ctx context.Context, _ store.Querier, id string) (node.Node, error) {
+	return g.Get(ctx, id)
+}
+
 func (g *gateway) List(context.Context) ([]node.Node, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

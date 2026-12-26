@@ -679,6 +679,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/config-import/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 预览已有 frp 配置，不保存改动
+         * @description 通常无法解析也返回 200，诊断见 issues；超出 TOML 键与表头预算时返回 422。敏感值仅返回字段已填写的标记。
+         */
+        post: operations["previewConfigImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/config-import/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新校验并原子导入配置，实例初始为停止
+         * @description 须重交原配置与选择。frps 须填写 public_host；frpc 须提交 tunnels（可为空），选择面板 frps 或使用唯一匹配项。未勾选导入的条目不参与冲突判断。先停止旧 frp，再手动启动新实例。
+         */
+        post: operations["confirmConfigImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/frps": {
         parameters: {
             query?: never;
@@ -1266,6 +1306,108 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ConfigImportRequest: {
+            /** @description UTF-8 配置文本，最多 1 MiB；上传文件前读取为文本 */
+            content: string;
+            /**
+             * @default auto
+             * @enum {string}
+             */
+            format: "auto" | "toml" | "yaml" | "json" | "ini";
+            /**
+             * @default auto
+             * @enum {string}
+             */
+            kind: "auto" | "frps" | "frpc";
+            node_id?: string;
+            /** @description 要接入的面板 frps，仅导入 frpc 时使用 */
+            frps_id?: string;
+            /** @description 导入 frps 时必填，配置原文不提供此信息 */
+            public_host?: string;
+            /** @description 新实例名称 */
+            name?: string;
+            /** @description 导入 frps 时可改监听端口 */
+            bind_port?: number;
+            tunnels?: {
+                /** @description 先按原文顺序编号代理，再按原文顺序编号访问端 */
+                index: number;
+                name?: string;
+                /** @description 仅 TCP 或 UDP 代理；0 表示自动分配 */
+                remote_port?: number;
+                /** @description 仅访问端 */
+                bind_port?: number;
+            }[];
+        };
+        ConfigImportIssue: {
+            /** @enum {string} */
+            severity: "error" | "conflict" | "unsupported" | "ignored" | "warning";
+            code: string;
+            message: string;
+            field?: string;
+            index?: number;
+            line?: number;
+        };
+        ConfigImportPreview: {
+            /** @enum {string} */
+            kind?: "frps" | "frpc";
+            /** @enum {string} */
+            format?: "toml" | "yaml" | "json" | "ini";
+            instance?: {
+                /** @description 字段名与现有 frps 或 frpc 创建接口一致，只返回可导入的非敏感字段 */
+                fields: {
+                    [key: string]: unknown;
+                };
+                /** @description frpc 原配置中的上游端点，仅用于核对匹配，不直接导入 */
+                source_server?: {
+                    host?: string;
+                    port?: number;
+                };
+            };
+            /** @description 已填写的敏感字段名，不含值 */
+            secrets_set?: string[];
+            tunnels: {
+                index: number;
+                /** @enum {string} */
+                kind: "proxy" | "visitor";
+                /** @description 字段名与现有隧道或访问端创建接口一致，只返回可导入的非敏感字段 */
+                fields: {
+                    [key: string]: unknown;
+                };
+                /** @description 仅访问端；原配置引用的目标隧道名 */
+                target_name?: string;
+                /**
+                 * @description 仅访问端；目标隧道类型
+                 * @enum {string}
+                 */
+                target_type?: "stcp" | "sudp" | "xtcp";
+                importable: boolean;
+                secrets_set?: string[];
+            }[];
+            frps_candidates?: {
+                id: string;
+                name: string;
+                public_host: string;
+                port: number;
+            }[];
+            suggested_frps_id?: string;
+            issues: components["schemas"]["ConfigImportIssue"][];
+            can_confirm: boolean;
+        };
+        ConfigImportRejected: {
+            error: {
+                code: string;
+                message: string;
+                request_id: string;
+                issues: components["schemas"]["ConfigImportIssue"][];
+            };
+        };
+        ConfigImportCreated: {
+            instance_id: string;
+            tunnel_ids: string[];
+            visitor_ids: string[];
+            /** @enum {string} */
+            desired_state: "stopped";
+        };
         ErrorResponse: {
             error: {
                 /** @example port_conflict */
@@ -3453,6 +3595,85 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    previewConfigImport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigImportRequest"];
+            };
+        };
+        responses: {
+            /** @description 预览结果；未勾选导入的条目不参与冲突判断（省略 tunnels 时暂按可导入条目全部选中） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportPreview"];
+                };
+            };
+            413: components["responses"]["Error"];
+            /** @description TOML 结构超限，validation_failed，诊断见 issues */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportRejected"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmConfigImport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigImportRequest"] & Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description 已保存，未启动 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportCreated"];
+                };
+            };
+            /** @description 业务冲突，沿用相应业务错误码，未保存任何条目 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportRejected"];
+                };
+            };
+            413: components["responses"]["Error"];
+            /** @description validation_failed，未保存任何条目 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigImportRejected"];
                 };
             };
             default: components["responses"]["Error"];

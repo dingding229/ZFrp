@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
@@ -140,57 +141,69 @@ func (m *Module) handleCreate(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.ReadJSON(r, &in); err != nil {
 		return err
 	}
-	ctx := r.Context()
-	n, err := instance.NodeFor(ctx, m.Nodes, in.NodeID, kind)
-	if err != nil {
+	ctx, committed := instance.WithTransactionEffects(r.Context(), false)
+	var id string
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = m.CreateInTx(ctx, tx, in, "")
 		return err
-	}
-	c := client{Client: Client{NodeID: n.ID, FrpsID: in.FrpsID}, Protocol: "tcp"}
-	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		s, err := m.Servers.Get(ctx, tx, in.FrpsID)
-		if err != nil {
-			if apierr.From(err).Status == http.StatusNotFound {
-				return apierr.Validation(apierr.FieldError{Field: "frps_id", Code: "not_found", Message: "frps 不存在"})
-			}
-			return err
-		}
-		si, err := m.Instances.Lookup(ctx, tx, s.ID)
-		if err != nil {
-			return err
-		}
-		if si.Deleting {
-			return apierr.Conflict("deleting", "frps 正在删除")
-		}
-		c.Name = s.Name
-		var k instance.Checker
-		in.set(&c, &k)
-		c.validate(&k, s)
-		if err := k.Err(); err != nil {
-			return err
-		}
-		if in.FRPVersion == "" {
-			in.FRPVersion = si.DesiredVersion
-		}
-		// 先于实例的重名检查判断，让提示更准确。
-		if existing, err := queryClients(ctx, tx, "WHERE node_id = ? AND frps_id = ?", c.NodeID, c.FrpsID); err != nil {
-			return err
-		} else if len(existing) > 0 {
-			return apierr.Conflict("already_connected", "该设备已连接这台 frps")
-		}
-		i, err := m.Instances.Create(ctx, tx, instance.NewInstance{NodeID: n.ID, Kind: kind, Name: c.Name, Version: in.FRPVersion})
-		if err != nil {
-			return err
-		}
-		c.ID = i.ID
-		if err := m.insert(ctx, tx, c); err != nil {
-			return err
-		}
-		return m.changed(ctx, tx, c.ID, "frpc.create")
 	})
 	if err != nil {
 		return err
 	}
-	return m.respond(w, r, http.StatusCreated, c.ID)
+	committed()
+	return m.respond(w, r, http.StatusCreated, id)
+}
+
+// CreateInput is the same request accepted by the normal create endpoint.
+type CreateInput = createRequest
+
+// CreateInTx creates the instance using the caller’s transaction.
+func (m *Module) CreateInTx(ctx context.Context, tx store.Querier, in CreateInput, initial protocol.DesiredState) (string, error) {
+	n, err := instance.NodeFor(ctx, m.Nodes, tx, in.NodeID, kind)
+	if err != nil {
+		return "", err
+	}
+	c := client{Client: Client{NodeID: n.ID, FrpsID: in.FrpsID}, Protocol: "tcp"}
+	s, err := m.Servers.Get(ctx, tx, in.FrpsID)
+	if err != nil {
+		if apierr.From(err).Status == http.StatusNotFound {
+			return "", apierr.Validation(apierr.FieldError{Field: "frps_id", Code: "not_found", Message: "frps 不存在"})
+		}
+		return "", err
+	}
+	si, err := m.Instances.Lookup(ctx, tx, s.ID)
+	if err != nil {
+		return "", err
+	}
+	if si.Deleting {
+		return "", apierr.Conflict("deleting", "frps 正在删除")
+	}
+	c.Name = s.Name
+	var k instance.Checker
+	in.set(&c, &k)
+	c.validate(&k, s)
+	if err := k.Err(); err != nil {
+		return "", err
+	}
+	if in.FRPVersion == "" {
+		in.FRPVersion = si.DesiredVersion
+	}
+	// 先于实例的重名检查判断，让提示更准确。
+	if existing, err := queryClients(ctx, tx, "WHERE node_id = ? AND frps_id = ?", c.NodeID, c.FrpsID); err != nil {
+		return "", err
+	} else if len(existing) > 0 {
+		return "", apierr.Conflict("already_connected", "该设备已连接这台 frps")
+	}
+	i, err := m.Instances.Create(ctx, tx, instance.NewInstance{NodeID: n.ID, Kind: kind, Name: c.Name, Version: in.FRPVersion, InitialState: initial})
+	if err != nil {
+		return "", err
+	}
+	c.ID = i.ID
+	if err := m.insert(ctx, tx, c); err != nil {
+		return "", err
+	}
+	return c.ID, m.changed(ctx, tx, c.ID, "frpc.create")
 }
 
 func (m *Module) changed(ctx context.Context, tx store.Querier, id, action string) error {
@@ -201,6 +214,9 @@ func (m *Module) changed(ctx context.Context, tx store.Querier, id, action strin
 }
 
 func (m *Module) audit(ctx context.Context, tx store.Querier, action, id string) error {
+	if instance.IsPreview(ctx) {
+		return nil
+	}
 	return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: action, TargetType: "frpc", TargetID: id})
 }
 
