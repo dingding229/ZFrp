@@ -16,13 +16,16 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/instance"
+	"github.com/dingding229/ZFrp/backend/internal/node"
 	"github.com/dingding229/ZFrp/backend/internal/node/nodetest"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
@@ -85,6 +88,36 @@ exit 42
 	return protocol.Asset{Version: "0.72.3", FileName: "frp-test.tar.gz", SHA256: hex.EncodeToString(sum[:]), URL: srv.URL + "/frp-test.tar.gz"}
 }
 
+type upgradeResultObserver struct {
+	*node.Module
+	failed    chan protocol.Envelope
+	committed chan protocol.Envelope
+}
+
+func (o upgradeResultObserver) HandleUpgradeResult(h node.UpgradeResultHandler) {
+	o.Module.HandleUpgradeResult(func(ctx context.Context, q store.Querier, nodeID string, e protocol.Envelope) (func(), error) {
+		notify, err := h(ctx, q, nodeID, e)
+		if err != nil {
+			if strings.Contains(err.Error(), "test upgrade transaction aborted") {
+				select {
+				case o.failed <- e:
+				default:
+				}
+			}
+			return nil, err
+		}
+		return func() {
+			if notify != nil {
+				notify()
+			}
+			select {
+			case o.committed <- e:
+			default:
+			}
+		}, nil
+	})
+}
+
 func TestE2EO4Upgrade(t *testing.T) {
 	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
@@ -96,7 +129,16 @@ func TestE2EO4Upgrade(t *testing.T) {
 	bad.SHA256 = strings.Repeat("ab", 32)
 	failing := startupFailureAsset(t)
 	p := nodetest.New(t, nil)
-	m := instance.New(instance.Deps{DB: p.DB, Secrets: p.Node.Secrets, Gateway: p.Node, Nodes: p.Node, Bus: p.Bus, Log: p.Node.Log})
+	gateway := upgradeResultObserver{p.Node, make(chan protocol.Envelope, 1), make(chan protocol.Envelope, 1)}
+	var connectMu sync.Mutex
+	connects := map[string]int{}
+	p.Node.OnConnect(func(_ context.Context, nodeID string, _ protocol.Hello) error {
+		connectMu.Lock()
+		connects[nodeID]++
+		connectMu.Unlock()
+		return nil
+	})
+	m := instance.New(instance.Deps{DB: p.DB, Secrets: p.Node.Secrets, Gateway: gateway, Nodes: p.Node, Bus: p.Bus, Log: p.Node.Log})
 	m.RegisterAssets(upgradeFixtureAssets{old.Version: old, target.Version: target, bad.Version: bad, failing.Version: failing})
 	port, remotePort := frptest.Port(t), frptest.Port(t)
 	localPort := frptest.Echo(t, "o4 tunnel")
@@ -115,17 +157,25 @@ func TestE2EO4Upgrade(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 	b := binarySite{t: t, bin: bin}
 	dir := t.TempDir()
+	// Keep the tunnel server on a different agent: the collector can reconnect
+	// to announce a new frps stream, bypassing the timer on a shared connection.
+	b.agent(t.TempDir(), p.URL, p.Code("o4-server", ""))
 	device := b.agent(dir, p.URL, p.Code("o4-agent", ""))
-	var nid string
-	frptest.Eventually(t, "real agent advertised upgrade", func() bool {
-		return p.DB.QueryRow("SELECT id FROM nodes WHERE capabilities LIKE '%upgrade%'").Scan(&nid) == nil && p.Node.Online(nid)
-	})
-	start := func(kind protocol.Kind) string {
+	online := func(name string) string {
+		t.Helper()
+		var id string
+		frptest.Eventually(t, "real agent advertised upgrade: "+name, func() bool {
+			return p.DB.QueryRow("SELECT id FROM nodes WHERE name=? AND capabilities LIKE '%upgrade%'", name).Scan(&id) == nil && p.Node.Online(id)
+		})
+		return id
+	}
+	nid, serverID := online("o4-agent"), online("o4-server")
+	start := func(nodeID string, kind protocol.Kind) string {
 		t.Helper()
 		var in instance.Instance
 		if err := p.DB.Tx(ctx, func(tx *sql.Tx) error {
 			var err error
-			in, err = m.Create(ctx, tx, instance.NewInstance{NodeID: nid, Name: string(kind), Kind: kind, Version: old.Version})
+			in, err = m.Create(ctx, tx, instance.NewInstance{NodeID: nodeID, Name: string(kind), Kind: kind, Version: old.Version})
 			if err != nil {
 				return err
 			}
@@ -139,8 +189,8 @@ func TestE2EO4Upgrade(t *testing.T) {
 		})
 		return in.ID
 	}
-	_ = start(protocol.KindFRPS)
-	iid := start(protocol.KindFRPC)
+	_ = start(serverID, protocol.KindFRPS)
+	iid := start(nid, protocol.KindFRPC)
 	tunnel := func() {
 		t.Helper()
 		frptest.Eventually(t, "real tunnel carrying traffic", func() bool { return frptest.Read(remotePort) == "o4 tunnel" })
@@ -183,6 +233,15 @@ func TestE2EO4Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := enqueue(target.Version)
+	var rejected protocol.Envelope
+	select {
+	case rejected = <-gateway.failed:
+		if rejected.ReplyTo != cmd {
+			t.Fatalf("unexpected rejected result for %s, want %s", rejected.ReplyTo, cmd)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("upgrade result did not hit the rollback trigger")
+	}
 	frptest.Eventually(t, "agent has actually switched but result cannot commit", func() bool {
 		r, err := m.Get(ctx, iid)
 		state, _ := status(cmd)
@@ -191,7 +250,25 @@ func TestE2EO4Upgrade(t *testing.T) {
 	if _, err := p.DB.Exec("DROP TRIGGER force_upgrade_rollback"); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(cmd, "succeeded", "")
+	// Allow one scheduled retry plus time for WebSocket delivery and a local DB commit.
+	const deliveryBudget = 5 * time.Second
+	retryStart := time.Now()
+	select {
+	case committed := <-gateway.committed:
+		connectMu.Lock()
+		connections := connects[nid]
+		connectMu.Unlock()
+		if committed.ReplyTo != cmd || committed.ID != rejected.ID || connections != 1 {
+			t.Fatalf("expected the saved result on the original connection; command=%s result=%s, connections=%d", committed.ReplyTo, committed.ID, connections)
+		}
+	case <-time.After(node.DefaultCommandResultRetry + deliveryBudget):
+		state, code := status(cmd)
+		t.Fatalf("saved upgrade result not committed after one retry interval plus delivery budget: %s/%s", state, code)
+	}
+	if state, code := status(cmd); state != "succeeded" || code != "" {
+		t.Fatalf("retry committed with unexpected command state: %s/%s", state, code)
+	}
+	t.Logf("saved upgrade result committed on the original connection %s after removing the trigger", time.Since(retryStart).Round(time.Millisecond))
 	wantVersion(target.Version)
 	tunnel()
 	wantStatus(enqueue(bad.Version), "failed", string(protocol.ErrChecksumMismatch))
@@ -216,6 +293,12 @@ func TestE2EO4Upgrade(t *testing.T) {
 	device = b.agent(dir, p.URL, "")
 	frptest.Eventually(t, "same agent reconnects", func() bool { return p.Node.Online(nid) })
 	tunnel()
+	// The independent frps can carry traffic before the restarted frpc has
+	// reported that it is running again; verify the new session's report too.
+	frptest.Eventually(t, "restarted agent reports the target version running", func() bool {
+		r, err := m.Get(ctx, iid)
+		return err == nil && r.ActualState == "running" && r.ActualVersion == target.Version
+	})
 	wantVersion(target.Version)
 
 	// Expire a command while the same real agent is in the observation window.

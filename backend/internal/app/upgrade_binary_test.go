@@ -77,7 +77,7 @@ func TestE2EO4PanelUpgrade(t *testing.T) {
 	broken := failureFixtureArchive(t)
 	panel := s.panel()
 	s.setupAccount()
-	v := s.provision(rand.Text())
+	v := s.provision(rand.Text(), false)
 	s.synced(v.frpcID, 0) // Traffic can work before the panel commits the new tunnel revision.
 	db, err := store.Open(t.Context(), (config.Server{DataDir: s.dir}).DatabasePath())
 	mustW3(t, err)

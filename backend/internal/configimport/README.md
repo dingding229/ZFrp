@@ -6,7 +6,7 @@
 
 ## 兼容边界
 
-纯数据解析，不调用 frp 的配置加载器。支持 TOML、YAML、JSON 和旧 INI；INI 只接受 `[common]` 加普通命名段内的字面量 `key=value`，不支持插值、模板、自定义范围段、继承或多文件语法。模板和 YAML 锚点、别名、合并键会被拒绝。`includes`、`tokenSource`、证书、外部插件等均不会被打开或执行，未迁移字段会列为需手动处理。插件代理和访问端不可直接导入；旧 frps INI 的 `[plugin.*]` HTTP 插件只列为不支持。输入最多 1 MiB；代理及访问端共最多 256 条。TOML 的键及表头合计最多 4096 个，结构节点最多 8192 个；超限时预览和确认均返回 422 并在 `error.issues` 中说明原因。服务端最多并行解析两份配置，排队时可以取消请求。v1 字段名不区分大小写，大小写不同的重复字段拒绝，`null` 视为未填写。
+纯数据解析，不调用 frp 的配置加载器。支持 TOML、YAML、JSON 和旧 INI；INI 只接受 `[common]` 加普通命名段内的字面量 `key=value`，不支持插值、模板、自定义范围段、继承或多文件语法。模板和 YAML 锚点、别名、合并键会被拒绝。`includes`、`tokenSource`、证书、外部插件等均不会被打开或执行，未迁移字段会列为需手动处理。插件代理和访问端不可直接导入；旧 frps INI 的 `[plugin.*]` HTTP 插件只列为不支持。输入最多 1 MiB；代理及访问端共最多 256 条。TOML 的键及表头合计最多 8192 个，结构节点最多 16384 个；超限时预览和确认均返回 422 并在 `error.issues` 中说明原因。服务端最多并行解析两份配置，排队时可以取消请求。v1 字段名不区分大小写，大小写不同的重复字段拒绝，`null` 视为未填写。
 
 字段名与默认值核对基线：官方 [`v0.72.1/conf`](https://github.com/fatedier/frp/tree/v0.72.1/conf) 的 frps/frpc 完整示例、[`pkg/config/v1`](https://github.com/fatedier/frp/tree/v0.72.1/pkg/config/v1) 与 [`pkg/config/legacy`](https://github.com/fatedier/frp/tree/v0.72.1/pkg/config/legacy) 的类型定义，以及 [`pkg/config/load.go`](https://github.com/fatedier/frp/blob/v0.72.1/pkg/config/load.go) 的启用过滤。映射只包含面板现有支持字段，不尝试无损复刻任意 frp 设置。
 

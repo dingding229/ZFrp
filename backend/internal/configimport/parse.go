@@ -16,8 +16,8 @@ const (
 	maxEntries        = 256
 	maxDepth          = 24
 	maxNodes          = 32768
-	maxTOMLStatements = 4096
-	maxTOMLNodes      = 8192
+	maxTOMLStatements = 8192
+	maxTOMLNodes      = 16384
 )
 
 type object = map[string]any
