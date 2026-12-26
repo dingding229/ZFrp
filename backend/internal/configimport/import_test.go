@@ -316,6 +316,9 @@ func TestConflictsAndAtomicRollback(t *testing.T) {
 	picks[1].RemotePort = &changed
 	f.audit.fail.Store(true)
 	f.expect("confirm", c, 500)
+	if logs := f.log.String(); !strings.Contains(logs, "error_type=") || strings.Contains(logs, "injected audit failure") {
+		t.Fatal("500 logging did not preserve only the safe cause type")
+	}
 	f.unchanged(1, 0, 0, 2)
 	select {
 	case <-f.events.C:

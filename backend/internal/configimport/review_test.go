@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -120,7 +121,7 @@ func TestTOMLPreflightBudget(t *testing.T) {
 		n      int
 		format string
 	}{
-		{"flat", 120000, "k%d=1\n"}, {"tables", 60000, "[k%d]\n"}, {"dotted", 30000, "a.k%d.b=1\n"}, {"inline", 6000, "k%d=1,"},
+		{"flat", 120000, "k%s=1\n"}, {"tables", 60000, "[k%d]\n"}, {"dotted", 30000, "a.k%d.b=1\n"}, {"inline", 6000, "k%d=1,"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var b strings.Builder
@@ -128,7 +129,11 @@ func TestTOMLPreflightBudget(t *testing.T) {
 				b.WriteString("x={")
 			}
 			for i := range test.n {
-				fmt.Fprintf(&b, test.format, i)
+				if test.name == "flat" {
+					fmt.Fprintf(&b, test.format, strconv.FormatInt(int64(i), 36))
+				} else {
+					fmt.Fprintf(&b, test.format, i)
+				}
 			}
 			if test.name == "inline" {
 				b.WriteString("last=1}")
@@ -214,6 +219,10 @@ func TestOfficialFRPConfigurations(t *testing.T) {
 				if kind == "frpc" && len(p.Tunnels) < 10 {
 					t.Fatal("expected the complete client example")
 				}
+			}
+			if test.kind == "frps" {
+				f := fixture(t)
+				f.expect("confirm", request{Content: string(b), NodeID: "s", PublicHost: "relay.test"}, 201)
 			}
 		})
 	}
