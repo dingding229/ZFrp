@@ -203,6 +203,10 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 	if err != nil {
 		return err
 	}
+	return serveOn(ctx, cancel, ln, h, modules, log, shutdownTimeout)
+}
+
+func serveOn(ctx context.Context, cancel context.CancelCauseFunc, ln net.Listener, h http.Handler, modules []httpapi.Module, log *slog.Logger, drain time.Duration) error {
 	// 请求使用独立的 context：停止时先让进行中的请求完成，再取消 WebSocket 等长连接。
 	reqCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelRequests()
@@ -229,19 +233,17 @@ func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h h
 
 	<-ctx.Done()
 	log.Info("正在停止")
-	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), drain)
 	defer stop()
 	shutdownErr := srv.Shutdown(stopCtx)
 	if shutdownErr != nil {
+		log.Warn("HTTP 请求未能在停机期限内完成", "error", shutdownErr)
 		srv.Close()
 	}
 	cancelRequests()
 	wg.Wait()
-	if shutdownErr != nil {
-		return shutdownErr
-	}
-	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
+	if cause := context.Cause(ctx); cause != context.Canceled {
 		return cause
 	}
-	return nil
+	return shutdownErr
 }
