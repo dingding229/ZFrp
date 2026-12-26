@@ -34,8 +34,14 @@ probes = [
     ('DELETE', '/tunnels/' + missing, None), ('DELETE', '/visitors/' + missing, None),
     ('DELETE', '/nodes/' + missing, None), ('DELETE', '/enrollments/' + missing, None),
 ]
+failures = []
 for method, path, data in probes:
     status, _ = request(c, method, path, data)
-    if status == 501 or status >= 500:
-        raise AssertionError(f'{method} {path} returned {status}')
+    if status >= 500:
+        failures.append((method, path, status))
+        print(f'FAIL: {method} {path} returned {status}', flush=True)
+    else:
+        print(f'PASS: {method} {path} returned {status}', flush=True)
+if failures:
+    raise AssertionError(f'{len(failures)} API smoke probes returned 5xx')
 print(f'PASS: {len(probes)} non-destructive API success/negative probes returned no 5xx')
