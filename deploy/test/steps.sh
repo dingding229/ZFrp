@@ -348,8 +348,8 @@ smoke() {
   expect /readyz 200 ready
   expect / 200 '<div id="app">'
   expect /tunnels 200 '<div id="app">'
-  expect /api/v1/auth/setup 501 not_implemented
-  expect /api/v1/nodes 501 not_implemented
+  expect /api/v1/auth/setup 200 initialized
+  expect /api/v1/nodes 401 unauthorized
   expect /api/v1/none 404 not_found
   asset=$(curl -sS "http://$addr/" | grep -o '/assets/[^"]*\.js' | head -1)
   [ -n "$asset" ] || fail "首页没有引用脚本"

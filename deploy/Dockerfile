@@ -19,17 +19,22 @@ ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=unknown
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
-    -ldflags "-s -w -X github.com/dingding229/ZFrp/backend/internal/version.Version=$VERSION -X github.com/dingding229/ZFrp/backend/internal/version.Commit=$COMMIT" \
-    -o /out/zfrp ./cmd/zfrp
+    set -eu; pkg=github.com/dingding229/ZFrp/backend/internal/version; mkdir -p /out/agents; \
+    build() { GOOS=$1 GOARCH=$2 GOARM=6 go build -trimpath -ldflags "-s -w -X $pkg.Version=$VERSION -X $pkg.Commit=$COMMIT" -o "$3" ./cmd/zfrp; }; \
+    build "$TARGETOS" "$TARGETARCH" /out/zfrp; \
+    # 供其他架构的设备用安装脚本下载；与镜像相同的架构直接使用 /out/zfrp。
+    for arch in amd64 arm64 arm; do \
+      [ "$arch" = "$TARGETARCH" ] || build linux "$arch" "/out/agents/zfrp-linux-$arch"; \
+    done
 
 FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 zfrp && adduser -S -u 10001 -G zfrp -h /data zfrp \
     && install -d -o zfrp -g zfrp -m 0700 /data /var/lib/zfrp-agent
 COPY --from=backend /out/zfrp /usr/local/bin/zfrp
+COPY --from=backend /out/agents /app/agents
 COPY --from=web /src/web/dist /app/web
-ENV ZFRP_DATA_DIR=/data ZFRP_WEB_DIR=/app/web
+ENV ZFRP_DATA_DIR=/data ZFRP_WEB_DIR=/app/web ZFRP_AGENT_BIN_DIR=/app/agents
 USER zfrp
 EXPOSE 8080
 ENTRYPOINT ["zfrp"]
