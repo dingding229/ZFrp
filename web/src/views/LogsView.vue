@@ -3,9 +3,16 @@ import { NTabPane, NTabs } from 'naive-ui'
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
-import AuditLogsPanel from './logs/AuditLogsPanel.vue'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import InstanceLogsPanel from './logs/InstanceLogsPanel.vue'
-import NodeEventsPanel from './logs/NodeEventsPanel.vue'
+
+const AuditLogsPanel = defineRetryableAsyncComponent(() => import('./logs/AuditLogsPanel.vue'), {
+  label: '审计日志',
+})
+const NodeEventsPanel = defineRetryableAsyncComponent(() => import('./logs/NodeEventsPanel.vue'), {
+  label: '节点事件',
+})
 
 type LogTab = 'instance' | 'events' | 'audit'
 
@@ -17,7 +24,14 @@ function parseTab(raw: unknown): LogTab {
   return 'instance'
 }
 
+const LOG_TAB_NAMES = ['instance', 'events', 'audit'] as const
 const activeTab = ref<LogTab>(parseTab(route.query.tab))
+
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(LOG_TAB_NAMES, activeTab, {
+  idPrefix: 'logs-tab',
+  label: '日志分类',
+  onActivate: handleTabChange,
+})
 
 watch(
   () => route.query.tab,
@@ -41,8 +55,8 @@ function handleTabChange(next: string) {
 <template>
   <section class="logs-page">
     <PageHeader
-      title="日志与审计"
-      subtitle="查看设备端 frp 实例实时与历史日志、节点状态事件及管理员操作审计记录。"
+      title="日志"
+      subtitle="查看设备端 frp 实例实时与历史日志、设备状态事件及管理员操作审计记录。"
     />
 
     <NTabs
@@ -52,15 +66,39 @@ function handleTabChange(next: string) {
       class="logs-tabs"
       @update:value="handleTabChange"
     >
-      <NTabPane name="instance" tab="实例日志" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('instance')"
+        name="instance"
+        tab="实例日志"
+        role="tabpanel"
+        :aria-labelledby="getTabId('instance')"
+        :tab-props="getTabProps('instance')"
+        display-directive="show:lazy"
+      >
         <InstanceLogsPanel />
       </NTabPane>
 
-      <NTabPane name="events" tab="节点事件" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('events')"
+        name="events"
+        tab="节点事件"
+        role="tabpanel"
+        :aria-labelledby="getTabId('events')"
+        :tab-props="getTabProps('events')"
+        display-directive="show:lazy"
+      >
         <NodeEventsPanel />
       </NTabPane>
 
-      <NTabPane name="audit" tab="审计日志" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('audit')"
+        name="audit"
+        tab="审计日志"
+        role="tabpanel"
+        :aria-labelledby="getTabId('audit')"
+        :tab-props="getTabProps('audit')"
+        display-directive="show:lazy"
+      >
         <AuditLogsPanel />
       </NTabPane>
     </NTabs>

@@ -41,6 +41,7 @@ import { useViewport } from '@/composables/useViewport'
 import { pages, type NavGroup } from '@/router/pages'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
+import { getActiveLeaveGuardMessage } from '@/utils/draftGuard'
 
 const route = useRoute()
 const router = useRouter()
@@ -87,7 +88,9 @@ function buildMenuOption(page: (typeof pages)[number]): MenuOption {
         },
         () => page.meta.title,
       ),
-    icon: icon ? () => h(NIcon, null, { default: () => h(icon) }) : undefined,
+    icon: icon
+      ? () => h(NIcon, { 'aria-hidden': 'true' }, { default: () => h(icon) })
+      : undefined,
   }
 }
 
@@ -120,13 +123,13 @@ const userMenuOptions = computed(() => [
   {
     key: 'settings',
     label: '系统与安全设置',
-    icon: () => h(NIcon, null, { default: () => h(Settings) }),
+    icon: () => h(NIcon, { 'aria-hidden': 'true' }, { default: () => h(Settings) }),
   },
   { type: 'divider', key: 'd1' },
   {
     key: 'logout',
     label: '退出登录',
-    icon: () => h(NIcon, null, { default: () => h(LogOut) }),
+    icon: () => h(NIcon, { 'aria-hidden': 'true' }, { default: () => h(LogOut) }),
   },
 ])
 
@@ -136,6 +139,10 @@ async function handleUserAction(key: string) {
     return
   }
   if (key === 'logout') {
+    const guardMsg = getActiveLeaveGuardMessage()
+    if (guardMsg && !window.confirm(guardMsg)) {
+      return
+    }
     await session.logout()
     await router.push({ name: 'login' })
   }
@@ -203,7 +210,11 @@ watch(
       @expand="collapsed = false"
     >
       <div class="brand-box" :class="{ 'brand-box-collapsed': collapsed }">
-        <RouterLink to="/" class="brand-link" aria-label="ZFrp 首页">
+        <RouterLink
+          to="/"
+          class="brand-link"
+          :aria-label="collapsed ? 'ZFrp 管理面板 首页' : undefined"
+        >
           <span class="brand-mark" aria-hidden="true">ZF</span>
           <span v-if="!collapsed" class="brand-text">
             <strong>ZFrp</strong>
@@ -239,7 +250,7 @@ watch(
             @click="drawerOpen = true"
           >
             <template #icon>
-              <NIcon :component="Menu" :size="20" />
+              <NIcon :component="Menu" :size="20" aria-hidden="true" />
             </template>
           </NButton>
           <span class="header-page-title">
@@ -253,6 +264,7 @@ watch(
             class="realtime-pill"
             :class="`realtime-pill-${realtime.status}`"
             :title="realtimeLabel"
+            :aria-label="realtimeLabel"
             role="status"
           >
             <NIcon
@@ -271,7 +283,7 @@ watch(
             @click="theme.toggle()"
           >
             <template #icon>
-              <NIcon :component="theme.isDark ? Sun : Moon" :size="18" />
+              <NIcon :component="theme.isDark ? Sun : Moon" :size="18" aria-hidden="true" />
             </template>
           </NButton>
 
@@ -281,9 +293,17 @@ watch(
             :options="userMenuOptions"
             @select="handleUserAction"
           >
-            <NButton quaternary class="touch-target user-menu-btn" aria-label="管理员菜单">
+            <NButton
+              quaternary
+              class="touch-target user-menu-btn"
+              :aria-label="
+                isMobile || !session.me.username
+                  ? '管理员菜单'
+                  : `管理员菜单 ${session.me.username}`
+              "
+            >
               <template #icon>
-                <NIcon :component="User" :size="18" />
+                <NIcon :component="User" :size="18" aria-hidden="true" />
               </template>
               <span v-if="!isMobile" class="user-menu-name">{{ session.me.username }}</span>
             </NButton>
@@ -303,7 +323,7 @@ watch(
               <span>
                 {{
                   session.error ||
-                  '鉴权接口未就绪或网络不可达，部分需要登录的功能将显示 501 或请求错误。'
+                  '鉴权接口未就绪或网络不可达，请确认面板服务正常后重试。'
                 }}
               </span>
               <NButton
@@ -318,6 +338,15 @@ watch(
                 重试
               </NButton>
             </div>
+          </NAlert>
+          <NAlert
+            v-if="session.status === 'authenticated' && realtime.status === 'reconnecting'"
+            type="warning"
+            title="实时连接已断开，正在自动重连"
+            class="session-banner"
+            role="status"
+          >
+            断线期间面板状态更新可能存在延迟；网络恢复并重连成功后将自动刷新最新状态。
           </NAlert>
           <RouterView />
         </main>

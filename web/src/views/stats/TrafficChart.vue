@@ -1,16 +1,6 @@
 <script setup lang="ts">
-import {
-  CategoryScale,
-  Chart,
-  Legend,
-  LinearScale,
-  LineController,
-  LineElement,
-  PointElement,
-  Tooltip,
-  type ChartConfiguration,
-} from 'chart.js'
-import { NButton, NCard, NTag, type DataTableColumns } from 'naive-ui'
+import type { Chart as ChartInstance, ChartConfiguration } from 'chart.js'
+import { NAlert, NButton, NCard, NSpace, NTag, type DataTableColumns } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { EmptyState, ResponsiveTable } from '@/components'
 import { useViewport } from '@/composables/useViewport'
@@ -18,15 +8,30 @@ import { useThemeStore } from '@/stores/theme'
 import { formatBytes } from '@/utils/format'
 import type { TrafficBucket } from './trafficTime'
 
-Chart.register(
-  LineController,
-  LineElement,
-  PointElement,
-  CategoryScale,
-  LinearScale,
-  Tooltip,
-  Legend,
-)
+let chartCtorPromise: Promise<typeof import('chart.js').Chart> | null = null
+async function getChartConstructor(): Promise<typeof import('chart.js').Chart> {
+  if (!chartCtorPromise) {
+    chartCtorPromise = import('chart.js')
+      .then((mod) => {
+        mod.Chart.register(
+          mod.LineController,
+          mod.LineElement,
+          mod.PointElement,
+          mod.CategoryScale,
+          mod.LinearScale,
+          mod.Tooltip,
+          mod.Legend,
+        )
+        return mod.Chart
+      })
+      .catch((err) => {
+        // 失败的 Promise 不能持久缓存，否则后续重试与刷新无法重新加载图库
+        chartCtorPromise = null
+        throw err
+      })
+  }
+  return chartCtorPromise
+}
 
 const props = defineProps<{
   buckets: TrafficBucket[]
@@ -41,9 +46,13 @@ const { isMobile } = useViewport()
 const trafficCanvasRef = ref<HTMLCanvasElement | null>(null)
 const connsCanvasRef = ref<HTMLCanvasElement | null>(null)
 const showTable = ref(false)
+const chartLoadError = ref<unknown>(null)
+const chartRetryExhausted = ref(false)
 
-let trafficChart: Chart<'line', Array<number | null>, string> | null = null
-let connsChart: Chart<'line', Array<number | null>, string> | null = null
+let trafficChart: ChartInstance<'line', Array<number | null>, string> | null = null
+let connsChart: ChartInstance<'line', Array<number | null>, string> | null = null
+let renderSeq = 0
+let unmounted = false
 
 const hasAnyPoint = computed(() => props.buckets.some((b) => !b.missing))
 const missingCount = computed(() => props.buckets.filter((b) => b.missing).length)
@@ -267,8 +276,11 @@ function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, st
   }
 }
 
-function renderCharts() {
+async function renderCharts(isRetry = false) {
+  const seq = ++renderSeq
+  chartLoadError.value = null
   if (!props.hasLoaded || !hasAnyPoint.value) {
+    chartRetryExhausted.value = false
     trafficChart?.destroy()
     trafficChart = null
     connsChart?.destroy()
@@ -276,14 +288,41 @@ function renderCharts() {
     return
   }
 
+  let ChartCtor: typeof import('chart.js').Chart
+  try {
+    ChartCtor = await getChartConstructor()
+  } catch (err) {
+    if (!unmounted && seq === renderSeq) {
+      if (isRetry) {
+        chartRetryExhausted.value = true
+      }
+      chartLoadError.value = err
+    }
+    return
+  }
+  if (unmounted || seq !== renderSeq || !props.hasLoaded || !hasAnyPoint.value) {
+    return
+  }
+
+  chartRetryExhausted.value = false
+
   if (trafficCanvasRef.value) {
     trafficChart?.destroy()
-    trafficChart = new Chart(trafficCanvasRef.value, buildTrafficConfig())
+    trafficChart = new ChartCtor(trafficCanvasRef.value, buildTrafficConfig())
   }
   if (connsCanvasRef.value) {
     connsChart?.destroy()
-    connsChart = new Chart(connsCanvasRef.value, buildConnsConfig())
+    connsChart = new ChartCtor(connsCanvasRef.value, buildConnsConfig())
   }
+}
+
+function retryLoadChart() {
+  if (chartRetryExhausted.value) return
+  void renderCharts(true)
+}
+
+function reloadPage() {
+  window.location.reload()
 }
 
 const tableColumns: DataTableColumns<TrafficBucket> = [
@@ -316,16 +355,18 @@ const tableColumns: DataTableColumns<TrafficBucket> = [
 watch(
   [() => props.buckets, () => props.hasLoaded, () => theme.isDark, isMobile],
   () => {
-    renderCharts()
+    void renderCharts()
   },
   { flush: 'post' },
 )
 
 onMounted(() => {
-  renderCharts()
+  void renderCharts()
 })
 
 onUnmounted(() => {
+  unmounted = true
+  renderSeq += 1
   trafficChart?.destroy()
   trafficChart = null
   connsChart?.destroy()
@@ -373,6 +414,35 @@ onUnmounted(() => {
         compact
       />
 
+      <NAlert v-else-if="hasLoaded && hasAnyPoint && chartLoadError" type="error" title="图表库加载失败">
+        <p style="margin: 0 0 10px">
+          <template v-if="!chartRetryExhausted">
+            未能加载图表渲染模块（可能面板已升级或网络波动），您仍可点击右上角“查看数据明细”查看表格数据。
+          </template>
+          <template v-else>
+            原地重试仍失败（可能是共享依赖文件失效或面板已升级），请手动刷新页面以重新加载图表模块（当前筛选条件需在刷新后重新选择）。
+          </template>
+        </p>
+        <NSpace size="small">
+          <NButton
+            v-if="!chartRetryExhausted"
+            size="small"
+            type="primary"
+            @click="retryLoadChart"
+          >
+            重试加载
+          </NButton>
+          <NButton
+            size="small"
+            :type="chartRetryExhausted ? 'primary' : 'default'"
+            :secondary="!chartRetryExhausted"
+            @click="reloadPage"
+          >
+            刷新页面
+          </NButton>
+        </NSpace>
+      </NAlert>
+
       <template v-else-if="hasLoaded && hasAnyPoint">
         <p class="chart-a11y-hint">
           入站为实线圆点，出站为虚线三角，无数据时段保持断开（不计为 0）。支持点击或悬停查看数值。
@@ -387,7 +457,7 @@ onUnmounted(() => {
       </template>
     </NCard>
 
-    <NCard v-if="hasLoaded && hasAnyPoint" title="最大并发连接数" size="small">
+    <NCard v-if="hasLoaded && hasAnyPoint && !chartLoadError" title="最大并发连接数" size="small">
       <div class="chart-box-sm" :class="{ 'chart-box-sm-mobile': isMobile }">
         <canvas
           ref="connsCanvasRef"

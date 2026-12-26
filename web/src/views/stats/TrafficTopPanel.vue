@@ -166,6 +166,7 @@ const columns: DataTableColumns<TopItem> = [
           percentage: totalPercent(row),
           showIndicator: false,
           height: 6,
+          'aria-label': `${row.name || row.id} 流量占比`,
         }),
       ]),
   },

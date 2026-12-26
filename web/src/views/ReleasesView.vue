@@ -4,14 +4,23 @@ import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, PageHeader } from '@/components'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
-import UpgradeConfirmModal from './releases/UpgradeConfirmModal.vue'
-import UpgradeJobsPanel from './releases/UpgradeJobsPanel.vue'
+import type UpgradeJobsPanelType from './releases/UpgradeJobsPanel.vue'
 import type {
   FrpReleaseListPayload,
   ReleaseCacheStatus,
   ReleaseErrorReason,
 } from './releases/releaseMeta'
+
+const UpgradeConfirmModal = defineRetryableAsyncComponent(
+  () => import('./releases/UpgradeConfirmModal.vue'),
+  { overlay: true, label: '版本切换确认弹窗' },
+)
+const UpgradeJobsPanel = defineRetryableAsyncComponent(() => import('./releases/UpgradeJobsPanel.vue'), {
+  label: '切换任务列表',
+})
 
 type ReleaseTab = 'catalog' | 'jobs'
 
@@ -23,7 +32,14 @@ function parseTab(raw: unknown): ReleaseTab {
   return 'catalog'
 }
 
+const RELEASE_TAB_NAMES = ['catalog', 'jobs'] as const
 const activeTab = ref<ReleaseTab>(parseTab(route.query.tab))
+
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(RELEASE_TAB_NAMES, activeTab, {
+  idPrefix: 'releases-tab',
+  label: 'frp 版本分类',
+  onActivate: handleTabChange,
+})
 const loadingReleases = ref(false)
 const releasesError = ref<unknown>(null)
 const loadingInstances = ref(false)
@@ -36,9 +52,10 @@ const instances = ref<Schemas['Instance'][]>([])
 const nodesMap = ref<Record<string, Schemas['Node']>>({})
 
 const confirmOpen = ref(false)
+const confirmModalLoaded = ref(false)
 const selectedRelease = ref<Schemas['FrpRelease'] | null>(null)
 const focusJobId = ref<string | null>(null)
-const jobsPanelRef = ref<InstanceType<typeof UpgradeJobsPanel> | null>(null)
+const jobsPanelRef = ref<InstanceType<typeof UpgradeJobsPanelType> | null>(null)
 
 watch(
   () => route.query.tab,
@@ -112,6 +129,7 @@ async function fetchInstancesAndNodes() {
 }
 
 function openUpgradeModal(release: Schemas['FrpRelease']) {
+  confirmModalLoaded.value = true
   selectedRelease.value = release
   confirmOpen.value = true
   void fetchInstancesAndNodes()
@@ -132,7 +150,7 @@ onMounted(() => {
 <template>
   <section class="releases-page">
     <PageHeader
-      title="frp 版本管理"
+      title="frp 版本"
       subtitle="查看官方 frp 版本与支持等级，批量升级或降级实例并追踪切换进度与自动回退状态。"
     />
 
@@ -145,7 +163,15 @@ onMounted(() => {
       class="releases-tabs"
       @update:value="handleTabChange"
     >
-      <NTabPane name="catalog" tab="可用版本" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('catalog')"
+        name="catalog"
+        tab="可用版本"
+        role="tabpanel"
+        :aria-labelledby="getTabId('catalog')"
+        :tab-props="getTabProps('catalog')"
+        display-directive="show:lazy"
+      >
         <ReleaseCatalogPanel
           :releases="releases"
           :cache-status="cacheStatus"
@@ -159,12 +185,21 @@ onMounted(() => {
         />
       </NTabPane>
 
-      <NTabPane name="jobs" tab="切换任务与进度" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('jobs')"
+        name="jobs"
+        tab="切换任务与进度"
+        role="tabpanel"
+        :aria-labelledby="getTabId('jobs')"
+        :tab-props="getTabProps('jobs')"
+        display-directive="show:lazy"
+      >
         <UpgradeJobsPanel ref="jobsPanelRef" :focus-job-id="focusJobId" />
       </NTabPane>
     </NTabs>
 
     <UpgradeConfirmModal
+      v-if="confirmModalLoaded || confirmOpen"
       v-model:show="confirmOpen"
       :release="selectedRelease"
       :instances="instances"

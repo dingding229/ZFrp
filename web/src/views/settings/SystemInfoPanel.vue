@@ -37,7 +37,7 @@ onMounted(() => {
       <template #header-extra>
         <NButton size="small" quaternary :loading="loading" @click="fetchInfo">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           刷新
         </NButton>

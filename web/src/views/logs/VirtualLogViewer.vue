@@ -285,7 +285,7 @@ defineExpose({
 }
 
 .lvl-info {
-  color: var(--zfrp-accent);
+  color: var(--zfrp-link);
 }
 
 .lvl-warn {

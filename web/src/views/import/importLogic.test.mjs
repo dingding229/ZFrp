@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  areImportPreviewParamsConsistent,
   buildConfigImportRequest,
   buildPreviewFieldRows,
   canAcceptAsyncSourceResult,
@@ -11,6 +12,7 @@ import {
   countBlockingIssues,
   createEmptyImportDraft,
   createPreviewCoordinator,
+  decodeStrictUtf8Bytes,
   extractStep1ParseIssues,
   fetchAllPaginatedNodes,
   formatIncompleteNodesWarning,
@@ -23,6 +25,37 @@ import {
   validateImportConfigText,
   validateSelectedEntryEdits,
 } from './importLogic.ts'
+
+test('严格 UTF-8 解码与预览提交参数一致性校验', () => {
+  const validBuf = new TextEncoder().encode('bindPort = 7000\n# 中文注释').buffer
+  const ok = decodeStrictUtf8Bytes(validBuf)
+  assert.equal(ok.ok, true)
+  if (ok.ok) assert.match(ok.text, /中文注释/)
+
+  // 非法 GBK 字节序列必须报错拒绝，而不是静默生成 U+FFFD 乱码
+  const invalidGbk = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]).buffer
+  const bad = decodeStrictUtf8Bytes(invalidGbk)
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.match(bad.error, /UTF-8/)
+
+  // 入口猜错导致首次预览漏传 frps_id / public_host 时应能检出参数不一致
+  assert.equal(
+    areImportPreviewParamsConsistent(
+      { content: 'serverAddr="a"', node_id: 'n1' },
+      { content: 'serverAddr="a"', node_id: 'n1', frps_id: 'frps_manual_X' },
+      'frpc',
+    ),
+    false,
+  )
+  assert.equal(
+    areImportPreviewParamsConsistent(
+      { content: 'serverAddr="a"', node_id: 'n1', frps_id: 'frps_manual_X' },
+      { content: 'serverAddr="a"', node_id: 'n1', frps_id: 'frps_manual_X' },
+      'frpc',
+    ),
+    true,
+  )
+})
 
 test('配置文本校验：限制 1 MiB、空内容与二进制 NUL 字节', () => {
   assert.equal(validateImportConfigText('').ok, false)

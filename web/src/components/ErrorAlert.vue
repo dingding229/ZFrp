@@ -62,7 +62,7 @@ const requestId = computed(() => (props.error instanceof ApiError ? props.error.
         <span v-if="requestId" class="error-alert-reqid mono">请求 ID：{{ requestId }}</span>
         <NButton v-if="retryable" size="small" secondary @click="emit('retry')">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           重试
         </NButton>

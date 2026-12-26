@@ -1,10 +1,21 @@
-import { nextTick, onMounted, toValue, watch, type HTMLAttributes, type MaybeRefOrGetter, type Ref } from 'vue'
+import {
+  getCurrentInstance,
+  nextTick,
+  onMounted,
+  toValue,
+  watch,
+  type HTMLAttributes,
+  type MaybeRefOrGetter,
+  type Ref,
+} from 'vue'
 
 export interface UseTabKeyboardOptions {
   /** 用于避免同一页面多组标签页的 ID 冲突，默认为 tab。 */
   idPrefix?: string
   /** 为 tablist 设置无障碍名称。 */
   label?: string
+  /** 键盘激活新页签时的回调（未传则直接写入 activeTab.value）。 */
+  onActivate?: (name: string) => void
 }
 
 /**
@@ -66,9 +77,11 @@ export function useTabKeyboard(
     }
   }
 
-  onMounted(() => {
-    void nextTick(syncAriaAttributes)
-  })
+  if (getCurrentInstance()) {
+    onMounted(() => {
+      void nextTick(syncAriaAttributes)
+    })
+  }
 
   watch(
     activeTab,
@@ -80,6 +93,7 @@ export function useTabKeyboard(
 
   function focusTab(name: string) {
     void nextTick(() => {
+      if (typeof document === 'undefined') return
       const target =
         document.getElementById(getTabId(name)) ??
         document.querySelector<HTMLElement>(
@@ -90,7 +104,11 @@ export function useTabKeyboard(
   }
 
   function activateTab(name: string) {
-    activeTab.value = name
+    if (options?.onActivate) {
+      options.onActivate(name)
+    } else {
+      activeTab.value = name
+    }
     focusTab(name)
   }
 

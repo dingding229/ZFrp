@@ -164,7 +164,7 @@ const columns: DataTableColumns<FrpRelease> = [
         },
         [
           h('span', null, 'Release'),
-          h(NIcon, { component: ExternalLink, size: 13 }),
+          h(NIcon, { component: ExternalLink, size: 13, 'aria-hidden': 'true' }),
         ],
       )
     },
@@ -187,7 +187,7 @@ const columns: DataTableColumns<FrpRelease> = [
           },
         },
         {
-          icon: () => h(NIcon, { component: ArrowUpDown }),
+          icon: () => h(NIcon, { component: ArrowUpDown, 'aria-hidden': 'true' }),
           default: () => (row.support === 'blocked' ? '已禁用' : '切换至此版本'),
         },
       ),
@@ -251,7 +251,7 @@ const columns: DataTableColumns<FrpRelease> = [
         <NSpace size="small">
           <NButton size="small" :loading="loading" @click="emit('refreshList')">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新列表
           </NButton>
@@ -293,7 +293,7 @@ const columns: DataTableColumns<FrpRelease> = [
               class="notes-link"
             >
               <span>Release 说明</span>
-              <NIcon :component="ExternalLink" :size="13" />
+              <NIcon :component="ExternalLink" :size="13" aria-hidden="true" />
             </a>
           </div>
           <div v-if="(item.platforms?.length ?? 0) > 0" class="release-card-platforms">
@@ -383,7 +383,7 @@ const columns: DataTableColumns<FrpRelease> = [
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--zfrp-accent);
+  color: var(--zfrp-link);
   text-decoration: none;
   font-size: 13px;
 }
