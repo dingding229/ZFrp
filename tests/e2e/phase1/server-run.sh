@@ -132,6 +132,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
   if [[ $E2E_SUITE == secrets ]]; then
+    run_bounded 30s "${A[@]}" logs --no-color panel frpc1 > "$E2E_WORK/container.log"
     run_bounded 120s "${A[@]}" run --rm probe python -u /tests/secrets_scan.py
     exit 0
   fi

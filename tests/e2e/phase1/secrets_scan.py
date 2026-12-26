@@ -27,8 +27,8 @@ for path in Path('/data').glob('zfrp.db*'):
     if path.is_file():
         data = path.read_bytes()
         assert all(secret not in data for secret in values), f'secret appeared in database file {path.name}'
-for path in Path('/agent-frpc1').glob('instances/*/logs/*'):
+for path in [Path('/work/container.log'), *Path('/agent-frpc1').glob('instances/*/logs/*')]:
     if path.is_file():
         data = path.read_bytes()
-        assert all(secret not in data for secret in values), 'secret appeared in an agent process log'
+        assert all(secret not in data for secret in values), 'secret appeared in a captured process log'
 print('PASS: known passwords, enrollment codes, session and credential absent from examined API/DB/log files')
