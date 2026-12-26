@@ -1,0 +1,22 @@
+services:
+  browser:
+    image: mcr.microsoft.com/playwright:v1.53.2-noble
+    cpus: 0.75
+    mem_limit: 1152m
+    environment:
+      E2E_BASE_URL: http://panel:8080
+      E2E_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
+      E2E_PASSWORD: ${E2E_PASSWORD:?}
+      E2E_WIDTH: ${E2E_WIDTH:?}
+    volumes:
+      - .:/tests:ro
+    networks: [isolated, egress]
+    working_dir: /tmp/e2e
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        cp -R /tests/browser ./browser
+        npm install --no-save --no-audit --no-fund @playwright/test@1.53.2
+        ./node_modules/.bin/playwright test browser/bootstrap.spec.mjs --workers=1 --reporter=line
+networks:
+  egress: {}

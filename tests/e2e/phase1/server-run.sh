@@ -105,6 +105,18 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
+if [[ $E2E_SUITE == browser ]]; then
+  # Only panel + one browser at a time: 1.5 CPUs and 1920 MiB total.
+  B=(docker compose -f compose.yml -f browser/compose.yml)
+  export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
+  for E2E_WIDTH in 1440 360; do
+    export E2E_WIDTH
+    run_bounded 90s "${B[@]}" up -d panel
+    run_bounded 600s "${B[@]}" run --rm browser
+    run_bounded 60s "${B[@]}" down --volumes --remove-orphans
+  done
+  exit 0
+fi
 if [[ $E2E_SUITE == agents ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
