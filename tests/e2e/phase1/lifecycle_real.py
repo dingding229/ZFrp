@@ -72,6 +72,19 @@ elif action == 'offline':
     ids['before'] = before
     WORK.write_text(json.dumps(ids))
     print('PASS: offline edit saved without prematurely changing applied revision')
+elif action == 'server-offline':
+    ids = json.loads(WORK.read_text())
+    before = info(ids['frps'])['sync']['applied_revision']
+    expect(c, 'PATCH', '/frps/' + ids['frps'], 200, {'options': {'log_level': 'warn'}})
+    assert info(ids['frps'])['sync']['applied_revision'] == before
+    ids['server_before'] = before
+    WORK.write_text(json.dumps(ids))
+    print('PASS: offline frps edit saved without changing applied revision')
+elif action == 'server-finish':
+    ids = json.loads(WORK.read_text())
+    wait_for('offline frps edit applied after reconnect', lambda: synced(ids['frps']) and info(ids['frps'])['sync']['applied_revision'] > ids['server_before'])
+    assert expect(c, 'GET', '/frps/' + ids['frps'], 200)['options']['log_level'] == 'warn'
+    print('PASS: offline frps edit converged after reconnect')
 elif action == 'finish':
     ids = json.loads(WORK.read_text())
     wait_for('offline edit applied after reconnect', lambda: synced(ids['frpc']) and info(ids['frpc'])['sync']['applied_revision'] > ids['before'])
