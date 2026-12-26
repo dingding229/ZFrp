@@ -232,7 +232,7 @@ onUnmounted(() => {
         </div>
         <NButton size="small" :loading="loading" @click="fetchEvents">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           刷新
         </NButton>

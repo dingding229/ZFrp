@@ -3,22 +3,37 @@ import { NTabPane, NTabs } from 'naive-ui'
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
-import AlertChannelsPanel from './alerts/AlertChannelsPanel.vue'
+import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import AlertEventsPanel from './alerts/AlertEventsPanel.vue'
-import AlertRulesPanel from './alerts/AlertRulesPanel.vue'
+import type AlertRulesPanelType from './alerts/AlertRulesPanel.vue'
+
+const AlertChannelsPanel = defineRetryableAsyncComponent(() => import('./alerts/AlertChannelsPanel.vue'), {
+  label: '通知渠道',
+})
+const AlertRulesPanel = defineRetryableAsyncComponent(() => import('./alerts/AlertRulesPanel.vue'), {
+  label: '告警规则',
+})
 
 type AlertTab = 'events' | 'rules' | 'channels'
 
 const route = useRoute()
 const router = useRouter()
-const rulesPanelRef = ref<InstanceType<typeof AlertRulesPanel> | null>(null)
+const rulesPanelRef = ref<InstanceType<typeof AlertRulesPanelType> | null>(null)
 
 function parseTab(raw: unknown): AlertTab {
   if (raw === 'rules' || raw === 'channels') return raw
   return 'events'
 }
 
+const ALERT_TAB_NAMES = ['events', 'rules', 'channels'] as const
 const activeTab = ref<AlertTab>(parseTab(route.query.tab))
+
+const { getTabProps, getTabId, getPanelId } = useTabKeyboard(ALERT_TAB_NAMES, activeTab, {
+  idPrefix: 'alerts-tab',
+  label: '告警分类',
+  onActivate: handleTabChange,
+})
 
 watch(
   () => route.query.tab,
@@ -49,8 +64,8 @@ function handleChannelsChanged() {
 <template>
   <section class="alerts-page">
     <PageHeader
-      title="告警中心"
-      subtitle="管理通知渠道、告警触发规则与告警投递历史记录。"
+      title="告警"
+      subtitle="管理告警记录、告警触发规则与通知渠道。"
     />
 
     <NTabs
@@ -60,15 +75,39 @@ function handleChannelsChanged() {
       class="alerts-tabs"
       @update:value="handleTabChange"
     >
-      <NTabPane name="events" tab="告警记录" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('events')"
+        name="events"
+        tab="告警记录"
+        role="tabpanel"
+        :aria-labelledby="getTabId('events')"
+        :tab-props="getTabProps('events')"
+        display-directive="show:lazy"
+      >
         <AlertEventsPanel />
       </NTabPane>
 
-      <NTabPane name="rules" tab="告警规则" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('rules')"
+        name="rules"
+        tab="告警规则"
+        role="tabpanel"
+        :aria-labelledby="getTabId('rules')"
+        :tab-props="getTabProps('rules')"
+        display-directive="show:lazy"
+      >
         <AlertRulesPanel ref="rulesPanelRef" />
       </NTabPane>
 
-      <NTabPane name="channels" tab="通知渠道" display-directive="show:lazy">
+      <NTabPane
+        :id="getPanelId('channels')"
+        name="channels"
+        tab="通知渠道"
+        role="tabpanel"
+        :aria-labelledby="getTabId('channels')"
+        :tab-props="getTabProps('channels')"
+        display-directive="show:lazy"
+      >
         <AlertChannelsPanel @changed="handleChannelsChanged" />
       </NTabPane>
     </NTabs>

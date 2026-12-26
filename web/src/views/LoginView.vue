@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ArrowLeft, KeyRound, Lock, Moon, Sun } from 'lucide-vue-next'
-import { NButton, NCard, NForm, NFormItem, NIcon, NInput, useMessage, type FormInst, type FormRules } from 'naive-ui'
-import { onMounted, reactive, ref } from 'vue'
+import { NAlert, NButton, NCard, NForm, NFormItem, NIcon, NInput, useMessage, type FormInst, type FormRules } from 'naive-ui'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, createTimeoutSignal, isApiError, unwrap } from '@/api/client'
 import { ErrorAlert } from '@/components'
-import { sanitizeRedirect } from '@/router'
+import { sanitizeRedirect } from '@/utils/redirect'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
 
@@ -21,6 +21,23 @@ const submitting = ref(false)
 const needsTotp = ref(false)
 const loadError = ref<unknown>(null)
 const error = ref<unknown>(null)
+
+const sessionNotice = computed(() => {
+  const kind = route.query.notice
+  if (kind === 'import_uncertain') {
+    return {
+      title: '提交结果未知',
+      text: '提交结果未知，请登录后先核对实例和隧道',
+    }
+  }
+  if (kind === 'import_draft_lost') {
+    return {
+      title: '登录已失效',
+      text: '登录已失效，未提交的导入内容需要重新填写',
+    }
+  }
+  return null
+})
 
 const form = reactive({
   username: '',
@@ -154,6 +171,9 @@ onMounted(() => {
         </div>
 
         <ErrorAlert :error="loadError" retryable @retry="ensureInitialized" />
+        <NAlert v-if="sessionNotice" type="warning" :title="sessionNotice.title" style="margin-bottom: 14px">
+          {{ sessionNotice.text }}
+        </NAlert>
         <ErrorAlert :error="error" />
 
         <NForm

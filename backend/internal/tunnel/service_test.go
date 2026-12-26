@@ -77,6 +77,19 @@ func (c fakeClients) List(context.Context) ([]frpc.Client, error) {
 	return out, nil
 }
 
+func (c fakeClients) StatusClientIDs(_ context.Context, q store.Querier, nodeID string) ([]string, error) {
+	if _, ok := q.(*sql.Tx); !ok {
+		return nil, errors.New("client membership lookup is not transactional")
+	}
+	var ids []string
+	for id, v := range c.clients {
+		if v.NodeID == nodeID {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
 type fakeInstances struct {
 	instance.Service
 	clients fakeClients

@@ -585,7 +585,7 @@ func TestSMTPAddressPolicy(t *testing.T) {
 	local := func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("10.2.3.4"), Mask: net.CIDRMask(24, 32)}}, nil
 	}
-	for _, raw := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", "169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "224.1.0.1", "ff02::1", "fd00:ec2::254", "100.100.100.200", "10.2.3.4", "::ffff:10.2.3.4"} {
+	for _, raw := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "0.9.8.7", "::ffff:0.9.8.7", "240.0.0.1", "::ffff:254.1.2.3", "::", "169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "224.1.0.1", "ff02::1", "fd00:ec2::254", "100.100.100.200", "10.2.3.4", "::ffff:10.2.3.4"} {
 		t.Run(raw, func(t *testing.T) {
 			resolve := func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("10.2.3.9"), netip.MustParseAddr(raw)}, nil

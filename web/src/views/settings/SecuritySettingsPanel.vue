@@ -16,7 +16,6 @@ import {
   type FormInst,
   type FormRules,
 } from 'naive-ui'
-import QRCode from 'qrcode'
 import { computed, reactive, ref } from 'vue'
 import { api, getFieldErrors, isApiError, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert, StatusBadge } from '@/components'
@@ -129,6 +128,7 @@ async function requestTotpSecret() {
       }),
     )
     setupData.value = res
+    const { default: QRCode } = await import('qrcode')
     qrDataUrl.value = await QRCode.toDataURL(res.otpauth_url, {
       width: 192,
       margin: 2,

@@ -239,6 +239,7 @@ onMounted(() => {
                 <NInputNumber
                   v-model:value="form.event_retention_days"
                   :input-props="{ id: 'settings-event-days' }"
+                  :show-button="false"
                   :min="1"
                   :max="3650"
                   :precision="0"
@@ -259,6 +260,7 @@ onMounted(() => {
                 <NInputNumber
                   v-model:value="form.audit_retention_days"
                   :input-props="{ id: 'settings-audit-days' }"
+                  :show-button="false"
                   :min="1"
                   :max="3650"
                   :precision="0"
@@ -279,6 +281,7 @@ onMounted(() => {
                 <NInputNumber
                   v-model:value="form.hourly_stats_days"
                   :input-props="{ id: 'settings-hourly-days' }"
+                  :show-button="false"
                   :min="1"
                   :max="365"
                   :precision="0"
@@ -299,6 +302,7 @@ onMounted(() => {
                 <NInputNumber
                   v-model:value="form.daily_stats_days"
                   :input-props="{ id: 'settings-daily-days' }"
+                  :show-button="false"
                   :min="1"
                   :max="3650"
                   :precision="0"
@@ -319,13 +323,13 @@ onMounted(() => {
               :disabled="!hasChanges"
             >
               <template #icon>
-                <NIcon :component="Save" />
+                <NIcon :component="Save" aria-hidden="true" />
               </template>
               保存设置
             </NButton>
             <NButton :disabled="!hasChanges || saving" @click="resetForm">
               <template #icon>
-                <NIcon :component="RotateCcw" />
+                <NIcon :component="RotateCcw" aria-hidden="true" />
               </template>
               重置更改
             </NButton>

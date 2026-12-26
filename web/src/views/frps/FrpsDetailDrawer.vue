@@ -119,7 +119,7 @@ const syncHelpText = computed(() => {
     case 'pending':
       return '新配置已保存至面板数据库并排队下发；若节点当前离线，将在重新连上面板后自动下发。'
     case 'applying':
-      return '节点正在校验并重启 frps 以应用新配置，请稍候刷新或等待实时状态更新。'
+      return '节点正在校验并重启 frps 以应用新配置，状态将自动实时更新。'
     case 'failed':
       if (ins.sync.applied_revision === 0) {
         return '首次配置下发失败，当前尚无已生效修订。请核对下方失败原因（如端口冲突、参数不兼容或节点连接问题），修改配置或排查节点后重新下发。'

@@ -129,6 +129,31 @@ func (m *Module) counts(ctx context.Context, q store.Querier) (map[string]Tunnel
 	return m.counter.CountByFrpc(ctx, q)
 }
 
+// statusClientIDs uses the UNIQUE (node_id, frps_id) index. The composite
+// foreign key to instances guarantees the ownership and lifetime of each ID.
+const statusClientIDs = `SELECT id FROM frpc_clients WHERE node_id = ?`
+
+// StatusClientIDs returns only the instances owned by this reporting node,
+// including stopped and deleting instances until they are actually removed.
+// The caller supplies its transaction so the membership and status writes
+// use the same snapshot without borrowing a second database connection.
+func (m *Module) StatusClientIDs(ctx context.Context, q store.Querier, nodeID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, statusClientIDs, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (m *Module) ClientIDs(ctx context.Context, q store.Querier, frpsID string) ([]string, error) {
 	list, err := queryClients(ctx, q, "WHERE frps_id = ? ORDER BY id", frpsID)
 	ids := make([]string, len(list))

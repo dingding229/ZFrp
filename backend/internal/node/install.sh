@@ -62,7 +62,7 @@ version_allows() {
 }
 
 # v235 有 StateDirectory=，但尚不会将旧版服务的真实目录移入 private；v236 起由 systemd 迁移。
-migrate_systemd_235() (
+migrate_systemd_235() {
   private_root=$(dirname "$private_state")
   if [ ! -e "$private_root" ] && [ ! -L "$private_root" ]; then
     mkdir -m 0700 "$private_root" || die "无法创建 $private_root"
@@ -73,29 +73,100 @@ migrate_systemd_235() (
   state_identity=$(stat -c '%d:%i' "$state") || die "无法读取旧状态目录"
   [ "${state_identity%%:*}" = "$(stat -c %d "$private_root")" ] || die "旧状态目录与 private 不在同一文件系统，已保留原目录"
 
-  was_active=false
-  restore_state() {
-    if [ ! -e "$state" ] && [ ! -L "$state" ] && [ ! -L "$private_state" ] &&
-      [ "$(stat -c '%d:%i' "$private_state" 2>/dev/null)" = "$state_identity" ]; then
-      mv -nT "$private_state" "$state" || true
+  for old_file in "$bin" "$conf/agent.env" "$unit"; do
+    if [ -e "$old_file" ] || [ -L "$old_file" ]; then
+      stat -c '%d:%i' "$old_file" >"$tmp/inode-${old_file##*/}"
+      cp -a "$old_file" "$tmp/old-${old_file##*/}"
     fi
-    if [ ! -L "$state" ] && [ "$(stat -c '%d:%i' "$state" 2>/dev/null)" = "$state_identity" ]; then
-      if $was_active; then systemctl start zfrp-agent.service || echo "旧服务未恢复，请手动启动。" >&2; fi
-    else
-      echo "未能恢复公开路径；状态数据仍保留在 $private_state，请检查后恢复。" >&2
+  done
+  enabled_state=$(systemctl is-enabled zfrp-agent.service 2>/dev/null) || true
+  if [ -z "$enabled_state" ] && [ -f "$unit" ]; then die "无法确定旧服务的开机启用状态，未迁移状态目录"; fi
+  if [ "$enabled_state" = enabled ]; then was_enabled=true; fi
+  if [ -f "$unit" ] && systemctl is-active --quiet zfrp-agent.service; then
+    was_active=true
+    # DynamicUser + StateDirectory 在 235 中已能使用正确的链接；旧的静态服务不能穿过 root-only private。
+    if systemctl show -p DynamicUser -p StateDirectory zfrp-agent.service | awk '
+      /^DynamicUser=yes$/ { dynamic = 1 }
+      /^StateDirectory=/ { sub(/^StateDirectory=/, ""); for (i=1; i<=NF; i++) if ($i == "zfrp-agent") state = 1 }
+      END { exit !(dynamic && state) }'; then
+      old_uses_private=true
     fi
-  }
-  trap restore_state EXIT
-  trap 'exit 1' HUP INT TERM
+  fi
+  rollback235=true
   if [ -f "$unit" ]; then
-    if systemctl is-active --quiet zfrp-agent.service; then was_active=true; fi
     systemctl stop zfrp-agent.service || die "未能停止旧服务，未迁移状态目录"
   fi
   # 同时防止前置检查之后出现新的目标（-n 跳过时退出码可能仍为 0）。
   mv -nT "$state" "$private_state" && [ ! -e "$state" ] || die "无法迁移旧状态目录，未覆盖目标"
   ln -sT private/zfrp-agent "$state" || die "无法建立状态目录链接"
+}
+
+restore_state_235() {
+  if [ ! -L "$private_state" ] && [ "$(stat -c '%d:%i' "$private_state" 2>/dev/null)" = "$state_identity" ]; then
+    if [ -L "$state" ] && [ "$(readlink "$state")" = private/zfrp-agent ]; then
+      if $old_uses_private; then return 0; fi
+      rm "$state" || return 1
+    fi
+    if [ ! -e "$state" ] && [ ! -L "$state" ]; then
+      mv -nT "$private_state" "$state" || return 1
+    fi
+  fi
+  [ ! -L "$state" ] && [ "$(stat -c '%d:%i' "$state" 2>/dev/null)" = "$state_identity" ]
+}
+
+install_file_unchanged() {
+  before=$tmp/inode-${1##*/}
+  if [ -f "$before" ]; then
+    [ "$(stat -c '%d:%i' "$1" 2>/dev/null)" = "$(cat "$before")" ]
+  else
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+  fi
+}
+
+restore_install_file() {
+  if install_file_unchanged "$1"; then return 0; fi
+  old_copy=$tmp/old-${1##*/}
+  if [ -e "$old_copy" ] || [ -L "$old_copy" ]; then
+    cp -aT --remove-destination "$old_copy" "$1"
+  else
+    rm -f "$1"
+  fi
+}
+
+rollback_systemd_235() {
+  # restart 可能已经把新进程拉起；先停止它，才可恢复文件和目录。
+  if $restart_attempted; then systemctl stop zfrp-agent.service || return 1; fi
+  enable_restored=true
+  if $enable_attempted && ! $was_enabled; then
+    # 仅撤销本次 enable 写入的持久启用链接，不移除旧的 runtime 启用。
+    systemctl --no-reload disable zfrp-agent.service || enable_restored=false
+  fi
+  if $bin_attempted; then restore_install_file "$bin" || return 1; fi
+  if $env_attempted; then
+    restore_install_file "$conf/agent.env" || return 1
+    rm -f "$conf/agent.env.new" || echo "未能清理 $conf/agent.env.new，请检查后删除。" >&2
+  fi
+  if $unit_attempted && ! install_file_unchanged "$unit"; then
+    restore_install_file "$unit" || return 1
+    systemctl daemon-reload || return 1
+  fi
+  restore_state_235 || return 1
+  if $was_active; then systemctl start zfrp-agent.service || return 1; fi
+  $enable_restored
+}
+
+cleanup_install() {
+  rc=$?
   trap - EXIT
-)
+  trap '' HUP INT TERM
+  if $rollback235 && ! rollback_systemd_235; then
+    echo "无法自动恢复旧服务；请检查 $state、$private_state 和 $tmp 中保留的安装备份。" >&2
+  else
+    rm -rf "$tmp"
+  fi
+  if [ -n "$unit_tmp" ]; then rm -f "$unit_tmp"; fi
+  exit "$rc"
+}
 
 main() { # 整个脚本读完后才开始执行，下载中断时不会只执行前半部分
 
@@ -183,7 +254,9 @@ mkdir -p "$(dirname "$bin")" "$(dirname "$unit")"
 umask 077
 tmp=$(mktemp -d "$(dirname "$bin")/.zfrp-install.XXXXXX")
 unit_tmp=''
-trap 'rm -rf "$tmp"; if [ -n "$unit_tmp" ]; then rm -f "$unit_tmp"; fi' EXIT
+rollback235=false was_enabled=false was_active=false old_uses_private=false
+bin_attempted=false env_attempted=false unit_attempted=false enable_attempted=false restart_attempted=false
+trap cleanup_install EXIT
 trap 'exit 1' HUP INT TERM
 
 url=$panel/api/v1/agent/download/linux/$arch
@@ -272,14 +345,20 @@ if $systemd && [ -d "$state" ] && [ ! -L "$state" ]; then
   fi
   if [ "$systemd_version" -eq 235 ]; then migrate_systemd_235; fi
 fi
+bin_attempted=true
 mv -f "$tmp/zfrp" "$bin" # 同一文件系统内改名，不影响正在运行的旧程序
+env_attempted=true
 write_env "$code"
+unit_attempted=true
 mv -fT "$unit_tmp" "$unit" # 同一目录内原子替换
 
 if $systemd; then
   systemctl daemon-reload
+  enable_attempted=true
   systemctl enable zfrp-agent.service
+  restart_attempted=true
   systemctl restart zfrp-agent.service
+  rollback235=false
   if [ -n "$code" ]; then
     # 接入成功后，identity.json 中有该注册码的哈希，且没有进行中的注册；此时配置中不必再保留注册码。
     used=$(printf %s "$code" | sha256sum | awk '{ print $1 }')

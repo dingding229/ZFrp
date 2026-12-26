@@ -16,6 +16,7 @@ import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { EmptyState, ErrorAlert, PageHeader, StatusBadge } from '@/components'
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/utils/format'
+import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
 import OnboardingGuide, { type OnboardingKnown } from './overview/OnboardingGuide.vue'
 
 type OverviewData = Schemas['Overview']
@@ -29,11 +30,13 @@ const overviewError = ref<unknown>(null)
 const systemInfo = ref<SystemInfoData | null>(null)
 const systemInfoError = ref<unknown>(null)
 
-let loadSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart = 0
+const overviewChannel = createVersionedChannel()
+const systemInfoChannel = createVersionedChannel()
+const refreshScheduler = createCoalescedScheduler(() => {
+  void loadOverviewOnly()
+})
 
-// 当 /overview 尚未实现（如返回 501）时，分别记录各个接口是否成功，失败项不视为 0
+// 当 /overview 返回异常时，分别记录各个接口是否成功，失败项不视为 0
 const fallbackCounts = ref<{
   nodesTotal: number
   nodesOnline: number
@@ -50,7 +53,7 @@ const fallbackCounts = ref<{
   known: { nodes: false, frps: false, frpc: false, tunnels: false },
 })
 
-async function loadFallbackCounts(seq: number) {
+async function loadFallbackCounts(token: number) {
   const [nodesRes, frpsRes, frpcRes, tunnelsRes] = await Promise.allSettled([
     unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })),
     unwrap(api.GET('/frps')),
@@ -58,17 +61,18 @@ async function loadFallbackCounts(seq: number) {
     unwrap(api.GET('/tunnels', { params: { query: { page: 1, page_size: 1 } } })),
   ])
 
-  if (seq !== loadSeq) return
+  if (!overviewChannel.isCurrent(token)) return
 
   let onlineCount = 0
   let nodesKnown = nodesRes.status === 'fulfilled'
   if (nodesRes.status === 'fulfilled') {
     onlineCount = nodesRes.value.items.filter((n) => n.online).length
     if (nodesRes.value.total > nodesRes.value.items.length) {
+      if (!overviewChannel.isCurrent(token)) return
       const onlineRes = await unwrap(
         api.GET('/nodes', { params: { query: { page: 1, page_size: 1, online: true } } }),
       ).catch(() => null)
-      if (seq !== loadSeq) return
+      if (!overviewChannel.isCurrent(token)) return
       if (onlineRes) {
         onlineCount = onlineRes.total
       } else {
@@ -92,51 +96,48 @@ async function loadFallbackCounts(seq: number) {
   }
 }
 
-async function loadAll() {
-  const seq = ++loadSeq
+async function loadOverviewOnly() {
+  const token = overviewChannel.begin()
+  if (token < 0) return
   loading.value = true
   overviewError.value = null
-  systemInfoError.value = null
-
-  const [ovResult, sysResult] = await Promise.allSettled([
-    unwrap(api.GET('/overview')),
-    unwrap(api.GET('/system/info')),
-  ])
-
-  if (seq !== loadSeq) return
-
-  if (ovResult.status === 'fulfilled') {
-    overview.value = ovResult.value
-  } else {
+  try {
+    const data = await unwrap(api.GET('/overview'))
+    if (!overviewChannel.isCurrent(token)) return
+    overview.value = data
+  } catch (err) {
+    if (!overviewChannel.isCurrent(token)) return
     overview.value = null
-    overviewError.value = ovResult.reason
-    await loadFallbackCounts(seq)
-    if (seq !== loadSeq) return
-  }
-
-  if (sysResult.status === 'fulfilled') {
-    systemInfo.value = sysResult.value
-  } else {
-    systemInfo.value = null
-    systemInfoError.value = sysResult.reason
-  }
-
-  if (seq === loadSeq) {
-    loading.value = false
+    overviewError.value = err
+    await loadFallbackCounts(token)
+  } finally {
+    if (overviewChannel.isCurrent(token)) {
+      loading.value = false
+    }
   }
 }
 
+async function loadSystemInfo() {
+  const token = systemInfoChannel.begin()
+  if (token < 0) return
+  systemInfoError.value = null
+  try {
+    const data = await unwrap(api.GET('/system/info'))
+    if (!systemInfoChannel.isCurrent(token)) return
+    systemInfo.value = data
+  } catch (err) {
+    if (!systemInfoChannel.isCurrent(token)) return
+    systemInfo.value = null
+    systemInfoError.value = err
+  }
+}
+
+async function loadAll() {
+  await Promise.all([loadOverviewOnly(), loadSystemInfo()])
+}
+
 function scheduleRefresh() {
-  const now = Date.now()
-  if (refreshWindowStart === 0) refreshWindowStart = now
-  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
-  const delay = Math.min(250, remaining)
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null
-    refreshWindowStart = 0
-    void loadAll()
-  }, delay)
+  refreshScheduler.schedule('overview')
 }
 
 const guideCounts = computed(() => {
@@ -175,7 +176,8 @@ useRealtimeSubscription(
       scheduleRefresh()
     },
     onResync: () => {
-      scheduleRefresh()
+      refreshScheduler.cancelPending()
+      void loadAll()
     },
   },
 )
@@ -185,13 +187,15 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshScheduler.dispose()
+  overviewChannel.dispose()
+  systemInfoChannel.dispose()
 })
 </script>
 
 <template>
   <div class="overview-page">
-    <PageHeader title="总览" subtitle="节点、服务端、隧道运行状态与接入引导">
+    <PageHeader title="总览" subtitle="设备、服务端、客户端、隧道运行状态与接入引导">
       <template #actions>
         <NButton secondary :loading="loading" @click="loadAll">
           <template #icon>
@@ -217,7 +221,7 @@ onUnmounted(() => {
       <div v-if="overview" class="metrics-grid">
         <NCard size="small" class="metric-card">
           <div class="metric-top">
-            <span class="metric-label">节点</span>
+            <span class="metric-label">设备</span>
             <NIcon :component="Cpu" :size="18" class="metric-icon" aria-hidden="true" />
           </div>
           <div class="metric-value">
@@ -266,7 +270,7 @@ onUnmounted(() => {
 
         <NCard size="small" class="metric-card">
           <div class="metric-top">
-            <span class="metric-label">设备连接（frpc）</span>
+            <span class="metric-label">客户端（frpc）</span>
             <NIcon :component="Cpu" :size="18" class="metric-icon" aria-hidden="true" />
           </div>
           <div class="metric-value">
@@ -367,9 +371,9 @@ onUnmounted(() => {
     </NSpin>
 
     <div class="bottom-grid">
-      <NCard size="small" title="最近节点与实例事件" class="events-card">
+      <NCard size="small" title="最近设备与实例事件" class="events-card">
         <template #header-extra>
-          <RouterLink to="/logs" class="metric-link">
+          <RouterLink :to="{ name: 'logs', query: { tab: 'events' } }" class="metric-link">
             查看日志与事件
             <NIcon :component="ArrowRight" :size="14" aria-hidden="true" />
           </RouterLink>
@@ -378,11 +382,22 @@ onUnmounted(() => {
         <EmptyState
           v-if="overview && overview.recent_events.length === 0"
           title="暂无最近事件"
-          description="节点连接、配置下发或实例异常等事件会在此显示。"
+          description="设备连接、配置下发或实例异常等事件会在此显示。"
           compact
         />
         <div v-else-if="overview" class="event-list">
-          <div v-for="ev in overview.recent_events" :key="ev.id" class="event-item">
+          <RouterLink
+            v-for="ev in overview.recent_events"
+            :key="ev.id"
+            :to="{
+              name: 'logs',
+              query: {
+                tab: 'events',
+                node_id: ev.node_id || undefined,
+              },
+            }"
+            class="event-item event-item-link"
+          >
             <div class="event-head">
               <div class="event-badges">
                 <StatusBadge kind="level" :value="ev.level" />
@@ -394,7 +409,7 @@ onUnmounted(() => {
               </span>
             </div>
             <p class="event-msg">{{ ev.message }}</p>
-          </div>
+          </RouterLink>
         </div>
         <EmptyState
           v-else-if="!loading"
@@ -520,7 +535,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--zfrp-accent);
+  color: var(--zfrp-link);
   text-decoration: none;
   font-weight: 500;
   min-height: 24px;
@@ -528,6 +543,23 @@ onUnmounted(() => {
 
 .metric-link:hover {
   text-decoration: underline;
+}
+
+.event-item-link {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  border-radius: 6px;
+  transition: background-color 0.15s ease;
+}
+
+.event-item-link:hover {
+  background-color: var(--zfrp-surface-muted);
+}
+
+.event-item-link:focus-visible {
+  outline: 2px solid var(--zfrp-focus-ring);
+  outline-offset: 2px;
 }
 
 .bottom-grid {
@@ -554,16 +586,11 @@ onUnmounted(() => {
 }
 
 .event-item {
-  padding: 10px 0;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--zfrp-border);
 }
 
-.event-item:first-child {
-  padding-top: 0;
-}
-
 .event-item:last-child {
-  padding-bottom: 0;
   border-bottom: none;
 }
 

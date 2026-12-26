@@ -25,7 +25,7 @@ defineProps<{
             @click="navigate"
           >
             <template #icon>
-              <NIcon :component="ArrowLeft" />
+              <NIcon :component="ArrowLeft" aria-hidden="true" />
             </template>
             {{ backLabel ?? '返回' }}
           </NButton>

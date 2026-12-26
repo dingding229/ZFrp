@@ -769,13 +769,14 @@ async function main() {
     await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
     await desktopPage.setViewportSize({ width: 1280, height: 800 })
 
-    // 3B) 文件读取竞态测试：
+    // 3B) 文件读取竞态与严格 UTF-8 解码测试：
     //   1) 读取期间禁止前进；改贴 C 后延迟的 B 完成不得覆盖 C
     //   2) 读取到一半关闭抽屉，关闭后延迟读取完成，重开抽屉不能复活带口令原文
+    //   3) 非 UTF-8 文件必须明确拒绝，不静默替换成乱码
     await desktopPage.evaluate(() => {
-      window.__origFileText = File.prototype.text
+      window.__origFileArrayBuffer = File.prototype.arrayBuffer
       window.__pendingFileResolvers = []
-      File.prototype.text = function () {
+      File.prototype.arrayBuffer = function () {
         return new Promise((resolve, reject) => {
           window.__pendingFileResolvers.push({ resolve, reject })
         })
@@ -798,7 +799,7 @@ async function main() {
     await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
     await desktopPage.evaluate(() => {
       const r = window.__pendingFileResolvers.shift()
-      r?.resolve('bindPort = 7777\nauth.token = "FileSecretAfterClose999"')
+      r?.resolve(new TextEncoder().encode('bindPort = 7777\nauth.token = "FileSecretAfterClose999"').buffer)
     })
     await desktopPage.waitForTimeout(100)
     await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
@@ -816,15 +817,21 @@ async function main() {
     assert.equal(await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).isDisabled(), false)
     await desktopPage.evaluate(() => {
       const r = window.__pendingFileResolvers.shift()
-      r?.resolve('bindPort = 9999\nauth.token = "LateFileSecretB999"')
+      r?.resolve(new TextEncoder().encode('bindPort = 9999\nauth.token = "LateFileSecretB999"').buffer)
     })
     await desktopPage.waitForTimeout(100)
     assert.ok((await desktopPage.locator('#import-raw-textarea').inputValue()).includes('new-x'))
     assert.ok(!(await desktopPage.locator('#import-raw-textarea').inputValue()).includes('LateFileSecretB999'))
 
     await desktopPage.evaluate(() => {
-      if (window.__origFileText) File.prototype.text = window.__origFileText
+      if (window.__origFileArrayBuffer) File.prototype.arrayBuffer = window.__origFileArrayBuffer
     })
+    await desktopPage.locator('input[type="file"]').setInputFiles({
+      name: 'gbk-invalid.toml',
+      mimeType: 'text/plain',
+      buffer: Buffer.from([0xd6, 0xd0, 0xce, 0xc4]),
+    })
+    await desktopPage.getByText(/文件不是有效的 UTF-8 编码/).waitFor()
     await desktopPage.getByRole('button', { name: '取消' }).click()
     await desktopPage.getByRole('button', { name: '放弃并清空' }).click()
     await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
@@ -881,6 +888,28 @@ async function main() {
     await desktopPage.getByText('我已确认：导入后实例为停止状态').click()
     await desktopPage.getByRole('button', { name: '确认并执行导入' }).click()
     await desktopPage.getByText('配置导入完成').waitFor()
+    await desktopPage.getByRole('button', { name: '关闭抽屉' }).click()
+    await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
+
+    // 3E) /frps 入口保持 kind=auto 导入 frpc，手选 fresh-sh-frps 后回第 1 步改贴新 frpc，自动用同一 frps_id 补发预览
+    await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
+    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "ssh-old"\nremotePort = 6011')
+    await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await desktopPage.locator('#import-node-select').click()
+    await desktopPage.locator('.n-base-select-option', { hasText: 'edge-bj-01' }).click()
+    await desktopPage.locator('#import-frps-select').click()
+    await desktopPage.locator('.n-base-select-option', { hasText: 'fresh-sh-frps' }).click()
+    await desktopPage.waitForTimeout(350)
+    await desktopPage.getByRole('button', { name: '上一步' }).click()
+    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "new-x"\nremotePort = 6021')
+    const previewCountBefore = state.previewCalls.length
+    await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await desktopPage.waitForTimeout(400)
+    const afterReconcileCalls = state.previewCalls.slice(previewCountBefore)
+    assert.ok(
+      afterReconcileCalls.some((c) => c.frps_id === 'frps_newly_added'),
+      `expected auto-reconciled preview with manual frps_id, got ${JSON.stringify(afterReconcileCalls)}`,
+    )
     await desktopCtx.close()
 
     // 4. 请求时限测试（注入时钟）：预览 30 秒超时可重试、确认 60 秒超时按结果不明处理
