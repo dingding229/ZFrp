@@ -5,11 +5,15 @@ import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap } from '@/api/client'
 import { ConfirmDialog, ErrorAlert, ResponsiveTable, StatusBadge } from '@/components'
 import { formatBytes, formatDateTime } from '@/utils/format'
-import { getBackupDownloadUrl, TRIGGER_META, type BackupItem } from './backupApi'
+import {
+  describeBackupError,
+  getBackupDownloadUrl,
+  TRIGGER_META,
+  type BackupItem,
+} from './backupApi'
 
 const emit = defineEmits<{
   create: []
-  inventoryChanged: []
 }>()
 
 const message = useMessage()
@@ -23,14 +27,19 @@ const total = ref(0)
 
 const deleteTarget = ref<BackupItem | null>(null)
 const showDeleteDialog = ref(false)
-const deleteIsLastAvailable = ref(false)
-const checkingLastBackup = ref(false)
 const deleting = ref(false)
 const deleteError = ref<unknown>(null)
 
 let runningPollTimer: ReturnType<typeof setInterval> | null = null
 
 const hasRunningBackup = computed(() => items.value.some((item) => item.status === 'running'))
+
+// 仅作补充提醒，不再作为是否放行删除的判断依据；每次永久删除均要求输入确认文字
+const showSingleVisibleSucceededReminder = computed(() => {
+  if (!deleteTarget.value || deleteTarget.value.status !== 'succeeded') return false
+  const visibleSucceeded = items.value.filter((item) => item.status === 'succeeded').length
+  return total.value <= items.value.length && visibleSucceeded <= 1
+})
 
 function syncRunningPolling() {
   if (hasRunningBackup.value) {
@@ -78,49 +87,11 @@ async function fetchBackups(options?: { silent?: boolean }) {
   }
 }
 
-async function checkIsLastAvailableBackup(target: BackupItem): Promise<boolean> {
-  if (target.status !== 'succeeded') return false
-
-  const localSucceeded = items.value.filter((item) => item.status === 'succeeded').length
-  if (localSucceeded > 1) return false
-
-  // 当前页不足以涵盖全部记录时，额外检查第一页最多 100 条以确认全局可用备份数
-  if (total.value > items.value.length) {
-    try {
-      const checkPage = await unwrap(
-        api.GET('/backups', {
-          params: {
-            query: { page: 1, page_size: 100 },
-          },
-        }),
-      )
-      const totalSucceeded = checkPage.items.filter((item) => item.status === 'succeeded').length
-      if (totalSucceeded > 1) return false
-      if (checkPage.total > checkPage.items.length) {
-        // 超过 100 条记录且前 100 条里仅此 1 份，仍可能存在更旧页，无法完全确定时也按保守强提醒处理
-        return totalSucceeded <= 1
-      }
-      return totalSucceeded === 1
-    } catch {
-      // 查询失败时保守按最后一份强提醒处理
-      return true
-    }
-  }
-
-  return localSucceeded === 1
-}
-
-async function openDeleteConfirm(row: BackupItem) {
-  if (row.status === 'running' || checkingLastBackup.value) return
+function openDeleteConfirm(row: BackupItem) {
+  if (row.status === 'running') return
   deleteTarget.value = row
   deleteError.value = null
-  checkingLastBackup.value = true
-  try {
-    deleteIsLastAvailable.value = await checkIsLastAvailableBackup(row)
-    showDeleteDialog.value = true
-  } finally {
-    checkingLastBackup.value = false
-  }
+  showDeleteDialog.value = true
 }
 
 async function confirmDelete() {
@@ -140,7 +111,6 @@ async function confirmDelete() {
       page.value -= 1
     }
     await fetchBackups()
-    emit('inventoryChanged')
   } catch (err) {
     deleteError.value = err
   } finally {
@@ -153,11 +123,8 @@ function formatBackupSize(row: BackupItem): string {
   return formatBytes(row.size_bytes)
 }
 
-function formatUnavailableReason(row: BackupItem): string {
-  if (row.error) return row.error
-  if (row.status === 'running') return '备份生成中，完成后可下载'
-  if (row.status === 'failed') return '备份未完成或生成失败'
-  return '—'
+function canAttemptDownload(row: BackupItem): boolean {
+  return row.status !== 'running'
 }
 
 const columns: DataTableColumns<BackupItem> = [
@@ -200,33 +167,43 @@ const columns: DataTableColumns<BackupItem> = [
     render: (row) => h(StatusBadge, { kind: 'backup', value: row.status }),
   },
   {
-    title: '不可用原因',
+    title: '不可用原因 / 下载说明',
     key: 'error',
-    minWidth: 180,
-    render: (row) =>
-      row.status === 'succeeded' && !row.error
-        ? h('span', { class: 'muted-text' }, '—')
-        : h(
-            'span',
-            { class: row.status === 'failed' ? 'error-reason-text' : 'muted-text' },
-            formatUnavailableReason(row),
-          ),
+    minWidth: 220,
+    render: (row) => {
+      const desc = describeBackupError(row)
+      if (row.status === 'succeeded' && !row.error) {
+        return h('span', { class: 'muted-text' }, '—')
+      }
+      return h('div', { class: 'backup-reason-cell' }, [
+        h(
+          'span',
+          { class: row.status === 'failed' ? 'error-reason-text' : 'muted-text' },
+          desc.text,
+        ),
+        desc.downloadHint
+          ? h('span', { class: 'download-hint-text' }, desc.downloadHint)
+          : null,
+      ])
+    },
   },
   {
     title: '操作',
     key: 'actions',
     width: 168,
-    render: (row) =>
-      h('div', { class: 'row-actions' }, [
+    render: (row) => {
+      const downloadable = canAttemptDownload(row)
+      return h('div', { class: 'row-actions' }, [
         h(
           NButton,
           {
             size: 'small',
             secondary: true,
-            tag: row.status === 'succeeded' ? 'a' : 'button',
-            href: row.status === 'succeeded' ? getBackupDownloadUrl(row.id) : undefined,
-            download: row.status === 'succeeded' ? row.file_name : undefined,
-            disabled: row.status !== 'succeeded',
+            tag: downloadable ? 'a' : 'button',
+            href: downloadable ? getBackupDownloadUrl(row.id) : undefined,
+            download: downloadable ? row.file_name : undefined,
+            disabled: !downloadable,
+            title: describeBackupError(row).downloadHint || '下载加密备份文件',
           },
           {
             icon: () => h(NIcon, { component: Download }),
@@ -239,7 +216,7 @@ const columns: DataTableColumns<BackupItem> = [
             size: 'small',
             type: 'error',
             quaternary: true,
-            disabled: row.status === 'running' || checkingLastBackup.value,
+            disabled: row.status === 'running',
             onClick: () => openDeleteConfirm(row),
           },
           {
@@ -247,7 +224,8 @@ const columns: DataTableColumns<BackupItem> = [
             default: () => '删除',
           },
         ),
-      ]),
+      ])
+    },
   },
 ]
 
@@ -287,7 +265,7 @@ defineExpose({
       :data="items"
       :row-key="(row) => row.id"
       :loading="loading"
-      :scroll-x="1040"
+      :scroll-x="1100"
       :pagination="{ page, pageSize, total }"
       empty-title="暂无备份记录"
       empty-description="点击“立即备份”创建第一份加密备份，或在“定时备份”中配置自动策略。"
@@ -342,8 +320,12 @@ defineExpose({
             <div v-if="item.status !== 'succeeded' || item.error" class="backup-card-row">
               <dt>不可用原因</dt>
               <dd :class="item.status === 'failed' ? 'error-reason-text' : 'muted-text'">
-                {{ formatUnavailableReason(item) }}
+                {{ describeBackupError(item).text }}
               </dd>
+            </div>
+            <div v-if="describeBackupError(item).downloadHint" class="backup-card-row">
+              <dt>下载说明</dt>
+              <dd class="muted-text">{{ describeBackupError(item).downloadHint }}</dd>
             </div>
           </dl>
         </div>
@@ -353,10 +335,10 @@ defineExpose({
         <NButton
           size="small"
           secondary
-          :tag="item.status === 'succeeded' ? 'a' : 'button'"
-          :href="item.status === 'succeeded' ? getBackupDownloadUrl(item.id) : undefined"
-          :download="item.status === 'succeeded' ? item.file_name : undefined"
-          :disabled="item.status !== 'succeeded'"
+          :tag="canAttemptDownload(item) ? 'a' : 'button'"
+          :href="canAttemptDownload(item) ? getBackupDownloadUrl(item.id) : undefined"
+          :download="canAttemptDownload(item) ? item.file_name : undefined"
+          :disabled="!canAttemptDownload(item)"
         >
           <template #icon>
             <NIcon :component="Download" />
@@ -367,7 +349,7 @@ defineExpose({
           size="small"
           type="error"
           secondary
-          :disabled="item.status === 'running' || checkingLastBackup"
+          :disabled="item.status === 'running'"
           @click="openDeleteConfirm(item)"
         >
           <template #icon>
@@ -380,27 +362,29 @@ defineExpose({
 
     <ConfirmDialog
       v-model:show="showDeleteDialog"
-      :title="deleteIsLastAvailable ? '确认删除最后一份可用备份' : '确认删除备份'"
+      title="确认永久删除备份"
       :description="
         deleteTarget
-          ? `确定要永久删除备份文件 ${deleteTarget.file_name}（创建于 ${formatDateTime(deleteTarget.created_at)}）吗？此操作不可撤销。`
+          ? `确定要永久删除备份文件 ${deleteTarget.file_name}（创建于 ${formatDateTime(deleteTarget.created_at)}）吗？此操作将删除服务器磁盘上的归档文件且不可撤销。`
           : ''
       "
       confirm-text="确认删除"
       danger
       :loading="deleting"
       :error="deleteError"
-      :require-input="deleteIsLastAvailable ? '确认删除' : undefined"
-      :require-input-hint="
-        deleteIsLastAvailable ? '为防止误删最后一份可用备份，请输入“确认删除”以继续：' : undefined
-      "
+      require-input="确认删除"
+      require-input-hint="为防止误删不可恢复的备份归档，请输入“确认删除”以继续："
       @confirm="confirmDelete"
     >
-      <NAlert v-if="deleteIsLastAvailable" type="error" title="高风险提醒：最后一份可用备份">
+      <NAlert
+        v-if="showSingleVisibleSucceededReminder"
+        type="warning"
+        title="额外提醒：当前列表仅见此一份成功备份"
+      >
         <template #icon>
           <NIcon :component="AlertTriangle" />
         </template>
-        这是当前面板中<strong>最后一份状态为成功的可用备份</strong>。删除后若遇到数据库损坏或误操作，您将没有任何本地可用备份可用于恢复。
+        当前列表中仅此一份状态为成功的备份。删除前请确认您已将所需备份下载保存到离线位置。
       </NAlert>
     </ConfirmDialog>
   </div>
@@ -437,6 +421,18 @@ defineExpose({
 }
 
 .backup-version {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+}
+
+.backup-reason-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.download-hint-text {
   font-size: 12px;
   color: var(--zfrp-text-muted);
 }

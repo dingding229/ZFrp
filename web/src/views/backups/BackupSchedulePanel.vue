@@ -35,7 +35,6 @@ const saveError = ref<unknown>(null)
 const fieldErrors = ref<Record<string, string>>({})
 
 const original = ref<BackupSchedule | null>(null)
-const scheduledSucceededCount = ref<number | null>(null)
 
 const form = reactive({
   enabled: false,
@@ -92,11 +91,6 @@ const isKeepCountReduced = computed(() => {
   return form.keep_count < original.value.keep_count
 })
 
-const excessScheduledBackups = computed(() => {
-  if (scheduledSucceededCount.value === null) return null
-  return Math.max(0, scheduledSucceededCount.value - form.keep_count)
-})
-
 const hasChanges = computed(() => {
   const base = original.value
   if (!base) return false
@@ -123,40 +117,11 @@ function applySchedule(data: BackupSchedule) {
   clearSecrets()
 }
 
-async function fetchScheduledCount() {
-  try {
-    let page = 1
-    let count = 0
-    let totalPages = 1
-    while (page <= totalPages && page <= 10) {
-      const res = await unwrap(
-        api.GET('/backups', {
-          params: { query: { page, page_size: 100 } },
-        }),
-      )
-      for (const item of res.items) {
-        if (item.trigger === 'scheduled' && item.status === 'succeeded') {
-          count += 1
-        }
-      }
-      totalPages = Math.max(1, Math.ceil(res.total / res.page_size))
-      page += 1
-    }
-    scheduledSucceededCount.value = count
-  } catch {
-    // 统计失败不阻断定时设置加载
-    scheduledSucceededCount.value = null
-  }
-}
-
 async function fetchSchedule() {
   loading.value = true
   loadError.value = null
   try {
-    const [scheduleData] = await Promise.all([
-      unwrap(api.GET('/backup-schedule')),
-      fetchScheduledCount(),
-    ])
+    const scheduleData = await unwrap(api.GET('/backup-schedule'))
     applySchedule(scheduleData)
   } catch (err) {
     loadError.value = err
@@ -214,7 +179,6 @@ onUnmounted(() => {
 
 defineExpose({
   refresh: fetchSchedule,
-  refreshCounts: fetchScheduledCount,
   clearSecrets,
 })
 </script>
@@ -307,7 +271,7 @@ defineExpose({
                   path="keep_count"
                   :label-props="{ for: 'schedule-keep-count' }"
                   :validation-status="fieldErrors.keep_count || fieldErrors.backup_schedule ? 'error' : undefined"
-                  :feedback="fieldErrors.keep_count || '最多保留 1–365 份成功的定时备份'"
+                  :feedback="fieldErrors.keep_count || '保留 1–365 份受自动策略管理的定时备份'"
                 >
                   <NInputNumber
                     v-model:value="form.keep_count"
@@ -339,23 +303,11 @@ defineExpose({
               <template #icon>
                 <NIcon :component="AlertTriangle" />
               </template>
-              <template v-if="scheduledSucceededCount !== null && excessScheduledBackups !== null">
-                <span v-if="excessScheduledBackups > 0">
-                  保留份数从 {{ original.keep_count }} 份调小为 {{ form.keep_count }} 份后，当前已有的
-                  <strong>{{ scheduledSucceededCount }}</strong> 份成功定时备份中，最旧的
-                  <strong>{{ excessScheduledBackups }}</strong> 份将在下次定时备份完成后被自动删除
-                  （手动备份、恢复前备份和迁移前备份不受此限制）。
-                </span>
-                <span v-else>
-                  保留份数从 {{ original.keep_count }} 份调小为 {{ form.keep_count }} 份。当前仅有
-                  <strong>{{ scheduledSucceededCount }}</strong> 份成功定时备份，暂不会删除现有旧备份（将删除
-                  <strong>0</strong> 份）；未来超过 {{ form.keep_count }} 份后将自动删除超出部分的最旧定时备份。
-                </span>
-              </template>
-              <template v-else>
-                保留份数从 {{ original.keep_count }} 份调小为 {{ form.keep_count }} 份后，超出
-                {{ form.keep_count }} 份的最旧定时备份将在下次定时备份完成后自动删除。
-              </template>
+              保留份数从 {{ original.keep_count }} 份调小为 {{ form.keep_count }} 份后，
+              在<strong>下一次定时备份执行成功时</strong>，受自动保留策略管理的定时归档中超出
+              {{ form.keep_count }} 份上限的部分会<strong>从最旧的开始永久删除</strong>。
+              重新登记的归档、升级前已有的归档，以及手动、恢复前（<span class="mono">pre_restore</span>）
+              和迁移前（<span class="mono">pre_migration</span>）归档均不占保留名额，也不会被自动删除（如需清理请人工删除）。
             </NAlert>
 
             <div class="schedule-meta">

@@ -26,18 +26,13 @@ const { getTabProps, getTabId, getPanelId } = useTabKeyboard(TAB_NAMES, activeTa
   label: '备份与恢复分类',
 })
 
-function refreshInventoryViews() {
+function refreshListView() {
   void listPanelRef.value?.refresh()
-  void schedulePanelRef.value?.refreshCounts()
 }
 
 function handleBackupCreated() {
   activeTab.value = 'list'
-  refreshInventoryViews()
-}
-
-function handleInventoryChanged() {
-  void schedulePanelRef.value?.refreshCounts()
+  refreshListView()
 }
 
 function clearAllSecrets() {
@@ -49,17 +44,20 @@ function clearAllSecrets() {
 
 useRealtimeSubscription(['backup.changed'], {
   onEvent: () => {
-    refreshInventoryViews()
+    refreshListView()
   },
   onResync: () => {
-    refreshInventoryViews()
+    refreshListView()
     void schedulePanelRef.value?.refresh()
   },
 })
 
-watch(activeTab, (tab) => {
-  if (tab === 'schedule') {
-    void schedulePanelRef.value?.refreshCounts()
+// 离开定时或恢复标签时，立即清除未提交的口令与密文，同时保留已受理恢复的状态轮询
+watch(activeTab, (_newTab, oldTab) => {
+  if (oldTab === 'schedule') {
+    schedulePanelRef.value?.clearSecrets()
+  } else if (oldTab === 'restore') {
+    restorePanelRef.value?.clearUnsubmittedSecrets()
   }
 })
 
@@ -101,7 +99,6 @@ onUnmounted(() => {
         <BackupListPanel
           ref="listPanelRef"
           @create="createModalOpen = true"
-          @inventory-changed="handleInventoryChanged"
         />
       </NTabPane>
 
