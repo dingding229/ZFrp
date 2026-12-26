@@ -102,12 +102,12 @@ const orphansError = ref<unknown>(null)
 const orphans = ref<OrphanRow[]>([])
 const failedOrphanNodes = ref<Array<{ id: string; name: string; message: string }>>([])
 const orphanCheckedCount = ref(0)
-const checkedOrphanCounts = ref<Map<string, number>>(new Map())
 const deleteOrphanTarget = ref<OrphanRow | null>(null)
 const deletingOrphan = ref(false)
 const deleteOrphanError = ref<unknown>(null)
 let deleteNodeOrphanSeq = 0
-const deleteNodeOrphanChecking = ref(false)
+const deleteNodeOrphanStatus = ref<'checking' | 'loaded' | 'error'>('checking')
+const deleteNodeOrphanCount = ref<number | null>(null)
 
 // 弹窗与抽屉状态
 const enrollOpen = ref(false)
@@ -366,16 +366,6 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
   })
   orphans.value = collected
   failedOrphanNodes.value = failed
-  const nextCounts = new Map(checkedOrphanCounts.value)
-  settled.forEach((res, idx) => {
-    const node = targetNodes[idx]!
-    if (res.status === 'fulfilled') {
-      nextCounts.set(node.id, res.value.length)
-    } else {
-      nextCounts.delete(node.id)
-    }
-  })
-  checkedOrphanCounts.value = nextCounts
   if (okCount === 0 && firstError) {
     orphansError.value = firstError
   }
@@ -481,40 +471,31 @@ async function handleRedeployFrpc(frpc: Frpc) {
   }
 }
 
-const deleteNodeOrphanCount = computed<number | null>(() => {
-  const target = deleteNodeTarget.value
-  if (!target) return null
-  if (failedOrphanNodes.value.some((f) => f.id === target.id)) return null
-  if (!checkedOrphanCounts.value.has(target.id)) return null
-  return checkedOrphanCounts.value.get(target.id) ?? null
-})
+function closeDeleteNode() {
+  deleteNodeOrphanSeq += 1
+  deleteNodeTarget.value = null
+}
 
 function openDeleteNode(node: NodeItem) {
   deleteNodeError.value = null
   deleteNodeTarget.value = node
-  if (checkedOrphanCounts.value.has(node.id)) return
+  deleteNodeOrphanCount.value = null
+  deleteNodeOrphanStatus.value = 'checking'
   const seq = ++deleteNodeOrphanSeq
-  deleteNodeOrphanChecking.value = true
   void unwrap(
     api.GET('/nodes/{id}/orphans', {
       params: { path: { id: node.id } },
     }),
   )
     .then((res) => {
-      if (seq !== deleteNodeOrphanSeq) return
-      const next = new Map(checkedOrphanCounts.value)
-      next.set(node.id, res.items.length)
-      checkedOrphanCounts.value = next
-      failedOrphanNodes.value = failedOrphanNodes.value.filter((f) => f.id !== node.id)
+      if (seq !== deleteNodeOrphanSeq || deleteNodeTarget.value?.id !== node.id) return
+      deleteNodeOrphanCount.value = res.items.length
+      deleteNodeOrphanStatus.value = 'loaded'
     })
     .catch(() => {
-      if (seq !== deleteNodeOrphanSeq) return
-      const next = new Map(checkedOrphanCounts.value)
-      next.delete(node.id)
-      checkedOrphanCounts.value = next
-    })
-    .finally(() => {
-      if (seq === deleteNodeOrphanSeq) deleteNodeOrphanChecking.value = false
+      if (seq !== deleteNodeOrphanSeq || deleteNodeTarget.value?.id !== node.id) return
+      deleteNodeOrphanCount.value = null
+      deleteNodeOrphanStatus.value = 'error'
     })
 }
 
@@ -1665,7 +1646,7 @@ onUnmounted(() => {
       danger
       :loading="deletingNode"
       :error="deleteNodeError"
-      @update:show="(v) => !v && (deleteNodeTarget = null)"
+      @update:show="(v) => !v && closeDeleteNode()"
       @confirm="confirmDeleteNode"
     >
       <NAlert type="warning" title="删除前请确认">
@@ -1673,12 +1654,15 @@ onUnmounted(() => {
           <li><strong>不会停止设备上正在运行的 frp 进程</strong>。</li>
           <li><strong>未记录的实例不会阻止删除，且其记录会一并删除</strong>（之后面板将失去记录和移除入口）。</li>
           <li><strong>要彻底阻止该设备连接，须更换相关 frps 的 token</strong>，否则其上的 frpc 仍能继续连接服务端。</li>
-          <li v-if="deleteNodeOrphanCount !== null">
+          <li v-if="deleteNodeOrphanStatus === 'checking'">
+            该节点未记录的实例：<strong>正在查询</strong>…
+          </li>
+          <li v-else-if="deleteNodeOrphanStatus === 'loaded' && deleteNodeOrphanCount !== null">
             该节点未记录的实例：<strong>{{ deleteNodeOrphanCount }} 个</strong>
             <template v-if="deleteNodeOrphanCount > 0">（删除节点时其记录将一并清除）</template>
           </li>
           <li v-else>
-            <strong>无法确认是否有未记录的实例</strong>{{ deleteNodeOrphanChecking ? '（正在查询…）' : '（尚未查询或查询失败，请勿当作 0）' }}
+            <strong>无法确认</strong>是否有未记录的实例（查询失败，请勿当作 0）。
           </li>
         </ul>
       </NAlert>
