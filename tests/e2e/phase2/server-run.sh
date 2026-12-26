@@ -112,6 +112,23 @@ if [[ $E2E_SUITE == typecheck ]]; then
     '
   exit 0
 fi
+if [[ $E2E_SUITE == build-check ]]; then
+  # Only Go format, module consistency, vet and compilation run under build locks;
+  # actual tests are precompiled and execute separately without those locks.
+  exec 9>>"$root/.build.lock" 8>>/run/lock/zfrp-test/build.lock
+  flock -w 10800 9 && flock -w 10800 8 || exit 124
+  run_bounded 1800s docker run --rm --network none --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src:/src:ro" -v zfrp-gocache:/cache \
+    -w /src/backend -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 golang:1.27-alpine sh -euc '
+      test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      go mod tidy -diff
+      go vet ./...
+      go build ./...
+      echo "PASS: Go format, module consistency, vet and build"
+    '
+  flock -u 8; flock -u 9
+  exit 0
+fi
 if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security || $E2E_SUITE == backend-all ]]; then
   # The test process runs inside one named, label-checked, resource-limited
   # container; a timeout cannot leave children running on the host.
