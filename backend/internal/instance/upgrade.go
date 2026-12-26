@@ -230,8 +230,9 @@ func (m *Module) adoptLateUpgrade(ctx context.Context, q store.Querier, c *chang
 	}
 	var digest, target, command string
 	err := q.QueryRowContext(ctx, `SELECT r.content_sha256,r.frp_version,r.command_id FROM config_revisions r
-   JOIN node_commands n ON n.id=r.command_id AND n.node_id=? AND n.type='instance.upgrade'
-   WHERE r.instance_id=? AND r.revision=? AND r.reason=? AND n.status='expired' AND n.error_code='expired'
+   LEFT JOIN node_commands n ON n.id=r.command_id AND n.node_id=? AND n.type='instance.upgrade'
+   WHERE r.instance_id=? AND r.revision=? AND r.reason=? AND r.error_code<>'restored'
+   AND (r.error_code='expired' OR (n.status='expired' AND n.error_code='expired'))
    AND NOT EXISTS (SELECT 1 FROM config_revisions newer WHERE newer.instance_id=r.instance_id AND newer.reason=r.reason AND newer.revision>r.revision)`, r.NodeID, r.ID, rep.AppliedRevision, reasonUpgrade).Scan(&digest, &target, &command)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

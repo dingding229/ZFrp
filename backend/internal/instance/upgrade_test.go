@@ -57,10 +57,10 @@ func (m *Module) seedUpgradeRevision(t *testing.T, rev int64, version, reason, s
 
 func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 	for _, tc := range []struct {
-		name                       string
-		newer, badDigest, restored bool
+		name                               string
+		newer, badDigest, restored, pruned bool
 	}{
-		{name: "expired but no newer version"}, {name: "newer upgrade already queued", newer: true},
+		{name: "expired but no newer version"}, {name: "expired command history was cleaned", pruned: true}, {name: "newer upgrade already queued", newer: true},
 		{name: "unproven revision", badDigest: true}, {name: "restored command", restored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,6 +71,10 @@ func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 				reason = "restored"
 			}
 			m.execUpgradeTest(t, "INSERT INTO node_commands(id,node_id,instance_id,type,payload_enc,status,error_code,created_at,expires_at) VALUES('upgrade','n','i','instance.upgrade',X'32','expired',?,0,1)", reason)
+			if tc.pruned {
+				m.execUpgradeTest(t, "UPDATE config_revisions SET error_code='expired' WHERE command_id='upgrade'")
+				m.execUpgradeTest(t, "DELETE FROM node_commands WHERE id='upgrade'")
+			}
 			latest := 2
 			if tc.newer {
 				latest = 3
@@ -99,10 +103,14 @@ func TestLateUpgradeOnlyAdoptedWithoutNewerVersionIntent(t *testing.T) {
 			if err := m.DB.QueryRow("SELECT COUNT(*) FROM node_events WHERE type='instance.upgrade_observed'").Scan(&count); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.DB.QueryRow("SELECT status FROM node_commands WHERE id='upgrade'").Scan(&commandStatus); err != nil {
+			if err := m.DB.QueryRow("SELECT COALESCE(MAX(status),'') FROM node_commands WHERE id='upgrade'").Scan(&commandStatus); err != nil {
 				t.Fatal(err)
 			}
-			if r.DesiredVersion != want || count != n || commandStatus != "expired" {
+			wantCommand := "expired"
+			if tc.pruned {
+				wantCommand = ""
+			}
+			if r.DesiredVersion != want || count != n || commandStatus != wantCommand {
 				t.Fatal(r.DesiredVersion, count, commandStatus)
 			}
 		})
