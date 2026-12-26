@@ -229,6 +229,11 @@ func (m *Module) report(ctx context.Context, tx store.Querier, c *change, r row,
 		// 迟到的版本若不是当前版本意图，不采纳；按当前目标重新下发。
 		return m.RequestDeploy(ctx, tx, r.ID, reasonResync)
 	}
+	if r.Kind == protocol.KindFRPS && r.last.Reason == reasonUpgrade && !r.last.open() && r.last.Status != revApplied && rep.State == protocol.StateRunning {
+		if err := m.resumeServerDependencies(ctx, tx, r.ID); err != nil {
+			return err
+		}
+	}
 	return m.alignDesired(ctx, tx, r, rep)
 }
 

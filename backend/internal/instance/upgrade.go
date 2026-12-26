@@ -162,7 +162,7 @@ func (m *Module) onUpgradeResult(ctx context.Context, q store.Querier, nodeID st
 		}
 		if !hasReport || rep.Kind != r.Kind || rep.FRPVersion != target || rep.AppliedRevision != r.last.Revision ||
 			rep.AppliedDigest != r.last.Digest || rep.HighestSeq != cfg.Seq ||
-			(rep.State != protocol.StateRunning && rep.State != protocol.StateStopped) || !validAssetPin(cfg.AssetSHA256) {
+			!committedUpgradeState(rep.State) || !validAssetPin(cfg.AssetSHA256) {
 			return nil, errors.New("升级成功结果与已登记的目标不一致")
 		}
 		if !r.Deleting && r.DesiredVersion == cfg.PreviousVersion && r.LatestRevision == r.last.Revision && rep.HighestSeq >= r.observed {
@@ -185,9 +185,9 @@ func (m *Module) onUpgradeResult(ctx context.Context, q store.Querier, nodeID st
 	if err != nil {
 		return nil, err
 	}
-	if !r.Deleting && e.Error != nil && e.Error.Code == protocol.ErrExpired && r.AppliedRevision == r.last.Revision && r.ActualState == string(protocol.StateRunning) {
+	if !r.Deleting && e.Error != nil && e.Error.Code == protocol.ErrExpired && r.AppliedRevision == r.last.Revision && committedUpgradeState(protocol.State(r.ActualState)) {
 		// 活跃上报可能先于过期结果到达：已核对过修订摘要及版本，仍可采用该状态。
-		observed := protocol.InstanceReport{InstanceID: r.ID, Kind: r.Kind, State: protocol.StateRunning, FRPVersion: r.ActualVersion,
+		observed := protocol.InstanceReport{InstanceID: r.ID, Kind: r.Kind, State: protocol.State(r.ActualState), FRPVersion: r.ActualVersion,
 			AppliedRevision: r.AppliedRevision, AppliedDigest: r.last.Digest, HighestSeq: r.observed}
 		if err := m.adoptLateUpgrade(ctx, q, &c, &r, observed); err != nil {
 			return nil, err
@@ -220,12 +220,17 @@ func (m *Module) onUpgradeResult(ctx context.Context, q store.Querier, nodeID st
 	if err != nil {
 		return nil, err
 	}
+	if e.Error != nil && r.Kind == protocol.KindFRPS {
+		if err := m.resumeServerDependencies(ctx, q, r.ID); err != nil {
+			return nil, err
+		}
+	}
 	return func() { m.publishChanges(ctx, &c) }, nil
 }
 
-// adoptLateUpgrade 只从当前连接的真实运行上报采信过期后的切换；结果回放不参与，任务终态不变。
+// adoptLateUpgrade 只从当前连接的真实生效上报采信过期后的切换；结果回放不参与，任务终态不变。
 func (m *Module) adoptLateUpgrade(ctx context.Context, q store.Querier, c *change, r *row, rep protocol.InstanceReport) error {
-	if rep.Kind != r.Kind || rep.State != protocol.StateRunning || rep.AppliedRevision <= 0 || rep.FRPVersion == r.DesiredVersion {
+	if rep.Kind != r.Kind || !committedUpgradeState(rep.State) || rep.AppliedRevision <= 0 || rep.FRPVersion == r.DesiredVersion {
 		return nil
 	}
 	var digest, target, command string
@@ -252,7 +257,7 @@ func (m *Module) adoptLateUpgrade(ctx context.Context, q store.Querier, c *chang
 		return err
 	}
 	e := node.Event{ID: "evt_upgrade_" + command, NodeID: r.NodeID, InstanceID: &r.ID,
-		Level: protocol.LevelWarning, Type: "instance.upgrade_observed", Message: "升级命令已过期，按设备确认的运行版本更新期望版本", OccurredAt: store.FromMillis(now)}
+		Level: protocol.LevelWarning, Type: "instance.upgrade_observed", Message: "升级命令已过期，按设备确认的生效版本更新期望版本", OccurredAt: store.FromMillis(now)}
 	if err := q.QueryRowContext(ctx, "SELECT name FROM nodes WHERE id=?", r.NodeID).Scan(&e.NodeName); err != nil {
 		return err
 	}
@@ -265,4 +270,37 @@ func (m *Module) adoptLateUpgrade(ctx context.Context, q store.Querier, c *chang
 	c.instances[r.ID] = true
 	c.revisions = append(c.revisions, revisionChange{r.ID, rep.AppliedRevision, revApplied})
 	return nil
+}
+
+// A replay after agent startup can report a different process state from the
+// original result. The durable revision, digest, version and command sequence
+// identify the applied configuration independently of the process state.
+func committedUpgradeState(state protocol.State) bool {
+	switch state {
+	case protocol.StateRunning, protocol.StateStopped, protocol.StateStarting, protocol.StateFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// A failed upgrade must not leave a healthy old frps permanently unsynced.
+// Request one ordinary deployment; that revision replaces the upgrade as the
+// latest one and therefore cannot schedule another dependency retry.
+func (m *Module) resumeServerDependencies(ctx context.Context, q store.Querier, id string) error {
+	r, err := getRow(ctx, q, id)
+	if err != nil {
+		return err
+	}
+	if r.Kind != protocol.KindFRPS || r.Deleting || r.requested || r.last.Reason != reasonUpgrade ||
+		(r.last.Status != revFailed && r.last.Status != revRolledBack && r.last.Status != revSuperseded) ||
+		r.DesiredState != protocol.DesiredRunning || r.ActualState != string(protocol.StateRunning) || r.ActualVersion != r.DesiredVersion ||
+		r.AppliedRevision <= 0 || r.AppliedRevision >= r.last.Revision {
+		return nil
+	}
+	var known bool
+	if err := q.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM config_revisions WHERE instance_id=? AND revision=? AND status='applied' AND frp_version=?)", id, r.AppliedRevision, r.DesiredVersion).Scan(&known); err != nil || !known {
+		return err
+	}
+	return m.RequestDeploy(ctx, q, id, reasonReconcile)
 }
