@@ -145,11 +145,11 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full ]]; then
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp ]]; then A+=(-f traffic.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
   # Generated exclusively by the probe and restricted to alphanumeric codes.
@@ -196,6 +196,11 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     run_bounded 30s docker network connect "$network" "$id"
     probe wait
     run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
+    exit 0
+  fi
+  if [[ $E2E_SUITE == xtcp ]]; then
+    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/provision_xtcp.py
     exit 0
   fi
   if [[ $E2E_SUITE == secrets ]]; then
