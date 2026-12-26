@@ -1,15 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  MAX_OVERLAP_PROBE_PAGES,
-  UNANCHORED_GAP_TEXT,
+  SNAPSHOT_MIN_DELAY_MS,
+  SNAPSHOT_MAX_DELAY_MS,
   createLogSession,
   dispatchLogSessionEvent,
 } from './logSession.ts'
 import { addDaysInZoneMs, startOfCalendarDayInZoneMs } from '../stats/trafficTime.ts'
 
-// 完全独立于实现（不复用 logHelpers/logSession 的 matchesLogFilter 与 buildDisplayItems）的测试断言辅助
-const ORACLE_LEVEL_RANK = {
+// 完全独立于 logSession.ts 实现的过滤校验基准
+const ORACLE_RANK = {
   trace: 0,
   debug: 1,
   info: 2,
@@ -22,21 +22,16 @@ const ORACLE_LEVEL_RANK = {
 
 function oracleMatches(rawLine, levelFilter, keyword) {
   if (levelFilter !== 'all') {
-    const norm = String(rawLine.level ?? '').trim().toLowerCase()
-    const rank = ORACLE_LEVEL_RANK[norm]
-    const minRank = ORACLE_LEVEL_RANK[levelFilter]
-    if (rank === undefined || rank < minRank) return false
+    const rank = ORACLE_RANK[String(rawLine.level ?? '').trim().toLowerCase()]
+    if (rank === undefined || rank < ORACLE_RANK[levelFilter]) return false
   }
   const kw = keyword.trim().toLowerCase()
-  if (kw && !String(rawLine.text).toLowerCase().includes(kw)) {
-    return false
-  }
-  return true
+  return !kw || String(rawLine.text).toLowerCase().includes(kw)
 }
 
 function mkLine(seq, level = 'info', text = `line-${seq}`) {
   return {
-    id: `opaque_${seq}`,
+    id: `f_${seq}`,
     time: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
     level,
     text,
@@ -45,188 +40,134 @@ function mkLine(seq, level = 'info', text = `line-${seq}`) {
 
 function makeRange(fromSeq, toSeqInclusive, level = 'info') {
   const out = []
-  for (let i = fromSeq; i <= toSeqInclusive; i += 1) {
-    out.push(mkLine(i, level))
-  }
+  for (let i = fromSeq; i <= toSeqInclusive; i += 1) out.push(mkLine(i, level))
   return out
 }
 
-function summarizeDisplay(state) {
-  return state.displayItems.map((item) =>
-    item.kind === 'line' ? item.lineId : `GAP:${item.text}`,
-  )
+function lineIdsOf(state) {
+  return state.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
 }
 
-test('阻塞1A：旧首次响应在重连确认前到达且后续无实时行，保留尾部缺口并重查补齐', () => {
-  const init = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 3000,
-  })
-  let t = dispatchLogSessionEvent(init.session, { type: 'subscribed', sessionId: 1 })
-  let s = t.session
-  const req1 = t.effects.find((e) => e.type === 'fetch_history' && e.kind === 'initial')
-  assert.ok(req1)
+function hasGapItem(state) {
+  return state.displayItems.some((i) => i.kind === 'gap')
+}
 
-  // WS 断线，紧接着旧请求 1（[A]）在重连 subscribed 之前先到达，且期间写入了 B
-  s = dispatchLogSessionEvent(s, { type: 'disconnected', sessionId: 1 }).session
-  assert.equal(s.subState, 'waiting_confirm')
-
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: req1.requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'A')],
-    nextCursor: null,
-  }).session
-
-  // 旧响应不得结束首次加载，且必须在尾部保留可见缺口（即使无任何实时行）
-  assert.equal(s.hasLoadedInitial, false)
-  assert.deepEqual(
-    s.displayItems.map((i) => i.kind),
-    ['line', 'gap'],
-  )
-  assert.equal(s.displayItems[0].lineId, 'opaque_1')
-  assert.ok(s.displayItems[1].text.includes('此处有日志未显示'))
-
-  // 重连确认后重新拉取，返回 [A, B]，不再有新实时行也必须补齐并消除尾部缺口
-  const recon = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 })
-  s = recon.session
-  const req2 = recon.effects.find((e) => e.type === 'fetch_history' && e.kind === 'initial')
-  assert.ok(req2 && req2.requestId !== req1.requestId)
-
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: req2.requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
-    nextCursor: null,
-  }).session
-
-  assert.equal(s.hasLoadedInitial, true)
-  assert.deepEqual(summarizeDisplay(s), ['opaque_1', 'opaque_2'])
-})
-
-test('阻塞1B：重连确认先到，旧首次响应迟到被取消并彻底忽略，仅新代次响应完成首次加载', () => {
-  let s = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 3000,
-  }).session
-
-  const sub1 = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 })
-  s = sub1.session
-  const req1 = sub1.effects.find((e) => e.type === 'fetch_history')
-  assert.ok(req1)
-
-  s = dispatchLogSessionEvent(s, { type: 'disconnected', sessionId: 1 }).session
-
-  // 重连 subscribed 到达时，req1 仍在途 -> 必须发出 abort_request 并重发新代次 req2
-  const sub2 = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 })
-  s = sub2.session
-  assert.ok(
-    sub2.effects.some((e) => e.type === 'abort_request' && e.requestId === req1.requestId),
-    '新确认代次应主动取消旧代次首次查询',
-  )
-  const req2 = sub2.effects.find((e) => e.type === 'fetch_history' && e.kind === 'initial')
-  assert.ok(req2 && req2.requestId !== req1.requestId)
-
-  // req1 迟到返回仅包含 [A]：必须完全忽略，不能结束首次加载
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: req1.requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'A')],
-    nextCursor: null,
-  }).session
-  assert.equal(s.hasLoadedInitial, false)
-  assert.equal(s.displayItems.length, 0)
-
-  // req2 返回 [A, B]（重连后无实时行）-> 仅当前代次完成首次加载
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: req2.requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
-    nextCursor: null,
-  }).session
-  assert.equal(s.hasLoadedInitial, true)
-  assert.deepEqual(summarizeDisplay(s), ['opaque_1', 'opaque_2'])
-})
-
-test('阻塞2A（A,B,C 延迟响应）：无共同 ID 时两区块分开并明确提示先后与缺行未知，且上限裁剪不挤掉最新实时行', () => {
-  const init = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 2,
-    alreadySubscribed: true,
-  })
-  let s = init.session
-  const reqInit = init.effects.find((e) => e.type === 'fetch_history')
-
-  // 服务器返回 [A, B] 途中，实时 WS 先送达最新行 [C]
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { lines: [mkLine(3, 'info', 'C')], dropped: 0 },
-  }).session
-
-  // 随后历史 [A, B] 返回（无更多翻页游标，与 [C] 无共同 ID）
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: reqInit.requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
-    nextCursor: null,
-  }).session
-
-  // 1) 不得把 [C] 放到 [A,B] 前面当作 C -> A,B
-  // 2) 必须显式包含“两段之间的先后和是否缺行无法确认”
-  // 3) maxLines=2 裁剪时优先裁历史区块 [A]，绝不挤掉最新实时行 [C]
-  assert.ok(
-    s.displayItems.some(
-      (i) => i.kind === 'gap' && i.text.includes('两段之间的先后和是否缺行无法确认'),
-    ),
-    `缺少不确定提示: ${JSON.stringify(summarizeDisplay(s))}`,
-  )
-  const shownLineIds = s.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
-  assert.deepEqual(shownLineIds, ['opaque_2', 'opaque_3'])
-})
-
-test('阻塞2B（历史确实较新反例）：先向前回溯寻找共同 ID；超出上限仍未重合时分两区块保留并保护最新实时行', () => {
-  // 子场景 1：回溯 2 页找到共同 ID（[X, Y] 实时 -> 突发跳过多行 -> 补齐 [Z3, Z4] -> 回溯找到 Y -> 成功拼接）
+test('反例1：首次加载期间断线、重连确认或 resync 后无任何新实时行，不完整提示始终保持直到当前代次补齐', () => {
+  // 子用例 A：首次 subscribed -> snapshot#1 在途 -> 断线 -> 旧响应到达（不结束不完整状态）-> subscribed#2 -> 返回 [A, B]
   let t = createLogSession({
     sessionId: 1,
     instanceId: 'ins_1',
     nodeOnline: true,
     levelFilter: 'all',
     keyword: '',
-    maxLines: 3000,
+    maxLines: 200,
+  })
+  assert.ok(hasGapItem(t.session), '初始尚未同步时应立即展示提示')
+
+  t = dispatchLogSessionEvent(t.session, { type: 'subscribed', sessionId: 1 })
+  let s = t.session
+  const snap1 = t.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(snap1)
+
+  // 断线后即使尚未有任何行，也要递增 dirtySeq、取消 #1 并保持可见断档提示
+  const discRes = dispatchLogSessionEvent(s, { type: 'disconnected', sessionId: 1 })
+  s = discRes.session
+  assert.ok(discRes.effects.some((e) => e.type === 'abort_request' && e.requestId === snap1.requestId))
+  assert.ok(s.dirtySeq > s.cleanSeq && hasGapItem(s))
+
+  // 若旧回调未被浏览器层完全拦截而到达，也因 requestId 被拒绝
+  s = dispatchLogSessionEvent(s, {
+    type: 'snapshot_success',
+    sessionId: 1,
+    requestId: snap1.requestId,
+    lines: [mkLine(1, 'info', 'A')],
+  }).session
+  assert.ok(s.dirtySeq > s.cleanSeq && hasGapItem(s))
+  assert.equal(lineIdsOf(s).length, 0)
+
+  // 重连确认后不等待立即重发，返回 [A, B] 后无新实时行也完成同步并清除提示
+  const sub2 = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 })
+  s = sub2.session
+  const snap2 = sub2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(snap2 && snap2.requestId !== snap1.requestId)
+
+  s = dispatchLogSessionEvent(s, {
+    type: 'snapshot_success',
+    sessionId: 1,
+    requestId: snap2.requestId,
+    lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
+  }).session
+  assert.equal(s.dirtySeq, s.cleanSeq)
+  assert.equal(hasGapItem(s), false)
+  assert.deepEqual(lineIdsOf(s), ['f_1', 'f_2'])
+
+  // 子用例 B：首次加载期间收到 resync（无断线、之后也无实时行）
+  let t2 = createLogSession({
+    sessionId: 2,
+    instanceId: 'ins_1',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 200,
     alreadySubscribed: true,
   })
-  let s = t.session
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
+  const firstReq = t2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(firstReq)
+
+  // 传输中发生 resync：dirtySeq + 1
+  t2 = dispatchLogSessionEvent(t2.session, { type: 'resync', sessionId: 2 })
+  assert.ok(t2.session.dirtySeq > firstReq.requestId)
+
+  // 旧响应带回 [A]：由于请求发出后 dirtySeq 已变，提示必须保留且必须安排再查一次！
+  const afterOld = dispatchLogSessionEvent(t2.session, {
+    type: 'snapshot_success',
+    sessionId: 2,
+    requestId: firstReq.requestId,
+    lines: [mkLine(1, 'info', 'A')],
+  })
+  s = afterOld.session
+  assert.ok(s.dirtySeq > s.cleanSeq, 'resync 后的旧响应不得清除不完整状态')
+  assert.ok(hasGapItem(s), 'resync 后即使没有后续实时行也必须保留可见提示')
+  assert.ok(
+    afterOld.effects.some((e) => e.type === 'schedule_snapshot' || e.type === 'fetch_snapshot'),
+  )
+
+  // 触发节流定时器并取回 [A, B] -> 最终消除提示
+  if (s.snapshotTimerArmed) {
+    const fired = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 })
+    s = fired.session
+    const nextReq = fired.effects.find((e) => e.type === 'fetch_snapshot')
+    assert.ok(nextReq)
+    s = dispatchLogSessionEvent(s, {
+      type: 'snapshot_success',
+      sessionId: 2,
+      requestId: nextReq.requestId,
+      lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
+    }).session
+  }
+  assert.equal(s.dirtySeq, s.cleanSeq)
+  assert.equal(hasGapItem(s), false)
+  assert.deepEqual(lineIdsOf(s), ['f_1', 'f_2'])
+})
+
+test('反例2：A 与 [B, C] 替换置顶提示、后续积压实时流 [B, C, D] 去重拼接、以及发出前后 pending 判定', () => {
+  // 场景 A：window=[A]，dropped>0 后快照返回 [B, C]（与 A 无共同 id）-> window 换成 [B, C] 并置顶提示“更早的日志请在历史中查看”
+  let t = createLogSession({
+    sessionId: 1,
+    instanceId: 'ins_1',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 200,
+    alreadySubscribed: true,
+  })
+  let s = dispatchLogSessionEvent(t.session, {
+    type: 'snapshot_success',
     sessionId: 1,
     requestId: t.effects[0].requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info', 'X'), mkLine(2, 'info', 'Y')],
-    nextCursor: null,
+    lines: [mkLine(1, 'info', 'A')],
   }).session
+  assert.deepEqual(lineIdsOf(s), ['f_1'])
 
   const dropRes = dispatchLogSessionEvent(s, {
     type: 'realtime_chunk',
@@ -234,227 +175,270 @@ test('阻塞2B（历史确实较新反例）：先向前回溯寻找共同 ID；
     chunk: { lines: [], dropped: 50 },
   })
   s = dropRes.session
-  // 纯丢行无匹配行时，立即展示尾部缺口提示
-  assert.ok(s.displayItems.some((i) => i.kind === 'gap' && i.text.includes('限速丢弃 50 行')))
+  assert.ok(dropRes.effects.some((e) => e.type === 'schedule_snapshot' && e.delayMs >= 1000))
+  const fireDrop = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 1 })
+  s = fireDrop.session
+  const snapBC = fireDrop.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(snapBC)
 
-  const reqGap = dropRes.effects.find((e) => e.type === 'fetch_history' && e.kind === 'gap_fill')
-  // 最新一页 [5, 6]，无重合但带向前游标
-  const p1 = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: reqGap.requestId,
-    kind: 'gap_fill',
-    lines: [mkLine(5, 'info'), mkLine(6, 'info')],
-    nextCursor: 'cur_p2',
-  })
-  s = p1.session
-  const probeReq = p1.effects.find((e) => e.type === 'fetch_history' && e.kind === 'probe_overlap')
-  assert.ok(probeReq, '无重叠时应有上限地向前分页找共同 ID')
-
-  // 向前翻一页找到 [2(Y), 3, 4] -> 与 [1(X), 2(Y)] 及 [5, 6] 全部拼接成一段！
+  // [B, C] 返回，且请求发出后又到达 [C, D]（C 在 H 中，D 在其后）
   s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
+    type: 'realtime_chunk',
     sessionId: 1,
-    requestId: probeReq.requestId,
-    kind: 'probe_overlap',
-    lines: [mkLine(2, 'info', 'Y'), mkLine(3, 'info'), mkLine(4, 'info')],
-    nextCursor: 'cur_p0',
+    chunk: { lines: [mkLine(2, 'info', 'B'), mkLine(3, 'info', 'C'), mkLine(4, 'info', 'D')], dropped: 0 },
   }).session
-  assert.equal(s.segments.length, 1)
-  assert.equal(s.unanchoredHistory.length, 0)
-  assert.deepEqual(
-    s.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId),
-    ['opaque_1', 'opaque_2', 'opaque_3', 'opaque_4', 'opaque_5', 'opaque_6'],
-  )
 
-  // 子场景 2：超出探测上限（MAX_OVERLAP_PROBE_PAGES = 3）仍找不到共同 ID -> 分成两区块且不挤掉最新实时行
-  t = createLogSession({
+  s = dispatchLogSessionEvent(s, {
+    type: 'snapshot_success',
+    sessionId: 1,
+    requestId: snapBC.requestId,
+    lines: [mkLine(2, 'info', 'B'), mkLine(3, 'info', 'C')],
+  }).session
+
+  assert.equal(s.windowReplacedNotice, true)
+  assert.equal(s.dirtySeq, s.cleanSeq)
+  assert.equal(hasGapItem(s), false)
+  // 绝不能画成 [A, D]，应为 [B, C, D]
+  assert.deepEqual(lineIdsOf(s), ['f_2', 'f_3', 'f_4'])
+
+  // 场景 B：发出后收到的行与 H 无一重合 -> 留 pending 并 dirtySeq+1 再查；下一次变为发出前收到，按规则 2/3 消解
+  const t2 = createLogSession({
     sessionId: 2,
     instanceId: 'ins_1',
     nodeOnline: true,
     levelFilter: 'all',
+    keyword: '',
+    maxLines: 200,
+    alreadySubscribed: true,
+  })
+  const req1 = t2.effects[0]
+  // 发出后到达 [3]（未进快照 H=[1, 2]）
+  s = dispatchLogSessionEvent(t2.session, {
+    type: 'realtime_chunk',
+    sessionId: 2,
+    chunk: { lines: [mkLine(3, 'info', 'C')], dropped: 0 },
+  }).session
+  const afterH1 = dispatchLogSessionEvent(s, {
+    type: 'snapshot_success',
+    sessionId: 2,
+    requestId: req1.requestId,
+    lines: [mkLine(1, 'info', 'A'), mkLine(2, 'info', 'B')],
+  })
+  s = afterH1.session
+  assert.ok(s.dirtySeq > s.cleanSeq)
+  assert.deepEqual(s.window.map((l) => l.lineId), ['f_1', 'f_2'])
+  assert.deepEqual(s.pending.map((p) => p.line.lineId), ['f_3'])
+  assert.ok(afterH1.effects.some((e) => e.type === 'schedule_snapshot'))
+
+  const fired = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 })
+  s = fired.session
+  const req2 = fired.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(req2)
+  // 第 2 次快照时 3 已是“发出前的行”，快照返回 [4, 5]（模拟中间又翻过），发出前不在 H 内的 [3] 被因果丢弃、window 换成 [4, 5]
+  s = dispatchLogSessionEvent(s, {
+    type: 'snapshot_success',
+    sessionId: 2,
+    requestId: req2.requestId,
+    lines: [mkLine(4, 'info', 'D'), mkLine(5, 'info', 'E')],
+  }).session
+  assert.equal(s.dirtySeq, s.cleanSeq)
+  assert.equal(s.windowReplacedNotice, true)
+  assert.deepEqual(lineIdsOf(s), ['f_4', 'f_5'])
+})
+
+test('反例3：查看历史独立列表不受断线/重订阅/resync 影响，翻页失败与退出必定清 loading 并保留 cursor', () => {
+  let s = createLogSession({
+    sessionId: 1,
+    instanceId: 'ins_1',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 4,
+    alreadySubscribed: true,
+  }).session
+
+  const enterRes = dispatchLogSessionEvent(s, { type: 'enter_history', sessionId: 1 })
+  s = enterRes.session
+  assert.equal(s.viewMode, 'history')
+  assert.equal(s.history.loading, true)
+  const histReq1 = enterRes.effects.find((e) => e.type === 'fetch_history_page')
+  assert.ok(histReq1 && histReq1.cursor === undefined)
+
+  // 取回最新历史页 [5, 6]
+  s = dispatchLogSessionEvent(s, {
+    type: 'history_page_success',
+    sessionId: 1,
+    requestId: histReq1.requestId,
+    lines: [mkLine(5), mkLine(6)],
+    nextCursor: 'cur_4',
+  }).session
+  assert.equal(s.history.loading, false)
+  assert.equal(s.history.nextCursor, 'cur_4')
+
+  // 点击向前翻页
+  const earlierRes = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 1 })
+  s = earlierRes.session
+  const histReq2 = earlierRes.effects.find((e) => e.type === 'fetch_history_page')
+  assert.ok(histReq2 && histReq2.cursor === 'cur_4')
+  assert.equal(s.history.loading, true)
+
+  // 翻页途中实时连接断线、重新订阅、resync、收到实时块：不得取消或破坏历史翻页状态，实时窗口也在后台运行
+  s = dispatchLogSessionEvent(s, { type: 'disconnected', sessionId: 1 }).session
+  s = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId: 1 }).session
+  s = dispatchLogSessionEvent(s, { type: 'resync', sessionId: 1 }).session
+  s = dispatchLogSessionEvent(s, {
+    type: 'realtime_chunk',
+    sessionId: 1,
+    chunk: { lines: [mkLine(99, 'info', 'live-bg')], dropped: 0 },
+  }).session
+  assert.equal(s.history.inFlight?.requestId, histReq2.requestId)
+  assert.equal(s.history.loading, true)
+
+  // 历史翻页失败（如超时）：统一结束函数必须清除 loading，同时保留 cursor === 'cur_4' 供重试
+  s = dispatchLogSessionEvent(s, {
+    type: 'history_page_failure',
+    sessionId: 1,
+    requestId: histReq2.requestId,
+    message: '超时',
+  }).session
+  assert.equal(s.history.loading, false)
+  assert.equal(s.history.inFlight, null)
+  assert.equal(s.history.nextCursor, 'cur_4')
+
+  // 使用保留的 cursor 重试翻页并触发上限（maxLines=4 -> 裁剪较新端 [6]）
+  const retryHist = dispatchLogSessionEvent(s, { type: 'load_earlier_history', sessionId: 1 })
+  s = retryHist.session
+  const histReq3 = retryHist.effects.find((e) => e.type === 'fetch_history_page')
+  s = dispatchLogSessionEvent(s, {
+    type: 'history_page_success',
+    sessionId: 1,
+    requestId: histReq3.requestId,
+    lines: [mkLine(2), mkLine(3), mkLine(4)],
+    nextCursor: 'cur_1',
+  }).session
+  assert.equal(s.history.trimmedNewest, true)
+  assert.deepEqual(s.history.lines.map((l) => l.lineId), ['f_2', 'f_3', 'f_4', 'f_5'])
+
+  // 回到实时：立即展现后台仍在维护的实时窗口
+  const exitRes = dispatchLogSessionEvent(s, { type: 'exit_history', sessionId: 1 })
+  s = exitRes.session
+  assert.equal(s.viewMode, 'live')
+  assert.ok(lineIdsOf(s).includes('f_99'))
+})
+
+test('暂停期间快照冻结、新增行数准确且变更上限标注恢复后生效，空页但带 next_cursor 按有效快照处理', () => {
+  const init = createLogSession({
+    sessionId: 1,
+    instanceId: 'ins_1',
+    nodeOnline: true,
+    levelFilter: 'error',
     keyword: '',
     maxLines: 5,
     alreadySubscribed: true,
   })
-  s = t.session
-  s = dispatchLogSessionEvent(s, {
-    type: 'history_success',
-    sessionId: 2,
-    requestId: t.effects[0].requestId,
-    kind: 'initial',
-    lines: [mkLine(1, 'info'), mkLine(2, 'info')],
-    nextCursor: null,
+  let s = dispatchLogSessionEvent(init.session, {
+    type: 'snapshot_success',
+    sessionId: 1,
+    requestId: init.effects[0].requestId,
+    lines: [mkLine(1, 'error', 'E1')],
   }).session
 
-  const d2 = dispatchLogSessionEvent(s, {
+  s = dispatchLogSessionEvent(s, { type: 'pause', sessionId: 1 }).session
+  s = dispatchLogSessionEvent(s, {
     type: 'realtime_chunk',
-    sessionId: 2,
-    chunk: { lines: [], dropped: 500 },
-  })
-  s = d2.session
-  let curReq = d2.effects.find((e) => e.type === 'fetch_history')
-  // 共 3 页均未撞上 1..2（实际是更晚近的历史 900..905）
-  for (let p = 0; p < MAX_OVERLAP_PROBE_PAGES; p += 1) {
-    const base = 905 - p * 2 - 1
-    const nextRes = dispatchLogSessionEvent(s, {
-      type: 'history_success',
-      sessionId: 2,
-      requestId: curReq.requestId,
-      kind: curReq.kind,
-      lines: [mkLine(base, 'info'), mkLine(base + 1, 'info')],
-      nextCursor: `cur_deep_${p + 1}`,
-    })
-    s = nextRes.session
-    curReq = nextRes.effects.find((e) => e.type === 'fetch_history' && e.kind === 'probe_overlap')
-    if (p < MAX_OVERLAP_PROBE_PAGES - 1) {
-      assert.ok(curReq)
-    } else {
-      assert.equal(curReq, undefined, '达到探测页数上限后停止继续向前回溯')
+    sessionId: 1,
+    chunk: { lines: [mkLine(2, 'info', 'I2'), mkLine(3, 'error', 'E3'), mkLine(4, 'error', 'E4')], dropped: 0 },
+  }).session
+  s = dispatchLogSessionEvent(s, { type: 'set_max_lines', sessionId: 1, maxLines: 2 }).session
+
+  // 冻结显示仍只有 [E1]，底层仅留最新 2 条匹配行 [E3, E4]
+  assert.deepEqual(lineIdsOf(s), ['f_1'])
+  assert.equal(s.pausedNewCount, 2)
+  assert.equal(s.maxLinesChangedWhilePaused, true)
+
+  s = dispatchLogSessionEvent(s, { type: 'resume', sessionId: 1 }).session
+  assert.deepEqual(lineIdsOf(s), ['f_3', 'f_4'])
+  assert.equal(s.maxLinesChangedWhilePaused, false)
+
+  // 独立历史空页 + next_cursor：合法结果，保留游标
+  const hEnter = dispatchLogSessionEvent(s, { type: 'enter_history', sessionId: 1 })
+  s = dispatchLogSessionEvent(hEnter.session, {
+    type: 'history_page_success',
+    sessionId: 1,
+    requestId: hEnter.effects[0].requestId,
+    lines: [],
+    nextCursor: 'cur_200',
+  }).session
+  assert.equal(s.history.lines.length, 0)
+  assert.equal(s.history.nextCursor, 'cur_200')
+  assert.equal(s.history.error, null)
+})
+
+test('独立模拟设备随机乱序压测：校验单调无重、缺行必有提示、收敛至文件末尾、请求数与并发上界', () => {
+  const LEVELS = ['trace', 'debug', 'info', 'Warning', 'ERR', 'fatal', '']
+  const PAGE_LIMIT = 35
+  const MAX_LINES = 60
+
+  class SimulatedDevice {
+    constructor(rand, levelFilter, keyword) {
+      this.rand = rand
+      this.levelFilter = levelFilter
+      this.keyword = keyword
+      this.fileLines = []
+      this.wsConnected = false
+      this.subValid = false
+      this.subOffset = 0
+      this.wsQueue = []
+      this.snapshotQueue = []
+      this.totalSnapshotsSent = 0
+      this.inFlightSnapshots = 0
+      this.append(30)
+    }
+
+    append(n) {
+      for (let i = 0; i < n; i += 1) {
+        const seq = this.fileLines.length
+        this.fileLines.push({
+          id: `dev_${seq}`,
+          time: new Date(1_700_000_000_000 + seq * 50).toISOString(),
+          level: LEVELS[seq % LEVELS.length],
+          text: `Row_${seq}_${seq % 4 === 0 ? 'Match' : 'Other'}`,
+        })
+      }
+    }
+
+    subscribeFromDeviceTail() {
+      this.wsConnected = true
+      this.subValid = true
+      // 按协议重新固定在当前文件尾，并作废旧缓存
+      this.wsQueue = []
+      this.subOffset = this.fileLines.length
+    }
+
+    disconnectDevice() {
+      this.wsConnected = false
+      this.subValid = false
+      this.wsQueue = []
+    }
+
+    emitChunkToQueue() {
+      if (!this.wsConnected || !this.subValid || this.subOffset >= this.fileLines.length) return
+      let dropped = 0
+      if (this.rand() < 0.25) {
+        dropped = 1 + Math.floor(this.rand() * Math.max(1, this.fileLines.length - this.subOffset))
+        this.subOffset = Math.min(this.fileLines.length, this.subOffset + dropped)
+      }
+      const take = Math.min(this.fileLines.length - this.subOffset, 1 + Math.floor(this.rand() * 6))
+      const chunkLines = this.fileLines.slice(this.subOffset, this.subOffset + take)
+      this.subOffset += take
+      this.wsQueue.push({ lines: chunkLines, dropped })
+    }
+
+    queryLatestFilteredPage() {
+      const matched = this.fileLines.filter((l) => oracleMatches(l, this.levelFilter, this.keyword))
+      return matched.slice(-PAGE_LIMIT)
     }
   }
-  assert.ok(
-    s.displayItems.some(
-      (i) => i.kind === 'gap' && i.text.includes(UNANCHORED_GAP_TEXT),
-    ),
-  )
-  // 即使历史页到达了较多行，最新实时行 999 仍保留在窗口中且不被挤出
-  s = dispatchLogSessionEvent(s, {
-    type: 'realtime_chunk',
-    sessionId: 2,
-    chunk: { lines: [mkLine(999, 'error', 'newest-live')], dropped: 0 },
-  }).session
-  const finalLineIds = s.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
-  assert.ok(finalLineIds.includes('opaque_999'), '最新实时行不得被未衔接历史挤掉')
-})
-
-test('阻塞3：历史请求超时释放补齐槽、保留缺口且可重试；切换会话后旧回调不影响新会话', () => {
-  const init = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_A',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 3000,
-    alreadySubscribed: true,
-  })
-  let s1 = init.session
-  const reqInit = init.effects[0]
-  s1 = dispatchLogSessionEvent(s1, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: reqInit.requestId,
-    kind: 'initial',
-    lines: makeRange(1, 3),
-    nextCursor: null,
-  }).session
-
-  // 触发限速丢行 -> gap_fill（requestId 递增）-> 发生超时失败
-  const dropRes = dispatchLogSessionEvent(s1, {
-    type: 'realtime_chunk',
-    sessionId: 1,
-    chunk: { lines: [], dropped: 10 },
-  })
-  s1 = dropRes.session
-  const gapReq1 = dropRes.effects.find((e) => e.type === 'fetch_history' && e.kind === 'gap_fill')
-  assert.ok(gapReq1)
-
-  s1 = dispatchLogSessionEvent(s1, {
-    type: 'history_failure',
-    sessionId: 1,
-    requestId: gapReq1.requestId,
-    kind: 'gap_fill',
-    message: '历史日志请求超时（15 秒），请重试',
-  }).session
-
-  // 超时后补齐槽必须释放、保留补齐失败缺口，且点击“重试补齐”可继续发起下一轮
-  assert.equal(s1.inFlightHistory, null)
-  assert.ok(s1.displayItems.some((i) => i.kind === 'gap' && i.text.includes('超时')))
-
-  const retryRes = dispatchLogSessionEvent(s1, { type: 'retry_gap_fill', sessionId: 1 })
-  s1 = retryRes.session
-  const gapReq2 = retryRes.effects.find((e) => e.type === 'fetch_history' && e.kind === 'gap_fill')
-  assert.ok(gapReq2)
-
-  // 此时切到会话 2（requestId 也从 1 开始），会话 1 的迟到失败或成功均不得影响会话 2
-  const s2Init = createLogSession({
-    sessionId: 2,
-    instanceId: 'ins_B',
-    nodeOnline: true,
-    levelFilter: 'all',
-    keyword: '',
-    maxLines: 3000,
-    alreadySubscribed: true,
-  })
-  let s2 = s2Init.session
-  const s2Req1 = s2Init.effects[0]
-  assert.equal(s2Req1.requestId, 1)
-
-  // 模拟会话 1 遗留请求（例如 requestId 也是 1 或 gapReq2）迟到回调落入会话 2
-  s2 = dispatchLogSessionEvent(s2, {
-    type: 'history_failure',
-    sessionId: 1,
-    requestId: 1,
-    kind: 'initial',
-    message: 'stale timeout',
-  }).session
-  assert.equal(s2.logsError, null)
-  assert.equal(s2.inFlightHistory?.requestId, 1)
-
-  // 会话 2 自己的请求返回正常结果
-  s2 = dispatchLogSessionEvent(s2, {
-    type: 'history_success',
-    sessionId: 2,
-    requestId: s2Req1.requestId,
-    kind: 'initial',
-    lines: [mkLine(700, 'info', 'session2-ok')],
-    nextCursor: null,
-  }).session
-  assert.deepEqual(summarizeDisplay(s2), ['opaque_700'])
-})
-
-test('N1/N3/级别别名与随机事件顺序压测：独立 oracle 校验段内与段间不变量及无静默丢行', () => {
-  // 1) 级别别名与大小写过滤独立校验
-  const aliasLines = [
-    mkLine(1, 'TRACE', 't1'),
-    mkLine(2, 'Warning', 'WARN-case'),
-    mkLine(3, 'FATAL', 'fatal-case'),
-    mkLine(4, '', 'unleveled'),
-    mkLine(5, 'err', 'err-case'),
-  ]
-  const warnSession = createLogSession({
-    sessionId: 1,
-    instanceId: 'ins_1',
-    nodeOnline: true,
-    levelFilter: 'warn',
-    keyword: 'case',
-    maxLines: 100,
-    alreadySubscribed: true,
-  })
-  const wRes = dispatchLogSessionEvent(warnSession.session, {
-    type: 'history_success',
-    sessionId: 1,
-    requestId: warnSession.effects[0].requestId,
-    kind: 'initial',
-    lines: aliasLines,
-    nextCursor: null,
-  }).session
-  const actualIds = wRes.displayItems.filter((i) => i.kind === 'line').map((i) => i.lineId)
-  const expectedIds = aliasLines
-    .filter((l) => oracleMatches(l, 'warn', 'case'))
-    .map((l) => l.id)
-  assert.deepEqual(actualIds, expectedIds)
-
-  // 2) 多会话 + 随机乱序事件压测
-  const levels = ['trace', 'debug', 'info', 'Warning', 'ERR', 'fatal', '']
-  const totalDeviceLines = 220
-  const deviceLines = Array.from({ length: totalDeviceLines }, (_, idx) => ({
-    id: `dev_${idx}`,
-    time: new Date(1_700_000_000_000 + idx * 100).toISOString(),
-    level: levels[idx % levels.length],
-    text: `Msg_${idx}_${idx % 5 === 0 ? 'Timeout' : 'Normal'}`,
-  }))
-  const seqById = new Map(deviceLines.map((l, idx) => [l.id, idx]))
 
   function makePrng(seed) {
     let x = seed >>> 0
@@ -464,236 +448,240 @@ test('N1/N3/级别别名与随机事件顺序压测：独立 oracle 校验段内
     }
   }
 
-  for (const seed of [17, 42, 99, 777]) {
+  for (const seed of [13, 42, 99, 2026]) {
     const rand = makePrng(seed)
-    let sessionId = seed * 10
-    let levelFilter = seed === 42 ? 'warn' : 'all'
-    let keyword = seed === 99 ? 'timeout' : ''
+    const levelFilter = seed === 42 ? 'warn' : 'all'
+    const keyword = seed === 99 ? 'match' : ''
+    const dev = new SimulatedDevice(rand, levelFilter, keyword)
 
-    let cursorPos = 30
-    let subOffset = cursorPos
-    let subConfirmed = false
-    const pendingHttp = []
-    let expectedInSessionIds = new Set()
-
-    let s = createLogSession({
-      sessionId,
-      instanceId: 'ins_rand',
+    let session = createLogSession({
+      sessionId: seed,
+      instanceId: 'ins_sim',
       nodeOnline: true,
       levelFilter,
       keyword,
-      maxLines: 75,
+      maxLines: MAX_LINES,
+      connected: false,
     }).session
 
-    function enqueueEffects(effects) {
+    let activeSnapshotTimer = false
+    let snapshotsCount = 0
+    const MAX_STEPS = 160
+
+    function processEffects(effects) {
       for (const ef of effects) {
-        if (ef.type === 'abort_request') {
-          const idx = pendingHttp.findIndex(
-            (j) => j.sessionId === ef.sessionId && j.requestId === ef.requestId,
-          )
-          // 故意有 50% 概率保留已被取消请求的延迟响应，验证旧代次/旧会话绝不污染当前状态
-          if (idx >= 0 && rand() < 0.5) pendingHttp.splice(idx, 1)
-          continue
-        }
-        if (ef.type === 'abort_requests') continue
-        if (ef.type === 'fetch_history') {
-          let sliceStart
-          let sliceEnd
-          if (ef.kind === 'earlier' || ef.kind === 'probe_overlap') {
-            const cur = Number(ef.cursor)
-            sliceStart = Math.max(0, cur - 25)
-            sliceEnd = cur
-          } else {
-            sliceEnd = Math.min(totalDeviceLines, cursorPos + Math.floor(rand() * 8))
-            cursorPos = Math.max(cursorPos, sliceEnd)
-            sliceStart = Math.max(0, sliceEnd - 40)
-          }
-          pendingHttp.push({
-            sessionId: ef.sessionId,
+        if (ef.type === 'cancel_snapshot_timer') {
+          activeSnapshotTimer = false
+        } else if (ef.type === 'schedule_snapshot') {
+          assert.ok(ef.delayMs >= SNAPSHOT_MIN_DELAY_MS && ef.delayMs <= SNAPSHOT_MAX_DELAY_MS)
+          activeSnapshotTimer = true
+        } else if (ef.type === 'abort_request') {
+          const j = dev.snapshotQueue.find((q) => q.requestId === ef.requestId)
+          if (j) j.aborted = true
+        } else if (ef.type === 'fetch_snapshot') {
+          snapshotsCount += 1
+          dev.inFlightSnapshots += 1
+          // 在请求发送时刻（若设备还连着）模拟服务端读取当时最新一页，并保留可能迟到返回的响应体
+          dev.snapshotQueue.push({
             requestId: ef.requestId,
-            kind: ef.kind,
-            lines: deviceLines.slice(sliceStart, sliceEnd),
-            nextCursor: sliceStart > 0 ? String(sliceStart) : null,
+            lines: dev.queryLatestFilteredPage(),
+            aborted: false,
           })
         }
       }
     }
 
-    for (let step = 0; step < 150; step += 1) {
-      cursorPos = Math.min(totalDeviceLines, cursorPos + Math.floor(rand() * 5))
-      const roll = rand()
-      let res = null
+    const seqOf = (id) => Number(id.slice(4))
 
-      if (roll < 0.04) {
-        // 切换筛选条件新建会话
-        sessionId += 1
-        levelFilter = levelFilter === 'all' ? 'warn' : 'all'
-        expectedInSessionIds = new Set()
-        const created = createLogSession({
-          sessionId,
-          instanceId: 'ins_rand',
-          nodeOnline: true,
-          levelFilter,
-          keyword,
-          maxLines: 75,
-          alreadySubscribed: subConfirmed,
-        })
-        s = created.session
-        enqueueEffects(created.effects)
-      } else if (!subConfirmed || roll < 0.16) {
-        subConfirmed = true
-        // 按照协议，重订阅重新固定在当前末尾读取位置并清空之前缓存
-        subOffset = Math.min(cursorPos, subOffset + Math.floor(rand() * 6))
-        res = dispatchLogSessionEvent(s, { type: 'subscribed', sessionId })
-      } else if (roll < 0.24) {
-        subConfirmed = false
-        subOffset = Math.min(cursorPos, subOffset + Math.floor(rand() * 10))
-        res = dispatchLogSessionEvent(s, { type: 'disconnected', sessionId })
-      } else if (roll < 0.3) {
-        res = dispatchLogSessionEvent(s, { type: 'resync', sessionId })
-      } else if (roll < 0.56 && subOffset < cursorPos) {
-        const dropCount = rand() < 0.28 ? 1 + Math.floor(rand() * 5) : 0
-        subOffset = Math.min(cursorPos, subOffset + dropCount)
-        const take = Math.min(cursorPos - subOffset, 1 + Math.floor(rand() * 7))
-        const chunkLines = deviceLines.slice(subOffset, subOffset + take)
-        subOffset += take
-        const wasHistoryMode = s.historyMode
-        res = dispatchLogSessionEvent(s, {
-          type: 'realtime_chunk',
-          sessionId,
-          chunk: { lines: chunkLines, dropped: dropCount },
-        })
-        if (!wasHistoryMode) {
-          for (const l of chunkLines) {
-            if (oracleMatches(l, levelFilter, keyword)) expectedInSessionIds.add(l.id)
-          }
-        }
-      } else if (roll < 0.8 && pendingHttp.length > 0) {
-        const idx = Math.floor(rand() * pendingHttp.length)
-        const job = pendingHttp.splice(idx, 1)[0]
-        if (rand() < 0.2) {
-          res = dispatchLogSessionEvent(s, {
-            type: 'history_failure',
-            sessionId: job.sessionId,
-            requestId: job.requestId,
-            kind: job.kind,
-            message: '模拟超时或错误',
-          })
-        } else {
-          const accepted =
-            job.sessionId === s.sessionId &&
-            s.inFlightHistory &&
-            s.inFlightHistory.requestId === job.requestId
-          res = dispatchLogSessionEvent(s, {
-            type: 'history_success',
-            sessionId: job.sessionId,
-            requestId: job.requestId,
-            kind: job.kind,
-            lines: job.lines,
-            nextCursor: job.nextCursor,
-          })
-          if (accepted) {
-            for (const l of job.lines) {
-              if (oracleMatches(l, levelFilter, keyword)) expectedInSessionIds.add(l.id)
-            }
-          }
-        }
-      } else if (roll < 0.87) {
-        res = dispatchLogSessionEvent(s, { type: 'pause', sessionId })
-      } else if (roll < 0.94) {
-        res = dispatchLogSessionEvent(s, { type: 'resume', sessionId })
-      } else if (s.nextCursor && !s.inFlightHistory && s.subState === 'subscribed') {
-        res = dispatchLogSessionEvent(s, { type: 'load_earlier', sessionId })
-      }
-
-      if (res) {
-        s = res.session
-        enqueueEffects(res.effects)
-      }
-
-      // 直接检查真实的 s.displayItems（暂停时检验冻结快照不越界、非暂停时检验实时渲染）：
-      const rendered = s.displayItems
-      const lineItems = rendered.filter((x) => x.kind === 'line')
-      const renderedLineIds = lineItems.map((x) => x.lineId)
-      assert.equal(
-        new Set(renderedLineIds).size,
-        renderedLineIds.length,
-        '真实 displayItems 中出现重复行',
+    function assertWindowInvariants(s) {
+      assert.ok(
+        dev.snapshotQueue.filter((q) => !q.aborted).length <= 1,
+        '同一时刻在途有效快照请求不得超过 1 个',
       )
+      const shownIds = lineIdsOf(s)
+      assert.equal(new Set(shownIds).size, shownIds.length, '展示列表存在重复行')
 
-      if (!s.paused) {
-        // 断言同一区块内部各段之间及段内顺序、零静默缺行：
-        // 将 displayItems 按 GAP 拆成展示段
-        const displayRuns = []
-        let curRun = []
-        for (const item of rendered) {
-          if (item.kind === 'gap') {
-            if (curRun.length > 0) {
-              displayRuns.push(curRun)
-              curRun = []
-            }
-          } else {
-            curRun.push(item)
+      if (s.paused) return
+
+      // 按 gap 拆分展示列表：无 gap 相隔的相邻两行之间不允许缺失任何匹配设备行
+      const runs = []
+      let cur = []
+      for (const item of s.displayItems) {
+        if (item.kind === 'gap') {
+          if (cur.length > 0) {
+            runs.push(cur)
+            cur = []
           }
+        } else {
+          cur.push(item)
         }
-        if (curRun.length > 0) displayRuns.push(curRun)
+      }
+      if (cur.length > 0) runs.push(cur)
 
-        for (const run of displayRuns) {
-          for (let j = 1; j < run.length; j += 1) {
-            const prevSeq = seqById.get(run[j - 1].lineId)
-            const curSeq = seqById.get(run[j].lineId)
-            assert.ok(curSeq > prevSeq, `渲染连续段内逆序 (${prevSeq} -> ${curSeq})`)
-            // 使用独立 oracle 断言连续段内部绝无静默丢失匹配行
-            for (let k = prevSeq + 1; k < curSeq; k += 1) {
+      // window 本体（runs[0] 若没有 pending 交错，校验文件单调与零静默缺行）
+      for (let r = 0; r < runs.length; r += 1) {
+        const run = runs[r]
+        // 当存在提示条时，runs[0] 是 window；window 内部必须严格单调且零静默缺行
+        const isPendingRun = r > 0 || (hasGapItem(s) && s.window.length === 0)
+        if (!isPendingRun) {
+          for (let i = 1; i < run.length; i += 1) {
+            const a = seqOf(run[i - 1].lineId)
+            const b = seqOf(run[i].lineId)
+            assert.ok(b > a, `window 内乱序 ${a} -> ${b}`)
+            for (let k = a + 1; k < b; k += 1) {
               assert.equal(
-                oracleMatches(deviceLines[k], levelFilter, keyword),
+                oracleMatches(dev.fileLines[k], levelFilter, keyword),
                 false,
-                `渲染连续段内存在静默丢行 seq=${k} (${prevSeq}..${curSeq})`,
+                `window 相邻两行 (${a}..${b}) 之间缺少匹配行 seq=${k} 且无提示`,
               )
             }
           }
         }
-
-        // 断言同一时间线内段与段之间严格递增（段间顺序不倒序）
-        for (let si = 1; si < s.segments.length; si += 1) {
-          const prevTail = seqById.get(s.segments[si - 1].lines.at(-1).lineId)
-          const nextHead = seqById.get(s.segments[si].lines[0].lineId)
-          assert.ok(nextHead > prevTail, `段间顺序倒序 (${prevTail} -> ${nextHead})`)
-        }
-        if (s.unanchoredHistory.length > 0 && s.segments.length > 0) {
-          assert.ok(
-            rendered.some((x) => x.kind === 'gap' && x.text.includes('两段之间的先后和是否缺行无法确认')),
-            '历史与实时并存两区块时必须展示不确定提示',
-          )
-        }
-        // 断言“输入的行没有无提示丢失”：所有曾进入本会话的有效匹配行要么还在展示列表中，要么已有明确上限裁剪/翻看裁剪提示
-        const presentIds = new Set(renderedLineIds)
-        for (const eid of expectedInSessionIds) {
-          if (!presentIds.has(eid)) {
-            assert.ok(
-              s.truncatedAtTop ||
-                s.historyMode ||
-                rendered.some((x) => x.kind === 'gap' && x.text.includes('上限')),
-              `输入行 ${eid} 无提示丢失`,
-            )
-          }
-        }
       }
     }
+
+    for (let step = 0; step < MAX_STEPS; step += 1) {
+      if (rand() < 0.5) dev.append(1 + Math.floor(rand() * 5))
+      if (rand() < 0.4) dev.emitChunkToQueue()
+
+      const roll = rand()
+      let tr = null
+      if (!dev.wsConnected || roll < 0.14) {
+        dev.subscribeFromDeviceTail()
+        tr = dispatchLogSessionEvent(session, { type: 'subscribed', sessionId: seed })
+      } else if (roll < 0.22) {
+        dev.disconnectDevice()
+        tr = dispatchLogSessionEvent(session, { type: 'disconnected', sessionId: seed })
+      } else if (roll < 0.28) {
+        tr = dispatchLogSessionEvent(session, { type: 'resync', sessionId: seed })
+      } else if (roll < 0.56 && dev.wsQueue.length > 0) {
+        const ch = dev.wsQueue.shift()
+        tr = dispatchLogSessionEvent(session, { type: 'realtime_chunk', sessionId: seed, chunk: ch })
+      } else if (roll < 0.8 && dev.snapshotQueue.length > 0) {
+        const idx = Math.floor(rand() * dev.snapshotQueue.length)
+        const resp = dev.snapshotQueue.splice(idx, 1)[0]
+        if (!resp.aborted && rand() < 0.2) {
+          tr = dispatchLogSessionEvent(session, {
+            type: 'snapshot_failure',
+            sessionId: seed,
+            requestId: resp.requestId,
+            message: '随机超时',
+          })
+        } else {
+          tr = dispatchLogSessionEvent(session, {
+            type: 'snapshot_success',
+            sessionId: seed,
+            requestId: resp.requestId,
+            lines: resp.lines,
+          })
+        }
+      } else if (roll < 0.87 && activeSnapshotTimer) {
+        activeSnapshotTimer = false
+        tr = dispatchLogSessionEvent(session, { type: 'snapshot_timer_fired', sessionId: seed })
+      } else if (roll < 0.93) {
+        tr = dispatchLogSessionEvent(session, { type: 'pause', sessionId: seed })
+      } else {
+        tr = dispatchLogSessionEvent(session, { type: 'resume', sessionId: seed })
+      }
+
+      if (tr) {
+        session = tr.session
+        processEffects(tr.effects)
+      }
+      assertWindowInvariants(session)
+    }
+
+    // 停止新事件，恢复运行、保证连上确认，冲刷所有挂起队列与节流定时器直至收敛
+    dev.subscribeFromDeviceTail()
+    let trEnd = dispatchLogSessionEvent(session, { type: 'resume', sessionId: seed })
+    session = trEnd.session
+    processEffects(trEnd.effects)
+    trEnd = dispatchLogSessionEvent(session, { type: 'subscribed', sessionId: seed })
+    session = trEnd.session
+    processEffects(trEnd.effects)
+
+    for (let settle = 0; settle < 30; settle += 1) {
+      while (dev.wsQueue.length > 0) {
+        const ch = dev.wsQueue.shift()
+        const trWs = dispatchLogSessionEvent(session, {
+          type: 'realtime_chunk',
+          sessionId: seed,
+          chunk: ch,
+        })
+        session = trWs.session
+        processEffects(trWs.effects)
+      }
+      if (dev.snapshotQueue.length > 0) {
+        const resp = dev.snapshotQueue.shift()
+        const trHttp = dispatchLogSessionEvent(session, {
+          type: 'snapshot_success',
+          sessionId: seed,
+          requestId: resp.requestId,
+          lines: resp.lines,
+        })
+        session = trHttp.session
+        processEffects(trHttp.effects)
+        continue
+      }
+      if (activeSnapshotTimer) {
+        activeSnapshotTimer = false
+        const trTm = dispatchLogSessionEvent(session, {
+          type: 'snapshot_timer_fired',
+          sessionId: seed,
+        })
+        session = trTm.session
+        processEffects(trTm.effects)
+        continue
+      }
+      break
+    }
+
+    assertWindowInvariants(session)
+    assert.equal(hasGapItem(session), false, '收敛后不应残留提示条')
+    const expectedTail = dev
+      .fileLines.filter((l) => oracleMatches(l, levelFilter, keyword))
+      .slice(-PAGE_LIMIT)
+      .map((l) => l.id)
+    assert.deepEqual(
+      lineIdsOf(session).slice(-expectedTail.length),
+      expectedTail,
+      '收敛后窗口末尾必须等于文件末尾匹配行',
+    )
+    assert.ok(snapshotsCount <= MAX_STEPS + 10, `请求次数超出上界: ${snapshotsCount}`)
   }
 })
 
-test('trafficTime 夏令时边界：Africa/Cairo 午夜前跳、America/Havana 午夜回拨、America/New_York 非午夜跳变', () => {
-  // 1. 午夜 forward（00:00 -> 01:00）
-  const cairoStart = startOfCalendarDayInZoneMs(2026, 4, 24, 'Africa/Cairo')
-  assert.equal(new Date(cairoStart).toISOString(), '2026-04-23T22:00:00.000Z')
-  assert.equal(new Date(addDaysInZoneMs(cairoStart, 1, 'Africa/Cairo')).toISOString(), '2026-04-24T21:00:00.000Z')
+test('trafficTime 夏令时边界：午夜前跳、午夜回拨命中较晚午夜后修正与非午夜跳变', () => {
+  // 1. 午夜 forward：Africa/Cairo 2026-04-24 00:00 -> 01:00
+  const cairoSpring = startOfCalendarDayInZoneMs(2026, 4, 24, 'Africa/Cairo')
+  assert.equal(new Date(cairoSpring).toISOString(), '2026-04-23T22:00:00.000Z')
+  assert.equal(
+    new Date(addDaysInZoneMs(cairoSpring, 1, 'Africa/Cairo')).toISOString(),
+    '2026-04-24T21:00:00.000Z',
+  )
 
-  // 2. 午夜 fall-back（America/Havana 2024-11-03 01:00 回拨至 00:00，存在两个 00:00，起点应取较早的 CDT 00:00 = 04:00Z）
-  const havanaStart = startOfCalendarDayInZoneMs(2024, 11, 3, 'America/Havana')
-  assert.equal(new Date(havanaStart).toISOString(), '2024-11-03T04:00:00.000Z')
+  // 2. 可注入假时区：验证午夜回拨时迭代若先命中较晚的第二次 00:00（22:00Z），能回找更早的第一次 00:00（21:00Z）
+  const pivotMs = Date.UTC(2026, 9, 29, 22, 0, 0) // 在该点从 UTC+3 回拨至 UTC+2
+  const fakeFallBackParts = (ms) => {
+    const offsetMs = ms < pivotMs ? 3 * 3_600_000 : 2 * 3_600_000
+    const d = new Date(ms + offsetMs)
+    return {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+      second: d.getUTCSeconds(),
+    }
+  }
+  const fakeFall = startOfCalendarDayInZoneMs(2026, 10, 30, 'Fake/FallBackMidnight', fakeFallBackParts)
+  assert.equal(new Date(fakeFall).toISOString(), '2026-10-29T21:00:00.000Z')
 
-  // 3. 非午夜 DST（America/New_York 2026-03-08 02:00 跳 03:00）
-  const nyStart = startOfCalendarDayInZoneMs(2026, 3, 8, 'America/New_York')
-  assert.equal(new Date(nyStart).toISOString(), '2026-03-08T05:00:00.000Z')
+  // 3. 午夜 fall-back：America/Havana 2024-11-03 01:00 -> 00:00
+  const havanaFall = startOfCalendarDayInZoneMs(2024, 11, 3, 'America/Havana')
+  assert.equal(new Date(havanaFall).toISOString(), '2024-11-03T04:00:00.000Z')
+
+  // 4. 非午夜跳变：America/New_York 2026-03-08 02:00 -> 03:00
+  const nySpring = startOfCalendarDayInZoneMs(2026, 3, 8, 'America/New_York')
+  assert.equal(new Date(nySpring).toISOString(), '2026-03-08T05:00:00.000Z')
 })

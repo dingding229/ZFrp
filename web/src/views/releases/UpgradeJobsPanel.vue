@@ -48,7 +48,7 @@ let queuedEventRefresh = false
 let listEpoch = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let isUnmounted = false
-const inFlightSingle = new Set<string>()
+const inFlightSingle = new Map<string, AbortController>()
 const queuedSingle = new Set<string>()
 
 const activeJobs = computed(() =>
@@ -144,11 +144,15 @@ async function refreshSingleJob(jobId: string) {
     queuedSingle.add(jobId)
     return
   }
-  inFlightSingle.add(jobId)
   const startEpoch = listEpoch
   refreshingId.value = jobId
   const controller = new AbortController()
-  const timeoutTimer = setTimeout(() => controller.abort(), SINGLE_REQUEST_TIMEOUT_MS)
+  inFlightSingle.set(jobId, controller)
+  let timedOut = false
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, SINGLE_REQUEST_TIMEOUT_MS)
   try {
     const updated = await unwrap(
       api.GET('/upgrades/{id}', {
@@ -156,7 +160,9 @@ async function refreshSingleJob(jobId: string) {
         signal: controller.signal,
       }),
     )
-    if (listEpoch !== startEpoch || isUnmounted) return
+    clearTimeout(timeoutTimer)
+    if (inFlightSingle.get(jobId) === controller) inFlightSingle.delete(jobId)
+    if (listEpoch !== startEpoch || isUnmounted || (controller.signal.aborted && !timedOut)) return
     const idx = jobs.value.findIndex((j) => j.id === jobId)
     if (idx >= 0) {
       jobs.value[idx] = updated
@@ -166,14 +172,21 @@ async function refreshSingleJob(jobId: string) {
     consecutivePollFailures.value = 0
     lastUpdatedAt.value = new Date().toISOString()
   } catch (err) {
-    if (!isUnmounted) error.value = err
+    clearTimeout(timeoutTimer)
+    if (inFlightSingle.get(jobId) === controller) inFlightSingle.delete(jobId)
+    if (isUnmounted || listEpoch !== startEpoch || (controller.signal.aborted && !timedOut)) return
+    if (timedOut) {
+      error.value = new Error('单个任务刷新请求超时（10 秒），请稍后重试')
+    } else {
+      error.value = err
+    }
   } finally {
     clearTimeout(timeoutTimer)
-    inFlightSingle.delete(jobId)
+    if (inFlightSingle.get(jobId) === controller) inFlightSingle.delete(jobId)
     if (refreshingId.value === jobId) {
       refreshingId.value = null
     }
-    if (!isUnmounted && queuedSingle.delete(jobId)) {
+    if (!isUnmounted && !(controller.signal.aborted && !timedOut) && queuedSingle.delete(jobId)) {
       if (listEpoch === startEpoch) {
         void refreshSingleJob(jobId)
       } else {
@@ -227,6 +240,9 @@ onMounted(() => {
 onUnmounted(() => {
   isUnmounted = true
   queuedSingle.clear()
+  for (const ctrl of inFlightSingle.values()) {
+    ctrl.abort()
+  }
   inFlightSingle.clear()
   listAbortCtrl?.abort()
   listAbortCtrl = null

@@ -72,11 +72,17 @@ export function startOfUtcHourMs(ms: number): number {
  * 直接根据目标公历年月日计算指定 IANA 时区该日 00:00:00 的 UTC 毫秒数，
  * 不依赖 UTC 正午探测，在 UTC+12 及以东时区（如 Pacific/Auckland）也完全准确。
  */
+export type DatePartsInZoneFn = (
+  ms: number,
+  timeZone: string,
+) => { year: number; month: number; day: number; hour: number; minute: number; second: number }
+
 export function startOfCalendarDayInZoneMs(
   year: number,
   month: number,
   day: number,
   timeZone: string,
+  getParts: DatePartsInZoneFn = getDatePartsInZone,
 ): number {
   const norm = new Date(Date.UTC(year, month - 1, day, 0, 0, 0))
   const y = norm.getUTCFullYear()
@@ -86,15 +92,17 @@ export function startOfCalendarDayInZoneMs(
   let guess = targetUtc
   let prevGuess = guess
   for (let i = 0; i < 4; i += 1) {
-    const p = getDatePartsInZone(guess, timeZone)
+    const p = getParts(guess, timeZone)
     const shownUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
     const diff = shownUtc - targetUtc
     if (diff === 0) {
-      // 夏令时回拨发生在午夜时存在两个 00:00，检查前一小时是否仍处于同一自然日的 00:00
-      const earlier = guess - 3_600_000
-      const ep = getDatePartsInZone(earlier, timeZone)
-      if (ep.year === y && ep.month === m && ep.day === d && ep.hour === 0 && ep.minute === 0) {
-        return earlier
+      // 常见整小时/半小时午夜回拨（如两个 00:00）时取更早的第一次 00:00；仅针对 30/60 分钟标准回拨偏移
+      for (const offsetMs of [3_600_000, 1_800_000]) {
+        const earlier = guess - offsetMs
+        const ep = getParts(earlier, timeZone)
+        if (ep.year === y && ep.month === m && ep.day === d && ep.hour === 0 && ep.minute === 0) {
+          return earlier
+        }
       }
       return guess
     }
@@ -106,7 +114,7 @@ export function startOfCalendarDayInZoneMs(
     prevGuess = guess
     guess = nextGuess
   }
-  const finalParts = getDatePartsInZone(guess, timeZone)
+  const finalParts = getParts(guess, timeZone)
   const sameDay = finalParts.year === y && finalParts.month === m && finalParts.day === d
   return sameDay ? guess : Math.max(guess, prevGuess)
 }
