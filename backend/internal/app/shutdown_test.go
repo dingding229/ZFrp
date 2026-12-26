@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -23,7 +24,7 @@ func (r shutdownRunner) Routes(httpapi.Router)         {}
 func (r shutdownRunner) Run(ctx context.Context) error { return r(ctx) }
 
 func TestServeDrainsRunnersAndPreservesStopCause(t *testing.T) {
-	failure := errors.Join(context.Canceled, errors.New("后台任务测试错误"))
+	failure := errors.New("后台任务测试错误")
 	for _, tt := range []struct {
 		name  string
 		cause error
@@ -96,7 +97,7 @@ func TestServeDrainsRunnersAndPreservesStopCause(t *testing.T) {
 				cancel(ErrRestart)
 			}
 			if tt.cause == context.DeadlineExceeded {
-				cancel(context.Canceled)
+				cancel(fmt.Errorf("terminated signal received: %w", context.Canceled))
 			}
 			select {
 			case <-closed:
