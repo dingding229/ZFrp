@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
@@ -227,11 +228,19 @@ func TestCreateConcurrentWithFrpcRemoval(t *testing.T) {
 				case err := <-leadResult:
 					t.Fatalf("first operation did not reach its write barrier: %v", err)
 				}
-				started := make(chan struct{})
-				go func() { close(started); follow() }()
-				<-started
+				go follow()
+				// The second request must obtain its own DB connection before
+				// the first commits, rather than just running afterwards.
+				deadline := time.Now().Add(2 * time.Second)
+				for f.DB.Stats().InUse < 2 && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				overlapped := f.DB.Stats().InUse == 2
 				close(gate.resume)
 				delErr, addErr := <-deleting, <-adding
+				if !overlapped {
+					t.Fatalf("requests did not overlap at SQLite: delete=%v, create=%v", delErr, addErr)
+				}
 				// A retry of the accepted action must no longer pause at the barrier.
 				f.Audit = gate.Auditor
 				f.Clients.(*frpc.Module).Audit = gate.Auditor
