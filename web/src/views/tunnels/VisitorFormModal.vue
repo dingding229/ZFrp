@@ -94,15 +94,18 @@ const tunnelOptions = computed<SelectOption[]>(() =>
   })),
 )
 
-// 必须与目标隧道在同一台 frps 上
+// 必须与目标隧道在同一台 frps 上，且跳过正在删除的 frpc
 const eligibleFrpcOptions = computed<SelectOption[]>(() => {
   const frpsId = selectedTunnel.value?.frps_id
   const filtered = frpsId
     ? allFrpcList.value.filter((c) => c.frps_id === frpsId)
     : allFrpcList.value
   return filtered.map((c) => ({
-    label: `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
+    label: c.instance.deleting
+      ? `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name} · 正在删除，不可选用）`
+      : `${c.name}（设备：${c.instance.node_name} · frps：${c.frps_name}）`,
     value: c.id,
+    disabled: Boolean(c.instance.deleting),
   }))
 })
 
@@ -121,10 +124,11 @@ async function fetchPrivateTunnelsByType(type: 'stcp' | 'sudp' | 'xtcp'): Promis
 }
 
 function pickDefaultFrpcForTunnel(t: Tunnel | null): string {
-  if (!t) return allFrpcList.value[0]?.id ?? ''
+  const usable = allFrpcList.value.filter((c) => !c.instance.deleting)
+  if (!t) return usable[0]?.id ?? ''
   const matched =
-    allFrpcList.value.find((c) => c.frps_id === t.frps_id && c.id !== t.frpc_id) ??
-    allFrpcList.value.find((c) => c.frps_id === t.frps_id)
+    usable.find((c) => c.frps_id === t.frps_id && c.id !== t.frpc_id) ??
+    usable.find((c) => c.frps_id === t.frps_id)
   return matched?.id ?? ''
 }
 
@@ -165,8 +169,8 @@ async function loadOptions() {
       }
       const eligibleIds = new Set(
         (target
-          ? allFrpcList.value.filter((c) => c.frps_id === target.frps_id)
-          : allFrpcList.value
+          ? allFrpcList.value.filter((c) => c.frps_id === target.frps_id && !c.instance.deleting)
+          : allFrpcList.value.filter((c) => !c.instance.deleting)
         ).map((c) => c.id),
       )
       if (!form.frpc_id || !eligibleIds.has(form.frpc_id)) {
@@ -237,7 +241,9 @@ watch(
     if (isEdit.value || !tid) return
     const t = privateTunnels.value.find((item) => item.id === tid) ?? null
     if (!t) return
-    const valid = allFrpcList.value.some((c) => c.id === form.frpc_id && c.frps_id === t.frps_id)
+    const valid = allFrpcList.value.some(
+      (c) => c.id === form.frpc_id && c.frps_id === t.frps_id && !c.instance.deleting,
+    )
     if (!valid) {
       form.frpc_id = pickDefaultFrpcForTunnel(t)
     }
@@ -374,11 +380,12 @@ function close() {
             :feedback="fieldErrors.frpc_id"
           >
             <NSelect
-              v-model:value="form.frpc_id"
+              :value="form.frpc_id || null"
               :options="eligibleFrpcOptions"
               :loading="refsLoading"
               placeholder="选择访问端设备连接"
               filterable
+              @update:value="(v: string | null) => (form.frpc_id = v ?? '')"
             />
           </NFormItem>
         </template>

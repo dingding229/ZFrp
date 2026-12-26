@@ -100,9 +100,12 @@ const orphansError = ref<unknown>(null)
 const orphans = ref<OrphanRow[]>([])
 const failedOrphanNodes = ref<Array<{ id: string; name: string; message: string }>>([])
 const orphanCheckedCount = ref(0)
+const checkedOrphanCounts = ref<Map<string, number>>(new Map())
 const deleteOrphanTarget = ref<OrphanRow | null>(null)
 const deletingOrphan = ref(false)
 const deleteOrphanError = ref<unknown>(null)
+let deleteNodeOrphanSeq = 0
+const deleteNodeOrphanChecking = ref(false)
 
 // 弹窗与抽屉状态
 const enrollOpen = ref(false)
@@ -354,6 +357,16 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
   })
   orphans.value = collected
   failedOrphanNodes.value = failed
+  const nextCounts = new Map(checkedOrphanCounts.value)
+  settled.forEach((res, idx) => {
+    const node = targetNodes[idx]!
+    if (res.status === 'fulfilled') {
+      nextCounts.set(node.id, res.value.length)
+    } else {
+      nextCounts.delete(node.id)
+    }
+  })
+  checkedOrphanCounts.value = nextCounts
   if (okCount === 0 && firstError) {
     orphansError.value = firstError
   }
@@ -459,6 +472,43 @@ async function handleRedeployFrpc(frpc: Frpc) {
   }
 }
 
+const deleteNodeOrphanCount = computed<number | null>(() => {
+  const target = deleteNodeTarget.value
+  if (!target) return null
+  if (failedOrphanNodes.value.some((f) => f.id === target.id)) return null
+  if (!checkedOrphanCounts.value.has(target.id)) return null
+  return checkedOrphanCounts.value.get(target.id) ?? null
+})
+
+function openDeleteNode(node: NodeItem) {
+  deleteNodeError.value = null
+  deleteNodeTarget.value = node
+  if (checkedOrphanCounts.value.has(node.id)) return
+  const seq = ++deleteNodeOrphanSeq
+  deleteNodeOrphanChecking.value = true
+  void unwrap(
+    api.GET('/nodes/{id}/orphans', {
+      params: { path: { id: node.id } },
+    }),
+  )
+    .then((res) => {
+      if (seq !== deleteNodeOrphanSeq) return
+      const next = new Map(checkedOrphanCounts.value)
+      next.set(node.id, res.items.length)
+      checkedOrphanCounts.value = next
+      failedOrphanNodes.value = failedOrphanNodes.value.filter((f) => f.id !== node.id)
+    })
+    .catch(() => {
+      if (seq !== deleteNodeOrphanSeq) return
+      const next = new Map(checkedOrphanCounts.value)
+      next.delete(node.id)
+      checkedOrphanCounts.value = next
+    })
+    .finally(() => {
+      if (seq === deleteNodeOrphanSeq) deleteNodeOrphanChecking.value = false
+    })
+}
+
 async function confirmDeleteNode() {
   if (!deleteNodeTarget.value) return
   deletingNode.value = true
@@ -552,10 +602,14 @@ async function confirmDeleteOrphan() {
   }
 }
 
-function handleFrpcSaved(saved: Frpc, created: boolean) {
-  message.success(created ? `已建立连接「${saved.name}」并排队下发` : `已更新「${saved.name}」，正在重启生效`)
+function handleFrpcSaved(saved: Frpc, created: boolean, restarted = true) {
   if (created) {
+    message.success(`已建立连接「${saved.name}」并排队下发`)
     createdFrpcBanner.value = saved
+  } else if (restarted) {
+    message.success(`已更新「${saved.name}」，正在重启生效`)
+  } else {
+    message.success(`已更新连接名称为「${saved.name}」`)
   }
   void loadAll()
 }
@@ -668,8 +722,7 @@ const nodeColumns = computed<DataTableColumns<NodeItem>>(() => [
             quaternary: true,
             onClick: (e: MouseEvent) => {
               e.stopPropagation()
-              deleteNodeError.value = null
-              deleteNodeTarget.value = row
+              openDeleteNode(row)
             },
           },
           { default: () => '删除' },
@@ -738,13 +791,15 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
             )
           : row.instance.sync.status === 'failed' && row.instance.sync.error
             ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
-            : h(
-                'span',
-                { class: 'cell-sub mono' },
-                `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
-              ),
+            : row.instance.sync.status === 'pending' && row.instance.sync.error
+              ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.instance.sync.error}`)
+              : h(
+                  'span',
+                  { class: 'cell-sub mono' },
+                  `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+                ),
         deletingInfo && row.instance.last_error
-          ? h('span', { class: 'cell-error-text' }, `失败原因：${row.instance.last_error}`)
+          ? h('span', { class: 'cell-error-text' }, `最近错误：${row.instance.last_error}`)
           : null,
       ])
     },
@@ -974,7 +1029,7 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
         {
           default: () =>
             row.detached_at
-              ? '等待设备重连'
+              ? '等待重新接入'
               : row.removing
                 ? '等待移除'
                 : '确认移除',
@@ -1218,7 +1273,7 @@ onUnmounted(() => {
               size="small"
               type="error"
               quaternary
-              @click="(deleteNodeError = null), (deleteNodeTarget = item)"
+              @click="openDeleteNode(item)"
             >
               <template #icon>
                 <NIcon :component="Trash2" />
@@ -1299,7 +1354,7 @@ onUnmounted(() => {
                 </span>
                 <span v-else>等待节点确认停止并删除实例。</span>
                 <div v-if="item.instance.last_error" class="cell-error-text">
-                  失败原因：{{ item.instance.last_error }}
+                  最近错误：{{ item.instance.last_error }}
                 </div>
               </NAlert>
               <NAlert
@@ -1308,6 +1363,13 @@ onUnmounted(() => {
                 :title="item.instance.sync.error || '配置下发失败'"
               >
                 可点击详情查看处理办法，或重试下发。
+              </NAlert>
+              <NAlert
+                v-else-if="item.instance.sync.status === 'pending' && item.instance.sync.error"
+                type="info"
+                title="等待下发"
+              >
+                {{ item.instance.sync.error }}
               </NAlert>
             </div>
           </template>
@@ -1538,7 +1600,7 @@ onUnmounted(() => {
               <template #icon><NIcon :component="Trash2" /></template>
               {{
                 item.detached_at
-                  ? '等待设备重连'
+                  ? '等待重新接入'
                   : item.removing
                     ? '等待节点移除'
                     : '确认移除'
@@ -1588,14 +1650,29 @@ onUnmounted(() => {
     <ConfirmDialog
       :show="deleteNodeTarget !== null"
       :title="`确认删除节点「${deleteNodeTarget?.name ?? ''}」？`"
-      description="删除节点会同时吊销其凭证。若该节点上仍存在 frps 或 frpc 实例，删除会被拒绝。"
+      description="删除节点会同时吊销其凭证。若节点上仍存在面板已记录的 frps 或 frpc 实例，删除会被拒绝。"
       confirm-text="确认删除"
       danger
       :loading="deletingNode"
       :error="deleteNodeError"
       @update:show="(v) => !v && (deleteNodeTarget = null)"
       @confirm="confirmDeleteNode"
-    />
+    >
+      <NAlert type="warning" title="删除前请确认">
+        <ul class="delete-node-notes">
+          <li><strong>不会停止设备上正在运行的 frp 进程</strong>。</li>
+          <li><strong>未记录的实例不会阻止删除，且其记录会一并删除</strong>（之后面板将失去记录和移除入口）。</li>
+          <li><strong>要彻底阻止该设备连接，须更换相关 frps 的 token</strong>，否则其上的 frpc 仍能继续连接服务端。</li>
+          <li v-if="deleteNodeOrphanCount !== null">
+            该节点未记录的实例：<strong>{{ deleteNodeOrphanCount }} 个</strong>
+            <template v-if="deleteNodeOrphanCount > 0">（删除节点时其记录将一并清除）</template>
+          </li>
+          <li v-else>
+            <strong>无法确认是否有未记录的实例</strong>{{ deleteNodeOrphanChecking ? '（正在查询…）' : '（尚未查询或查询失败，请勿当作 0）' }}
+          </li>
+        </ul>
+      </NAlert>
+    </ConfirmDialog>
 
     <ConfirmDialog
       :show="deleteFrpcTarget !== null"
@@ -1725,6 +1802,22 @@ onUnmounted(() => {
   font-size: 12px;
   color: var(--zfrp-danger);
   overflow-wrap: anywhere;
+}
+
+:deep(.cell-wait-text) {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.delete-node-notes {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .mobile-card-body {

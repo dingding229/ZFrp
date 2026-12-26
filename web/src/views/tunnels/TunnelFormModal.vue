@@ -39,6 +39,7 @@ import {
   type TunnelPluginType,
   type TunnelType,
 } from './tunnelMeta'
+import { resolveInitialFrpcSelection } from './tunnelSelection'
 import {
   applyMergeChoices,
   canonicalEq,
@@ -476,22 +477,13 @@ async function loadFrpcList() {
     allFrpcList.value = res.items
     frpcLoaded.value = true
     if (!isEdit.value) {
-      const usable = res.items.filter((c) => !c.instance.deleting)
-      const usableIds = new Set(usable.map((c) => c.id))
-      if (props.defaultFrpcId && !usableIds.has(props.defaultFrpcId)) {
-        const hit = res.items.find((c) => c.id === props.defaultFrpcId)
-        if (hit?.instance.deleting) {
-          submitError.value = new Error(
-            `所属 frpc 连接「${hit.name}」正在删除中，无法为其新建隧道，请改选其他可用连接`,
-          )
-        }
+      const sel = resolveInitialFrpcSelection(res.items, props.defaultFrpcId, form.frpc_id)
+      if (form.frpc_id !== sel.frpcId) {
+        form.frpc_id = sel.frpcId
       }
-      if (!form.frpc_id || !usableIds.has(form.frpc_id)) {
-        if (props.defaultFrpcId && usableIds.has(props.defaultFrpcId)) {
-          form.frpc_id = props.defaultFrpcId
-        } else {
-          form.frpc_id = usable[0]?.id ?? ''
-        }
+      // 必须在修改 form.frpc_id 之后设置 submitError，避免被同步脏值监听（flush: 'sync'）立即清空
+      if (sel.deletingDefaultMessage && !form.frpc_id) {
+        submitError.value = new Error(sel.deletingDefaultMessage)
       }
     }
   } catch (err) {
@@ -606,7 +598,15 @@ function resetForm() {
   } else {
     baselineTunnel.value = null
     groupPeers.value = []
-    form.frpc_id = props.defaultFrpcId || ''
+    if (props.frpcList && props.frpcList.length > 0) {
+      const initialSel = resolveInitialFrpcSelection(props.frpcList, props.defaultFrpcId)
+      form.frpc_id = initialSel.frpcId
+      if (initialSel.deletingDefaultMessage) {
+        submitError.value = new Error(initialSel.deletingDefaultMessage)
+      }
+    } else {
+      form.frpc_id = ''
+    }
     form.type = 'tcp'
     form.name = ''
     form.enabled = true
@@ -1772,12 +1772,13 @@ function goConnectFrps() {
             :feedback="fieldErrors.frpc_id || (isEdit ? '创建后不可修改所属 frpc' : undefined)"
           >
             <NSelect
-              v-model:value="form.frpc_id"
+              :value="form.frpc_id || null"
               :options="frpcOptions"
               :loading="frpcLoading"
               :disabled="isEdit || formDisabled"
               placeholder="选择设备连接"
               filterable
+              @update:value="(v: string | null) => (form.frpc_id = v ?? '')"
             />
           </NFormItem>
 

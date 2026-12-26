@@ -32,7 +32,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
-  saved: [frps: Frps, created: boolean]
+  saved: [frps: Frps, created: boolean, restarted?: boolean]
 }>()
 
 const router = useRouter()
@@ -286,6 +286,74 @@ function close() {
   emit('update:show', false)
 }
 
+function buildPatchForEditing(e: Frps, commonFields: Schemas['FrpsFields']): {
+  patch: Schemas['FrpsPatch']
+  onlyNameChanged: boolean
+  hasRestartChanges: boolean
+} {
+  const patch: Schemas['FrpsPatch'] = {}
+  if (commonFields.name !== (e.name ?? '')) patch.name = commonFields.name
+  if (commonFields.public_host !== (e.public_host ?? '')) {
+    patch.public_host = commonFields.public_host
+  }
+  if (commonFields.bind_addr !== (e.bind_addr || '0.0.0.0')) {
+    patch.bind_addr = commonFields.bind_addr
+  }
+  if (commonFields.bind_port !== (e.bind_port ?? 7000)) {
+    patch.bind_port = commonFields.bind_port
+  }
+  if (commonFields.kcp_bind_port !== (e.kcp_bind_port ?? null)) {
+    patch.kcp_bind_port = commonFields.kcp_bind_port
+  }
+  if (commonFields.quic_bind_port !== (e.quic_bind_port ?? null)) {
+    patch.quic_bind_port = commonFields.quic_bind_port
+  }
+  if (commonFields.vhost_http_port !== (e.vhost_http_port ?? null)) {
+    patch.vhost_http_port = commonFields.vhost_http_port
+  }
+  if (commonFields.vhost_https_port !== (e.vhost_https_port ?? null)) {
+    patch.vhost_https_port = commonFields.vhost_https_port
+  }
+  if (commonFields.tcpmux_connect_port !== (e.tcpmux_connect_port ?? null)) {
+    patch.tcpmux_connect_port = commonFields.tcpmux_connect_port
+  }
+  if (commonFields.subdomain_host !== (e.subdomain_host || '')) {
+    patch.subdomain_host = commonFields.subdomain_host
+  }
+  const prevAllowPorts = (e.allow_ports ?? []).map((p) => ({ start: p.start, end: p.end }))
+  if (JSON.stringify(commonFields.allow_ports) !== JSON.stringify(prevAllowPorts)) {
+    patch.allow_ports = commonFields.allow_ports
+  }
+  if (JSON.stringify(commonFields.options) !== initialOptionsSnapshot.value) {
+    patch.options = commonFields.options
+  }
+  const keys = Object.keys(patch)
+  const onlyNameChanged = keys.length === 1 && patch.name !== undefined
+  return { patch, onlyNameChanged, hasRestartChanges: keys.length > 0 && !onlyNameChanged }
+}
+
+const editPatchState = computed(() => {
+  if (!props.editing) {
+    return { onlyNameChanged: false, hasRestartChanges: false }
+  }
+  const e = props.editing
+  const commonFields: Schemas['FrpsFields'] = {
+    name: form.name.trim(),
+    public_host: form.public_host.trim(),
+    bind_addr: form.bind_addr.trim() || '0.0.0.0',
+    bind_port: form.bind_port ?? 7000,
+    kcp_bind_port: form.kcp_bind_port,
+    quic_bind_port: form.quic_bind_port,
+    vhost_http_port: form.vhost_http_port,
+    vhost_https_port: form.vhost_https_port,
+    tcpmux_connect_port: form.tcpmux_connect_port,
+    subdomain_host: form.subdomain_host.trim(),
+    allow_ports: form.allow_ports.map((p) => ({ start: p.start ?? 0, end: p.end ?? 0 })),
+    options: buildOptions(),
+  }
+  return buildPatchForEditing(e, commonFields)
+})
+
 async function handleSubmit() {
   submitError.value = null
 
@@ -327,86 +395,57 @@ async function handleSubmit() {
     }
   }
 
+  const commonFields: Schemas['FrpsFields'] = {
+    name: form.name.trim(),
+    public_host: form.public_host.trim(),
+    bind_addr: form.bind_addr.trim() || '0.0.0.0',
+    bind_port: form.bind_port,
+    kcp_bind_port: form.kcp_bind_port,
+    quic_bind_port: form.quic_bind_port,
+    vhost_http_port: form.vhost_http_port,
+    vhost_https_port: form.vhost_https_port,
+    tcpmux_connect_port: form.tcpmux_connect_port,
+    subdomain_host: form.subdomain_host.trim(),
+    allow_ports: form.allow_ports.map((p) => ({ start: p.start, end: p.end })),
+    options: buildOptions(),
+  }
+
+  let patchBody: Schemas['FrpsPatch'] | null = null
+  let onlyNameChanged = false
   if (isEdit.value && props.editing) {
-    const ok = await confirm({
-      title: '确认保存并重启 frps？',
-      content: `修改「${props.editing.name}」的配置会导致 frps 进程重启，当前关联的 ${props.editing.frpc_count} 个客户端与 ${props.editing.tunnel_count} 条隧道将短暂断线重连。确认继续？`,
-      confirmText: '保存并重启',
-      danger: false,
-    })
-    if (!ok) return
+    const e = props.editing
+    const diff = buildPatchForEditing(e, commonFields)
+    if (Object.keys(diff.patch).length === 0) {
+      message.info('未修改任何配置')
+      emit('update:show', false)
+      return
+    }
+    onlyNameChanged = diff.onlyNameChanged
+    patchBody = diff.patch
+    if (!onlyNameChanged) {
+      const ok = await confirm({
+        title: '确认保存并重启 frps？',
+        content: `修改「${e.name}」的配置会导致 frps 进程重启，当前关联的 ${e.frpc_count} 个客户端与 ${e.tunnel_count} 条隧道将短暂断线重连。确认继续？`,
+        confirmText: '保存并重启',
+        danger: false,
+      })
+      if (!ok) return
+    }
   }
 
   saving.value = true
   submitError.value = null
   affectedTargets.value = []
   try {
-    const commonFields: Schemas['FrpsFields'] = {
-      name: form.name.trim(),
-      public_host: form.public_host.trim(),
-      bind_addr: form.bind_addr.trim() || '0.0.0.0',
-      bind_port: form.bind_port,
-      kcp_bind_port: form.kcp_bind_port,
-      quic_bind_port: form.quic_bind_port,
-      vhost_http_port: form.vhost_http_port,
-      vhost_https_port: form.vhost_https_port,
-      tcpmux_connect_port: form.tcpmux_connect_port,
-      subdomain_host: form.subdomain_host.trim(),
-      allow_ports: form.allow_ports.map((p) => ({ start: p.start, end: p.end })),
-      options: buildOptions(),
-    }
-
     let saved: Frps
-    if (isEdit.value && props.editing) {
-      const e = props.editing
-      const patchBody: Schemas['FrpsPatch'] = {}
-      if (commonFields.name !== (e.name ?? '')) patchBody.name = commonFields.name
-      if (commonFields.public_host !== (e.public_host ?? '')) {
-        patchBody.public_host = commonFields.public_host
-      }
-      if (commonFields.bind_addr !== (e.bind_addr || '0.0.0.0')) {
-        patchBody.bind_addr = commonFields.bind_addr
-      }
-      if (commonFields.bind_port !== (e.bind_port ?? 7000)) {
-        patchBody.bind_port = commonFields.bind_port
-      }
-      if (commonFields.kcp_bind_port !== (e.kcp_bind_port ?? null)) {
-        patchBody.kcp_bind_port = commonFields.kcp_bind_port
-      }
-      if (commonFields.quic_bind_port !== (e.quic_bind_port ?? null)) {
-        patchBody.quic_bind_port = commonFields.quic_bind_port
-      }
-      if (commonFields.vhost_http_port !== (e.vhost_http_port ?? null)) {
-        patchBody.vhost_http_port = commonFields.vhost_http_port
-      }
-      if (commonFields.vhost_https_port !== (e.vhost_https_port ?? null)) {
-        patchBody.vhost_https_port = commonFields.vhost_https_port
-      }
-      if (commonFields.tcpmux_connect_port !== (e.tcpmux_connect_port ?? null)) {
-        patchBody.tcpmux_connect_port = commonFields.tcpmux_connect_port
-      }
-      if (commonFields.subdomain_host !== (e.subdomain_host || '')) {
-        patchBody.subdomain_host = commonFields.subdomain_host
-      }
-      const prevAllowPorts = (e.allow_ports ?? []).map((p) => ({ start: p.start, end: p.end }))
-      if (JSON.stringify(commonFields.allow_ports) !== JSON.stringify(prevAllowPorts)) {
-        patchBody.allow_ports = commonFields.allow_ports
-      }
-      if (JSON.stringify(commonFields.options) !== initialOptionsSnapshot.value) {
-        patchBody.options = commonFields.options
-      }
-      if (Object.keys(patchBody).length === 0) {
-        message.info('未修改任何配置')
-        emit('update:show', false)
-        return
-      }
+    if (isEdit.value && props.editing && patchBody) {
       saved = await unwrap(
         api.PATCH('/frps/{id}', {
-          params: { path: { id: e.id } },
+          params: { path: { id: props.editing.id } },
           body: patchBody,
         }),
       )
-      emit('saved', saved, false)
+      emit('saved', saved, false, !onlyNameChanged)
     } else {
       const body: Schemas['FrpsCreate'] = {
         ...commonFields,
@@ -418,7 +457,7 @@ async function handleSubmit() {
       if (form.auth_token.trim()) body.auth_token = form.auth_token.trim()
       if (form.frp_version.trim()) body.frp_version = form.frp_version.trim()
       saved = await unwrap(api.POST('/frps', { body }))
-      emit('saved', saved, true)
+      emit('saved', saved, true, true)
     }
     emit('update:show', false)
   } catch (err) {
@@ -513,16 +552,25 @@ async function resolveAffectedTargets(
   >
     <div class="frps-form-wrap">
       <NAlert
-        v-if="isEdit && editing"
+        v-if="isEdit && editing && editPatchState.onlyNameChanged"
+        type="info"
+        title="仅修改服务端名称不会重启 frps"
+        class="form-alert"
+      >
+        本次仅修改名称，保存后不会重启进程，当前关联的 {{ editing.frpc_count }} 个 frpc 与
+        {{ editing.tunnel_count }} 条隧道不受影响。
+      </NAlert>
+      <NAlert
+        v-else-if="isEdit && editing"
         type="warning"
-        title="保存将重启 frps 并导致隧道短暂中断"
+        title="修改运行或监听参数将重启 frps（仅改名称不重启）"
         class="form-alert"
       >
         <template #icon>
           <NIcon :component="AlertTriangle" />
         </template>
-        frps 不支持热重载，任何配置修改都会重启进程（当前关联 {{ editing.frpc_count }} 个 frpc、
-        {{ editing.tunnel_count }} 条隧道）。若端口范围或域名收缩导致现有隧道失效，保存将被拒绝。
+        frps 修改端口或运行参数不支持热重载，保存后会重启进程（当前关联 {{ editing.frpc_count }} 个 frpc、
+        {{ editing.tunnel_count }} 条隧道）；若仅修改名称则不会重启。若端口范围或域名收缩导致现有隧道失效，保存将被拒绝。
       </NAlert>
 
       <ErrorAlert v-if="!isEdit && nodesError" :error="nodesError" retryable @retry="loadEligibleNodes" />
@@ -812,7 +860,7 @@ async function resolveAffectedTargets(
           :disabled="!isEdit && eligibleNodes.length === 0"
           @click="handleSubmit"
         >
-          {{ isEdit ? '保存并重启 frps' : '创建 frps' }}
+          {{ isEdit ? (editPatchState.hasRestartChanges ? '保存并重启 frps' : '保存修改') : '创建 frps' }}
         </NButton>
       </NSpace>
     </template>

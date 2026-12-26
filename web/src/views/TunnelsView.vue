@@ -535,7 +535,9 @@ const tunnelColumns = computed<DataTableColumns<Tunnel>>(() => [
           ? h('span', { class: 'cell-error-text' }, row.status_error)
           : row.sync.status === 'failed' && row.sync.error
             ? h('span', { class: 'cell-error-text' }, row.sync.error)
-            : h('span', { class: 'cell-sub mono' }, `修订 #${row.sync.applied_revision}/${row.sync.latest_revision}`),
+            : row.sync.status === 'pending' && row.sync.error
+              ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.sync.error}`)
+              : h('span', { class: 'cell-sub mono' }, `修订 #${row.sync.applied_revision}/${row.sync.latest_revision}`),
       ]),
   },
   {
@@ -655,7 +657,9 @@ const visitorColumns = computed<DataTableColumns<Visitor>>(() => [
         h(StatusBadge, { kind: 'sync', value: row.sync.status }),
         row.sync.status === 'failed' && row.sync.error
           ? h('span', { class: 'cell-error-text' }, row.sync.error)
-          : null,
+          : row.sync.status === 'pending' && row.sync.error
+            ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.sync.error}`)
+            : null,
       ]),
   },
   {
@@ -970,6 +974,13 @@ onUnmounted(() => {
               >
                 {{ item.status_error || item.sync.error || '请点击详情查看原因与处理办法。' }}
               </NAlert>
+              <NAlert
+                v-else-if="item.sync.status === 'pending' && item.sync.error"
+                type="info"
+                title="等待下发"
+              >
+                {{ item.sync.error }}
+              </NAlert>
             </div>
           </template>
 
@@ -1056,6 +1067,20 @@ onUnmounted(() => {
                   </dd>
                 </div>
               </dl>
+              <NAlert
+                v-if="item.sync.status === 'failed' && item.sync.error"
+                type="error"
+                title="下发失败"
+              >
+                {{ item.sync.error }}
+              </NAlert>
+              <NAlert
+                v-else-if="item.sync.status === 'pending' && item.sync.error"
+                type="info"
+                title="等待下发"
+              >
+                {{ item.sync.error }}
+              </NAlert>
             </div>
           </template>
 
@@ -1252,6 +1277,12 @@ onUnmounted(() => {
 :deep(.cell-error-text) {
   font-size: 12px;
   color: var(--zfrp-danger);
+  overflow-wrap: anywhere;
+}
+
+:deep(.cell-wait-text) {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
   overflow-wrap: anywhere;
 }
 

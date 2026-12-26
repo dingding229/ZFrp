@@ -312,7 +312,7 @@ function goTunnels() {
               </p>
               <p v-else class="err-hint">已通知节点停止并移除该 frpc 实例，正在等待设备确认。</p>
               <p v-if="frpc.instance.last_error" class="err-line">
-                <strong>失败原因：</strong>{{ frpc.instance.last_error }}
+                <strong>最近错误：</strong>{{ frpc.instance.last_error }}
               </p>
               <div>
                 <NButton
@@ -327,6 +327,15 @@ function goTunnels() {
                 </NButton>
               </div>
             </div>
+          </NAlert>
+
+          <NAlert
+            v-if="frpc.instance.sync.status === 'pending' && frpc.instance.sync.error"
+            type="info"
+            title="正在等待下发"
+            class="sync-alert"
+          >
+            {{ frpc.instance.sync.error }}
           </NAlert>
 
           <NAlert

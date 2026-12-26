@@ -376,7 +376,7 @@ async function viewRevisionConfig(rev: number) {
               </p>
               <p v-else class="err-hint">已通知节点停止并移除该 frps 实例，正在等待设备确认。</p>
               <p v-if="frps.instance.last_error" class="err-line">
-                <strong>失败原因：</strong>{{ frps.instance.last_error }}
+                <strong>最近错误：</strong>{{ frps.instance.last_error }}
               </p>
               <div>
                 <NButton
@@ -391,6 +391,15 @@ async function viewRevisionConfig(rev: number) {
                 </NButton>
               </div>
             </div>
+          </NAlert>
+
+          <NAlert
+            v-if="frps.instance.sync.status === 'pending' && frps.instance.sync.error"
+            type="info"
+            title="正在等待下发"
+            class="sync-alert"
+          >
+            {{ frps.instance.sync.error }}
           </NAlert>
 
           <NAlert

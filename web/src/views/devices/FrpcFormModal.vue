@@ -35,7 +35,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
-  saved: [frpc: Frpc, created: boolean]
+  saved: [frpc: Frpc, created: boolean, restarted?: boolean]
 }>()
 
 const router = useRouter()
@@ -84,8 +84,11 @@ const nodeOptions = computed<SelectOption[]>(() =>
 
 const frpsOptions = computed<SelectOption[]>(() =>
   allFrpsList.value.map((f) => ({
-    label: `${f.name}（${f.public_host}:${f.bind_port}）`,
+    label: f.instance.deleting
+      ? `${f.name}（${f.public_host}:${f.bind_port} · 正在删除，不可选用）`
+      : `${f.name}（${f.public_host}:${f.bind_port}）`,
     value: f.id,
+    disabled: Boolean(f.instance.deleting),
   })),
 )
 
@@ -127,12 +130,21 @@ async function loadOptions() {
           form.node_id = allEligibleNodes.value[0]?.id ?? ''
         }
       }
-      const frpsIds = new Set(allFrpsList.value.map((f) => f.id))
-      if (!form.frps_id || !frpsIds.has(form.frps_id)) {
-        if (props.defaultFrpsId && frpsIds.has(props.defaultFrpsId)) {
+      const usableFrps = allFrpsList.value.filter((f) => !f.instance.deleting)
+      const usableFrpsIds = new Set(usableFrps.map((f) => f.id))
+      if (!form.frps_id || !usableFrpsIds.has(form.frps_id)) {
+        if (props.defaultFrpsId && usableFrpsIds.has(props.defaultFrpsId)) {
           form.frps_id = props.defaultFrpsId
+        } else if (props.defaultFrpsId) {
+          const hit = allFrpsList.value.find((f) => f.id === props.defaultFrpsId)
+          form.frps_id = ''
+          if (hit?.instance.deleting) {
+            submitError.value = new Error(
+              `目标服务端「${hit.name}」正在删除中，无法新建连接，请改选其他可用服务端`,
+            )
+          }
         } else {
-          form.frps_id = allFrpsList.value[0]?.id ?? ''
+          form.frps_id = usableFrps[0]?.id ?? ''
         }
       }
     }
@@ -227,6 +239,34 @@ function buildOptions(): FrpcOptions {
   return opts
 }
 
+const editPatchState = computed(() => {
+  if (!props.editing) {
+    return {
+      body: {} as Schemas['FrpcPatch'],
+      onlyNameChanged: false,
+      hasRestartChanges: false,
+    }
+  }
+  const e = props.editing
+  const body: Schemas['FrpcPatch'] = {}
+  const nextName = form.name.trim()
+  if (nextName !== (e.name ?? '')) body.name = nextName
+  if (form.transport_protocol !== e.transport_protocol) {
+    body.transport_protocol = form.transport_protocol
+  }
+  const nextOpts = buildOptions()
+  if (JSON.stringify(nextOpts) !== initialOptionsSnapshot.value) {
+    body.options = nextOpts
+  }
+  const keys = Object.keys(body)
+  const onlyNameChanged = keys.length === 1 && body.name !== undefined
+  return {
+    body,
+    onlyNameChanged,
+    hasRestartChanges: keys.length > 0 && !onlyNameChanged,
+  }
+})
+
 function close() {
   if (saving.value) return
   emit('update:show', false)
@@ -248,42 +288,39 @@ async function handleSubmit() {
     return
   }
 
+  let editBody: Schemas['FrpcPatch'] | null = null
+  let onlyNameChanged = false
   if (isEdit.value && props.editing) {
-    const ok = await confirm({
-      title: '确认保存并重启 frpc？',
-      content: `修改「${props.editing.name}」的公共参数会重启该 frpc 进程，当前关联的 ${props.editing.tunnel_count} 条隧道将短暂中断。确认继续？`,
-      confirmText: '保存并重启',
-    })
-    if (!ok) return
+    const patchState = editPatchState.value
+    const keys = Object.keys(patchState.body)
+    if (keys.length === 0) {
+      message.info('未修改任何配置')
+      emit('update:show', false)
+      return
+    }
+    onlyNameChanged = patchState.onlyNameChanged
+    editBody = patchState.body
+    if (!onlyNameChanged) {
+      const ok = await confirm({
+        title: '确认保存并重启 frpc？',
+        content: `修改「${props.editing.name}」的公共参数会重启该 frpc 进程，当前关联的 ${props.editing.tunnel_count} 条隧道将短暂中断。确认继续？`,
+        confirmText: '保存并重启',
+      })
+      if (!ok) return
+    }
   }
 
   saving.value = true
   try {
     let saved: Frpc
-    if (isEdit.value && props.editing) {
-      const e = props.editing
-      const nextName = form.name.trim()
-      const nextOpts = buildOptions()
-      const body: Schemas['FrpcPatch'] = {}
-      if (nextName !== (e.name ?? '')) body.name = nextName
-      if (form.transport_protocol !== e.transport_protocol) {
-        body.transport_protocol = form.transport_protocol
-      }
-      if (JSON.stringify(nextOpts) !== initialOptionsSnapshot.value) {
-        body.options = nextOpts
-      }
-      if (Object.keys(body).length === 0) {
-        message.info('未修改任何配置')
-        emit('update:show', false)
-        return
-      }
+    if (isEdit.value && props.editing && editBody) {
       saved = await unwrap(
         api.PATCH('/frpc/{id}', {
-          params: { path: { id: e.id } },
-          body,
+          params: { path: { id: props.editing.id } },
+          body: editBody,
         }),
       )
-      emit('saved', saved, false)
+      emit('saved', saved, false, !onlyNameChanged)
     } else {
       const body: Schemas['FrpcCreate'] = {
         node_id: form.node_id,
@@ -294,7 +331,7 @@ async function handleSubmit() {
       if (form.name.trim()) body.name = form.name.trim()
       if (form.frp_version.trim()) body.frp_version = form.frp_version.trim()
       saved = await unwrap(api.POST('/frpc', { body }))
-      emit('saved', saved, true)
+      emit('saved', saved, true, true)
     }
     emit('update:show', false)
   } catch (err) {
@@ -322,11 +359,14 @@ function goCreateFrps() {
     @update:show="(v) => !v && close()"
   >
     <div class="frpc-form-wrap">
-      <NAlert v-if="isEdit" type="warning" title="修改公共参数会重启 frpc">
+      <NAlert v-if="isEdit && editPatchState.onlyNameChanged" type="info" title="仅修改连接名称不会重启 frpc">
+        本次仅修改名称，保存后不会重启该 frpc 实例，当前隧道连接不受影响。
+      </NAlert>
+      <NAlert v-else-if="isEdit" type="warning" title="修改公共参数会重启 frpc（仅改名称不重启）">
         <template #icon>
           <NIcon :component="AlertTriangle" />
         </template>
-        frpc 公共连接参数更改无法热重载，保存后将重启该 frpc 实例并导致其隧道短暂中断。
+        frpc 公共连接参数更改无法热重载，保存后将重启该 frpc 实例并导致其隧道短暂中断；若仅修改连接名称则不会重启。
       </NAlert>
 
       <ErrorAlert v-if="!isEdit && refsError" :error="refsError" retryable @retry="loadOptions" />
@@ -368,11 +408,12 @@ function goCreateFrps() {
             :feedback="fieldErrors.frps_id"
           >
             <NSelect
-              v-model:value="form.frps_id"
+              :value="form.frps_id || null"
               :options="frpsOptions"
               :loading="refsLoading"
               placeholder="选择服务端"
               filterable
+              @update:value="(v: string | null) => (form.frps_id = v ?? '')"
             />
           </NFormItem>
         </template>
@@ -480,7 +521,7 @@ function goCreateFrps() {
           :disabled="!isEdit && (eligibleNodes.length === 0 || allFrpsList.length === 0)"
           @click="handleSubmit"
         >
-          {{ isEdit ? '保存并重启 frpc' : '建立连接' }}
+          {{ isEdit ? (editPatchState.hasRestartChanges ? '保存并重启 frpc' : '保存修改') : '建立连接' }}
         </NButton>
       </NSpace>
     </template>

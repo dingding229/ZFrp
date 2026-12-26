@@ -92,6 +92,15 @@ async function handleRedeploy() {
           </div>
 
           <NAlert
+            v-if="tunnel.sync.status === 'pending' && tunnel.sync.error"
+            type="info"
+            title="正在等待下发"
+            class="mt-block"
+          >
+            {{ tunnel.sync.error }}
+          </NAlert>
+
+          <NAlert
             v-if="showErrorBox"
             type="error"
             :title="tunnel.sync.status === 'failed' ? '配置下发失败' : '隧道运行错误'"

@@ -561,8 +561,16 @@ async function handleRevokeCredential() {
                 </span>
                 <span v-else>等待节点确认停止进程并清理配置文件。</span>
                 <div v-if="c.instance.last_error" class="mono muted">
-                  失败原因：{{ c.instance.last_error }}
+                  最近错误：{{ c.instance.last_error }}
                 </div>
+              </NAlert>
+              <NAlert
+                v-else-if="c.instance.sync.status === 'pending' && c.instance.sync.error"
+                type="info"
+                class="deleting-mini-alert"
+                title="等待下发"
+              >
+                {{ c.instance.sync.error }}
               </NAlert>
             </div>
           </div>
@@ -594,7 +602,7 @@ async function handleRevokeCredential() {
                     </template>
                   </div>
                   <div v-if="s.instance.last_error" class="mono">
-                    失败原因：{{ s.instance.last_error }}
+                    最近错误：{{ s.instance.last_error }}
                   </div>
                 </div>
                 <NButton
@@ -608,6 +616,14 @@ async function handleRevokeCredential() {
                   重试删除
                 </NButton>
               </div>
+              <NAlert
+                v-else-if="s.instance.sync.status === 'pending' && s.instance.sync.error"
+                type="info"
+                class="deleting-mini-alert"
+                title="等待下发"
+              >
+                {{ s.instance.sync.error }}
+              </NAlert>
             </div>
           </div>
         </NCard>
@@ -665,7 +681,7 @@ async function handleRevokeCredential() {
                     <template #icon><NIcon :component="Trash2" /></template>
                     {{
                       o.detached_at
-                        ? '等待设备重连'
+                        ? '等待重新接入'
                         : o.removing
                           ? '等待节点移除'
                           : '确认移除'

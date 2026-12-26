@@ -178,10 +178,14 @@ async function handleRedeploy(frps: Frps) {
   }
 }
 
-function handleSaved(saved: Frps, created: boolean) {
-  message.success(created ? `已创建服务端「${saved.name}」并排队下发` : `已更新「${saved.name}」，正在重启生效`)
+function handleSaved(saved: Frps, created: boolean, restarted = true) {
   if (created) {
+    message.success(`已创建服务端「${saved.name}」并排队下发`)
     nextStepFrps.value = saved
+  } else if (restarted) {
+    message.success(`已更新「${saved.name}」，正在重启生效`)
+  } else {
+    message.success(`已更新服务端名称为「${saved.name}」`)
   }
   void loadAll()
 }
@@ -275,13 +279,15 @@ const columns = computed<DataTableColumns<Frps>>(() => [
             )
           : row.instance.sync.status === 'failed' && row.instance.sync.error
             ? h('span', { class: 'cell-error-text' }, row.instance.sync.error)
-            : h(
-                'span',
-                { class: 'cell-sub mono' },
-                `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
-              ),
+            : row.instance.sync.status === 'pending' && row.instance.sync.error
+              ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.instance.sync.error}`)
+              : h(
+                  'span',
+                  { class: 'cell-sub mono' },
+                  `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
+                ),
         deletingInfo && row.instance.last_error
-          ? h('span', { class: 'cell-error-text' }, `失败原因：${row.instance.last_error}`)
+          ? h('span', { class: 'cell-error-text' }, `最近错误：${row.instance.last_error}`)
           : null,
       ])
     },
@@ -502,7 +508,7 @@ onUnmounted(() => {
             </span>
             <span v-else>等待节点确认停止并删除实例。</span>
             <div v-if="item.instance.last_error" class="cell-error-text">
-              失败原因：{{ item.instance.last_error }}
+              最近错误：{{ item.instance.last_error }}
             </div>
           </NAlert>
           <NAlert
@@ -512,6 +518,14 @@ onUnmounted(() => {
             :title="item.instance.sync.error || '配置下发失败'"
           >
             设备仍运行修订 #{{ item.instance.sync.applied_revision }}，可点击详情查看原因或重新下发。
+          </NAlert>
+          <NAlert
+            v-else-if="item.instance.sync.status === 'pending' && item.instance.sync.error"
+            type="info"
+            class="mobile-sync-err"
+            title="等待下发"
+          >
+            {{ item.instance.sync.error }}
           </NAlert>
         </div>
       </template>
@@ -634,6 +648,12 @@ onUnmounted(() => {
 :deep(.cell-error-text) {
   font-size: 12px;
   color: var(--zfrp-danger);
+  overflow-wrap: anywhere;
+}
+
+:deep(.cell-wait-text) {
+  font-size: 12px;
+  color: var(--zfrp-text-muted);
   overflow-wrap: anywhere;
 }
 
