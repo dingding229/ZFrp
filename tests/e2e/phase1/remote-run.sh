@@ -11,7 +11,7 @@ ref=${1:-HEAD}
 suite=${2:-auth}
 commit=$(git rev-parse "$ref^{commit}")
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == traffic || $suite == traffic-real || $suite == cross || $suite == security || $suite == browser ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, traffic, traffic-real, cross, security or browser' >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == traffic || $suite == traffic-real || $suite == cross || $suite == security || $suite == browser || $suite == secrets ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, traffic, traffic-real, cross, security, secrets or browser' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
