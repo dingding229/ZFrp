@@ -1,6 +1,10 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	p "github.com/dingding229/ZFrp/backend/internal/agent/protocol"
@@ -51,4 +55,32 @@ func TestSimulatorApplyRetryDoesNotExecuteTwice(t *testing.T) {
 	if err != nil || v.Report.State != p.StateRunning || len(v.Report.Proxies) != 1 || v.Report.Proxies[0].Name != "load-t" {
 		t.Fatalf("bad report: %+v, %v", v, err)
 	}
+}
+
+func TestHistoryRequiresOfflineDataLock(t *testing.T) {
+	dir := t.TempDir()
+	panelLock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = syscall.Flock(int(panelLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		panelLock.Close()
+		t.Fatal(err)
+	}
+	blocked, err := lockForSeed(dir)
+	if blocked != nil {
+		blocked.Close()
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		panelLock.Close()
+		t.Fatalf("history could write into a live panel database: %v", err)
+	}
+	if err = panelLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	held, err := lockForSeed(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held.Close()
 }

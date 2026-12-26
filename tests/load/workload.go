@@ -193,9 +193,11 @@ func scale(ctx context.Context, a *client, browserClients []*client, f fixture, 
 	mc := metricsClient()
 	defer mc.CloseIdleConnections()
 	var failures []error
-	report := obj{"nodes": len(f.sims), "instances": len(f.instances), "tunnels": len(f.tunnels)}
+	busyBefore := out.busy.Load()
+	report := obj{"nodes": len(f.sims), "instances": len(f.instances), "tunnels": len(f.tunnels), "sqlite_busy_topology_log_lines": f.setupBusy, "sqlite_busy_offline_seed_log_lines": f.seedBusy, "sqlite_busy_before_scale_log_lines": busyBefore}
 	defer func() {
 		report["sqlite_busy_log_lines"] = out.busy.Load()
+		report["sqlite_busy_scale_phase_log_lines"] = out.busy.Load() - busyBefore
 		report["browser_confirmed"] = b.confirmed.Load()
 		report["browser_log_events"] = b.chunks.Load()
 		report["browser_change_events"] = b.events.Load()
@@ -543,6 +545,7 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 			}
 		}
 	}()
+	busyBefore := out.busy.Load()
 	start := time.Now()
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
@@ -592,7 +595,7 @@ func soak(ctx context.Context, a *client, browserClients []*client, f fixture, d
 			if err != nil {
 				return err
 			}
-			report := obj{"seconds": time.Since(start).Seconds(), "real_tcp_pair_successes": realOK.Load(), "real_tcp_pair_errors": realErrors.Load(), "http_errors": httpErrors.Load(), "browser_log_events": b.chunks.Load(), "before": initial, "after": final, "sqlite_busy_log_lines": out.busy.Load()}
+			report := obj{"seconds": time.Since(start).Seconds(), "real_tcp_pair_successes": realOK.Load(), "real_tcp_pair_errors": realErrors.Load(), "http_errors": httpErrors.Load(), "browser_log_events": b.chunks.Load(), "before": initial, "after": final, "sqlite_busy_log_lines": out.busy.Load(), "sqlite_busy_offline_seed_log_lines": f.seedBusy, "sqlite_busy_during_samples_log_lines": out.busy.Load() - busyBefore}
 			var reasons []string
 			if realOK.Load() == 0 || realErrors.Load() > 0 || httpErrors.Load() > 0 || b.chunks.Load() == 0 {
 				reasons = append(reasons, "real or simulated workload did not remain healthy")

@@ -4,10 +4,32 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 )
 
+// The panel locks .lock for its lifetime. Never generate fixture history against
+// a live panel: the resulting artificial write contention contaminates the run.
+func lockForSeed(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("fixture data directory is not offline: %w", err)
+	}
+	return f, nil
+}
+
 func seed(ctx context.Context, f fixture) error {
+	lock, err := lockForSeed(dataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	db, err := database(false)
 	if err != nil {
 		return err

@@ -175,6 +175,7 @@ type fixture struct {
 	instances            []string
 	primary, logInstance string
 	expectedFanout       int
+	setupBusy, seedBusy  uint64
 	agents               []*child
 }
 
@@ -397,7 +398,22 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 		return err
 	}
 	log.Printf("fixture online: %d nodes, %d instances, %d tunnels", 100, len(f.instances), len(f.tunnels))
+	panel.stop()
+	f.setupBusy = out.busy.Load()
 	if err = seed(ctx, f); err != nil {
+		return err
+	}
+	f.seedBusy = out.busy.Load() - f.setupBusy
+	warmStart := time.Now().UnixMilli()
+	p, err := start()
+	if err != nil {
+		return err
+	}
+	panel = p
+	if err = wait(ctx, 60*time.Second, "fixture reconnected after offline seed", func(ctx context.Context) bool {
+		online, e := onlineNodes(ctx, api)
+		return e == nil && len(online) == 100
+	}); err != nil {
 		return err
 	}
 	db, err := database(true)
@@ -406,7 +422,7 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 	}
 	err = wait(ctx, 90*time.Second, "two frps submitting accepted traffic samples", func(ctx context.Context) bool {
 		var n int
-		return db.QueryRowContext(ctx, "SELECT count(*) FROM traffic_streams WHERE retired_at IS NULL AND last_sequence>=2").Scan(&n) == nil && n == 2
+		return db.QueryRowContext(ctx, "SELECT count(*) FROM traffic_streams WHERE retired_at IS NULL AND last_sequence>=2 AND last_sampled_at>=?", warmStart).Scan(&n) == nil && n == 2
 	})
 	db.Close()
 	if err != nil {
