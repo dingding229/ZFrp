@@ -90,9 +90,11 @@ func take[T any](t *testing.T, c <-chan T) T {
 		return zero
 	}
 }
+func panelTestPos(i int) string { return fmt.Sprintf("%032x", i) }
+
 func logFrame(t *testing.T, g *gateway, id, nodeID, text string) {
 	t.Helper()
-	e, err := protocol.NewEnvelope("msg", protocol.TypeLogChunk, "", protocol.LogChunk{SubscriptionID: id, Lines: []protocol.LogLine{{ID: "lg_1", Text: text}}})
+	e, err := protocol.NewEnvelope("msg", protocol.TypeLogChunk, "", protocol.LogChunk{SubscriptionID: id, PosEpoch: "position-epoch", Lines: []protocol.LogLine{{ID: "lg_1", Pos: panelTestPos(1), Text: text}}, Covered: &protocol.LogCoverage{Start: panelTestPos(1), End: panelTestPos(2)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +226,7 @@ func TestHistoryWire(t *testing.T) {
 	if req.t != protocol.TypeLogsQuery || req.node != "node-one" || req.data != want {
 		t.Fatal(req)
 	}
-	e, err := protocol.NewEnvelope("msg", protocol.TypeResult, "cmd", protocol.LogsResult{Lines: []protocol.LogLine{{ID: "ln", Text: "example"}}})
+	e, err := protocol.NewEnvelope("msg", protocol.TypeResult, "cmd", protocol.LogsResult{PosEpoch: "position-epoch", Covered: &protocol.LogCoverage{Start: panelTestPos(1), End: panelTestPos(2)}, Lines: []protocol.LogLine{{ID: "ln", Pos: panelTestPos(1), Text: "example"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,10 +235,12 @@ func TestHistoryWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	var response struct {
-		Lines []publicLine `json:"lines"`
-		Next  any          `json:"next_cursor"`
+		Lines    []publicLine          `json:"lines"`
+		Next     any                   `json:"next_cursor"`
+		PosEpoch string                `json:"pos_epoch"`
+		Covered  *protocol.LogCoverage `json:"covered"`
 	}
-	if err = json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Lines) != 1 || response.Next != nil || !strings.Contains(w.Body.String(), `"level":""`) || !strings.Contains(w.Body.String(), `"time":null`) {
+	if err = json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Lines) != 1 || response.Next != nil || response.PosEpoch != "position-epoch" || response.Lines[0].Pos != panelTestPos(1) || response.Covered == nil || response.Covered.Start != panelTestPos(1) || response.Covered.End != panelTestPos(2) || !strings.Contains(w.Body.String(), `"level":""`) || !strings.Contains(w.Body.String(), `"time":null`) {
 		t.Fatalf("%s: %v", w.Body.String(), err)
 	}
 }
@@ -263,9 +267,9 @@ func TestPanelHeapUnderSustainedIngress(t *testing.T) {
 		q := c.data.(protocol.LogsSubscribe)
 		lines := make([]protocol.LogLine, linesPerChunk)
 		for j := range lines {
-			lines[j] = protocol.LogLine{ID: fmt.Sprintf("line-%d", j), Level: "info", Text: strings.Repeat("a", 2048)}
+			lines[j] = protocol.LogLine{ID: fmt.Sprintf("line-%d", j), Pos: panelTestPos(j), Level: "info", Text: strings.Repeat("a", 2048)}
 		}
-		e, err := protocol.NewEnvelope("msg", protocol.TypeLogChunk, "", protocol.LogChunk{SubscriptionID: q.SubscriptionID, Lines: lines})
+		e, err := protocol.NewEnvelope("msg", protocol.TypeLogChunk, "", protocol.LogChunk{SubscriptionID: q.SubscriptionID, PosEpoch: "position-epoch", Lines: lines})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,7 +391,7 @@ func TestHistoryCancelAndPerInstanceAdmission(t *testing.T) {
 	if other.data.(protocol.LogsQuery).InstanceID != "second" {
 		t.Fatal(other)
 	}
-	e, err := protocol.NewEnvelope("msg", protocol.TypeResult, "cmd", protocol.LogsResult{Lines: []protocol.LogLine{}, NextCursor: "older"})
+	e, err := protocol.NewEnvelope("msg", protocol.TypeResult, "cmd", protocol.LogsResult{Lines: []protocol.LogLine{}, NextCursor: "older", PosEpoch: "position-epoch"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,4 +453,86 @@ func TestHistoryQueueWaitsAndHonorsRequestCancellation(t *testing.T) {
 		t.Fatal("waiting slot leaked")
 	}
 	release()
+}
+
+func TestBufferedCoverageLossAndReconnect(t *testing.T) {
+	m, g := fixture(t)
+	a, b := make(chan realtime.LogNotice, 64), make(chan realtime.LogNotice, 64)
+	for _, dst := range []chan realtime.LogNotice{a, b} {
+		stop, err := m.StreamLogs(t.Context(), "shared", func(n realtime.LogNotice) { dst <- n })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+	}
+	sub := take(t, g.calls)
+	id := sub.data.(protocol.LogsSubscribe).SubscriptionID
+	sendChunk := func(epoch string, start, dropped int) {
+		t.Helper()
+		p := protocol.LogChunk{SubscriptionID: id, PosEpoch: epoch, Lines: []protocol.LogLine{{ID: fmt.Sprint(start), Pos: panelTestPos(start), Text: "line"}}, Covered: &protocol.LogCoverage{Start: panelTestPos(start), End: panelTestPos(start + 1)}, Dropped: dropped}
+		e, err := protocol.NewEnvelope("chunk", protocol.TypeLogChunk, "", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = g.chunk(t.Context(), "node-one", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(c chan realtime.LogNotice) publicChunk {
+		t.Helper()
+		n := take(t, c)
+		var p publicChunk
+		if err := json.Unmarshal(n.Chunk, &p); err != nil {
+			t.Fatal(err, n)
+		}
+		return p
+	}
+	for i := 0; i < maxPendingChunks; i++ {
+		sendChunk("first", i, 0)
+	}
+	sendChunk("next", 0, 0) // cannot buffer this new epoch's first row
+	sub.reply <- answer{}
+	for _, dst := range []chan realtime.LogNotice{a, b} {
+		if !take(t, dst).Ready {
+			t.Fatal("no subscription confirmation")
+		}
+		for i := 0; i < maxPendingChunks; i++ {
+			p := get(dst)
+			if p.PosEpoch != "first" || p.Covered == nil || p.Covered.Start != panelTestPos(i) || p.Covered.End != panelTestPos(i+1) || p.Lines[0].Pos != panelTestPos(i) {
+				t.Fatal(p)
+			}
+		}
+		p := get(dst)
+		if p.PosEpoch != "next" || p.Covered != nil || p.Dropped != 1 || len(p.Lines) != 0 {
+			t.Fatal(p)
+		}
+	}
+	sendChunk("next", 1, 3)
+	sendChunk("next", 2, 0)
+	for _, dst := range []chan realtime.LogNotice{a, b} {
+		if p := get(dst); p.Covered != nil || p.Dropped != 3 {
+			t.Fatal(p)
+		}
+		if p := get(dst); p.PosEpoch != "next" || p.Covered == nil || p.Covered.Start != panelTestPos(2) {
+			t.Fatal(p)
+		}
+	}
+	if err := g.connected(t.Context(), "node-one", protocol.Hello{}); err != nil {
+		t.Fatal(err)
+	}
+	take(t, g.calls) // retire previous subscription
+	sub = take(t, g.calls)
+	id = sub.data.(protocol.LogsSubscribe).SubscriptionID
+	sub.reply <- answer{}
+	for _, dst := range []chan realtime.LogNotice{a, b} {
+		if !take(t, dst).Ready {
+			t.Fatal("no reconnect confirmation")
+		}
+	}
+	sendChunk("restarted", 1, 0)
+	for _, dst := range []chan realtime.LogNotice{a, b} {
+		if p := get(dst); p.PosEpoch != "restarted" || p.Covered == nil {
+			t.Fatal(p)
+		}
+	}
 }

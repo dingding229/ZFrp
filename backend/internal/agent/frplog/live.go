@@ -11,20 +11,29 @@ import (
 )
 
 type live struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	ack         chan bool
-	done        chan struct{}
-	epoch       string
-	gen         uint64
-	scan        scanner
-	state       lineState
-	skipPartial bool
-	keep        *file // keep previous active inode alive through rename/unlink
-	queued      []protocol.LogLine
-	dropped     int
-	next, used  int
-	sent        [rate]time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	ack          chan bool
+	done         chan struct{}
+	epoch        string
+	posEpoch     string
+	boundary     string
+	epochChanged bool
+	gen          uint64
+	rank         uint64
+	scan         scanner
+	state        lineState
+	skipPartial  bool
+	keep         *file // keep previous active inode alive through rename/unlink
+	queued       []liveLine
+	dropped      int
+	next, used   int
+	sent         [rate]time.Time
+}
+
+type liveLine struct {
+	line protocol.LogLine
+	end  string
 }
 
 // Prepare fixes a read position and starts buffering before returning success.
@@ -56,7 +65,7 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 	if err != nil {
 		return nil, err
 	}
-	l := &live{ack: make(chan bool, 1), done: make(chan struct{}), epoch: snap.epoch}
+	l := &live{ack: make(chan bool, 1), done: make(chan struct{}), epoch: snap.epoch, posEpoch: snap.posEpoch, boundary: logPos(0, 0)}
 	defer func() {
 		if !run {
 			snap.close()
@@ -64,7 +73,7 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 	}()
 	if len(snap.files) > 0 {
 		f := snap.files[len(snap.files)-1]
-		l.gen = f.Number
+		l.gen, l.rank = f.Number, f.rank
 		size := min(f.size, int64(contextBytes))
 		data := make([]byte, size)
 		if _, err = f.ReadAt(data, f.size-size); err != nil && !(size == 0 && err == io.EOF) {
@@ -74,8 +83,10 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 		start := f.size - size + int64(end)
 		l.scan = scanner{off: f.size, start: start, long: len(data)-end > maxLine, raw: append([]byte(nil), data[end:min(len(data), end+maxLine)]...)}
 		l.skipPartial = end == 0 && f.size > size
+		l.boundary = logPos(f.rank, start)
 		if l.skipPartial {
 			start = 0
+			l.boundary = ""
 		}
 		deadline, _ := init.Deadline()
 		l.state, err = seedContext(init, snap.files, position{f.Number, start}, deadline, nil)
@@ -229,12 +240,26 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 		}
 		return nil
 	}
+	if l.posEpoch != snap.posEpoch {
+		// Pending old-epoch rows cannot be sent under the new ordering. A
+		// separate marker also notifies quiet subscriptions of the change.
+		l.drop(len(l.queued))
+		clear(l.queued)
+		l.queued = nil
+		l.boundary = ""
+		l.posEpoch, l.epochChanged = snap.posEpoch, true
+		l.rank = 0
+		if l.keep != nil {
+			l.keep.Close()
+			l.keep = nil
+		}
+	}
 	if l.epoch != snap.epoch {
 		if l.keep != nil {
 			l.keep.Close()
 			l.keep = nil
 		}
-		l.gen, l.scan, l.state, l.epoch, l.skipPartial = 0, scanner{}, lineState{}, snap.epoch, false
+		l.gen, l.rank, l.scan, l.state, l.epoch, l.skipPartial = 0, 0, scanner{}, lineState{}, snap.epoch, false
 	}
 	scrub := newScrubber(src.Secrets)
 	budget := int64(1 << 20)
@@ -242,14 +267,36 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 	found := false
 	for i, f := range snap.files {
 		if f.Number == l.gen {
-			start = i
+			start, l.rank = i, f.rank
 			found = true
 			break
 		}
 	}
+	if found && l.epochChanged && !l.skipPartial {
+		// The newly inserted archive can change the inherited line context.
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(historyScanTime)
+		}
+		state, err := seedContext(ctx, snap.files, position{l.gen, l.scan.start}, deadline, nil)
+		if err != nil {
+			return err
+		}
+		l.state = state
+	}
 	if !found && l.gen != 0 {
-		for start < len(snap.files) && snap.files[start].Number < l.gen {
+		// After a chronological insertion, ID generations are no longer
+		// ordered. A pruned active inode must not make the tail read older
+		// archives (which may have higher generation numbers) again.
+		for start < len(snap.files) {
+			f := snap.files[start]
+			if l.rank != 0 && f.rank > l.rank || l.rank == 0 && f.Number >= l.gen {
+				break
+			}
 			start++
+		}
+		if start < len(snap.files) && l.keep == nil {
+			l.drop(1)
 		}
 	}
 	if !found && l.keep != nil && l.keep.Number == l.gen {
@@ -258,7 +305,9 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 			return err
 		}
 		l.keep.size = st.Size()
-		if matches(l.keep, l.keep.generation) {
+		if !matches(l.keep, l.keep.generation) {
+			l.drop(1)
+		} else {
 			if err = l.consume(ctx, snap.epoch, l.keep, scrub, &budget); err != nil {
 				return err
 			}
@@ -270,7 +319,7 @@ func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 	for i := start; i < len(snap.files); i++ {
 		f := snap.files[i]
 		if f.Number != l.gen {
-			l.gen, l.scan, l.skipPartial = f.Number, scanner{}, false
+			l.gen, l.rank, l.scan, l.skipPartial = f.Number, f.rank, scanner{}, false
 		}
 		if err := l.consume(ctx, snap.epoch, f, scrub, &budget); err != nil {
 			return err
@@ -306,7 +355,9 @@ func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubbe
 			l.state.observe(row)
 			return nil
 		}
-		l.queued = append(l.queued, l.state.render(row, scrub, cursor(epoch, f.Number, off)))
+		line := l.state.render(row, scrub, cursor(epoch, f.Number, off))
+		line.Pos = logPos(f.rank, off)
+		l.queued = append(l.queued, liveLine{line: line, end: logPos(f.rank, l.scan.off)})
 		return nil
 	})
 	if err != nil || !matches(f, f.generation) {
@@ -338,31 +389,49 @@ func (l *live) allow(now time.Time) bool {
 func (l *live) flush(id string, send Sender) error {
 	// Reserve the rolling budget per emitted frame. The next frame is considered
 	// only after the previous write, so a blocked write cannot accumulate sends.
-	for len(l.queued) > 0 || l.dropped > 0 {
+	uncertain := l.dropped > 0 || l.epochChanged
+	for len(l.queued) > 0 || l.dropped > 0 || l.epochChanged {
 		if err := l.ctx.Err(); err != nil {
 			return err
 		}
 		n := min(len(l.queued), chunkLines)
 		batch := make([]protocol.LogLine, 0, n)
+		end := ""
 		for _, row := range l.queued[:n] {
 			if l.allow(time.Now()) {
-				batch = append(batch, row)
+				batch = append(batch, row.line)
+				end = row.end
 			} else {
 				l.drop(1)
+				uncertain = true
 			}
 		}
 		clear(l.queued[:n])
 		l.queued = l.queued[n:]
-		if len(batch) > 0 || len(l.queued) == 0 && l.dropped > 0 {
+		if len(batch) > 0 || len(l.queued) == 0 && (l.dropped > 0 || l.epochChanged) {
+			chunk := protocol.LogChunk{SubscriptionID: id, Lines: batch, Dropped: l.dropped, PosEpoch: l.posEpoch}
+			if !uncertain && len(batch) > 0 {
+				start := l.boundary
+				if start == "" {
+					start = batch[0].Pos
+				}
+				chunk.Covered = &protocol.LogCoverage{Start: start, End: end}
+			}
 			ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
-			err := send(ctx, protocol.TypeLogChunk, protocol.LogChunk{SubscriptionID: id, Lines: batch, Dropped: l.dropped})
+			err := send(ctx, protocol.TypeLogChunk, chunk)
 			cancel()
 			if err != nil {
 				l.drop(len(batch))
+				l.boundary = ""
 				return err
 			}
 			l.dropped = 0
+			l.epochChanged = false
+			l.boundary = end
 		}
+	}
+	if uncertain {
+		l.boundary = ""
 	}
 	l.queued = nil
 	return nil

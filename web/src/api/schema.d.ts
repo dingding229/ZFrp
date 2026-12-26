@@ -662,6 +662,8 @@ export interface paths {
          *
          *     与实时推送衔接：先订阅 `logs:<实例 ID>` 并缓存收到的实时行，等收到 `subscribed` 后再取最新一页，按 `LogLine.id` 去重合并；
          *     在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连），或 `LogChunk.dropped` 大于 0 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
+         *     只在 `pos_epoch` 相同时按 `LogLine.pos` 排序、合并覆盖范围。收到新的 epoch 时实时窗口应清空并重新补齐；历史列表应停止追加并提示重新打开历史。
+         *     `covered: null` 的页不推进覆盖范围，若有 `next_cursor` 仍可继续。即使没有匹配行，扫描范围已知时仍返回 `covered`。
          */
         get: operations["getInstanceLogs"];
         put?: never;
@@ -1956,9 +1958,16 @@ export interface components {
             tunnel_id: string;
         };
         VisitorPatch: components["schemas"]["VisitorFields"] & Record<string, never>;
+        /** @description 半开区间 [start, end)；其中所有符合条件的完整行均已返回。null 表示覆盖范围不确定。 */
+        LogCoverage: {
+            start: string;
+            end: string;
+        } | null;
         LogLine: {
             /** @description 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小 */
             id: string;
+            /** @description 固定宽度的位置；仅在同一实例和 pos_epoch 内按字符串排序 */
+            pos: string;
             /** Format: date-time */
             time?: string | null;
             /** @description 该行的级别；没有级别的行（如堆栈续行）为从上一条有级别的行继承的级别，无从继承时为空 */
@@ -1967,15 +1976,21 @@ export interface components {
             text: string;
         };
         LogPage: {
-            /** @description 按时间升序 */
+            /** @description 按位置升序 */
             lines: components["schemas"]["LogLine"][];
             /** @description 继续读取更早日志；空表示没有更多 */
             next_cursor: string | null;
+            covered: components["schemas"]["LogCoverage"];
+            /** @description 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变 */
+            pos_epoch: string;
         };
         LogChunk: {
             lines: components["schemas"]["LogLine"][];
-            /** @description 因限速丢弃的行数 */
+            /** @description 限速、传输或缓冲溢出导致的丢行数；不精确时非零代表需要补齐 */
             dropped: number;
+            covered: components["schemas"]["LogCoverage"];
+            /** @description 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变 */
+            pos_epoch: string;
         };
         /** @description 方向以 frps 为准：in 为访问者发往内网服务，out 为内网服务返回 */
         TrafficAmount: {

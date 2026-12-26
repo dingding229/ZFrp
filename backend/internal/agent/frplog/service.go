@@ -49,6 +49,7 @@ type Service struct {
 	writeIndex       func(string, index) error
 	poll             time.Duration
 	readFailureLimit time.Duration
+	scanBytes        int64
 	files            sync.Map // resolved directory -> *fileState; unrelated instances never wait
 	mu               sync.Mutex
 	subs             map[string]*live
@@ -56,7 +57,7 @@ type Service struct {
 }
 
 func New(resolve Resolver) *Service {
-	return &Service{resolve: resolve, writeIndex: saveIndex, poll: defaultPoll, readFailureLimit: 30 * time.Second, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
+	return &Service{resolve: resolve, writeIndex: saveIndex, scanBytes: historyScanBytes, poll: defaultPoll, readFailureLimit: 30 * time.Second, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
 }
 func randomEpoch() string { var b [12]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func invalid() *protocol.Error {
@@ -84,10 +85,11 @@ func (s *Service) source(ctx context.Context, id string) (Source, error) {
 }
 
 type fileState struct {
-	gate  chan struct{}
-	idx   index
-	disk  os.FileInfo
-	retry time.Time // nonzero only when disk capacity prevented persistence
+	gate      chan struct{}
+	idx       index
+	disk      os.FileInfo
+	retry     time.Time // nonzero only when disk capacity prevented persistence
+	positions logPositions
 }
 
 func sameIndexFile(a, b os.FileInfo) bool {
@@ -129,7 +131,10 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		state.idx = index{}
 		state.disk, state.retry = nil, time.Time{}
-		return snapshot{}, nil
+		if state.positions.epoch == "" {
+			state.positions.epoch = randomEpoch()
+		}
+		return snapshot{posEpoch: state.positions.epoch}, nil
 	} else if err != nil {
 		return snapshot{}, err
 	}
@@ -206,7 +211,8 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 					return snapshot{}, e
 				}
 				state.idx = idx
-				return snapshot{epoch: idx.Epoch, files: []*file{active}}, nil
+				active.rank = state.positions.ranks[active.Number]
+				return snapshot{epoch: idx.Epoch, posEpoch: state.positions.epoch, files: []*file{active}}, nil
 			}
 		}
 		out, changed, err := scanFiles(ctx, src, &idx)
@@ -231,6 +237,7 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 		}
 		state.idx = idx
 		state.disk, _ = activeInfo(filepath.Join(dir, indexName))
+		state.positions.assign(&out)
 		return out, nil
 	}
 	return snapshot{}, errSnapshotChanged

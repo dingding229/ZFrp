@@ -70,6 +70,7 @@ type stream struct {
 	pending            []json.RawMessage
 	pendingBytes       int
 	lost               int
+	lostEpoch          string
 }
 
 type listener struct{ notify func(realtime.LogNotice) }
@@ -103,6 +104,7 @@ func (m *Module) Routes(r httpapi.Router) {
 
 type publicLine struct {
 	ID    string     `json:"id"`
+	Pos   string     `json:"pos"`
 	Time  *time.Time `json:"time"`
 	Level string     `json:"level"`
 	Text  string     `json:"text"`
@@ -111,14 +113,16 @@ type publicLine struct {
 func publicLines(lines []protocol.LogLine) []publicLine {
 	out := make([]publicLine, len(lines))
 	for i, l := range lines {
-		out[i] = publicLine{l.ID, l.Time, l.Level, l.Text}
+		out[i] = publicLine{l.ID, l.Pos, l.Time, l.Level, l.Text}
 	}
 	return out
 }
 
 type publicChunk struct {
-	Lines   []publicLine `json:"lines"`
-	Dropped int          `json:"dropped"`
+	PosEpoch string                `json:"pos_epoch"`
+	Covered  *protocol.LogCoverage `json:"covered"`
+	Lines    []publicLine          `json:"lines"`
+	Dropped  int                   `json:"dropped"`
 }
 
 func (m *Module) locate(ctx context.Context, instanceID string) (instance.Instance, error) {
@@ -243,7 +247,7 @@ func (m *Module) query(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	result, err := protocol.Decode[protocol.LogsResult](e)
-	if err != nil || len(result.Lines) > q.Limit || len(result.NextCursor) > 256 || !validLines(result.Lines) {
+	if err != nil || len(result.Lines) > q.Limit || len(result.NextCursor) > 256 || !validLines(result.Lines) || !validCoverage(result.PosEpoch, result.Covered, result.Lines) {
 		return apierr.New(502, "agent_error", "节点返回无效日志")
 	}
 	var cursor *string
@@ -251,9 +255,11 @@ func (m *Module) query(w http.ResponseWriter, r *http.Request) error {
 		cursor = &result.NextCursor
 	}
 	return httpapi.WriteJSON(w, 200, struct {
-		Lines []publicLine `json:"lines"`
-		Next  *string      `json:"next_cursor"`
-	}{publicLines(result.Lines), cursor})
+		Lines    []publicLine          `json:"lines"`
+		Next     *string               `json:"next_cursor"`
+		PosEpoch string                `json:"pos_epoch"`
+		Covered  *protocol.LogCoverage `json:"covered"`
+	}{publicLines(result.Lines), cursor, result.PosEpoch, result.Covered})
 }
 func parseQuery(r *http.Request) (protocol.LogsQuery, error) {
 	q := protocol.LogsQuery{InstanceID: r.PathValue("id"), Limit: 200}
@@ -280,7 +286,7 @@ func parseQuery(r *http.Request) (protocol.LogsQuery, error) {
 }
 func validLines(lines []protocol.LogLine) bool {
 	for _, l := range lines {
-		if len(l.ID) == 0 || len(l.ID) > 128 || len(l.Text) > 8192 || !validLevel(l.Level) {
+		if len(l.ID) == 0 || len(l.ID) > 128 || len(l.Text) > 8192 || !validLevel(l.Level) || !validPos(l.Pos) {
 			return false
 		}
 	}
@@ -319,6 +325,36 @@ func (m *Module) StreamLogs(ctx context.Context, instanceID string, notify func(
 	}, nil
 }
 
+func validPos(v string) bool {
+	if len(v) != 32 {
+		return false
+	}
+	for _, c := range v {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validCoverage(epoch string, covered *protocol.LogCoverage, lines []protocol.LogLine) bool {
+	if epoch == "" || len(epoch) > 128 {
+		return false
+	}
+	if covered == nil {
+		return true
+	}
+	if !validPos(covered.Start) || !validPos(covered.End) || covered.Start > covered.End {
+		return false
+	}
+	for _, line := range lines {
+		if line.Pos < covered.Start || line.Pos >= covered.End {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Module) close(s *stream) {
 	if s.closed {
 		return
@@ -329,6 +365,7 @@ func (m *Module) close(s *stream) {
 	s.pending = nil
 	s.pendingBytes = 0
 	s.lost = 0
+	s.lostEpoch = ""
 	signal(s.wake)
 }
 func signal(c chan struct{}) {
@@ -351,6 +388,7 @@ func (m *Module) onConnect(_ context.Context, nodeID string, _ protocol.Hello) e
 		s.pending = nil
 		s.pendingBytes = 0
 		s.lost = 0
+		s.lostEpoch = ""
 		signal(s.wake)
 	}
 	return nil
@@ -387,12 +425,13 @@ func (m *Module) run(s *stream) {
 					s.broadcast(payload)
 				}
 				if s.lost > 0 {
-					payload, _ := json.Marshal(publicChunk{Lines: []publicLine{}, Dropped: s.lost})
+					payload, _ := json.Marshal(publicChunk{Lines: []publicLine{}, Dropped: s.lost, PosEpoch: s.lostEpoch})
 					s.broadcast(payload)
 				}
 				s.pending = nil
 				s.pendingBytes = 0
 				s.lost = 0
+				s.lostEpoch = ""
 			}
 		}
 		for !s.closed && s.epoch == epoch {
@@ -490,7 +529,14 @@ func (m *Module) onChunk(_ context.Context, nodeID string, e protocol.Envelope) 
 		m.invalidChunk()
 		return nil
 	}
-	p, err := json.Marshal(publicChunk{publicLines(c.Lines), c.Dropped})
+	if c.Dropped > 0 {
+		c.Covered = nil
+	}
+	if !validCoverage(c.PosEpoch, c.Covered, c.Lines) {
+		m.invalidChunk()
+		return nil
+	}
+	p, err := json.Marshal(publicChunk{Lines: publicLines(c.Lines), Dropped: c.Dropped, PosEpoch: c.PosEpoch, Covered: c.Covered})
 	if err != nil || len(p) > maxChunkBytes {
 		m.invalidChunk()
 		return nil
@@ -511,7 +557,8 @@ func (m *Module) onChunk(_ context.Context, nodeID string, e protocol.Envelope) 
 		s.pending = append(s.pending, p)
 		s.pendingBytes += len(p)
 	} else {
-		s.lost += min(c.Dropped, 1<<29) + len(c.Lines)
+		s.lostEpoch = c.PosEpoch
+		s.lost += max(1, min(c.Dropped, 1<<29)+len(c.Lines))
 		s.lost = min(s.lost, 1<<30)
 	}
 	return nil

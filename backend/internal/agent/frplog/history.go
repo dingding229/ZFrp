@@ -26,6 +26,7 @@ var errScanBudget = errors.New("log scan budget exhausted")
 
 type rawLine struct {
 	pos  position
+	rank uint64
 	raw  []byte
 	size int64 // physical bytes, including newline
 	long bool
@@ -58,6 +59,7 @@ type reverseReader struct {
 	buf       [reverseBlock]byte
 	lo, hi    int64
 	read      *scanBudget
+	upper     string
 }
 
 func backwards(files []*file, before position, tail int64, b *scanBudget) *reverseReader {
@@ -85,6 +87,9 @@ func backwards(files []*file, before position, tail int64, b *scanBudget) *rever
 		r.off = f.size
 		if f.Number == before.gen {
 			r.off = min(f.size, before.off)
+			if tail > 0 && tail <= f.size {
+				r.upper = logPos(f.rank, r.off+1)
+			}
 		} else {
 			r.tail, r.resume = 0, false
 		}
@@ -132,7 +137,7 @@ func (r *reverseReader) lineAt(raw []byte) (rawLine, error) {
 		}
 		r.read.left -= n
 	}
-	return rawLine{position{f.Number, r.off}, raw, size, r.resume || size > maxLine+1}, nil
+	return rawLine{pos: position{f.Number, r.off}, rank: f.rank, raw: raw, size: size, long: r.resume || size > maxLine+1}, nil
 }
 
 func (r *reverseReader) next() (rawLine, error) {
@@ -161,6 +166,9 @@ func (r *reverseReader) next() (rawLine, error) {
 			r.tail = -1
 			if r.buf[r.off-r.lo-1] == '\n' {
 				r.tail = r.off
+				if r.upper == "" {
+					r.upper = logPos(r.files[r.i].rank, r.tail)
+				}
 				r.off--
 			}
 			continue
@@ -288,6 +296,7 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 		return out, err
 	}
 	defer snap.close()
+	out.PosEpoch = snap.posEpoch
 	before := position{^uint64(0), 0}
 	var tail int64
 	if q.Cursor != "" {
@@ -306,23 +315,33 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 		}
 	}
 	started := time.Now()
-	budget := &scanBudget{ctx: ctx, left: historyScanBytes, deadline: started.Add(historyScanTime)}
+	budget := &scanBudget{ctx: ctx, left: s.scanBytes, deadline: started.Add(historyScanTime)}
 	r := backwards(snap.files, before, tail, budget)
 	filter := strings.ToLower(q.Contains)
 	scrub := newScrubber(src.Secrets)
 	used := 0
+	lower := ""
+	finish := func() (protocol.LogsResult, error) {
+		if lower != "" && r.upper != "" && lower <= r.upper {
+			out.Covered = &protocol.LogCoverage{Start: lower, End: r.upper}
+		}
+		slices.Reverse(out.Lines)
+		if err := checkHistory(ctx, snap); err != nil {
+			return protocol.LogsResult{}, err
+		}
+		return out, nil
+	}
 	for {
 		start := r.cursor(snap.epoch)
-		// Keep one context window in reserve, even when the main scan stops inside a giant line.
 		budget.left -= contextBytes
 		var rows []rawLine
 		var stop error
 		for len(rows) < 128 {
-			var row rawLine
 			if budget.left < 0 {
 				stop = errScanBudget
 				break
 			}
+			var row rawLine
 			row, stop = r.next()
 			if stop != nil {
 				break
@@ -336,59 +355,74 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 		if len(rows) > 0 {
 			state, e := seedContext(ctx, snap.files, rows[len(rows)-1].pos, budget.deadline, budget)
 			if errors.Is(e, errScanBudget) {
-				// At initial position use an exclusive synthetic boundary at the
-				// observed EOF (no line is omitted), not a new "latest" query.
 				out.NextCursor = start
-				break
+				return finish()
 			}
 			if e != nil {
 				return out, e
 			}
 			decoded := make([]protocol.LogLine, len(rows))
 			for i := len(rows) - 1; i >= 0; i-- {
-				if e := budget.check(); e != nil {
+				if e = budget.check(); e != nil {
 					if !errors.Is(e, errScanBudget) {
 						return out, e
 					}
 					out.NextCursor = start
-					slices.Reverse(out.Lines)
-					return out, checkHistory(ctx, snap)
+					return finish()
 				}
-				decoded[i] = state.render(rows[i], scrub, cursor(snap.epoch, rows[i].pos.gen, rows[i].pos.off))
+				row := rows[i]
+				decoded[i] = state.render(row, scrub, cursor(snap.epoch, row.pos.gen, row.pos.off))
+				decoded[i].Pos = logPos(row.rank, row.pos.off)
 			}
 			for i, line := range decoded {
 				if q.Level != "" && severity[line.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(line.Text), filter) {
+					lower = line.Pos
 					continue
 				}
 				raw, _ := json.Marshal(line)
 				n := len(raw) + 1
-				if len(out.Lines) == q.Limit || used+n > historyBytes {
-					// Resume at the previous physical line (exclusive), including
-					// intervening filtered-out lines as already examined.
-					if i > 0 {
-						start = decoded[i-1].ID
-					}
-					out.NextCursor = start
-					slices.Reverse(out.Lines)
-					if err := checkHistory(ctx, snap); err != nil {
-						return protocol.LogsResult{}, err
-					}
-					return out, nil
+				if used+n > historyBytes {
+					oldest := out.Lines[len(out.Lines)-1]
+					out.NextCursor, lower = oldest.ID, oldest.Pos
+					return finish()
 				}
 				used += n
 				out.Lines = append(out.Lines, line)
+				lower = line.Pos
+				if len(out.Lines) == q.Limit {
+					if i != len(decoded)-1 || !errors.Is(stop, io.EOF) {
+						out.NextCursor = line.ID
+					}
+					return finish()
+				}
 			}
 		}
 		if stop != nil {
 			out.NextCursor = r.cursor(snap.epoch)
-			break
+			if errors.Is(stop, io.EOF) {
+				lower = logPos(0, 0)
+				if len(snap.files) > 0 {
+					lower = logPos(snap.files[0].rank, 0)
+				}
+				if r.upper == "" {
+					r.upper = lower
+				}
+			} else if r.i >= 0 && r.tail > 0 {
+				// The still-unexamined row may start exactly at off. Exclude it;
+				// a resumed page can use this same position as its upper bound.
+				off := r.off + 1
+				if !r.resume && r.tail-r.off <= maxLine+1 {
+					off = r.tail
+				}
+				lower = logPos(r.files[r.i].rank, off)
+			} else if r.i >= 0 && r.tail < 0 {
+				// Only an incomplete suffix was discarded here; report the bound
+				// when an upper endpoint in this or a newer file is known.
+				lower = logPos(r.files[r.i].rank, r.off+1)
+			}
+			return finish()
 		}
 	}
-	slices.Reverse(out.Lines)
-	if err := checkHistory(ctx, snap); err != nil {
-		return protocol.LogsResult{}, err
-	}
-	return out, nil
 }
 
 func checkHistory(ctx context.Context, snap snapshot) error {

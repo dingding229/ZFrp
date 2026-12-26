@@ -818,6 +818,8 @@ paths:
 
         与实时推送衔接：先订阅 `logs:<实例 ID>` 并缓存收到的实时行，等收到 `subscribed` 后再取最新一页，按 `LogLine.id` 去重合并；
         在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连），或 `LogChunk.dropped` 大于 0 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
+        只在 `pos_epoch` 相同时按 `LogLine.pos` 排序、合并覆盖范围。收到新的 epoch 时实时窗口应清空并重新补齐；历史列表应停止追加并提示重新打开历史。
+        `covered: null` 的页不推进覆盖范围，若有 `next_cursor` 仍可继续。即使没有匹配行，扫描范围已知时仍返回 `covered`。
       x-access: admin
       parameters:
         - $ref: '#/components/parameters/Id'
@@ -2507,26 +2509,38 @@ components:
         - $ref: '#/components/schemas/VisitorFields'
         - {type: object, minProperties: 1}
     # ---------- 日志 ----------
+    LogCoverage:
+      type: [object, 'null']
+      description: 半开区间 [start, end)；其中所有符合条件的完整行均已返回。null 表示覆盖范围不确定。
+      required: [start, end]
+      properties:
+        start: {type: string, pattern: "^[0-9a-f]{32}$"}
+        end: {type: string, pattern: "^[0-9a-f]{32}$"}
     LogLine:
       type: object
-      required: [id, text]
+      required: [id, text, pos]
       properties:
         id: {type: string, description: 同一实例内唯一且稳定，历史与实时中的同一行相同，日志轮转后也不重复。只能比较是否相等，不要解析或比较大小}
+        pos: {type: string, pattern: "^[0-9a-f]{32}$", description: 固定宽度的位置；仅在同一实例和 pos_epoch 内按字符串排序}
         time: {type: [string, 'null'], format: date-time}
         level: {type: string, description: 该行的级别；没有级别的行（如堆栈续行）为从上一条有级别的行继承的级别，无从继承时为空}
         text: {type: string, description: 已脱敏的原始文本，必须按纯文本显示}
     LogPage:
       type: object
-      required: [lines, next_cursor]
+      required: [lines, next_cursor, covered, pos_epoch]
       properties:
-        lines: {type: array, description: 按时间升序, items: {$ref: '#/components/schemas/LogLine'}}
+        lines: {type: array, description: 按位置升序, items: {$ref: '#/components/schemas/LogLine'}}
         next_cursor: {type: [string, 'null'], description: 继续读取更早日志；空表示没有更多}
+        covered: {$ref: '#/components/schemas/LogCoverage'}
+        pos_epoch: {type: string, description: 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变}
     LogChunk:
       type: object
-      required: [lines, dropped]
+      required: [lines, dropped, covered, pos_epoch]
       properties:
         lines: {type: array, items: {$ref: '#/components/schemas/LogLine'}}
-        dropped: {type: integer, description: 因限速丢弃的行数}
+        dropped: {type: integer, description: 限速、传输或缓冲溢出导致的丢行数；不精确时非零代表需要补齐}
+        covered: {$ref: '#/components/schemas/LogCoverage'}
+        pos_epoch: {type: string, description: 位置的比较域；agent 每次启动、索引损坏重建或旧文件插入时改变}
     # ---------- 流量 ----------
     TrafficAmount:
       type: object

@@ -38,13 +38,15 @@ type index struct {
 type file struct {
 	*os.File
 	generation
+	rank    uint64 // in-memory position rank, independent of the persisted ID generation
 	name    string
 	current bool
 	size    int64
 }
 type snapshot struct {
-	epoch string
-	files []*file
+	epoch    string
+	posEpoch string
+	files    []*file
 }
 
 func (s snapshot) close() {
