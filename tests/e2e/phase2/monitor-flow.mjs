@@ -30,7 +30,7 @@ export async function monitorFlow(page) {
   await page.locator('.n-tabs-tab').filter({ hasText: '切换任务与进度' }).click()
   await expect(page.getByText('暂无版本切换任务').first()).toBeVisible()
   await page.goto(url('/backups'))
-  await page.getByRole('button', { name: '立即备份', exact: true }).click()
+  await page.getByRole('button', { name: '立即备份', exact: true }).first().click()
   await page.locator('#create-backup-passphrase').fill('T2-browser-backup-password')
   await page.locator('#create-backup-passphrase-confirm').fill('T2-browser-backup-password')
   const response = page.waitForResponse(r => r.url().endsWith('/api/v1/backups') && r.request().method() === 'POST')
