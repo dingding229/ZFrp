@@ -1,0 +1,66 @@
+# Five independently issued one-time codes; no host network or published port.
+x-agent: &agent
+  image: ${E2E_IMAGE:?}
+  command: [agent]
+  user: '0:0'
+  cpus: 0.1
+  mem_limit: 128m
+  networks: [isolated]
+  environment: &agent-env
+    ZFRP_PANEL_URL: http://panel:8080
+    ZFRP_ALLOW_INSECURE: 'true'
+services:
+  panel:
+    image: ${E2E_IMAGE:?}
+    command: [server]
+    environment:
+      ZFRP_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
+    volumes: [panel-data:/data]
+    networks: [isolated]
+    cpus: 0.5
+    mem_limit: 512m
+  frps1:
+    <<: *agent
+    environment: {<<: *agent-env, ZFRP_ENROLL_CODE: '${E2E_CODE_FRPS1:-}'}
+    volumes: [frps1-data:/var/lib/zfrp-agent]
+  frps2:
+    <<: *agent
+    environment: {<<: *agent-env, ZFRP_ENROLL_CODE: '${E2E_CODE_FRPS2:-}'}
+    volumes: [frps2-data:/var/lib/zfrp-agent]
+  frpc1:
+    <<: *agent
+    environment: {<<: *agent-env, ZFRP_ENROLL_CODE: '${E2E_CODE_FRPC1:-}'}
+    volumes: [frpc1-data:/var/lib/zfrp-agent]
+  frpc2:
+    <<: *agent
+    environment: {<<: *agent-env, ZFRP_ENROLL_CODE: '${E2E_CODE_FRPC2:-}'}
+    volumes: [frpc2-data:/var/lib/zfrp-agent]
+  frpc3:
+    <<: *agent
+    environment: {<<: *agent-env, ZFRP_ENROLL_CODE: '${E2E_CODE_FRPC3:-}'}
+    volumes: [frpc3-data:/var/lib/zfrp-agent]
+  probe:
+    image: python:3.13-alpine
+    working_dir: /tests
+    command: [python, -u, /tests/agents.py, setup]
+    environment:
+      E2E_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
+    volumes:
+      - .:/tests:ro
+      - ${E2E_WORK:?}:/work
+      - frpc1-data:/agent-frpc1:ro
+      - frps1-data:/agent-frps1:ro
+      - panel-data:/data:ro
+    networks: [isolated]
+    cpus: 0.15
+    mem_limit: 128m
+volumes:
+  panel-data:
+  frps1-data:
+  frps2-data:
+  frpc1-data:
+  frpc2-data:
+  frpc3-data:
+networks:
+  isolated:
+    internal: true

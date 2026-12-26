@@ -1,0 +1,12 @@
+services:
+  relay:
+    image: python:3.13-alpine
+    command: [python, -u, /tests/combo_relay.py]
+    volumes: [.:/tests:ro, '${E2E_WORK:?}:/work']
+    networks: [isolated]
+    cpus: 0.1
+    mem_limit: 128m
+  frpc1:
+    environment:
+      ZFRP_PANEL_URL: http://relay:8080
+    depends_on: [relay]

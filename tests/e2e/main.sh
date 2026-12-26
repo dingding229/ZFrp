@@ -3,7 +3,6 @@ set -Eeuo pipefail
 D=(docker compose -f compose.yml)
 # --foreground keeps every descendant in the worker session for cancellation.
 dc() { timeout --foreground --signal=KILL 45s "${D[@]}" "$@"; }
-timeout --foreground --signal=KILL 300s flock -x 9
 TOKEN=$(openssl rand -hex 24) || { echo 'FAIL: token generation' >&2; exit 1; }
 BAD_TOKEN=$(openssl rand -hex 24) || { echo 'FAIL: bad token generation' >&2; exit 1; }
 [[ -n $TOKEN && -n $BAD_TOKEN && $TOKEN != "$BAD_TOKEN" ]] || { echo 'FAIL: invalid random tokens' >&2; exit 1; }

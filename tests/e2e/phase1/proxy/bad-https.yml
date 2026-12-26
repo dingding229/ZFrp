@@ -1,0 +1,12 @@
+services:
+  panel:
+    image: ${E2E_IMAGE:?}
+    environment:
+      ZFRP_PUBLIC_URL: https://panel.invalid
+      ZFRP_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
+    networks: [isolated]
+    cpus: 0.5
+    mem_limit: 256m
+networks:
+  isolated:
+    internal: true
