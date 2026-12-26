@@ -58,14 +58,22 @@ import {
 import {
   buildConfigImportRequest,
   buildPreviewFieldRows,
+  canProceedFromStep1State,
+  canProceedFromStep2State,
+  canProceedFromStep3State,
+  canSubmitImportConfirmState,
   classifyImportConfirmError,
   countBlockingIssues,
   createEmptyImportDraft,
   createPreviewCoordinator,
+  extractStep1ParseIssues,
+  formatIncompleteNodesWarning,
   formatImportIssueMessage,
   formatNonSecretValue,
+  getEffectiveFrpsId,
   groupImportIssues,
   hasUncommittedImportState,
+  invalidateDraftSource,
   ISSUE_GROUP_META,
   ISSUE_GROUP_ORDER,
   MAX_IMPORT_BYTES,
@@ -95,12 +103,15 @@ const router = useRouter()
 const { isMobile } = useViewport()
 
 const draft = reactive(createEmptyImportDraft(props.defaultEntry))
+const drawerSessionId = ref(1)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const fileReadError = ref('')
 
 // 设备与 frps 选项
 const resourcesLoading = ref(false)
-const resourcesError = ref<unknown>(null)
+const nodesError = ref<unknown>(null)
+const frpsError = ref<unknown>(null)
+const nodesIncompleteMessage = ref('')
 const nodes = ref<ImportNodeItem[]>([])
 const frpsList = ref<ImportFrpsItem[]>([])
 
@@ -128,23 +139,40 @@ const confirmRejectedError = ref<unknown>(null)
 const confirmRejectedIssues = ref<ConfigImportIssue[]>([])
 const confirmRejectedFields = ref<Array<{ field: string; message: string }>>([])
 const confirmUncertainMessage = ref('')
+const confirmUncertainLocked = ref(false)
 
-// 关闭确认与结果待确认核对跳转弹窗
+// 关闭确认与结果待确认核对跳转 / 解锁重试弹窗
 const discardConfirmOpen = ref(false)
+const restartConfirmOpen = ref(false)
 const uncertainNavTarget = ref<'frps' | 'devices' | 'tunnels' | null>(null)
 
-const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigImportPreview>({
+interface PreviewTaskParams {
+  req: ConfigImportRequest
+  expectedVersion: number
+  expectedSessionId: number
+}
+
+const previewCoordinator = createPreviewCoordinator<PreviewTaskParams, ConfigImportPreview>({
   delayMs: 250,
-  execute: (req, signal) => previewConfigImport(req, signal),
-  onStart: () => {
+  execute: ({ req }, signal) => previewConfigImport(req, signal),
+  onStart: (_seq, params) => {
+    if (
+      !canProceedAsyncSource(params)
+    ) {
+      return
+    }
     previewLoading.value = true
     previewError.value = null
     previewRejectedIssues.value = []
   },
-  onSuccess: (res) => {
+  onSuccess: (res, _seq, params) => {
+    if (!canProceedAsyncSource(params)) {
+      return
+    }
     previewPending.value = false
     previewRejectedIssues.value = []
     previewData.value = res
+    draft.previewVersion = params.expectedVersion
     if (res.kind === 'frps' && !draft.publicHost) {
       const parsedHost = res.instance?.fields?.public_host
       if (typeof parsedHost === 'string' && parsedHost) {
@@ -152,10 +180,19 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
       }
     }
     if (res.kind === 'frpc' && !draft.frpsId && res.suggested_frps_id) {
-      draft.frpsId = res.suggested_frps_id
+      draft.autoSuggestedFrpsId = res.suggested_frps_id
+    }
+    if (
+      draft.step >= 2 &&
+      (!res.kind || extractStep1ParseIssues(res, []).length > 0)
+    ) {
+      draft.step = 1
     }
   },
-  onError: (err) => {
+  onError: (err, _seq, params) => {
+    if (!canProceedAsyncSource(params)) {
+      return
+    }
     previewPending.value = false
     previewError.value = err
     if (err instanceof ConfigImportRejectedError) {
@@ -167,14 +204,26 @@ const previewCoordinator = createPreviewCoordinator<ConfigImportRequest, ConfigI
     if (is422) {
       // 预览 422（例如 TOML 结构超限）：作废旧预览与条目编辑，保留已填文本并回到第 1 步展示原因
       previewData.value = null
+      draft.previewVersion = null
       draft.itemEdits = {}
+      draft.autoSuggestedFrpsId = null
       draft.step = 1
     }
   },
-  onSettled: () => {
+  onSettled: (_seq, params) => {
+    if (!canProceedAsyncSource(params)) {
+      return
+    }
     previewLoading.value = false
   },
 })
+
+function canProceedAsyncSource(params: { expectedVersion: number; expectedSessionId: number }): boolean {
+  return (
+    params.expectedVersion === draft.sourceVersion &&
+    params.expectedSessionId === drawerSessionId.value
+  )
+}
 
 const FORMAT_OPTIONS: SelectOption[] = [
   { label: '自动识别（推荐）', value: 'auto' },
@@ -203,16 +252,10 @@ const textValidation = computed(() =>
 const groupedIssues = computed(() => groupImportIssues(previewData.value?.issues))
 const blockingIssueCount = computed(() => countBlockingIssues(groupedIssues.value))
 
-// 第 1 步需展示的解析阻断问题（422 issues，或未能识别类型时来自预览诊断的非目标类错误）
-const step1ParseIssues = computed<ConfigImportIssue[]>(() => {
-  if (previewRejectedIssues.value.length > 0) {
-    return previewRejectedIssues.value
-  }
-  if (!previewData.value || previewData.value.kind) {
-    return []
-  }
-  return previewData.value.issues.filter((i) => i.severity === 'error' || i.severity === 'conflict')
-})
+// 第 1 步需展示的解析/语法阻断问题（422 issues，或预览中的语法/解析错误或未识别类型）
+const step1ParseIssues = computed<ConfigImportIssue[]>(() =>
+  extractStep1ParseIssues(previewData.value, previewRejectedIssues.value),
+)
 
 const instanceFieldRows = computed(() =>
   buildPreviewFieldRows(previewData.value?.instance?.fields, previewData.value?.secrets_set),
@@ -290,7 +333,7 @@ const nodeOptions = computed<SelectOption[]>(() => {
 
 const frpsOptions = computed<SelectOption[]>(() => {
   const candidates = previewData.value?.frps_candidates ?? []
-  const suggestedId = previewData.value?.suggested_frps_id ?? null
+  const suggestedId = draft.autoSuggestedFrpsId ?? previewData.value?.suggested_frps_id ?? null
 
   const merged = new Map<string, { id: string; name: string; public_host: string; port: number }>()
   for (const c of candidates) {
@@ -357,41 +400,70 @@ function getEffectiveEntryState(entry: ConfigImportTunnelItem): {
 }
 
 /**
- * 原文变更或第 1 步改格式/类型时，统一作废在途预览并清除旧预览、条目修改与勾选状态。
+ * 源码版本唯一失效入口：所有原文变更、第 1/2 步格式与类型修改、选文件及关闭抽屉都经过此入口。
+ * 清除预览、条目修改、勾选、自动匹配的 frps，并作废在途预览与文件读取结果。
  */
-function invalidatePreviewState() {
+function invalidateSourceVersion() {
+  invalidateDraftSource(draft)
   previewCoordinator.reset()
   previewPending.value = false
   previewLoading.value = false
   previewData.value = null
   previewError.value = null
   previewRejectedIssues.value = []
-  draft.itemEdits = {}
   highlightedLine.value = null
   highlightedField.value = ''
   highlightedEntryIndex.value = null
-  draft.acknowledgedRisk = false
+  confirmRejectedError.value = null
+  confirmRejectedIssues.value = []
+  confirmRejectedFields.value = []
 }
 
 function schedulePreview(immediate = false): Promise<ConfigImportPreview | null> {
-  if (!textValidation.value.ok) return Promise.resolve(null)
+  if (!textValidation.value.ok || draft.fileReading) return Promise.resolve(null)
   previewPending.value = true
   const req = buildConfigImportRequest(draft, previewData.value)
-  return previewCoordinator.schedule(req, { immediate })
+  return previewCoordinator.schedule(
+    {
+      req,
+      expectedVersion: draft.sourceVersion,
+      expectedSessionId: drawerSessionId.value,
+    },
+    { immediate },
+  )
 }
 
 async function loadPanelResources() {
+  const sessionAtStart = drawerSessionId.value
   resourcesLoading.value = true
-  resourcesError.value = null
-  try {
-    const [loadedNodes, loadedFrps] = await Promise.all([listImportNodes(), listImportFrps()])
-    nodes.value = loadedNodes
-    frpsList.value = loadedFrps
-  } catch (err) {
-    resourcesError.value = err
-  } finally {
-    resourcesLoading.value = false
+  nodesError.value = null
+  frpsError.value = null
+  nodesIncompleteMessage.value = ''
+
+  const [nodesOutcome, frpsOutcome] = await Promise.allSettled([
+    listImportNodes(),
+    listImportFrps(),
+  ])
+
+  if (sessionAtStart !== drawerSessionId.value) return
+
+  if (nodesOutcome.status === 'fulfilled') {
+    nodes.value = nodesOutcome.value.items
+    nodesIncompleteMessage.value = formatIncompleteNodesWarning(nodesOutcome.value)
+  } else {
+    nodes.value = []
+    nodesError.value = nodesOutcome.reason
   }
+
+  if (frpsOutcome.status === 'fulfilled') {
+    frpsList.value = frpsOutcome.value
+  } else {
+    // 刷新失败时立即清掉旧缓存选项，防止误选过期服务端
+    frpsList.value = []
+    frpsError.value = frpsOutcome.reason
+  }
+
+  resourcesLoading.value = false
 }
 
 function triggerFilePicker() {
@@ -400,33 +472,49 @@ function triggerFilePicker() {
 
 async function handleFileSelect(event: Event) {
   fileReadError.value = ''
-  invalidatePreviewState()
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+
+  // 立即通过唯一失效入口升版并清除旧状态，避免旧预览或旧读取混用
+  invalidateSourceVersion()
+  const expectedVersion = draft.sourceVersion
+  const expectedSessionId = drawerSessionId.value
+
   if (file.size > MAX_IMPORT_BYTES) {
     fileReadError.value = `文件大小 ${(file.size / 1024).toFixed(1)} KiB 超过 1 MiB 上限`
     return
   }
+
+  draft.fileReading = true
   try {
     const text = await file.text()
+    if (!canProceedAsyncSource({ expectedVersion, expectedSessionId })) {
+      return
+    }
     const check = validateImportConfigText(text, file.size)
     if (!check.ok) {
+      draft.fileReading = false
       fileReadError.value = check.error
       return
     }
     draft.fileName = file.name
     draft.fileSizeBytes = file.size
     draft.rawText = text
+    draft.fileReading = false
   } catch {
+    if (!canProceedAsyncSource({ expectedVersion, expectedSessionId })) {
+      return
+    }
+    draft.fileReading = false
     fileReadError.value = '读取文件文本失败，请确认文件为 UTF-8 纯文本配置'
   }
 }
 
 function handleTextChange(val: string) {
   fileReadError.value = ''
-  invalidatePreviewState()
+  invalidateSourceVersion()
   draft.rawText = val
   if (!val) {
     draft.fileName = ''
@@ -441,7 +529,7 @@ function clearRawInput() {
   draft.fileName = ''
   draft.fileSizeBytes = 0
   fileReadError.value = ''
-  invalidatePreviewState()
+  invalidateSourceVersion()
 }
 
 function updateEntryEdit(
@@ -462,21 +550,23 @@ function updateEntryEdit(
 
 function onFormatChange(val: string) {
   draft.format = val as ConfigImportFormat
-  invalidatePreviewState()
+  invalidateSourceVersion()
 }
 
 function onKindChange(val: string) {
   draft.kind = val as ConfigImportKind
-  invalidatePreviewState()
+  invalidateSourceVersion()
 }
 
 function onStep2FormatChange(val: string) {
   draft.format = val as ConfigImportFormat
+  invalidateSourceVersion()
   void schedulePreview(false)
 }
 
 function onStep2KindChange(val: string) {
   draft.kind = val as ConfigImportKind
+  invalidateSourceVersion()
   void schedulePreview(false)
 }
 
@@ -486,7 +576,9 @@ function onNodeChange(val: string | null) {
 }
 
 function onFrpsChange(val: string | null) {
+  // 手动选择与自动匹配分开记录；主动清空时两者一并清除
   draft.frpsId = val
+  draft.autoSuggestedFrpsId = null
   void schedulePreview(false)
 }
 
@@ -531,7 +623,7 @@ const step2Valid = computed(() => {
   if (resolvedKind.value === 'frps' && !draft.publicHost.trim()) return false
   if (
     resolvedKind.value === 'frpc' &&
-    !draft.frpsId &&
+    !getEffectiveFrpsId(draft) &&
     !previewData.value?.suggested_frps_id
   ) {
     return false
@@ -539,43 +631,75 @@ const step2Valid = computed(() => {
   return true
 })
 
-const canProceedStep2 = computed(
-  () =>
-    step2Valid.value &&
-    Boolean(previewData.value?.kind) &&
-    !previewPending.value &&
-    !previewLoading.value &&
-    !previewError.value,
+const canProceedStep1 = computed(() =>
+  canProceedFromStep1State({
+    textOk: textValidation.value.ok,
+    fileReading: draft.fileReading,
+    previewLoading: previewLoading.value,
+  }),
 )
 
-const canProceedStep3 = computed(() => {
-  if (!previewData.value || previewPending.value || previewLoading.value || previewError.value) {
-    return false
-  }
-  if (!step2Valid.value || hasEntryEditErrors.value || blockingIssueCount.value > 0) {
-    return false
-  }
-  return previewData.value.can_confirm
-})
+const canProceedStep2 = computed(() =>
+  canProceedFromStep2State({
+    sourceVersion: draft.sourceVersion,
+    previewVersion: draft.previewVersion,
+    fileReading: draft.fileReading,
+    step2Valid: step2Valid.value,
+    previewData: previewData.value,
+    previewPending: previewPending.value,
+    previewLoading: previewLoading.value,
+    previewError: previewError.value,
+  }),
+)
 
-const canSubmitConfirm = computed(
-  () =>
-    draft.acknowledgedRisk &&
-    !confirmUncertainMessage.value &&
-    !previewPending.value &&
-    !previewLoading.value &&
-    !previewError.value &&
-    !hasEntryEditErrors.value,
+const canProceedStep3 = computed(() =>
+  canProceedFromStep3State({
+    sourceVersion: draft.sourceVersion,
+    previewVersion: draft.previewVersion,
+    fileReading: draft.fileReading,
+    step2Valid: step2Valid.value,
+    previewData: previewData.value,
+    previewPending: previewPending.value,
+    previewLoading: previewLoading.value,
+    previewError: previewError.value,
+    hasEntryEditErrors: hasEntryEditErrors.value,
+    blockingIssueCount: blockingIssueCount.value,
+  }),
+)
+
+const canSubmitConfirm = computed(() =>
+  canSubmitImportConfirmState({
+    sourceVersion: draft.sourceVersion,
+    previewVersion: draft.previewVersion,
+    fileReading: draft.fileReading,
+    confirming: confirming.value,
+    confirmUncertainLocked: confirmUncertainLocked.value,
+    step2Valid: step2Valid.value,
+    previewData: previewData.value,
+    previewPending: previewPending.value,
+    previewLoading: previewLoading.value,
+    previewError: previewError.value,
+    hasEntryEditErrors: hasEntryEditErrors.value,
+    blockingIssueCount: blockingIssueCount.value,
+    acknowledgedRisk: draft.acknowledgedRisk,
+  }),
 )
 
 async function goNextFromStep1() {
-  if (!textValidation.value.ok) {
-    fileReadError.value = textValidation.value.error
+  if (!canProceedStep1.value) {
+    if (!textValidation.value.ok) {
+      fileReadError.value = textValidation.value.error
+    }
     return
   }
+  const versionAtClick = draft.sourceVersion
+  const sessionAtClick = drawerSessionId.value
   const res = await schedulePreview(true)
+  if (!canProceedAsyncSource({ expectedVersion: versionAtClick, expectedSessionId: sessionAtClick })) {
+    return
+  }
   // 第 1 步遇到语法/解析错误或未能识别配置类型时停留在第 1 步直接展示原因
-  if (!res || !res.kind) {
+  if (!res || !res.kind || extractStep1ParseIssues(res, previewRejectedIssues.value).length > 0) {
     return
   }
   draft.step = 2
@@ -591,17 +715,18 @@ function goNextFromStep3() {
   confirmRejectedError.value = null
   confirmRejectedIssues.value = []
   confirmRejectedFields.value = []
-  confirmUncertainMessage.value = ''
+  // 若结果已处于待确认锁定状态，返回后再次进入第 4 步绝不能清除锁定
   draft.step = 4
 }
 
 async function submitConfirm() {
   if (!canSubmitConfirm.value || confirming.value || !draft.nodeId) return
+  const versionAtSubmit = draft.sourceVersion
+  const sessionAtSubmit = drawerSessionId.value
   confirming.value = true
   confirmRejectedError.value = null
   confirmRejectedIssues.value = []
   confirmRejectedFields.value = []
-  confirmUncertainMessage.value = ''
 
   const req = buildConfigImportRequest(draft, previewData.value, { requireTunnelsArray: true })
   const payload = {
@@ -613,10 +738,15 @@ async function submitConfirm() {
 
   try {
     const result = await confirmConfigImport(payload)
+    if (
+      !canProceedAsyncSource({ expectedVersion: versionAtSubmit, expectedSessionId: sessionAtSubmit })
+    ) {
+      return
+    }
     confirmResult.value = result
     confirmResolvedKind.value = kindBeforeReset
     completedSkippedSummary.value = skippedBeforeReset
-    // 导入完成后立即清空配置原文与口令状态
+    // 仅在 201 且结构完整、desired_state === stopped 时才进入完成页并清空敏感原文
     draft.rawText = ''
     draft.fileName = ''
     draft.fileSizeBytes = 0
@@ -624,8 +754,12 @@ async function submitConfirm() {
     draft.step = 5
     emit('imported', result)
   } catch (err) {
+    if (sessionAtSubmit !== drawerSessionId.value) {
+      return
+    }
     const classified = classifyImportConfirmError(err)
     if (classified.kind === 'uncertain') {
+      confirmUncertainLocked.value = true
       confirmUncertainMessage.value = classified.message
     } else {
       confirmRejectedError.value = err
@@ -637,8 +771,17 @@ async function submitConfirm() {
   }
 }
 
+function confirmRestartAfterUncertainVerification() {
+  restartConfirmOpen.value = false
+  confirmUncertainLocked.value = false
+  confirmUncertainMessage.value = ''
+  invalidateSourceVersion()
+  draft.step = 1
+}
+
 function clearSecrets() {
-  invalidatePreviewState()
+  drawerSessionId.value += 1
+  invalidateSourceVersion()
   Object.assign(draft, createEmptyImportDraft(props.defaultEntry))
   fileReadError.value = ''
   confirming.value = false
@@ -648,7 +791,9 @@ function clearSecrets() {
   confirmRejectedIssues.value = []
   confirmRejectedFields.value = []
   confirmUncertainMessage.value = ''
+  confirmUncertainLocked.value = false
   discardConfirmOpen.value = false
+  restartConfirmOpen.value = false
   uncertainNavTarget.value = null
 }
 
@@ -744,6 +889,8 @@ watch(
     if (open) {
       draft.entry = props.defaultEntry
       void loadPanelResources()
+    } else {
+      clearSecrets()
     }
   },
 )
@@ -797,6 +944,24 @@ defineExpose({
           <NStep title="确认导入" description="停进程说明与确认" />
           <NStep title="导入完成" description="跳转实例与隧道" />
         </NSteps>
+
+        <NAlert
+          v-if="confirmUncertainLocked && draft.step < 4"
+          type="warning"
+          title="上次确认结果待确认：已锁定重复提交"
+        >
+          <p class="confirm-alert-text">
+            {{ confirmUncertainMessage }} 返回、修改选项或切换步骤不会解锁提交。
+          </p>
+          <NSpace wrap>
+            <NButton size="small" type="primary" @click="draft.step = 4">
+              前往核对列表
+            </NButton>
+            <NButton size="small" secondary @click="restartConfirmOpen = true">
+              已核对，没有创建
+            </NButton>
+          </NSpace>
+        </NAlert>
 
         <!-- Step 1: 粘贴文本或选择文件 -->
         <section v-if="draft.step === 1" class="import-step-section">
@@ -867,12 +1032,18 @@ defineExpose({
             />
           </div>
 
+          <NAlert v-if="draft.fileReading" type="info">
+            正在读取所选配置文件内容，读取完成前暂不可继续下一步…
+          </NAlert>
+
           <NAlert v-if="fileReadError" type="error">{{ fileReadError }}</NAlert>
 
           <ErrorAlert
             v-if="previewError && step1ParseIssues.length === 0"
             :error="previewError"
             title="配置内容未能通过预扫描"
+            retryable
+            @retry="() => void goNextFromStep1()"
           />
 
           <NAlert
@@ -893,8 +1064,8 @@ defineExpose({
             <NButton @click="handleDrawerUpdateShow(false)">取消</NButton>
             <NButton
               type="primary"
-              :loading="previewLoading"
-              :disabled="!textValidation.ok || previewLoading"
+              :loading="draft.fileReading || previewLoading"
+              :disabled="!canProceedStep1"
               @click="goNextFromStep1"
             >
               下一步：选择目标设备
@@ -907,8 +1078,13 @@ defineExpose({
 
         <!-- Step 2: 选择设备与对接目标 -->
         <section v-else-if="draft.step === 2" class="import-step-section">
-          <ErrorAlert :error="resourcesError" retryable @retry="loadPanelResources" />
-          <ErrorAlert :error="previewError" />
+          <ErrorAlert v-if="nodesError" :error="nodesError" retryable @retry="loadPanelResources" />
+          <ErrorAlert v-if="frpsError" :error="frpsError" retryable @retry="loadPanelResources" />
+          <NAlert v-if="nodesIncompleteMessage" type="warning" title="设备列表未完整加载">
+            <p class="confirm-alert-text">{{ nodesIncompleteMessage }}</p>
+            <NButton size="small" secondary @click="loadPanelResources">重试加载设备</NButton>
+          </NAlert>
+          <ErrorAlert :error="previewError" retryable @retry="() => void schedulePreview(true)" />
 
           <NAlert v-if="previewData?.kind" type="info">
             已识别为
@@ -1009,13 +1185,15 @@ defineExpose({
                 path="frpsId"
                 :label-props="{ for: 'import-frps-select' }"
                 :feedback="
-                  frpsList.length === 0 && (previewData?.frps_candidates?.length ?? 0) === 0
-                    ? '当前面板尚无可选 frps，请先在“服务端”页面创建或导入 frps'
-                    : '优先选择带有【推荐】或【候选匹配】标识的 frps 实例'
+                  frpsError
+                    ? 'frps 列表加载失败，已清空旧选项，请重试后再选择'
+                    : frpsList.length === 0 && (previewData?.frps_candidates?.length ?? 0) === 0
+                      ? '当前面板尚无可选 frps，请先在“服务端”页面创建或导入 frps'
+                      : '优先选择带有【推荐】或【候选匹配】标识的 frps 实例'
                 "
               >
                 <NSelect
-                  :value="draft.frpsId"
+                  :value="getEffectiveFrpsId(draft)"
                   filterable
                   clearable
                   :options="frpsOptions"
@@ -1420,9 +1598,9 @@ defineExpose({
             </ul>
           </NAlert>
 
-          <!-- 结果不明：不自动重试，提示先核对，离开确认前保留全部输入 -->
+          <!-- 结果不明：锁定提交，只提供去列表核对与用户明确确认“已核对，没有创建”后的重新开始入口 -->
           <NAlert
-            v-if="confirmUncertainMessage"
+            v-if="confirmUncertainLocked"
             type="warning"
             title="导入结果待确认（请先到列表核对，不要直接重试）"
           >
@@ -1439,6 +1617,9 @@ defineExpose({
               </NButton>
               <NButton size="small" secondary @click="requestUncertainListNav('tunnels')">
                 前往隧道列表核对
+              </NButton>
+              <NButton size="small" warning secondary @click="restartConfirmOpen = true">
+                已核对，没有创建
               </NButton>
             </NSpace>
           </NAlert>
@@ -1480,7 +1661,7 @@ defineExpose({
             </NAlert>
           </template>
 
-          <NCheckbox v-model:checked="draft.acknowledgedRisk">
+          <NCheckbox v-model:checked="draft.acknowledgedRisk" :disabled="confirmUncertainLocked">
             我已确认：导入后实例为停止状态，需先停掉设备上原有 frp 进程再于面板启动
           </NCheckbox>
 
@@ -1599,6 +1780,15 @@ defineExpose({
       </NSpace>
     </template>
   </ConfirmDialog>
+
+  <ConfirmDialog
+    v-model:show="restartConfirmOpen"
+    title="确认已核对且面板未创建本次实例？"
+    description="只有在前往面板列表核对并确认没有生成本次实例后，才可解锁并重新开始导入；否则可能造成重复创建或冲突。"
+    confirm-text="已核对没有创建，重新开始"
+    cancel-text="继续核对"
+    @confirm="confirmRestartAfterUncertainVerification"
+  />
 </template>
 
 <style scoped>

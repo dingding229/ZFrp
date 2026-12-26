@@ -1,6 +1,25 @@
 import type { Schemas } from '@/api/client'
 
 export const MAX_IMPORT_BYTES = 1024 * 1024
+export const IMPORT_LIST_PREVIEW_TIMEOUT_MS = 30_000
+export const IMPORT_CONFIRM_TIMEOUT_MS = 60_000
+export const IMPORT_NODES_PAGE_SIZE = 100
+export const IMPORT_NODES_MAX_PAGES = 1000
+
+export const STEP1_PARSE_ERROR_CODES = new Set([
+  'invalid_format',
+  'invalid_syntax',
+  'duplicate_field',
+  'template_unsupported',
+  'yaml_alias_unsupported',
+  'complexity_limit',
+  'entry_limit',
+  'toml_structure_limit',
+  'ambiguous_kind',
+  'invalid_kind',
+  'kind_required',
+  'issue_limit',
+])
 
 export type ImportIssueGroupKey =
   | 'must_fix'
@@ -141,6 +160,9 @@ export interface ImportItemEdit {
 }
 
 export interface ImportDraftState {
+  sourceVersion: number
+  previewVersion: number | null
+  fileReading: boolean
   step: number
   entry: 'devices' | 'frps'
   rawText: string
@@ -151,10 +173,118 @@ export interface ImportDraftState {
   nodeId: string | null
   publicHost: string
   frpsId: string | null
+  autoSuggestedFrpsId: string | null
   instanceName: string
   bindPort: number | null
   itemEdits: Record<number, ImportItemEdit>
   acknowledgedRisk: boolean
+}
+
+export function invalidateDraftSource(draft: ImportDraftState): number {
+  draft.sourceVersion += 1
+  draft.previewVersion = null
+  draft.fileReading = false
+  draft.itemEdits = {}
+  draft.autoSuggestedFrpsId = null
+  draft.acknowledgedRisk = false
+  return draft.sourceVersion
+}
+
+export function canAcceptAsyncSourceResult(
+  expected: { version: number; sessionId: number },
+  current: { version: number; sessionId: number },
+): boolean {
+  return expected.version === current.version && expected.sessionId === current.sessionId
+}
+
+export function getEffectiveFrpsId(
+  draft: Pick<ImportDraftState, 'frpsId' | 'autoSuggestedFrpsId'>,
+): string | null {
+  return draft.frpsId || draft.autoSuggestedFrpsId || null
+}
+
+export function extractStep1ParseIssues(
+  previewData: Schemas['ConfigImportPreview'] | null | undefined,
+  rejectedIssues: readonly Schemas['ConfigImportIssue'][] = [],
+): Schemas['ConfigImportIssue'][] {
+  if (rejectedIssues.length > 0) {
+    return [...rejectedIssues]
+  }
+  if (!previewData || !Array.isArray(previewData.issues)) {
+    return []
+  }
+  const blocking = previewData.issues.filter(
+    (issue) => issue.severity === 'error' || issue.severity === 'conflict',
+  )
+  if (!previewData.kind) {
+    return blocking
+  }
+  return blocking.filter((issue) => STEP1_PARSE_ERROR_CODES.has(issue.code))
+}
+
+export function canProceedFromStep1State(state: {
+  textOk: boolean
+  fileReading: boolean
+  previewLoading: boolean
+}): boolean {
+  return state.textOk && !state.fileReading && !state.previewLoading
+}
+
+export function canProceedFromStep2State(state: {
+  sourceVersion: number
+  previewVersion: number | null
+  fileReading: boolean
+  step2Valid: boolean
+  previewData: Schemas['ConfigImportPreview'] | null | undefined
+  previewPending: boolean
+  previewLoading: boolean
+  previewError: unknown
+}): boolean {
+  if (state.fileReading || state.previewPending || state.previewLoading || state.previewError) {
+    return false
+  }
+  if (!state.step2Valid || !state.previewData || !state.previewData.kind) {
+    return false
+  }
+  return state.previewVersion === state.sourceVersion
+}
+
+export function canProceedFromStep3State(state: {
+  sourceVersion: number
+  previewVersion: number | null
+  fileReading: boolean
+  step2Valid: boolean
+  previewData: Schemas['ConfigImportPreview'] | null | undefined
+  previewPending: boolean
+  previewLoading: boolean
+  previewError: unknown
+  hasEntryEditErrors: boolean
+  blockingIssueCount: number
+}): boolean {
+  if (!canProceedFromStep2State(state)) return false
+  if (state.hasEntryEditErrors || state.blockingIssueCount > 0) return false
+  return state.previewData?.can_confirm === true
+}
+
+export function canSubmitImportConfirmState(state: {
+  sourceVersion: number
+  previewVersion: number | null
+  fileReading: boolean
+  confirming: boolean
+  confirmUncertainLocked: boolean
+  step2Valid: boolean
+  previewData: Schemas['ConfigImportPreview'] | null | undefined
+  previewPending: boolean
+  previewLoading: boolean
+  previewError: unknown
+  hasEntryEditErrors: boolean
+  blockingIssueCount: number
+  acknowledgedRisk: boolean
+}): boolean {
+  if (state.confirming || state.confirmUncertainLocked || !state.acknowledgedRisk) {
+    return false
+  }
+  return canProceedFromStep3State(state)
 }
 
 export function getUtf8ByteSize(text: string): number {
@@ -463,8 +593,9 @@ export function buildConfigImportRequest(
       req.bind_port = draft.bindPort
     }
   } else {
-    if (draft.frpsId) {
-      req.frps_id = draft.frpsId
+    const effectiveFrpsId = getEffectiveFrpsId(draft)
+    if (effectiveFrpsId) {
+      req.frps_id = effectiveFrpsId
     }
     if (previewData && Array.isArray(previewData.tunnels)) {
       const selectedList: NonNullable<Schemas['ConfigImportRequest']['tunnels']> = []
@@ -621,9 +752,165 @@ export function createPreviewCoordinator<TParams, TResult>(options: {
 }
 
 /**
+ * 校验预览响应结构完整性，防止非契约 2xx 被误用。
+ */
+export function validateConfigImportPreviewResponse(
+  status: number,
+  data: unknown,
+): Schemas['ConfigImportPreview'] {
+  const obj = data && typeof data === 'object' && !Array.isArray(data)
+    ? (data as Record<string, unknown>)
+    : null
+  if (
+    status !== 200 ||
+    !obj ||
+    !Array.isArray(obj.tunnels) ||
+    !Array.isArray(obj.issues) ||
+    typeof obj.can_confirm !== 'boolean'
+  ) {
+    const err = new Error('预览返回了无效响应结构，请重试') as Error & {
+      status: number
+      code: string
+    }
+    err.status = status
+    err.code = 'invalid_response'
+    throw err
+  }
+  return data as Schemas['ConfigImportPreview']
+}
+
+/**
+ * 严格校验导入确认响应：仅 HTTP 201、结构完整且 desired_state === 'stopped' 才算成功。
+ */
+export function validateConfigImportCreatedResponse(
+  status: number,
+  data: unknown,
+): Schemas['ConfigImportCreated'] {
+  const obj = data && typeof data === 'object' && !Array.isArray(data)
+    ? (data as Record<string, unknown>)
+    : null
+  const valid =
+    status === 201 &&
+    obj !== null &&
+    typeof obj.instance_id === 'string' &&
+    obj.instance_id.trim().length > 0 &&
+    Array.isArray(obj.tunnel_ids) &&
+    obj.tunnel_ids.every((id) => typeof id === 'string') &&
+    Array.isArray(obj.visitor_ids) &&
+    obj.visitor_ids.every((id) => typeof id === 'string') &&
+    obj.desired_state === 'stopped'
+
+  if (!valid) {
+    const err = new Error(
+      '服务器返回了无效或不完整的导入确认响应（非 201 stopped 契约结构），无法确认是否已创建，请先到列表核对。',
+    ) as Error & { status: number; code: string }
+    err.status = status
+    err.code = 'invalid_response'
+    throw err
+  }
+  return data as Schemas['ConfigImportCreated']
+}
+
+export type NodesIncompleteReason =
+  | 'early_empty_page'
+  | 'early_short_page'
+  | 'page_limit_reached'
+  | null
+
+export interface PaginatedNodesResult<T> {
+  items: T[]
+  total: number
+  loadedCount: number
+  incompleteReason: NodesIncompleteReason
+}
+
+/**
+ * 按 total 逐页拉取全部设备，遇到提前空页、短页或安全页数上限时明确标记未完整加载。
+ */
+export async function fetchAllPaginatedNodes<T>(
+  fetchPage: (page: number, pageSize: number) => Promise<{ items: T[]; total: number }>,
+  options: { pageSize?: number; maxPages?: number } = {},
+): Promise<PaginatedNodesResult<T>> {
+  const pageSize = options.pageSize ?? IMPORT_NODES_PAGE_SIZE
+  const maxPages = options.maxPages ?? IMPORT_NODES_MAX_PAGES
+  const allItems: T[] = []
+  let loadedCount = 0
+  let latestTotal = 0
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const res = await fetchPage(page, pageSize)
+    if (
+      !res ||
+      typeof res !== 'object' ||
+      !Array.isArray(res.items) ||
+      typeof res.total !== 'number' ||
+      !Number.isFinite(res.total) ||
+      res.total < 0
+    ) {
+      const err = new Error('设备列表响应格式无效，请重试') as Error & {
+        status: number
+        code: string
+      }
+      err.status = 200
+      err.code = 'invalid_response'
+      throw err
+    }
+
+    latestTotal = res.total
+    allItems.push(...res.items)
+    loadedCount += res.items.length
+
+    if (loadedCount >= latestTotal) {
+      return {
+        items: allItems,
+        total: latestTotal,
+        loadedCount,
+        incompleteReason: null,
+      }
+    }
+    if (res.items.length === 0) {
+      return {
+        items: allItems,
+        total: latestTotal,
+        loadedCount,
+        incompleteReason: 'early_empty_page',
+      }
+    }
+    if (res.items.length < pageSize) {
+      return {
+        items: allItems,
+        total: latestTotal,
+        loadedCount,
+        incompleteReason: 'early_short_page',
+      }
+    }
+  }
+
+  return {
+    items: allItems,
+    total: latestTotal,
+    loadedCount,
+    incompleteReason: 'page_limit_reached',
+  }
+}
+
+export function formatIncompleteNodesWarning(
+  result: Pick<PaginatedNodesResult<unknown>, 'loadedCount' | 'total' | 'incompleteReason'>,
+): string {
+  if (!result.incompleteReason) return ''
+  const reasonLabel =
+    result.incompleteReason === 'early_empty_page'
+      ? '分页提前返回空页'
+      : result.incompleteReason === 'early_short_page'
+        ? '分页提前结束且数量不足总数'
+        : '超出单次分页加载上限'
+  return `设备列表未加载完整（已加载 ${result.loadedCount} / 共 ${result.total} 台，${reasonLabel}），列表可能缺失部分设备，请点击重试。`
+}
+
+/**
  * 区分提交确认失败原因：
- * - rejected: ZFrp 返回了明确的业务拒绝/冲突/校验错误（含 issues / fields，保留全部输入并逐条展示）
- * - uncertain: 网络中断、超时或代理 502/503/504/408 非结构化响应（不自动重试，先到列表核对）
+ * - rejected: 后端明确拒绝的 409 / 413 / 422 等结构化业务错误（明确未创建，保留全部输入）
+ * - uncertain: 非 201 的 2xx、响应结构不完整、网络中断、超时、任意 5xx 或非 ZFrp 代理响应（不自动重试，先核对）
  */
 export function classifyImportConfirmError(err: unknown): {
   kind: 'rejected' | 'uncertain'
@@ -654,37 +941,41 @@ export function classifyImportConfirmError(err: unknown): {
     ? (obj.fields as Array<{ field: string; message: string }>)
     : []
 
-  if (status === 0 || status === 408 || status === 502 || status === 503 || status === 504) {
-    if (status === 503 && code && code !== 'invalid_response') {
-      return {
-        kind: 'rejected',
-        message: message || '导入服务暂不可用，本次未创建实例。',
-        issues,
-        fields,
-      }
-    }
+  if (
+    status === 0 ||
+    (status >= 200 && status < 300) ||
+    status === 408 ||
+    (status >= 500 && status <= 599) ||
+    code === 'invalid_response'
+  ) {
     return {
       kind: 'uncertain',
       message:
-        message ||
-        '请求未收到可验证的完成响应（可能因网络中断、超时或反向代理拦截），请勿直接重试，先前往列表核对是否已创建。',
+        code === 'invalid_response'
+          ? message ||
+            '收到非 ZFrp 格式或不完整的完成响应（可能为反向代理返回或异常响应），无法确认导入是否执行，请先前往列表核对。'
+          : message ||
+            '请求未收到可验证的完成响应（可能因网络中断、请求超时或服务端/代理异常），请勿直接重试，先前往列表核对是否已创建。',
       issues: [],
       fields: [],
     }
   }
 
-  if (code === 'invalid_response') {
+  if (status === 413) {
     return {
-      kind: 'uncertain',
-      message: '收到非 ZFrp 格式的响应（可能为反向代理返回），无法确认导入是否执行，请先前往列表核对。',
-      issues: [],
-      fields: [],
+      kind: 'rejected',
+      message:
+        message && message !== '请求失败（HTTP 413）'
+          ? `${message}（本次未创建，请精简配置内容至 1 MiB 以内后重试）`
+          : '配置内容超出服务端大小限制（1 MiB），本次未创建实例，请删减内容后重试。',
+      issues,
+      fields,
     }
   }
 
   return {
     kind: 'rejected',
-    message: message || `导入失败（HTTP ${status}）`,
+    message: message || `导入未创建（HTTP ${status}）`,
     issues,
     fields,
   }
@@ -692,6 +983,9 @@ export function classifyImportConfirmError(err: unknown): {
 
 export function createEmptyImportDraft(defaultEntry: 'devices' | 'frps' = 'devices'): ImportDraftState {
   return {
+    sourceVersion: 0,
+    previewVersion: null,
+    fileReading: false,
     step: 1,
     entry: defaultEntry,
     rawText: '',
@@ -702,6 +996,7 @@ export function createEmptyImportDraft(defaultEntry: 'devices' | 'frps' = 'devic
     nodeId: null,
     publicHost: '',
     frpsId: null,
+    autoSuggestedFrpsId: null,
     instanceName: '',
     bindPort: null,
     itemEdits: {},
@@ -714,6 +1009,7 @@ export function createEmptyImportDraft(defaultEntry: 'devices' | 'frps' = 'devic
  */
 export function hasUncommittedImportState(draft: ImportDraftState | null | undefined): boolean {
   if (!draft || draft.step >= 5) return false
+  if (draft.fileReading) return true
   if (String(draft.rawText || '').trim().length > 0) return true
   if (String(draft.fileName || '').trim().length > 0) return true
   if (String(draft.publicHost || '').trim().length > 0) return true

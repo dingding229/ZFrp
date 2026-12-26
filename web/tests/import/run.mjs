@@ -55,6 +55,9 @@ function createMockServer() {
     previewDelayByNode: {},
     previewForce422: false,
     previewForce500: false,
+    previewForceHang: false,
+    nodesForceShortPage: false,
+    frpsForce500: false,
     confirmMode: 'ok',
     confirmPayloads: [],
     nodeRequests: [],
@@ -158,6 +161,14 @@ function createMockServer() {
         })
       }
       const start = (pageRaw - 1) * sizeRaw
+      if (state.nodesForceShortPage && pageRaw === 1) {
+        return json(res, 200, {
+          items: state.nodes.slice(0, 50),
+          page: pageRaw,
+          page_size: sizeRaw,
+          total: state.nodes.length,
+        })
+      }
       return json(res, 200, {
         items: state.nodes.slice(start, start + sizeRaw),
         page: pageRaw,
@@ -166,6 +177,11 @@ function createMockServer() {
       })
     }
     if (pathname === '/api/v1/frps' && req.method === 'GET') {
+      if (state.frpsForce500) {
+        return json(res, 500, {
+          error: { code: 'internal_error', message: '模拟 frps 列表刷新失败', request_id: `req_frps_500_${Date.now()}` },
+        })
+      }
       return json(res, 200, { items: state.frpsList })
     }
     if (
@@ -185,6 +201,9 @@ function createMockServer() {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         state.previewCalls.push(body)
 
+        if (state.previewForceHang) {
+          return
+        }
         if (state.previewForce500) {
           return json(res, 500, {
             error: { code: 'internal_error', message: '模拟预览服务故障', request_id: `req_500_${Date.now()}`, fields: [] },
@@ -209,6 +228,15 @@ function createMockServer() {
         }
 
         const content = String(body.content || '')
+        if (content.includes('invalid_syntax_with_kind')) {
+          return json(res, 200, {
+            kind: 'frpc',
+            format: 'toml',
+            tunnels: [],
+            issues: [{ severity: 'error', code: 'invalid_syntax', message: '第 2 行存在语法错误（带 kind 预览也应留在第 1 步）', line: 2 }],
+            can_confirm: false,
+          })
+        }
         if (content.includes('invalid_syntax_unrecognized')) {
           return json(res, 200, {
             format: 'toml',
@@ -232,18 +260,19 @@ function createMockServer() {
         const isConfigB = content.includes('new-x')
 
         if (isConfigA) {
-          const t0 = submittedTunnels ? submittedTunnels.find((t) => t.index === 0) : { index: 0, name: 'ssh-old', remote_port: 6011 }
-          const t1 = submittedTunnels ? submittedTunnels.find((t) => t.index === 1) : { index: 1, name: 'web-old', remote_port: 6012 }
+          const isIniOverride = body.format === 'ini'
+          const t0 = submittedTunnels ? submittedTunnels.find((t) => t.index === 0) : { index: 0, name: isIniOverride ? 'ssh-ini' : 'ssh-old', remote_port: 6011 }
+          const t1 = submittedTunnels ? submittedTunnels.find((t) => t.index === 1) : { index: 1, name: isIniOverride ? 'web-ini' : 'web-old', remote_port: 6012 }
           return json(res, 200, {
             kind: 'frpc',
-            format: 'toml',
+            format: isIniOverride ? 'ini' : 'toml',
             instance: { fields: { name: body.name || 'inst-A', transport_protocol: 'tcp' } },
             tunnels: [
-              { index: 0, kind: 'proxy', fields: { name: t0?.name ?? 'ssh-old', type: 'tcp', local_ip: '127.0.0.1', local_port: 2001, remote_port: t0?.remote_port ?? 6011 }, importable: true },
-              { index: 1, kind: 'proxy', fields: { name: t1?.name ?? 'web-old', type: 'tcp', local_ip: '127.0.0.1', local_port: 2002, remote_port: t1?.remote_port ?? 6012 }, importable: true },
+              { index: 0, kind: 'proxy', fields: { name: t0?.name ?? (isIniOverride ? 'ssh-ini' : 'ssh-old'), type: 'tcp', local_ip: '127.0.0.1', local_port: 2001, remote_port: t0?.remote_port ?? 6011 }, importable: true },
+              { index: 1, kind: 'proxy', fields: { name: t1?.name ?? (isIniOverride ? 'web-ini' : 'web-old'), type: 'tcp', local_ip: '127.0.0.1', local_port: 2002, remote_port: t1?.remote_port ?? 6012 }, importable: true },
             ],
-            frps_candidates: [{ id: 'frps_rec', name: 'hk-main-frps', public_host: 'hk.example.com', port: 7000 }],
-            suggested_frps_id: 'frps_rec',
+            frps_candidates: [{ id: isIniOverride ? 'frps_newly_added' : 'frps_rec', name: isIniOverride ? 'fresh-sh-frps' : 'hk-main-frps', public_host: isIniOverride ? 'sh.example.com' : 'hk.example.com', port: isIniOverride ? 7100 : 7000 }],
+            suggested_frps_id: isIniOverride ? 'frps_newly_added' : 'frps_rec',
             issues: [],
             can_confirm: true,
           })
@@ -369,6 +398,18 @@ function createMockServer() {
             },
           })
         }
+        if (state.confirmMode === 'hang') {
+          return
+        }
+        if (state.confirmMode === 'malformed_200_error') {
+          return json(res, 200, {
+            error: {
+              code: 'unexpected_200',
+              message: '非契约 200 错误响应',
+              request_id: `req_200_err_${Date.now()}`,
+            },
+          })
+        }
         if (state.confirmMode === 'proxy_502') {
           res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' })
           return res.end('<html><body>502 Bad Gateway</body></html>')
@@ -474,11 +515,16 @@ async function main() {
     assert.equal(await page.locator('#import-raw-textarea').inputValue(), secretConfigToml)
     state.previewForce422 = false
 
-    // 2B) 第 1 步未能识别类型时直接留在第 1 步显示错误，不进入第 2 步
+    // 2B) 第 1 步遇到未能识别类型或“带 kind 但含语法错误”时，都必须留在第 1 步展示错误
     await page.locator('#import-raw-textarea').fill('invalid_syntax_unrecognized = true')
     await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
     await page.getByText('配置存在语法错误，未能识别配置类型').waitFor()
     assert.equal(await page.locator('#import-raw-textarea').count(), 1, 'must remain on step 1 on syntax error')
+
+    await page.locator('#import-raw-textarea').fill('invalid_syntax_with_kind = true')
+    await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await page.getByText('第 2 行存在语法错误（带 kind 预览也应留在第 1 步）').waitFor()
+    assert.equal(await page.locator('#import-raw-textarea').count(), 1, 'must remain on step 1 when preview has syntax error even with kind')
 
     // 2C) 校验 YAML、INI、TOML 三种格式在界面及定位中均不露出明文密钥
     for (const [cfg, plainSecrets] of [
@@ -551,19 +597,72 @@ async function main() {
     await page.getByText(/该设备已连接所选 frps 服务端/).waitFor()
     await page.getByText('附加提醒与忽略项').waitFor()
 
-    // 建议 9：结果不明时点击前往核对，先弹确认并能取消保留输入
-    state.confirmMode = 'proxy_502'
+    // 2D) HTTP 200 + 非契约错误结构：按结果不明处理，不抛控制台异常，不提前清空输入
+    state.confirmMode = 'malformed_200_error'
     await page.getByRole('button', { name: '确认并执行导入' }).click()
     await page.getByText('导入结果待确认（请先到列表核对，不要直接重试）').waitFor()
     assert.equal(await page.getByRole('button', { name: '确认并执行导入' }).isDisabled(), true)
+    assert.equal(await page.getByText('配置导入完成').count(), 0)
+    await page.getByRole('button', { name: '已核对，没有创建' }).click()
+    await page.getByRole('button', { name: '已核对没有创建，重新开始' }).click()
+    assert.equal(await page.locator('#import-raw-textarea').inputValue(), secretConfigToml, 'inputs must remain preserved after uncertain 200 error')
+
+    // 重新快速走到第 4 步，再测试 502 结果不明：返回/前进/切换不能解锁，只有明确“已核对，没有创建”可重新开始
+    await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
+      return Boolean(b && !b.disabled)
+    })
+    await page.getByRole('button', { name: /下一步：查看预览明细/ }).click()
+    await page.locator('#tunnel-name-0').fill('ssh-custom')
+    await page.locator('#tunnel-port-0').fill('')
+    await page.locator('#tunnel-port-0').press('Enter')
+    await page.waitForFunction(() => !document.body.textContent?.includes('远程端口 6022 已被占用'))
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：确认导入'))
+      return Boolean(b && !b.disabled)
+    })
+    await page.getByRole('button', { name: /下一步：确认导入/ }).click()
+    await page.getByText('我已确认：导入后实例为停止状态').click()
+
+    state.confirmMode = 'proxy_502'
+    const postsBefore502 = state.confirmPayloads.length
+    await page.getByRole('button', { name: '确认并执行导入' }).click()
+    await page.getByText('导入结果待确认（请先到列表核对，不要直接重试）').waitFor()
+    assert.equal(state.confirmPayloads.length, postsBefore502 + 1)
+    assert.equal(await page.getByRole('button', { name: '确认并执行导入' }).isDisabled(), true)
+
+    // 离开核对确认提示可取消并保留当前输入
     await page.getByRole('button', { name: '前往隧道列表核对' }).click()
     await page.getByText('结果待确认：离开前请确认是否保留当前输入').waitFor()
     await page.getByRole('button', { name: '保留输入并留在当前页' }).click()
-    assert.equal(await page.getByRole('button', { name: '返回预览调整' }).count(), 1)
 
-    // 返回预览提交成功，并断言 remote_port: 0 且无明文密钥在存储中
+    // 关键验证：返回预览调整 -> 返回上一步 -> 再前进到第 4 步，提交按钮仍必须保持锁定，绝不会发送第二次 POST
     await page.getByRole('button', { name: '返回预览调整' }).click()
     await page.getByRole('button', { name: /下一步：确认导入/ }).click()
+    await page.getByText('导入结果待确认（请先到列表核对，不要直接重试）').waitFor()
+    assert.equal(await page.getByRole('button', { name: '确认并执行导入' }).isDisabled(), true, 'returning to step 3 and advancing to step 4 must NOT unlock submit after 502')
+    assert.equal(state.confirmPayloads.length, postsBefore502 + 1)
+
+    // 点击“已核对，没有创建”明确解锁后，重新走完流程并验证 remote_port: 0
+    await page.getByRole('button', { name: '已核对，没有创建' }).click()
+    await page.getByRole('button', { name: '已核对没有创建，重新开始' }).click()
+    await page.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
+      return Boolean(b && !b.disabled)
+    })
+    await page.getByRole('button', { name: /下一步：查看预览明细/ }).click()
+    await page.locator('#tunnel-name-0').fill('ssh-custom')
+    await page.locator('#tunnel-port-0').fill('')
+    await page.locator('#tunnel-port-0').press('Enter')
+    await page.waitForFunction(() => !document.body.textContent?.includes('远程端口 6022 已被占用'))
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：确认导入'))
+      return Boolean(b && !b.disabled)
+    })
+    await page.getByRole('button', { name: /下一步：确认导入/ }).click()
+    await page.getByText('我已确认：导入后实例为停止状态').click()
     state.confirmMode = 'ok'
     await page.getByRole('button', { name: '确认并执行导入' }).click()
     await page.getByText('配置导入完成').waitFor()
@@ -582,11 +681,11 @@ async function main() {
 
     await page.getByRole('button', { name: '查看对应隧道' }).click()
     await page.waitForURL((u) => u.pathname === '/tunnels' && u.searchParams.get('frpc_id') === 'inst_new_1')
-    console.log('✓ 360px comprehensive import tests passed!')
+    console.log('✓ 360px comprehensive import + uncertain lock tests passed!')
     await ctx.close()
 
-    // 3. 1280px 桌面端：A 改贴 B 清理旧编辑、打开抽屉刷新 frps、乱序旧响应、frps token_replaced、深色模式
-    const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    // 3. 桌面与平板（1440px / 768px）：A->B 清理勾选、第 2 步改格式、文件读取竞态、设备分页不完整提示与 frps 刷新清旧选项
+    const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
     const desktopPage = await desktopCtx.newPage()
     desktopPage.on('console', (m) => {
       if (m.type() === 'error' && !m.text().includes('Failed to load resource') && !m.text().includes('WebSocket')) {
@@ -595,10 +694,12 @@ async function main() {
     })
     desktopPage.on('pageerror', (e) => pageErrors.push(e.message))
 
-    // 3A) 预览 A 后修改名称/端口，回第 1 步改贴 B，确认提交里没有任何 A 的名称、端口或勾选
+    // 3A) 1440px & 768px 视口不溢出 + 取消勾选 A 后第 2 步改格式 + 换贴 B 恢复默认勾选
     await desktopPage.goto(`${baseUrl}/devices`, { waitUntil: 'networkidle' })
+    await checkNoHorizontalOverflow(desktopPage, '1440px devices page')
     await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
     await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "ssh-old"\nremotePort = 6011\n[[proxies]]\nname = "web-old"\nremotePort = 6012')
+    await checkNoHorizontalOverflow(desktopPage, '1440px step 1')
     await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
     await desktopPage.locator('#import-node-select').click()
     await desktopPage.locator('.n-base-select-option', { hasText: 'edge-bj-01' }).click()
@@ -606,37 +707,18 @@ async function main() {
       const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
       return Boolean(b && !b.disabled)
     })
+    await checkNoHorizontalOverflow(desktopPage, '1440px step 2')
     await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
-    await desktopPage.locator('#tunnel-name-0').fill('renamed-old-A')
-    await desktopPage.locator('#tunnel-port-0').fill('6099')
-    await desktopPage.locator('#tunnel-port-0').press('Enter')
+
+    // 取消勾选 A 的第 0 条，并改名第 1 条
+    await desktopPage.locator('#import-entry-0 .n-checkbox').click()
+    await desktopPage.locator('#tunnel-name-1').fill('renamed-old-A-1')
+    await desktopPage.locator('#tunnel-port-1').fill('6099')
+    await desktopPage.locator('#tunnel-port-1').press('Enter')
     await desktopPage.waitForTimeout(320)
 
-    // 返回第 1 步并改贴配置 B -> 旧编辑必须完全清除
+    // 先回第 2 步切换格式（auto -> ini）：必须清除 A 的修改、恢复第 0 条勾选、且更新推荐 frps
     await desktopPage.getByRole('button', { name: '上一步' }).click()
-    await desktopPage.getByRole('button', { name: '上一步' }).click()
-    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "new-x"\nremotePort = 6021\n[[proxies]]\nname = "new-y"\nremotePort = 6022')
-    await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
-    await desktopPage.waitForFunction(() => {
-      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
-      return Boolean(b && !b.disabled)
-    })
-    await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
-    assert.equal(await desktopPage.locator('#tunnel-name-0').inputValue(), 'new-x')
-    assert.equal(await desktopPage.locator('#tunnel-port-0').inputValue(), '6021')
-    await desktopPage.getByRole('button', { name: /下一步：确认导入/ }).click()
-    await desktopPage.getByText('我已确认：导入后实例为停止状态').click()
-    await desktopPage.getByRole('button', { name: '确认并执行导入' }).click()
-    await desktopPage.getByText('配置导入完成').waitFor()
-    const payloadB = state.confirmPayloads.at(-1)
-    assert.equal(payloadB?.tunnels?.find((t) => t.index === 0)?.name, 'new-x')
-    assert.equal(payloadB?.tunnels?.find((t) => t.index === 0)?.remote_port, 6021)
-    assert.ok(!JSON.stringify(payloadB).includes('renamed-old-A'))
-    assert.ok(!JSON.stringify(payloadB).includes('6099'))
-    await desktopPage.getByRole('button', { name: '关闭抽屉' }).click()
-    await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
-
-    // 3B) 每次打开抽屉重新加载 frps 列表
     state.frpsList.push({
       ...state.frpsList[0],
       id: 'frps_newly_added',
@@ -644,14 +726,130 @@ async function main() {
       public_host: 'sh.example.com',
       bind_port: 7100,
     })
+    await desktopPage.locator('[aria-label="配置格式"]').click()
+    await desktopPage.locator('.n-base-select-option', { hasText: 'INI' }).click()
+    await desktopPage.waitForTimeout(350)
+    await desktopPage.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
+      return Boolean(b && !b.disabled)
+    })
+    await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
+    assert.equal(await desktopPage.locator('#tunnel-name-0').inputValue(), 'ssh-ini')
+    assert.equal(await desktopPage.locator('#import-entry-0 .n-checkbox').getAttribute('aria-checked'), 'true', 'step 2 format override must reset unchecked state')
+
+    // 切换到 768px 检查第 3 步不溢出，然后再取消勾选并回第 1 步换贴配置 B，断言 B 默认全选且无 A 编辑
+    await desktopPage.setViewportSize({ width: 768, height: 1024 })
+    await checkNoHorizontalOverflow(desktopPage, '768px step 3')
+    await desktopPage.locator('#import-entry-0 .n-checkbox').click()
+    await desktopPage.getByRole('button', { name: '上一步' }).click()
+    await desktopPage.getByRole('button', { name: '上一步' }).click()
+    await desktopPage.locator('#import-format-select').click()
+    await desktopPage.locator('.n-base-select-option', { hasText: '自动识别' }).click()
+    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "new-x"\nremotePort = 6021\n[[proxies]]\nname = "new-y"\nremotePort = 6022')
+    await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await desktopPage.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
+      return Boolean(b && !b.disabled)
+    })
+    await desktopPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
+    assert.equal(await desktopPage.locator('#import-entry-0 .n-checkbox').getAttribute('aria-checked'), 'true', 'B tunnel 0 must restore checked default')
+    assert.equal(await desktopPage.locator('#tunnel-name-0').inputValue(), 'new-x')
+    assert.equal(await desktopPage.locator('#tunnel-name-1').inputValue(), 'new-y')
+    await desktopPage.getByRole('button', { name: /下一步：确认导入/ }).click()
+    await checkNoHorizontalOverflow(desktopPage, '768px step 4')
+    await desktopPage.getByText('我已确认：导入后实例为停止状态').click()
+    await desktopPage.getByRole('button', { name: '确认并执行导入' }).click()
+    await desktopPage.getByText('配置导入完成').waitFor()
+    const payloadB = state.confirmPayloads.at(-1)
+    assert.equal(payloadB?.tunnels?.length, 2)
+    assert.equal(payloadB?.tunnels?.[0]?.name, 'new-x')
+    assert.equal(payloadB?.tunnels?.[1]?.name, 'new-y')
+    assert.ok(!JSON.stringify(payloadB).includes('renamed-old-A'))
+    await desktopPage.getByRole('button', { name: '关闭抽屉' }).click()
+    await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
+    await desktopPage.setViewportSize({ width: 1280, height: 800 })
+
+    // 3B) 文件读取竞态测试：
+    //   1) 读取期间禁止前进；改贴 C 后延迟的 B 完成不得覆盖 C
+    //   2) 读取到一半关闭抽屉，关闭后延迟读取完成，重开抽屉不能复活带口令原文
+    await desktopPage.evaluate(() => {
+      window.__origFileText = File.prototype.text
+      window.__pendingFileResolvers = []
+      File.prototype.text = function () {
+        return new Promise((resolve, reject) => {
+          window.__pendingFileResolvers.push({ resolve, reject })
+        })
+      }
+    })
+
+    await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
+    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "ssh-old"\nremotePort = 6011')
+    await desktopPage.locator('input[type="file"]').setInputFiles({
+      name: 'delayed-secret.toml',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('placeholder'),
+    })
+    await desktopPage.getByText('正在读取所选配置文件内容').waitFor()
+    assert.equal(await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).isDisabled(), true, 'file reading must block advancing')
+
+    // 先测关闭抽屉后再完成读取：关闭 -> 触发延迟读取返回 -> 重开抽屉仍空白且无泄露口令
+    await desktopPage.getByRole('button', { name: '取消' }).click()
+    await desktopPage.getByRole('button', { name: '放弃并清空' }).click()
+    await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
+    await desktopPage.evaluate(() => {
+      const r = window.__pendingFileResolvers.shift()
+      r?.resolve('bindPort = 7777\nauth.token = "FileSecretAfterClose999"')
+    })
+    await desktopPage.waitForTimeout(100)
+    await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
+    assert.equal(await desktopPage.locator('#import-raw-textarea').inputValue(), '', 'closed file read must not resurrect into drawer')
+    assert.ok(!(await desktopPage.locator('.n-drawer').textContent())?.includes('FileSecretAfterClose999'))
+
+    // 再测读取旧配置期间改贴 C 后延迟读取完成：丢弃延迟的 B
+    await desktopPage.locator('input[type="file"]').setInputFiles({
+      name: 'delayed-B.toml',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('placeholder'),
+    })
+    await desktopPage.getByText('正在读取所选配置文件内容').waitFor()
+    await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "hk.example.com"\n[[proxies]]\nname = "new-x"\nremotePort = 6021')
+    assert.equal(await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).isDisabled(), false)
+    await desktopPage.evaluate(() => {
+      const r = window.__pendingFileResolvers.shift()
+      r?.resolve('bindPort = 9999\nauth.token = "LateFileSecretB999"')
+    })
+    await desktopPage.waitForTimeout(100)
+    assert.ok((await desktopPage.locator('#import-raw-textarea').inputValue()).includes('new-x'))
+    assert.ok(!(await desktopPage.locator('#import-raw-textarea').inputValue()).includes('LateFileSecretB999'))
+
+    await desktopPage.evaluate(() => {
+      if (window.__origFileText) File.prototype.text = window.__origFileText
+    })
+    await desktopPage.getByRole('button', { name: '取消' }).click()
+    await desktopPage.getByRole('button', { name: '放弃并清空' }).click()
+    await desktopPage.waitForFunction(() => document.querySelectorAll('.n-drawer').length === 0)
+
+    // 3C) 设备列表不完整提示可重试 + frps 刷新失败清掉旧选项 + 慢响应竞态保护
+    state.nodesForceShortPage = true
+    state.frpsForce500 = true
     await desktopPage.getByRole('button', { name: '导入现有配置' }).click()
     await desktopPage.locator('#import-raw-textarea').fill('serverAddr = "sh.example.com"\n[[proxies]]\nname = "ssh"\nremotePort = 6022')
     await desktopPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await desktopPage.getByText(/设备列表未加载完整/).waitFor()
+    await desktopPage.getByText(/模拟 frps 列表刷新失败/).waitFor()
+    await desktopPage.locator('#import-frps-select').click()
+    assert.equal(await desktopPage.locator('.n-base-select-option', { hasText: 'fresh-sh-frps' }).count(), 0, 'failed frps refresh must clear stale cached options')
+    await desktopPage.locator('#import-frps-select').press('Escape')
+
+    state.nodesForceShortPage = false
+    state.frpsForce500 = false
+    await desktopPage.getByRole('button', { name: '重试加载设备' }).click()
+    await desktopPage.waitForFunction(() => !document.body.textContent?.includes('设备列表未加载完整'))
     await desktopPage.locator('#import-frps-select').click()
     await desktopPage.locator('.n-base-select-option', { hasText: 'fresh-sh-frps' }).waitFor()
     await desktopPage.locator('#import-frps-select').press('Escape')
 
-    // 3C) 慢请求乱序保护
+    // 慢请求乱序保护
     state.previewDelayByNode = { node_frps_1: 800 }
     await desktopPage.locator('#import-node-select').click()
     await desktopPage.locator('.n-base-select-option', { hasText: 'gw-hk-01' }).click()
@@ -663,7 +861,7 @@ async function main() {
     const instanceDesc = await desktopPage.locator('.n-drawer').textContent()
     assert.ok(instanceDesc?.includes('imported-node_frpc_1'))
 
-    // 3D) frps 流程 + token_replaced 专属提示 + 深色模式
+    // 3D) frps 流程 + token_replaced + 深色模式
     state.previewDelayByNode = {}
     await desktopPage.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
     await desktopPage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
@@ -683,8 +881,46 @@ async function main() {
     await desktopPage.getByText('我已确认：导入后实例为停止状态').click()
     await desktopPage.getByRole('button', { name: '确认并执行导入' }).click()
     await desktopPage.getByText('配置导入完成').waitFor()
-    console.log('✓ 1280px desktop A->B reset, frps reload, race guard, token_replaced & dark mode passed!')
     await desktopCtx.close()
+
+    // 4. 请求时限测试（注入时钟）：预览 30 秒超时可重试、确认 60 秒超时按结果不明处理
+    const clockCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const clockPage = await clockCtx.newPage()
+    clockPage.on('pageerror', (e) => pageErrors.push(e.message))
+    await clockPage.clock.install()
+    await clockPage.goto(`${baseUrl}/devices`, { waitUntil: 'domcontentloaded' })
+    await clockPage.clock.runFor(500)
+    await clockPage.getByRole('button', { name: '导入现有配置' }).click()
+    await clockPage.clock.runFor(500)
+
+    state.previewForceHang = true
+    await clockPage.locator('#import-raw-textarea').fill('bindPort = 7000')
+    await clockPage.getByRole('button', { name: /下一步：选择目标设备/ }).click()
+    await clockPage.clock.runFor(31000)
+    await clockPage.getByText(/请求超时（30 秒）/).waitFor()
+    state.previewForceHang = false
+    await clockPage.getByRole('button', { name: '重试' }).click()
+    await clockPage.clock.runFor(500)
+
+    await clockPage.locator('#import-node-select').click()
+    await clockPage.locator('.n-base-select-option', { hasText: 'gw-hk-01' }).click()
+    await clockPage.locator('#import-public-host').fill('203.0.113.88')
+    await clockPage.clock.runFor(400)
+    await clockPage.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((el) => el.textContent?.includes('下一步：查看预览明细'))
+      return Boolean(b && !b.disabled)
+    })
+    await clockPage.getByRole('button', { name: /下一步：查看预览明细/ }).click()
+    await clockPage.getByRole('button', { name: /下一步：确认导入/ }).click()
+    await clockPage.getByText('我已确认：导入后实例为停止状态').click()
+
+    state.confirmMode = 'hang'
+    await clockPage.getByRole('button', { name: '确认并执行导入' }).click()
+    await clockPage.clock.runFor(61000)
+    await clockPage.getByText('导入结果待确认（请先到列表核对，不要直接重试）').waitFor()
+    assert.equal(await clockPage.getByRole('button', { name: '确认并执行导入' }).isDisabled(), true)
+    console.log('✓ Timeout tests (30s preview retry & 60s confirm uncertain lock) passed!')
+    await clockCtx.close()
 
     assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`)
     assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`)
