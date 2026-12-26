@@ -509,7 +509,43 @@ if [ "$1" = --version ]; then
   exit 0
 fi
 printf '%s\n' "$*" >> "$DESTDIR/systemctl.log"
+persistent=$DESTDIR/boot-enabled
+runtime=$DESTDIR/runtime-enabled
+case "$*" in
+  'is-active --quiet zfrp-agent.service')
+    if [ -f "$DESTDIR/old-inactive" ]; then exit 3; fi ;;
+  'is-enabled zfrp-agent.service')
+    if [ -f "$persistent" ]; then echo enabled
+    elif [ -f "$runtime" ]; then echo enabled-runtime
+    else echo disabled; exit 1; fi
+    exit 0 ;;
+  'enable zfrp-agent.service') touch "$persistent" ;;
+  'disable --now zfrp-agent.service'|'--no-reload disable zfrp-agent.service') rm -f "$persistent" ;;
+esac
+if [ "$1" = show ] && [ -f "$DESTDIR/dynamic-unit" ]; then
+  printf 'DynamicUser=yes\nStateDirectory=zfrp-agent\n'
+fi
+if [ "$1" = start ] && [ -f "$DESTDIR/assert-old" ]; then
+  set -e
+  state=$DESTDIR/var/lib/zfrp-agent
+  if [ -f "$DESTDIR/dynamic-unit" ]; then
+    test "$(readlink "$state")" = private/zfrp-agent
+  else
+    test ! -L "$state"
+  fi
+  test "$(cat "$state/identity.json")" = old-credential
+  test "$(cat "$DESTDIR/etc/systemd/system/zfrp-agent.service")" = old-unit
+  test "$(cat "$DESTDIR/etc/zfrp-agent/agent.env")" = ZFRP_PANEL_URL=https://old.example
+  test "$("$DESTDIR/usr/local/bin/zfrp" version)" = 'zfrp dev old'
+  touch "$DESTDIR/old-started"
+fi
 if [ "$1" = restart ]; then
+  if [ -f "$DESTDIR/install-fault" ]; then
+    case "$(cat "$DESTDIR/install-fault")" in
+      restart-failure) test -f "$persistent" || exit 90; exit 1 ;;
+      restart-interrupt) test -f "$persistent" || exit 90; kill -TERM "$PPID"; exit 0 ;;
+    esac
+  fi
   state=$DESTDIR/var/lib/zfrp-agent
   mkdir -p "$state"
   code=$(sed -n 's/^ZFRP_ENROLL_CODE=//p' "$DESTDIR/etc/zfrp-agent/agent.env")
@@ -584,7 +620,10 @@ fi
 	if out, err := run(args...); err == nil || !strings.Contains(out, "无法建立状态目录链接") {
 		t.Fatalf("应报告链接失败: %v\n%s", err, out)
 	}
-	const stopped = "is-active --quiet zfrp-agent.service\nstop zfrp-agent.service\n"
+	const inspectEnabled = "is-enabled zfrp-agent.service\n"
+	const inspectActive = "is-active --quiet zfrp-agent.service\n"
+	const stop = "stop zfrp-agent.service\n"
+	const stopped = inspectEnabled + inspectActive + "show -p DynamicUser -p StateDirectory zfrp-agent.service\n" + stop
 	assertFile(logFile, stopped+"start zfrp-agent.service\n")
 	assertFile(unit, "old-unit")
 	assertFile(identity, "old-credential")
@@ -601,10 +640,146 @@ fi
 	}
 	assertFile(logFile, "")
 	put(versionFile, "235", 0o600)
+	const oldBinary = "#!/bin/sh\necho zfrp dev old\n"
+	const oldEnv = "ZFRP_PANEL_URL=https://old.example\n"
+	envPath := filepath.Join(root, "etc/zfrp-agent/agent.env")
+	assertOld := filepath.Join(root, "assert-old")
+	dynamicUnit := filepath.Join(root, "dynamic-unit")
+	startedOld := filepath.Join(root, "old-started")
+	fault := filepath.Join(root, "install-fault")
+	realMV, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mvMock := filepath.Join(tools, "mv")
+	put(mvMock, fmt.Sprintf(`#!/bin/sh
+set -eu
+fault=$(cat "$DESTDIR/install-fault")
+case "$fault:$2" in
+  binary:*/.zfrp-install.*/zfrp|unit:*/zfrp-agent.service.*) exit 1 ;;
+  interrupt:*/zfrp-agent.service.*)
+    %q "$@"
+    kill -TERM "$PPID"
+    exit 0 ;;
+esac
+exec %q "$@"
+`, realMV, realMV), 0o700)
+	remove := func(path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(assertOld, "", 0o600)
+	for _, tc := range []struct {
+		fault   string
+		dynamic bool
+	}{{"binary", false}, {"env", false}, {"unit", true}, {"interrupt", false}} {
+		t.Run("v235_"+tc.fault, func(t *testing.T) {
+			put(bin, oldBinary, 0o755)
+			put(envPath, oldEnv, 0o600)
+			put(unit, "old-unit", 0o644)
+			put(logFile, "", 0o600)
+			put(fault, tc.fault, 0o600)
+			if tc.dynamic {
+				put(dynamicUnit, "", 0o600)
+			}
+			if tc.fault == "env" {
+				mkdir(envPath + ".new") // actual redirection failure after binary replacement
+			}
+			if out, err := run(args...); err == nil || strings.Contains(out, "无法自动恢复旧服务") {
+				t.Fatalf("应安装失败且回退成功：%v\n%s", err, out)
+			}
+			assertFile(startedOld, "") // mock verifies old artifacts and access path at start time
+			want := stopped
+			if tc.fault == "interrupt" {
+				want += "daemon-reload\n"
+			}
+			assertFile(logFile, want+"start zfrp-agent.service\n")
+			remove(startedOld)
+			if tc.fault == "env" {
+				remove(envPath + ".new")
+			}
+			if tc.dynamic {
+				remove(dynamicUnit)
+				remove(state)
+				if err := os.Rename(privateState, state); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	const restarted = "daemon-reload\nenable zfrp-agent.service\nrestart zfrp-agent.service\n"
+	persistent := filepath.Join(root, "boot-enabled")
+	volatile := filepath.Join(root, "runtime-enabled")
+	inactive := filepath.Join(root, "old-inactive")
+	assertMissing := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s should not exist: %v", path, err)
+		}
+	}
+	for _, tc := range []struct {
+		name, initialState, fault string
+		active                    bool
+	}{
+		{"disabled_restart_failure", "disabled", "restart-failure", true},
+		{"disabled_restart_interrupted", "disabled", "restart-interrupt", false},
+		{"enabled_restart_failure", "enabled", "restart-failure", true},
+		{"runtime_enabled_restart_failure", "enabled-runtime", "restart-failure", true},
+	} {
+		t.Run("v235_"+tc.name, func(t *testing.T) {
+			put(fault, tc.fault, 0o600)
+			put(logFile, "", 0o600)
+			if tc.initialState == "enabled" {
+				put(persistent, "", 0o600)
+			}
+			if tc.initialState == "enabled-runtime" {
+				put(volatile, "", 0o600)
+			}
+			if !tc.active {
+				put(inactive, "", 0o600)
+			}
+			if out, err := run(args...); err == nil || strings.Contains(out, "无法自动恢复旧服务") {
+				t.Fatalf("应安装失败且回退成功：%v\n%s", err, out)
+			}
+			prefix := stopped
+			if !tc.active {
+				prefix = inspectEnabled + inspectActive + stop
+			}
+			want := prefix + restarted + stop
+			if tc.initialState == "enabled" {
+				assertFile(persistent, "")
+				remove(persistent)
+			} else {
+				want += "--no-reload disable zfrp-agent.service\n"
+				assertMissing(t, persistent)
+			}
+			if tc.initialState == "enabled-runtime" {
+				assertFile(volatile, "")
+				remove(volatile)
+			}
+			want += "daemon-reload\n"
+			if tc.active {
+				want += "start zfrp-agent.service\n"
+				assertFile(startedOld, "")
+				remove(startedOld)
+			} else {
+				assertMissing(t, startedOld)
+				remove(inactive)
+			}
+			assertFile(logFile, want)
+			assertFile(unit, "old-unit")
+			assertFile(identity, "old-credential")
+		})
+	}
+	remove(fault)
+	remove(assertOld)
+	remove(mvMock)
+	put(logFile, "", 0o600)
 	if out, err := run(args...); err != nil {
 		t.Fatalf("v235 兼容迁移失败: %v\n%s", err, out)
 	}
-	const restarted = "daemon-reload\nenable zfrp-agent.service\nrestart zfrp-agent.service\n"
 	assertFile(logFile, stopped+restarted)
 	if target, err := os.Readlink(state); err != nil || target != "private/zfrp-agent" {
 		t.Fatalf("迁移后链接不正确: %q %v", target, err)
