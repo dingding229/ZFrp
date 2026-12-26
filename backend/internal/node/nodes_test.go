@@ -393,6 +393,9 @@ func TestInstallScript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
+	if !strings.Contains(out, "非 systemd 安装不会自动清理") || !strings.Contains(out, "agent.env 删除 ZFRP_ENROLL_CODE") {
+		t.Fatalf("缺少手动清理注册码的说明：%s", out)
+	}
 	env, _ := os.ReadFile(filepath.Join(root, "etc/zfrp-agent/agent.env"))
 	if string(env) != "ZFRP_PANEL_URL="+p.URL+"\nZFRP_ENROLL_CODE=abc\nZFRP_ALLOW_INSECURE=true\n" {
 		t.Fatalf("%s", env)

@@ -171,7 +171,7 @@ if $systemd; then
     n=0
     until grep -qs "\"code_sha256\":\"$used\"" "$state/identity.json" && ! grep -q '"enrolling"' "$state/identity.json"; do
       n=$((n + 1))
-      [ $n -le 30 ] || die "程序已安装，但 30 秒内没有接入面板。查看原因：journalctl -u zfrp-agent -n 20"
+      [ $n -le 30 ] || die "程序已安装，但 30 秒内没有接入面板。请自行清理 $conf/agent.env 中的 ZFRP_ENROLL_CODE。查看原因：journalctl -u zfrp-agent -n 20"
       sleep 1
     done
     write_env ''
@@ -181,7 +181,7 @@ if $systemd; then
 else
   echo "程序已安装到 $bin。未检测到 systemd，请自行以下列方式运行："
   echo "  set -a; . $conf/agent.env; set +a; $bin agent"
-  if [ -n "$code" ]; then echo "接入成功后，可从 $conf/agent.env 删除 ZFRP_ENROLL_CODE。"; fi
+  if [ -n "$code" ]; then echo "非 systemd 安装不会自动清理；接入后请自行从 $conf/agent.env 删除 ZFRP_ENROLL_CODE。"; fi
 fi
 }
 
