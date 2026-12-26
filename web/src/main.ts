@@ -7,7 +7,7 @@ import { isUnauthorizedRedirectSuspended } from './api/unauthorizedGuard'
 import App from './App.vue'
 import { router } from './router'
 import { useSessionStore } from './stores/session'
-import { getImportSessionStatus, setForcedAuthRedirect } from './utils/draftGuard'
+import { getImportSessionStatus } from './utils/draftGuard'
 import './styles/main.css'
 
 installDynamicImportRetry()
@@ -30,18 +30,13 @@ function handleUnauthorized() {
   session.clearSession()
   const current = router.currentRoute.value
   if (current.name === 'login' || current.name === 'setup') return
-  setForcedAuthRedirect(true)
-  void router
-    .replace({
-      name: 'login',
-      query: {
-        redirect: current.fullPath,
-        ...(notice ? { notice } : {}),
-      },
-    })
-    .finally(() => {
-      setForcedAuthRedirect(false)
-    })
+  void router.replace({
+    name: 'login',
+    query: {
+      redirect: current.fullPath,
+      ...(notice ? { notice } : {}),
+    },
+  })
 }
 
 setUnauthorizedHandler(handleUnauthorized)

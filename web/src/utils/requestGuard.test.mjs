@@ -11,12 +11,11 @@ import {
 } from './retryDynamicImport.ts'
 import { sanitizeRedirect } from './redirect.ts'
 import {
+  getActiveLeaveGuardMessage,
   getImportSessionStatus,
   hasActiveUnsavedDraft,
-  isForcedAuthRedirect,
   registerImportStatusProvider,
   registerUnsavedDraftChecker,
-  setForcedAuthRedirect,
 } from './draftGuard.ts'
 
 test('总览独立数据源序号校验：旧响应晚于新响应返回时不得覆盖新告警计数', async () => {
@@ -255,36 +254,36 @@ test('sanitizeRedirect：允许站内相对路径并拒绝协议相对及外部�
   assert.equal(sanitizeRedirect(null), '/')
 })
 
-test('draftGuard：导入会话状态优先级与强制会话失效跳转标志仅在内存协同', () => {
-  setForcedAuthRedirect(false)
-  assert.equal(isForcedAuthRedirect(), false)
+test('draftGuard：导入会话状态优先级与主动退出离开提醒仅在内存协同', () => {
   assert.equal(getImportSessionStatus(), 'none')
   assert.equal(hasActiveUnsavedDraft(), false)
+  assert.equal(getActiveLeaveGuardMessage(), null)
 
   const unregDraft = registerImportStatusProvider(() => 'draft')
   const unregSub = registerImportStatusProvider(() => 'submitting')
   assert.equal(getImportSessionStatus(), 'submitting')
   assert.equal(hasActiveUnsavedDraft(), true)
+  assert.match(getActiveLeaveGuardMessage() || '', /正在提交中/)
 
   unregSub()
   assert.equal(getImportSessionStatus(), 'draft')
+  assert.match(getActiveLeaveGuardMessage() || '', /未提交的配置/)
 
   const unregUncertain = registerImportStatusProvider(() => 'uncertain')
   assert.equal(getImportSessionStatus(), 'uncertain')
+  assert.match(getActiveLeaveGuardMessage() || '', /尚待确认/)
 
   unregUncertain()
   unregDraft()
   assert.equal(getImportSessionStatus(), 'none')
   assert.equal(hasActiveUnsavedDraft(), false)
+  assert.equal(getActiveLeaveGuardMessage(), null)
 
   const unregOtherDraft = registerUnsavedDraftChecker(() => true)
   assert.equal(getImportSessionStatus(), 'none')
   assert.equal(hasActiveUnsavedDraft(), true)
+  assert.match(getActiveLeaveGuardMessage() || '', /未提交的配置内容/)
   unregOtherDraft()
   assert.equal(hasActiveUnsavedDraft(), false)
-
-  setForcedAuthRedirect(true)
-  assert.equal(isForcedAuthRedirect(), true)
-  setForcedAuthRedirect(false)
-  assert.equal(isForcedAuthRedirect(), false)
+  assert.equal(getActiveLeaveGuardMessage(), null)
 })

@@ -39,8 +39,8 @@ import {
 } from '@/components'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { useSessionStore } from '@/stores/session'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
-import { isForcedAuthRedirect } from '@/utils/draftGuard'
 import {
   createCoalescedScheduler,
   createStaleResource,
@@ -85,6 +85,7 @@ type OrphanRow = Schemas['OrphanInstance'] & {
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const message = useMessage()
 
 const importDrawerOpen = ref(false)
@@ -92,7 +93,7 @@ const importDrawerLoaded = ref(false)
 const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
 onBeforeRouteLeave(() => {
-  if (isForcedAuthRedirect()) return true
+  if (session.status !== 'authenticated') return true
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false
@@ -140,6 +141,9 @@ const orphansError = ref<unknown>(null)
 const orphans = ref<OrphanRow[]>([])
 const failedOrphanNodes = ref<Array<{ id: string; name: string; message: string }>>([])
 const orphanCheckedCount = ref(0)
+const visibleOrphans = computed(() =>
+  nodesScopeFailed.value || nodesStale.value ? [] : orphans.value,
+)
 const deleteOrphanTarget = ref<OrphanRow | null>(null)
 const deletingOrphan = ref(false)
 const deleteOrphanError = ref<unknown>(null)
@@ -268,8 +272,12 @@ async function refreshSelectedFrpc(frpcId: string) {
 }
 
 async function loadNodes(): Promise<boolean> {
+  // 重新加载设备范围前先标脏并作废任何在途的旧范围 orphans 扫描，防止旧结果回写
+  nodesRes.markStale()
   const attempt = nodesRes.begin()
   if (attempt.token < 0) return false
+  orphansRes.invalidate()
+  orphansLoading.value = false
   nodesLoading.value = true
   nodesError.value = null
   nodesScopeFailed.value = false
@@ -319,6 +327,8 @@ async function loadNodes(): Promise<boolean> {
     if (!attempt.markFailed()) return false
     nodesError.value = err
     nodesScopeFailed.value = true
+    orphansRes.invalidate()
+    orphansLoading.value = false
     orphans.value = []
     orphansError.value = null
     failedOrphanNodes.value = []
@@ -725,7 +735,7 @@ async function confirmDeleteOrphan() {
     )
     message.success(`已受理移除未记录实例「${deleteOrphanTarget.value.instance_id}」`)
     deleteOrphanTarget.value = null
-    await loadOrphans()
+    await refreshOrphansWithFreshNodes()
   } catch (err) {
     deleteOrphanError.value = formatOrphanRemoveError(err)
   } finally {
@@ -1298,12 +1308,12 @@ onUnmounted(() => {
     </NAlert>
 
     <NAlert
-      v-if="orphans.length > 0"
+      v-if="visibleOrphans.length > 0"
       type="warning"
       :title="
         orphansStale
-          ? `发现 ${orphans.length} 个未记录的实例（自上次检查后有变更，结果可能已过期）`
-          : `发现 ${orphans.length} 个未记录的实例`
+          ? `发现 ${visibleOrphans.length} 个未记录的实例（自上次检查后有变更，结果可能已过期）`
+          : `发现 ${visibleOrphans.length} 个未记录的实例`
       "
     >
       <div class="next-banner">
@@ -1670,7 +1680,7 @@ onUnmounted(() => {
       <NTabPane
         :id="getPanelId('orphans')"
         name="orphans"
-        :tab="orphans.length > 0 ? `未记录的实例 (${orphans.length})` : '未记录的实例'"
+        :tab="visibleOrphans.length > 0 ? `未记录的实例 (${visibleOrphans.length})` : '未记录的实例'"
         role="tabpanel"
         :aria-labelledby="getTabId('orphans')"
         :tab-props="getTabProps('orphans')"
@@ -1718,7 +1728,7 @@ onUnmounted(() => {
 
         <ResponsiveTable
           :columns="orphanColumns"
-          :data="orphans"
+          :data="visibleOrphans"
           :row-key="(r) => `${r.node_id}:${r.instance_id}`"
           :loading="nodesLoading || orphansLoading"
           :scroll-x="820"

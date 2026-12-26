@@ -34,7 +34,7 @@ export const router = createRouter({
 const navSeqByRoute = new WeakMap<object, number>()
 
 router.beforeEach(async (to) => {
-  const navSeq = beginRouteNavigation()
+  const navSeq = beginRouteNavigation(to.fullPath)
   navSeqByRoute.set(to, navSeq)
   const session = useSessionStore()
 
@@ -78,7 +78,8 @@ router.onError((err, to) => {
   setRouteLoadError(navSeq, to?.fullPath ?? '/', err)
 })
 
-router.afterEach((to) => {
+router.afterEach((to, _from, failure) => {
+  if (failure) return
   const navSeq = navSeqByRoute.get(to)
   clearRouteLoadError(navSeq)
   document.title = to.meta.title ? `${to.meta.title} - ZFrp` : 'ZFrp'

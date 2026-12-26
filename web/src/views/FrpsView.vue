@@ -15,8 +15,8 @@ import {
   StatusBadge,
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
+import { useSessionStore } from '@/stores/session'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
-import { isForcedAuthRedirect } from '@/utils/draftGuard'
 import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
 import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import { formatDeletingWait } from './devices/instanceMeta'
@@ -39,6 +39,7 @@ type NodeItem = Schemas['Node']
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const message = useMessage()
 const confirm = useConfirm()
 
@@ -84,7 +85,7 @@ const topicScheduler = createCoalescedScheduler((topics) => {
 })
 
 onBeforeRouteLeave(() => {
-  if (isForcedAuthRedirect()) return true
+  if (session.status !== 'authenticated') return true
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false

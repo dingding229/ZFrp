@@ -242,6 +242,29 @@ try {
   await page.unroute('**/assets/NotFoundView-*.js*', notFoundHandler)
   console.log('✓ Unsafe // target path sanitizes reload to /!')
 
+  // 6) 路由 chunk 持续 404 时：首次失败点“重试打开”仍 404 -> 重试按钮消失，仅剩“刷新页面”
+  const persistent404Handler = async (route) => {
+    await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+  }
+  await page.route('**/assets/LogsView-*.js*', persistent404Handler)
+
+  await page.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
+  await page.getByRole('link', { name: '日志' }).click()
+  await page.getByText('页面打开失败', { exact: true }).waitFor({ state: 'visible', timeout: 8000 })
+  assert.equal(await page.getByRole('button', { name: '重试打开' }).count(), 1)
+  assert.equal(await page.getByRole('button', { name: '刷新页面' }).count(), 1)
+
+  await page.getByRole('button', { name: '重试打开' }).click()
+  await page.getByText('原地重试仍失败').waitFor({ state: 'visible', timeout: 8000 })
+  assert.equal(
+    await page.getByRole('button', { name: '重试打开' }).count(),
+    0,
+    'when persistent route 404 fails after one-shot retry, retry button must disappear',
+  )
+  assert.equal(await page.getByRole('button', { name: '刷新页面' }).isVisible(), true)
+  await page.unroute('**/assets/LogsView-*.js*', persistent404Handler)
+  console.log('✓ Persistent route 404 removes Retry after 1 attempt and leaves reload only!')
+
   console.log('ALL_LAZY_RECOVERY_TESTS_PASSED')
 } finally {
   await browser.close()

@@ -16,8 +16,13 @@ let retryInFlightTarget: string | null = null
 /** 当前路由懒加载失败状态；导航成功后清除，避免自动刷新丢失当前页草稿。 */
 export const routeLoadError = ref<RouteLoadErrorState | null>(null)
 
-export function beginRouteNavigation(): number {
+export function beginRouteNavigation(rawTargetPath?: string): number {
   latestNavSeq += 1
+  if (rawTargetPath !== undefined && retryInFlightTarget !== null) {
+    if (sanitizeRedirect(rawTargetPath) !== retryInFlightTarget) {
+      retryInFlightTarget = null
+    }
+  }
   return latestNavSeq
 }
 
@@ -68,6 +73,13 @@ export function setRouteLoadError(navSeq: number, rawTargetPath: string, error: 
   }
 }
 
+/** 仅隐藏当前错误提示，保留同一目标的一次原地重试记账。 */
+export function hideRouteLoadError(navSeq?: number): void {
+  if (navSeq !== undefined && navSeq !== latestNavSeq) return
+  routeLoadError.value = null
+}
+
+/** 导航成功、切换目标或用户手动关闭错误栏时，同时清除当前错误与重试记账。 */
 export function clearRouteLoadError(navSeq?: number): void {
   if (navSeq !== undefined && navSeq !== latestNavSeq) return
   retryInFlightTarget = null

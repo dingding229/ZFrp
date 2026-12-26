@@ -13,6 +13,7 @@ import {
 import { useRouter } from 'vue-router'
 import {
   clearRouteLoadError,
+  hideRouteLoadError,
   markRouteRetryAttempt,
   routeLoadError,
 } from '@/router/routeLoadState'
@@ -27,7 +28,7 @@ function retryRootRoute() {
   if (!current || current.retryExhausted) return
   const safeTarget = sanitizeRedirect(current.targetPath)
   markRouteRetryAttempt(safeTarget)
-  clearRouteLoadError()
+  hideRouteLoadError()
   void router.push(safeTarget).catch(() => undefined)
 }
 

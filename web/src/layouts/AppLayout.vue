@@ -41,6 +41,7 @@ import { useViewport } from '@/composables/useViewport'
 import { pages, type NavGroup } from '@/router/pages'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
+import { getActiveLeaveGuardMessage } from '@/utils/draftGuard'
 
 const route = useRoute()
 const router = useRouter()
@@ -138,6 +139,10 @@ async function handleUserAction(key: string) {
     return
   }
   if (key === 'logout') {
+    const guardMsg = getActiveLeaveGuardMessage()
+    if (guardMsg && !window.confirm(guardMsg)) {
+      return
+    }
     await session.logout()
     await router.push({ name: 'login' })
   }

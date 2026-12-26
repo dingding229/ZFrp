@@ -133,6 +133,11 @@ function startHarnessServer() {
     nodesPage2Fail: false,
     nodesTotal: 1,
     orphanQueries: [],
+    orphanHangNext: false,
+    releaseSlowOrphan: null,
+    slowOrphanFinished: false,
+    // Auth
+    logoutCalls: 0,
     // Tunnels
     visitorsList: [],
     visitorsCallCount: 0,
@@ -168,6 +173,10 @@ function startHarnessServer() {
     if (p === '/api/v1/auth/setup') return json(res, 200, { initialized: true })
     if (p === '/api/v1/auth/me') {
       return json(res, 200, { username: 'admin', totp_enabled: false, session_expires_at: now })
+    }
+    if (p === '/api/v1/auth/logout' && req.method === 'POST') {
+      state.logoutCalls += 1
+      return json(res, 200, {})
     }
 
     if (p === '/api/v1/overview') {
@@ -257,6 +266,25 @@ function startHarnessServer() {
     if (p.startsWith('/api/v1/nodes/') && p.endsWith('/orphans')) {
       const id = p.slice('/api/v1/nodes/'.length, -'/orphans'.length)
       state.orphanQueries.push(id)
+      if (state.orphanHangNext) {
+        state.orphanHangNext = false
+        await new Promise((resolve) => {
+          state.releaseSlowOrphan = resolve
+        })
+        state.slowOrphanFinished = true
+        return json(res, 200, {
+          items: [
+            {
+              instance_id: 'orphan-stale-01',
+              name: 'orphan-stale-01',
+              kind: 'frpc',
+              config_path: '/etc/frp/frpc.toml',
+              pid: 4242,
+              detected_at: now,
+            },
+          ],
+        })
+      }
       return json(res, 200, { items: [] })
     }
 
@@ -664,6 +692,53 @@ try {
     console.log('✓ Case 3: Devices nodes scope failure, pagination and retry passed')
   }
 
+  // 3b) Devices 旧范围 orphans 扫描仍在途时，node.changed 触发新 /nodes 且失败 -> 迟到扫描不得写回旧行
+  {
+    resetWsState()
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    state.mode = 'devices_scope'
+    state.nodesFail = false
+    state.nodesPage2Fail = false
+    state.nodesTotal = 1
+    state.orphanQueries = []
+    state.orphanHangNext = true
+    state.releaseSlowOrphan = null
+    state.slowOrphanFinished = false
+
+    await page.goto(`${baseUrl}/devices`, { waitUntil: 'domcontentloaded' })
+    const waitScan = Date.now()
+    while (!state.releaseSlowOrphan) {
+      if (Date.now() - waitScan > 8000) throw new Error('slow orphan scan did not start')
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    await page.getByRole('tab', { name: '未记录的实例' }).click()
+
+    // 旧扫描仍在途：让下一次 /nodes 失败，并通过 node.changed 触发重新加载范围
+    await waitForTopicSubscribed('node.changed')
+    state.nodesFail = true
+    pushWsEvent('node.changed', 'nod_p1_1')
+    await page.getByText('设备列表加载失败，无法判断').first().waitFor({ state: 'visible', timeout: 8000 })
+
+    // 放行迟到的旧范围 orphans 扫描（返回 orphan-stale-01）-> 必须被丢弃且表格不展示旧行
+    state.releaseSlowOrphan()
+    const waitDone = Date.now()
+    while (!state.slowOrphanFinished) {
+      if (Date.now() - waitDone > 5000) throw new Error('slow orphan scan did not settle')
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(
+      await page.getByText('orphan-stale-01').count(),
+      0,
+      'late stale orphan scan must not populate table after nodes scope failed',
+    )
+    assert.equal(await page.getByText('暂无未记录的实例').count(), 0)
+    await page.getByText('设备列表加载失败，无法判断').first().waitFor({ state: 'visible', timeout: 5000 })
+    await ctx.close()
+    console.log('✓ Case 3b: Late orphan scan discarded after nodes scope reload failed')
+  }
+
   // 4) Tunnels 详情抽屉内实时同步新增访问端
   {
     resetWsState()
@@ -778,6 +853,94 @@ try {
     await page.getByText('提交结果未知，请登录后先核对实例和隧道').waitFor({ state: 'visible', timeout: 5000 })
     await ctx.close()
     console.log('✓ Case 5c: 4401 during in-flight confirm showed uncertain notice')
+  }
+
+  // 5d) 4401 + 导入草稿 + 登录页 chunk 首次 404 -> 恢复后点“重试打开”进入 /login，不得再弹离开确认框
+  {
+    resetWsState()
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    state.mode = 'default'
+    state.confirmHang = false
+
+    let failLoginChunk = true
+    const loginHandler = async (route) => {
+      if (failLoginChunk) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+      } else {
+        await route.continue()
+      }
+    }
+    await page.route('**/assets/LoginView-*.js*', loginHandler)
+
+    await page.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: '导入现有配置' }).click()
+    const textarea = page.locator('textarea').first()
+    await textarea.waitFor({ state: 'visible', timeout: 8000 })
+    await textarea.fill('bindPort = 7000\nauth.token = "draft-during-login-404"')
+
+    await waitForWsConnected()
+    let dialogCount = 0
+    page.on('dialog', (d) => {
+      dialogCount += 1
+      void d.dismiss()
+    })
+
+    closeAllWs(4401, 'unauthorized')
+    await page.getByText('页面打开失败', { exact: true }).waitFor({ state: 'visible', timeout: 8000 })
+    assert.equal(new URL(page.url()).pathname, '/frps')
+    assert.equal(await textarea.inputValue(), 'bindPort = 7000\nauth.token = "draft-during-login-404"')
+
+    failLoginChunk = false
+    await page.getByRole('button', { name: '重试打开' }).click()
+    await page.waitForURL((u) => u.pathname === '/login', { timeout: 8000 })
+    assert.equal(dialogCount, 0, 'retrying forced login redirect must never prompt leave confirm')
+    await page.getByText('登录已失效，未提交的导入内容需要重新填写').waitFor({ state: 'visible', timeout: 5000 })
+    await page.unroute('**/assets/LoginView-*.js*', loginHandler)
+    await ctx.close()
+    console.log('✓ Case 5d: 4401 + LoginView 404 retry bypassed leave confirm and showed draft notice')
+  }
+
+  // 5e) 主动退出登录：退出前应提醒草稿，取消留原页；确认退出后不再弹第二次确认
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await ctx.newPage()
+    state.mode = 'default'
+    state.logoutCalls = 0
+
+    await page.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: '导入现有配置' }).click()
+    const textarea = page.locator('textarea').first()
+    await textarea.waitFor({ state: 'visible', timeout: 8000 })
+    await textarea.fill('bindPort = 7000\nauth.token = "active-logout-draft"')
+
+    let action = 'dismiss'
+    let confirmCount = 0
+    page.on('dialog', (d) => {
+      confirmCount += 1
+      if (action === 'dismiss') void d.dismiss()
+      else void d.accept()
+    })
+
+    // 先取消主动退出 -> 留在 /frps 且不发 logout 请求
+    await page.getByRole('button', { name: /管理员菜单/ }).dispatchEvent('click')
+    await page.getByText('退出登录').waitFor({ state: 'visible', timeout: 5000 })
+    await page.getByText('退出登录').click()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(confirmCount, 1)
+    assert.equal(state.logoutCalls, 0)
+    assert.equal(new URL(page.url()).pathname, '/frps')
+
+    // 再确认退出 -> 调用 1 次 logout 且进入 /login，期间不再弹第 2 次确认框
+    action = 'accept'
+    await page.getByRole('button', { name: /管理员菜单/ }).dispatchEvent('click')
+    await page.getByText('退出登录').waitFor({ state: 'visible', timeout: 5000 })
+    await page.getByText('退出登录').click()
+    await page.waitForURL((u) => u.pathname === '/login', { timeout: 8000 })
+    assert.equal(state.logoutCalls, 1)
+    assert.equal(confirmCount, 2, 'confirming logout must prompt once before logout and never again in guard')
+    await ctx.close()
+    console.log('✓ Case 5e: Active logout warned once before logout and never prompted twice')
   }
 
   // 6) 1440 / 768 / 360 响应式布局与零页面错误巡检
