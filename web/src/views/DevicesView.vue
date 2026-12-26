@@ -746,6 +746,9 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
                 { class: 'cell-sub mono' },
                 `修订 #${row.instance.sync.applied_revision}/${row.instance.sync.latest_revision}`,
               ),
+        deletingInfo && row.instance.last_error
+          ? h('span', { class: 'cell-error-text' }, `失败原因：${row.instance.last_error}`)
+          : null,
       ])
     },
   },
@@ -964,14 +967,21 @@ const orphanColumns = computed<DataTableColumns<OrphanRow>>(() => [
           size: 'small',
           type: 'error',
           secondary: true,
-          disabled: row.removing,
+          disabled: row.removing || Boolean(getOrphanDetachedAt(row)),
           onClick: (e: MouseEvent) => {
             e.stopPropagation()
             deleteOrphanError.value = null
             deleteOrphanTarget.value = row
           },
         },
-        { default: () => (row.removing ? '等待移除' : '确认移除') },
+        {
+          default: () =>
+            getOrphanDetachedAt(row)
+              ? '等待设备重连'
+              : row.removing
+                ? '等待移除'
+                : '确认移除',
+        },
       ),
   },
 ])
@@ -1291,6 +1301,9 @@ onUnmounted(() => {
                   设备尚未确认，frp 可能仍在运行。若设备永久失联，可在设备详情执行「解除管理」。
                 </span>
                 <span v-else>等待节点确认停止并删除实例。</span>
+                <div v-if="item.instance.last_error" class="cell-error-text">
+                  失败原因：{{ item.instance.last_error }}
+                </div>
               </NAlert>
               <NAlert
                 v-if="item.instance.sync.status === 'failed'"
@@ -1522,11 +1535,17 @@ onUnmounted(() => {
               size="small"
               type="error"
               secondary
-              :disabled="item.removing"
+              :disabled="item.removing || Boolean(getOrphanDetachedAt(item))"
               @click="(deleteOrphanError = null), (deleteOrphanTarget = item)"
             >
               <template #icon><NIcon :component="Trash2" /></template>
-              {{ item.removing ? '等待节点移除' : '确认移除' }}
+              {{
+                getOrphanDetachedAt(item)
+                  ? '等待设备重连'
+                  : item.removing
+                    ? '等待节点移除'
+                    : '确认移除'
+              }}
             </NButton>
           </template>
         </ResponsiveTable>
@@ -1590,7 +1609,7 @@ onUnmounted(() => {
       "
       :description="
         deleteFrpcTarget?.instance.deleting
-          ? '该实例正在等待节点确认移除，再次删除将重新下发移除命令；若设备永久离线，可在设备详情执行「解除管理」。'
+          ? '该实例正在等待节点确认移除。上次移除失败时会重新下发移除命令；若仍有未结束的命令，将继续等待设备确认。若设备永久离线，可在设备详情执行「解除管理」。'
           : '将通知设备停止并移除该 frpc 实例。若其下仍有隧道或访问端，删除会被拒绝。'
       "
       :confirm-text="deleteFrpcTarget?.instance.deleting ? '确认重试删除' : '确认删除'"

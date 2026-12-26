@@ -128,6 +128,14 @@ const deletingInstances = computed(() => [
     .map((c) => ({ id: c.id, kind: 'frpc' as const, name: c.name, instance: c.instance })),
 ])
 
+const removingOrphans = computed(() => orphans.value.filter((o) => o.removing))
+
+const canDetachNode = computed(
+  () =>
+    Boolean(props.node && !props.node.online) &&
+    (deletingInstances.value.length > 0 || removingOrphans.value.length > 0),
+)
+
 const activeInstanceLookups = computed<InstanceNameLookup[]>(() => [
   ...nodeFrpsList.value.map((s) => ({
     id: s.instance.id,
@@ -213,7 +221,7 @@ async function handleRemoveOrphan(item: OrphanInstance) {
 async function handleRetryDeleteInstance(kind: 'frps' | 'frpc', id: string, name: string) {
   const ok = await confirm({
     title: `重试删除 ${kind}「${name}」？`,
-    content: '将重新向节点发送停止并移除实例指令；若设备仍离线，会在设备下次重连后继续执行。',
+    content: '若上次移除失败，将重新向节点下发停止并移除指令；若仍有未结束的移除命令，将继续等待设备确认。',
     confirmText: '确认重试删除',
     danger: true,
   })
@@ -581,12 +589,17 @@ async function handleRevokeCredential() {
                 </div>
               </div>
               <div v-if="s.instance.deleting" class="frpc-mini-bottom">
-                <span class="muted">
-                  {{ formatDeletingWait(getDeletingAt(s.instance), nowTick).elapsedText }}
-                  <template v-if="formatDeletingWait(getDeletingAt(s.instance), nowTick).timedOut">
-                    · 设备尚未确认，frp 可能仍在运行
-                  </template>
-                </span>
+                <div class="muted">
+                  <div>
+                    {{ formatDeletingWait(getDeletingAt(s.instance), nowTick).elapsedText }}
+                    <template v-if="formatDeletingWait(getDeletingAt(s.instance), nowTick).timedOut">
+                      · 设备尚未确认，frp 可能仍在运行
+                    </template>
+                  </div>
+                  <div v-if="s.instance.last_error" class="mono">
+                    失败原因：{{ s.instance.last_error }}
+                  </div>
+                </div>
                 <NButton
                   size="small"
                   type="warning"
@@ -648,12 +661,18 @@ async function handleRevokeCredential() {
                     size="small"
                     type="error"
                     secondary
-                    :disabled="o.removing"
+                    :disabled="o.removing || Boolean(getOrphanDetachedAt(o))"
                     :loading="removingOrphanId === o.instance_id"
                     @click="handleRemoveOrphan(o)"
                   >
                     <template #icon><NIcon :component="Trash2" /></template>
-                    {{ o.removing ? '等待节点移除' : '确认移除' }}
+                    {{
+                      getOrphanDetachedAt(o)
+                        ? '等待设备重连'
+                        : o.removing
+                          ? '等待节点移除'
+                          : '确认移除'
+                    }}
                   </NButton>
                 </div>
               </div>
@@ -662,17 +681,17 @@ async function handleRevokeCredential() {
         </NCard>
 
         <NCard
-          v-if="!node.online && deletingInstances.length > 0"
+          v-if="canDetachNode"
           size="small"
           title="危险操作"
           class="danger-card"
         >
           <div class="danger-zone-stack">
-            <NAlert type="warning" title="设备离线且存在删除未完成的实例，可执行「解除管理」">
+            <NAlert type="warning" title="设备离线且存在尚未结束的移除操作，可执行「解除管理」">
               <ul class="danger-notes">
                 <li><strong>不会停止设备上正在运行的 frp 进程</strong>，也不代表设备本地已完成清理。</li>
                 <li><strong>请务必更换相关 frps 的 token</strong>，否则该设备上的 frpc 仍能继续连接到服务端。</li>
-                <li>将吊销节点凭证、作废未执行命令，并把以下正在删除的实例转为「未记录的实例」；<strong>设备重新接入后，遗留实例需要手动确认才会移除</strong>。</li>
+                <li>将吊销节点凭证、作废未执行命令，并把以下正在删除/移除中的实例转为「未记录的实例」；<strong>设备重新接入后，遗留实例需要手动确认才会移除</strong>。</li>
               </ul>
             </NAlert>
             <div class="deleting-summary">
@@ -688,6 +707,14 @@ async function handleRevokeCredential() {
                     · 设备尚未确认，frp 可能仍在运行
                   </template>
                 </span>
+              </div>
+              <div v-for="o in removingOrphans" :key="o.instance_id" class="deleting-summary-row">
+                <span>
+                  <NTag size="small" :bordered="false">{{ o.kind }}</NTag>
+                  <strong>{{ getOrphanName(o) || o.instance_id }}</strong>
+                  <span class="mono muted">（未记录实例移除中）</span>
+                </span>
+                <span class="muted">等待设备确认</span>
               </div>
             </div>
             <div>

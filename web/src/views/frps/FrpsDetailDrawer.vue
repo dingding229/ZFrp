@@ -93,7 +93,7 @@ async function handleRetryDelete() {
   if (!props.frps) return
   const ok = await confirm({
     title: `重试删除服务端「${props.frps.name}」？`,
-    content: '将重新通知节点停止并移除该 frps 实例；若设备已失联且无法恢复，可在「设备」详情执行「解除管理」。',
+    content: '若上次移除失败，将重新下发移除命令；若仍有未结束的命令，将继续等待设备确认。若设备已失联且无法恢复，可在「设备」详情执行「解除管理」。',
     confirmText: '确认重试删除',
     danger: true,
   })
@@ -375,6 +375,9 @@ async function viewRevisionConfig(rev: number) {
                 设备尚未确认，frp 可能仍在运行。若设备永久失联，可在「设备」详情的危险操作区执行「解除管理」。
               </p>
               <p v-else class="err-hint">已通知节点停止并移除该 frps 实例，正在等待设备确认。</p>
+              <p v-if="frps.instance.last_error" class="err-line">
+                <strong>失败原因：</strong>{{ frps.instance.last_error }}
+              </p>
               <div>
                 <NButton
                   size="small"
