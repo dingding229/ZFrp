@@ -1,31 +1,40 @@
 /**
  * 独立日志会话状态机（不依赖 Vue 与网络）。
  *
- * 设计模型：
- * 1. 实时窗口：window（连续行）+ pending（断档后收到的实时行）+ dirtySeq/cleanSeq（不完整计数）。
- *    - 只有收到 subscribed 且连接正常时才发起快照请求，同一会话最多 1 个在途快照请求。
- *    - 两次快照至少间隔 1s，连续不完整/失败时指数退避至 10s；连接确认后的首次或手动重试不等待。
- * 2. 查看历史（独立列表）：拥有自己的 lines / cursor / inFlight，与实时窗口互不干扰；
- *    断线、重订阅、resync 均不影响历史列表与历史翻页请求。
- * 3. 暂停：仅冻结显示快照，底层实时窗口继续更新并累计新增行数。
+ * 模型（对齐 logpos.md 含修订 1）：
+ * - 实时窗口：同一 `pos_epoch` 下按固定宽度 `pos` 升序去重的行集合 `rows` + 已覆盖半开区间
+ *   `[start, end)` 并集 `coveredIntervals` + 订阅状态 + 最多 1 个在途快照请求。
+ * - 收到新 `pos_epoch` 时丢弃旧实时窗口并按新 epoch 重新补齐；旧 epoch 迟到响应一律忽略。
+ * - `covered=null` 的历史页不推进覆盖区间、也不移出旧行；沿游标继续最多 3 页，用完保留提示并退避重试。
+ * - 同一（实例、筛选条件）任意两次快照发送至少间隔 1 秒，失败退避至 10 秒。
+ * - 查看历史使用独立 `history` 列表，设备上下线与实时重连均保留历史；遇到新 `pos_epoch` 时停止追加并提示重开。
  */
+
+export interface SessionLogRange {
+  start: string
+  end: string
+}
 
 export interface SessionLogLine {
   id: string
+  pos: string
   time?: string | null
   level?: string | null
   text: string
 }
 
 export interface SessionLogChunk {
+  posEpoch: string
   lines: SessionLogLine[]
   dropped: number
+  covered: SessionLogRange | null
 }
 
 export interface SessionLogDisplayLine {
   kind: 'line'
   key: string
   lineId: string
+  pos: string
   time: string | null
   timeText: string
   level: string
@@ -44,19 +53,19 @@ export type LogDisplayItem = SessionLogDisplayLine | SessionLogGapItem
 export type SubState = 'idle' | 'waiting_confirm' | 'subscribed' | 'timed_out' | 'sub_error'
 export type ViewMode = 'live' | 'history'
 
-export interface PendingLiveEntry {
-  line: SessionLogDisplayLine
-  arrivedDirtySeq: number
-}
-
 export interface InFlightSnapshot {
   requestId: number
-  issuedDirtySeq: number
+  kind: 'latest' | 'backfill'
+  cursor?: string
+  backfillPageNo: number
   issuedConfirmGen: number
-  pendingBeforeIds: string[]
+  issuedTailSeq: number
+  issuedPosEpoch: string | null
 }
 
 export interface HistoryListState {
+  posEpoch: string | null
+  epochChangedNotice: boolean
   lines: SessionLogDisplayLine[]
   nextCursor: string | null
   trimmedNewest: boolean
@@ -64,6 +73,19 @@ export interface HistoryListState {
   error: string | null
   errorOffline: boolean
   inFlight: { requestId: number; cursor?: string } | null
+}
+
+export interface SnapshotThrottleMap {
+  getLastSentAtMs(key: string): number
+  setLastSentAtMs(key: string, atMs: number): void
+}
+
+export function createSnapshotThrottleMap(): SnapshotThrottleMap {
+  const map = new Map<string, number>()
+  return {
+    getLastSentAtMs: (key) => map.get(key) ?? -Infinity,
+    setLastSentAtMs: (key, atMs) => map.set(key, atMs),
+  }
 }
 
 export interface LogSessionConfig {
@@ -75,16 +97,19 @@ export interface LogSessionConfig {
   maxLines: number
   alreadySubscribed?: boolean
   connected?: boolean
+  nowMs?: () => number
+  throttleMap?: SnapshotThrottleMap
 }
 
 export interface LogSessionState {
   readonly sessionId: number
   readonly instanceId: string | null
-  readonly nodeOnline: boolean
   readonly levelFilter: string
   readonly keyword: string
+  readonly throttleKey: string
   maxLines: number
 
+  nodeOnline: boolean
   connected: boolean
   subState: SubState
   subErrorDetail: string
@@ -92,18 +117,24 @@ export interface LogSessionState {
 
   viewMode: ViewMode
 
-  // 实时窗口状态
-  window: SessionLogDisplayLine[]
-  pending: PendingLiveEntry[]
-  dirtySeq: number
-  cleanSeq: number
-  dirtyReason: string | null
+  // 实时窗口状态（绑定当前 posEpoch）
+  posEpoch: string | null
+  retiredPosEpochs: string[]
+  rows: SessionLogDisplayLine[]
+  coveredIntervals: SessionLogRange[]
+  tailDirty: boolean
+  tailDirtyReason: string | null
+  tailSeq: number
   inFlightSnapshot: InFlightSnapshot | null
   snapshotTimerArmed: boolean
-  bypassThrottleOnce: boolean
-  consecutiveIncompleteCount: number
+  snapshotTimerTargetAtMs: number
+  consecutiveFailures: number
+  lastSnapshotSentAtMs: number
+  lastSnapshotFinishedAtMs: number
   snapshotError: string | null
   snapshotErrorOffline: boolean
+  backfillPagesInRound: number
+  backfillCursor: string | null
   windowReplacedNotice: boolean
   truncatedAtTop: boolean
   droppedTotal: number
@@ -112,7 +143,6 @@ export interface LogSessionState {
   paused: boolean
   pausedNewCount: number
   maxLinesChangedWhilePaused: boolean
-  pausedFrozenDisplay: LogDisplayItem[] | null
 
   // 独立历史列表
   history: HistoryListState
@@ -125,7 +155,7 @@ export interface LogSessionState {
 export type LogSessionEffect =
   | { type: 'schedule_snapshot'; sessionId: number; delayMs: number }
   | { type: 'cancel_snapshot_timer'; sessionId: number }
-  | { type: 'fetch_snapshot'; sessionId: number; requestId: number }
+  | { type: 'fetch_snapshot'; sessionId: number; requestId: number; cursor?: string }
   | { type: 'fetch_history_page'; sessionId: number; requestId: number; cursor?: string }
   | { type: 'abort_request'; sessionId: number; requestId: number }
   | { type: 'arm_confirm_timeout'; sessionId: number }
@@ -134,14 +164,23 @@ export type LogSessionEffect =
 export type LogSessionEvent =
   | { type: 'subscribed'; sessionId: number }
   | { type: 'subscribe_error'; sessionId: number; message: string }
+  | { type: 'retry_subscribe'; sessionId: number }
   | { type: 'confirm_timeout'; sessionId: number }
   | { type: 'disconnected'; sessionId: number }
+  | { type: 'node_status_changed'; sessionId: number; online: boolean }
   | { type: 'resync'; sessionId: number }
-  | { type: 'logs_ended'; sessionId: number }
   | { type: 'realtime_chunk'; sessionId: number; chunk: SessionLogChunk }
   | { type: 'snapshot_timer_fired'; sessionId: number }
   | { type: 'retry_snapshot'; sessionId: number }
-  | { type: 'snapshot_success'; sessionId: number; requestId: number; lines: SessionLogLine[] }
+  | {
+      type: 'snapshot_success'
+      sessionId: number
+      requestId: number
+      posEpoch: string
+      lines: SessionLogLine[]
+      covered: SessionLogRange | null
+      nextCursor: string | null
+    }
   | {
       type: 'snapshot_failure'
       sessionId: number
@@ -160,6 +199,7 @@ export type LogSessionEvent =
       type: 'history_page_success'
       sessionId: number
       requestId: number
+      posEpoch: string
       lines: SessionLogLine[]
       nextCursor: string | null
     }
@@ -177,8 +217,9 @@ export interface LogSessionTransition {
   prependedHistoryCount: number
 }
 
-export const SNAPSHOT_MIN_DELAY_MS = 1000
-export const SNAPSHOT_MAX_DELAY_MS = 10_000
+export const SNAPSHOT_MIN_INTERVAL_MS = 1000
+export const SNAPSHOT_MAX_BACKOFF_MS = 10_000
+export const MAX_BACKFILL_PAGES_PER_ROUND = 3
 
 const LEVEL_RANK: Record<string, number> = {
   trace: 0,
@@ -212,11 +253,6 @@ export function formatLogTime(value: string | null | undefined): string {
   }).format(date)
 }
 
-/**
- * 依据 docs/agent-protocol.md「日志」约定过滤：
- * - level 为该级别及以上；无级别行（level 为空）仅在 all 时显示；
- * - q 按不区分大小写纯文本包含匹配。
- */
 export function matchesLogFilter(
   normalizedLevel: string,
   text: string,
@@ -238,6 +274,7 @@ export function buildDisplayLines(lines: SessionLogLine[]): SessionLogDisplayLin
     kind: 'line',
     key: `id:${line.id}`,
     lineId: line.id,
+    pos: line.pos,
     time: line.time ?? null,
     timeText: formatLogTime(line.time),
     level: line.level ?? '',
@@ -246,95 +283,213 @@ export function buildDisplayLines(lines: SessionLogLine[]): SessionLogDisplayLin
   }))
 }
 
-function dedupeDisplayLines(lines: SessionLogDisplayLine[]): SessionLogDisplayLine[] {
-  const seen = new Set<string>()
-  const out: SessionLogDisplayLine[] = []
-  for (const line of lines) {
-    if (seen.has(line.lineId)) continue
-    seen.add(line.lineId)
-    out.push(line)
+function comparePos(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+export function normalizeCoveredIntervals(ranges: SessionLogRange[]): SessionLogRange[] {
+  const valid = ranges.filter((r) => Boolean(r && r.start && r.end && comparePos(r.start, r.end) < 0))
+  if (valid.length === 0) return []
+  const sorted = [...valid]
+    .map((r) => ({ start: r.start, end: r.end }))
+    .sort((a, b) => comparePos(a.start, b.start) || comparePos(a.end, b.end))
+  const merged: SessionLogRange[] = [sorted[0]!]
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i]!
+    const prev = merged[merged.length - 1]!
+    if (comparePos(cur.start, prev.end) <= 0) {
+      if (comparePos(cur.end, prev.end) > 0) prev.end = cur.end
+    } else {
+      merged.push(cur)
+    }
+  }
+  return merged
+}
+
+function isPosCovered(pos: string, intervals: SessionLogRange[]): boolean {
+  for (const r of intervals) {
+    if (comparePos(r.start, pos) <= 0 && comparePos(pos, r.end) < 0) return true
+  }
+  return false
+}
+
+function sameIntervalCovering(aPos: string, bPos: string, intervals: SessionLogRange[]): boolean {
+  for (const r of intervals) {
+    if (
+      comparePos(r.start, aPos) <= 0 &&
+      comparePos(aPos, r.end) < 0 &&
+      comparePos(r.start, bPos) <= 0 &&
+      comparePos(bPos, r.end) < 0
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasInternalGap(rows: SessionLogDisplayLine[], intervals: SessionLogRange[]): boolean {
+  if (intervals.length > 1) return true
+  if (intervals.length === 0) return rows.length > 0
+  const last = intervals[intervals.length - 1]!
+  return rows.some((r) => comparePos(r.pos, last.end) < 0 && !isPosCovered(r.pos, intervals))
+}
+
+function hasTrailingUncoveredRow(rows: SessionLogDisplayLine[], intervals: SessionLogRange[]): boolean {
+  if (rows.length === 0) return false
+  return !isPosCovered(rows[rows.length - 1]!.pos, intervals)
+}
+
+function buildLiveDisplayItems(s: LogSessionState): LogDisplayItem[] {
+  const out: LogDisplayItem[] = []
+  const intervals = s.coveredIntervals
+  const rows = s.rows
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!
+    if (i > 0) {
+      const prev = rows[i - 1]!
+      if (!sameIntervalCovering(prev.pos, row.pos, intervals)) {
+        out.push({
+          kind: 'gap',
+          key: `gap:between:${prev.lineId}:${row.lineId}`,
+          text: '此处可能有日志未显示',
+        })
+      }
+    }
+    out.push(row)
+  }
+
+  const needTailHint =
+    s.tailDirty ||
+    intervals.length > 1 ||
+    (rows.length > 0 && !isPosCovered(rows[rows.length - 1]!.pos, intervals))
+
+  if (needTailHint) {
+    const last = out[out.length - 1]
+    if (last?.kind !== 'gap') {
+      const detail = s.snapshotError
+        ? `此处可能有日志未显示（同步失败：${s.snapshotError}）`
+        : s.tailDirtyReason
+          ? `此处可能有日志未显示（${s.tailDirtyReason}）`
+          : '此处可能有日志未显示'
+      out.push({ kind: 'gap', key: 'gap:tail', text: detail })
+    }
   }
   return out
 }
 
-function computeSnapshotDelayMs(consecutiveCount: number, bypass: boolean): number {
-  if (bypass) return 0
-  const exp = Math.min(4, Math.max(0, consecutiveCount))
-  return Math.min(SNAPSHOT_MAX_DELAY_MS, SNAPSHOT_MIN_DELAY_MS * 2 ** exp)
+function trimLiveRowsToCap(s: LogSessionState): void {
+  const cap = Math.max(1, s.maxLines)
+  if (s.rows.length <= cap) return
+  s.rows.splice(0, s.rows.length - cap)
+  s.truncatedAtTop = true
+  const headPos = s.rows[0]!.pos
+  s.coveredIntervals = normalizeCoveredIntervals(
+    s.coveredIntervals
+      .filter((r) => comparePos(r.end, headPos) > 0)
+      .map((r) => (comparePos(r.start, headPos) < 0 ? { start: headPos, end: r.end } : r)),
+  )
+}
+
+function mergeRowsAndCoverage(
+  s: LogSessionState,
+  incoming: SessionLogLine[],
+  covered: SessionLogRange | null,
+): number {
+  const matched = buildDisplayLines(incoming).filter((l) =>
+    matchesLogFilter(l.normalizedLevel, l.text, s.levelFilter, s.keyword),
+  )
+  const byId = new Map<string, SessionLogDisplayLine>()
+  for (const r of s.rows) byId.set(r.lineId, r)
+  let added = 0
+  for (const line of matched) {
+    if (!byId.has(line.lineId)) added += 1
+    byId.set(line.lineId, line)
+  }
+  if (matched.length > 0) {
+    s.rows = [...byId.values()].sort(
+      (a, b) => comparePos(a.pos, b.pos) || comparePos(a.lineId, b.lineId),
+    )
+  }
+  if (covered && comparePos(covered.start, covered.end) < 0) {
+    s.coveredIntervals = normalizeCoveredIntervals([...s.coveredIntervals, covered])
+  }
+  trimLiveRowsToCap(s)
+  return added
 }
 
 function canIssueSnapshot(s: LogSessionState): boolean {
   return Boolean(s.instanceId && s.nodeOnline && s.connected && s.subState === 'subscribed')
 }
 
-function buildLiveDisplayItems(s: LogSessionState): LogDisplayItem[] {
-  const out: LogDisplayItem[] = [...s.window]
-  if (s.dirtySeq > s.cleanSeq) {
-    const detail = s.snapshotError
-      ? `${s.dirtyReason ?? '日志可能存在断档'}（同步失败：${s.snapshotError}）`
-      : (s.dirtyReason ?? '实时流存在断档，正在同步最新日志')
-    out.push({
-      kind: 'gap',
-      key: `gap:dirty:${s.dirtySeq}`,
-      text: `此处有日志未显示（${detail}）`,
-    })
-  }
-  for (const entry of s.pending) {
-    out.push(entry.line)
-  }
-  return out
+function makeThrottleKey(instanceId: string | null, levelFilter: string, keyword: string): string {
+  return `${instanceId ?? ''}\0${levelFilter}\0${keyword.trim()}`
 }
 
-function refreshLiveDisplay(s: LogSessionState, bumpRevision = false): void {
-  const live = buildLiveDisplayItems(s)
-  if (!s.paused) {
-    s.displayItems = live
-    if (bumpRevision) s.displayRevision += 1
-  }
+function computeNextAllowedAtMs(s: LogSessionState, throttleMap?: SnapshotThrottleMap): number {
+  const sharedLastSent = throttleMap ? throttleMap.getLastSentAtMs(s.throttleKey) : -Infinity
+  const lastSent = Math.max(s.lastSnapshotSentAtMs, sharedLastSent)
+  const minNextAt = lastSent + SNAPSHOT_MIN_INTERVAL_MS
+  const backoffMs =
+    s.consecutiveFailures > 0
+      ? Math.min(SNAPSHOT_MAX_BACKOFF_MS, SNAPSHOT_MIN_INTERVAL_MS * 2 ** (s.consecutiveFailures - 1))
+      : 0
+  const backoffAt = s.lastSnapshotFinishedAtMs + backoffMs
+  return Math.max(minNextAt, backoffAt)
 }
 
-function trimLiveWindowToCap(s: LogSessionState): void {
-  const cap = Math.max(1, s.maxLines)
-  if (s.window.length + s.pending.length <= cap) return
-  const keepWindow = Math.max(0, cap - s.pending.length)
-  if (s.window.length > keepWindow) {
-    s.window.splice(0, s.window.length - keepWindow)
-    s.truncatedAtTop = true
-  }
-  if (s.pending.length > cap) {
-    s.pending.splice(0, s.pending.length - cap)
-    s.truncatedAtTop = true
-  }
-}
+function scheduleOrIssueSnapshot(
+  s: LogSessionState,
+  effects: LogSessionEffect[],
+  nowMs: () => number,
+  throttleMap?: SnapshotThrottleMap,
+): void {
+  const needTail = s.tailDirty || hasTrailingUncoveredRow(s.rows, s.coveredIntervals)
+  const needGap = hasInternalGap(s.rows, s.coveredIntervals)
+  if ((!needTail && !needGap) || !canIssueSnapshot(s)) return
+  if (s.inFlightSnapshot !== null) return
 
-function requestSnapshotOrSchedule(s: LogSessionState, effects: LogSessionEffect[]): void {
-  if (s.dirtySeq <= s.cleanSeq || !canIssueSnapshot(s)) return
-  if (s.inFlightSnapshot !== null || s.snapshotTimerArmed) return
+  const now = nowMs()
+  const targetAt = Math.max(now, computeNextAllowedAtMs(s, throttleMap))
+  const delayMs = targetAt - now
 
-  const delayMs = computeSnapshotDelayMs(s.consecutiveIncompleteCount, s.bypassThrottleOnce)
-  if (delayMs === 0) {
-    s.bypassThrottleOnce = false
+  if (delayMs <= 0) {
+    if (s.snapshotTimerArmed) {
+      s.snapshotTimerArmed = false
+      effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
+    }
+    const useBackfill = s.backfillCursor !== null && s.backfillPagesInRound > 0
     const requestId = s.nextRequestSeq
     s.nextRequestSeq += 1
     s.inFlightSnapshot = {
       requestId,
-      issuedDirtySeq: s.dirtySeq,
+      kind: useBackfill ? 'backfill' : 'latest',
+      cursor: useBackfill ? s.backfillCursor! : undefined,
+      backfillPageNo: useBackfill ? s.backfillPagesInRound + 1 : 1,
       issuedConfirmGen: s.confirmGen,
-      pendingBeforeIds: s.pending.map((p) => p.line.lineId),
+      issuedTailSeq: s.tailSeq,
+      issuedPosEpoch: s.posEpoch,
     }
-    s.snapshotError = null
-    s.snapshotErrorOffline = false
-    effects.push({ type: 'fetch_snapshot', sessionId: s.sessionId, requestId })
+    s.lastSnapshotSentAtMs = now
+    throttleMap?.setLastSentAtMs(s.throttleKey, now)
+    effects.push({
+      type: 'fetch_snapshot',
+      sessionId: s.sessionId,
+      requestId,
+      cursor: s.inFlightSnapshot.cursor,
+    })
     return
   }
 
+  if (s.snapshotTimerArmed && s.snapshotTimerTargetAtMs <= targetAt) {
+    return
+  }
+  if (s.snapshotTimerArmed) {
+    effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
+  }
   s.snapshotTimerArmed = true
+  s.snapshotTimerTargetAtMs = targetAt
   effects.push({ type: 'schedule_snapshot', sessionId: s.sessionId, delayMs })
-}
-
-function markDirty(s: LogSessionState, reason: string): void {
-  s.dirtySeq += 1
-  s.dirtyReason = reason
 }
 
 function finishHistoryRequest(
@@ -348,19 +503,66 @@ function finishHistoryRequest(
   h.errorOffline = offline
 }
 
+function markTailDirty(s: LogSessionState, reason: string): void {
+  s.tailDirty = true
+  s.tailDirtyReason = reason
+  s.tailSeq += 1
+  s.backfillPagesInRound = 0
+  s.backfillCursor = null
+}
+
+function cancelSnapshotTimer(s: LogSessionState, effects: LogSessionEffect[]): void {
+  if (!s.snapshotTimerArmed) return
+  s.snapshotTimerArmed = false
+  s.snapshotTimerTargetAtMs = 0
+  effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
+}
+
+/**
+ * 切换实时窗口的 pos_epoch：若 epoch 尚未更换则通过；若是已淘汰的旧 epoch 返回 'retired'；
+ * 若是全新 epoch 则保留旧 epoch 至 retiredPosEpochs，清空实时行与覆盖区间。
+ */
+function handleIncomingLiveEpoch(
+  s: LogSessionState,
+  incomingEpoch: string,
+): 'same' | 'switched' | 'retired' {
+  if (!incomingEpoch) return 'same'
+  if (s.posEpoch === null) {
+    s.posEpoch = incomingEpoch
+    return 'same'
+  }
+  if (s.posEpoch === incomingEpoch) return 'same'
+  if (s.retiredPosEpochs.includes(incomingEpoch)) return 'retired'
+
+  s.retiredPosEpochs.push(s.posEpoch)
+  s.posEpoch = incomingEpoch
+  s.rows = []
+  s.coveredIntervals = []
+  s.windowReplacedNotice = false
+  s.truncatedAtTop = false
+  s.backfillPagesInRound = 0
+  s.backfillCursor = null
+  return 'switched'
+}
+
 export function createLogSession(config: LogSessionConfig): LogSessionTransition {
+  const nowMs = config.nowMs ?? (() => Date.now())
+  const throttleMap = config.throttleMap
   const canSub = Boolean(config.instanceId && config.nodeOnline)
   const connected = config.connected ?? true
   const alreadySub = Boolean(canSub && connected && config.alreadySubscribed)
+  const key = makeThrottleKey(config.instanceId, config.levelFilter, config.keyword)
+  const initialLastSent = throttleMap ? throttleMap.getLastSentAtMs(key) : -Infinity
 
   const session: LogSessionState = {
     sessionId: config.sessionId,
     instanceId: config.instanceId,
-    nodeOnline: config.nodeOnline,
     levelFilter: config.levelFilter,
     keyword: config.keyword,
+    throttleKey: key,
     maxLines: Math.max(1, config.maxLines),
 
+    nodeOnline: config.nodeOnline,
     connected,
     subState: !canSub ? 'idle' : alreadySub ? 'subscribed' : 'waiting_confirm',
     subErrorDetail: '',
@@ -368,17 +570,23 @@ export function createLogSession(config: LogSessionConfig): LogSessionTransition
 
     viewMode: 'live',
 
-    window: [],
-    pending: [],
-    dirtySeq: canSub ? 1 : 0,
-    cleanSeq: 0,
-    dirtyReason: canSub ? '等待同步最新日志' : null,
+    posEpoch: null,
+    retiredPosEpochs: [],
+    rows: [],
+    coveredIntervals: [],
+    tailDirty: canSub,
+    tailDirtyReason: canSub ? '等待同步最新日志' : config.instanceId ? '节点当前离线' : null,
+    tailSeq: 1,
     inFlightSnapshot: null,
     snapshotTimerArmed: false,
-    bypassThrottleOnce: true,
-    consecutiveIncompleteCount: 0,
+    snapshotTimerTargetAtMs: 0,
+    consecutiveFailures: 0,
+    lastSnapshotSentAtMs: initialLastSent,
+    lastSnapshotFinishedAtMs: -Infinity,
     snapshotError: null,
     snapshotErrorOffline: false,
+    backfillPagesInRound: 0,
+    backfillCursor: null,
     windowReplacedNotice: false,
     truncatedAtTop: false,
     droppedTotal: 0,
@@ -386,9 +594,10 @@ export function createLogSession(config: LogSessionConfig): LogSessionTransition
     paused: false,
     pausedNewCount: 0,
     maxLinesChangedWhilePaused: false,
-    pausedFrozenDisplay: null,
 
     history: {
+      posEpoch: null,
+      epochChangedNotice: false,
       lines: [],
       nextCursor: null,
       trimmedNewest: false,
@@ -403,10 +612,10 @@ export function createLogSession(config: LogSessionConfig): LogSessionTransition
     displayRevision: 1,
   }
 
-  refreshLiveDisplay(session)
+  session.displayItems = buildLiveDisplayItems(session)
   const effects: LogSessionEffect[] = []
   if (alreadySub) {
-    requestSnapshotOrSchedule(session, effects)
+    scheduleOrIssueSnapshot(session, effects, nowMs, throttleMap)
   } else if (canSub) {
     effects.push({ type: 'arm_confirm_timeout', sessionId: session.sessionId })
   }
@@ -417,12 +626,10 @@ export function createLogSession(config: LogSessionConfig): LogSessionTransition
 function cloneSession(prev: LogSessionState): LogSessionState {
   return {
     ...prev,
-    window: [...prev.window],
-    pending: [...prev.pending],
-    inFlightSnapshot: prev.inFlightSnapshot
-      ? { ...prev.inFlightSnapshot, pendingBeforeIds: [...prev.inFlightSnapshot.pendingBeforeIds] }
-      : null,
-    pausedFrozenDisplay: prev.pausedFrozenDisplay ? [...prev.pausedFrozenDisplay] : null,
+    retiredPosEpochs: [...prev.retiredPosEpochs],
+    rows: [...prev.rows],
+    coveredIntervals: prev.coveredIntervals.map((r) => ({ ...r })),
+    inFlightSnapshot: prev.inFlightSnapshot ? { ...prev.inFlightSnapshot } : null,
     history: {
       ...prev.history,
       lines: [...prev.history.lines],
@@ -435,11 +642,14 @@ function cloneSession(prev: LogSessionState): LogSessionState {
 export function dispatchLogSessionEvent(
   prevSession: LogSessionState,
   event: LogSessionEvent,
+  runtime?: { nowMs?: () => number; throttleMap?: SnapshotThrottleMap },
 ): LogSessionTransition {
   if (event.sessionId !== prevSession.sessionId) {
     return { session: prevSession, effects: [], prependedHistoryCount: 0 }
   }
 
+  const nowMs = runtime?.nowMs ?? (() => Date.now())
+  const throttleMap = runtime?.throttleMap
   const s = cloneSession(prevSession)
   const effects: LogSessionEffect[] = []
   let prependedHistoryCount = 0
@@ -452,14 +662,8 @@ export function dispatchLogSessionEvent(
       s.subState = 'subscribed'
       s.subErrorDetail = ''
       s.confirmGen += 1
-      markDirty(s, '订阅确认后同步最新日志')
-      s.bypassThrottleOnce = true
-      s.consecutiveIncompleteCount = 0
-
-      if (s.snapshotTimerArmed) {
-        s.snapshotTimerArmed = false
-        effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
-      }
+      s.consecutiveFailures = 0
+      markTailDirty(s, '订阅确认后同步最新日志')
       if (s.inFlightSnapshot && s.inFlightSnapshot.issuedConfirmGen < s.confirmGen) {
         effects.push({
           type: 'abort_request',
@@ -468,21 +672,37 @@ export function dispatchLogSessionEvent(
         })
         s.inFlightSnapshot = null
       }
-      refreshLiveDisplay(s)
-      requestSnapshotOrSchedule(s, effects)
+      scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
+      break
+    }
+
+    case 'retry_subscribe': {
+      if (!s.instanceId || !s.nodeOnline) break
+      effects.push({ type: 'clear_confirm_timeout', sessionId: s.sessionId })
+      s.subState = 'waiting_confirm'
+      s.subErrorDetail = ''
+      markTailDirty(s, '重新等待订阅确认')
+      effects.push({ type: 'arm_confirm_timeout', sessionId: s.sessionId })
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
       break
     }
 
     case 'subscribe_error': {
       effects.push({ type: 'clear_confirm_timeout', sessionId: s.sessionId })
       s.subState = 'sub_error'
-      s.subErrorDetail = event.message || '日志订阅失败'
-      markDirty(s, `订阅失败：${s.subErrorDetail}`)
-      if (s.snapshotTimerArmed) {
-        s.snapshotTimerArmed = false
-        effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
+      s.subErrorDetail = event.message || '日志订阅已结束'
+      markTailDirty(s, `订阅失败：${s.subErrorDetail}`)
+      cancelSnapshotTimer(s, effects)
+      if (s.inFlightSnapshot) {
+        effects.push({
+          type: 'abort_request',
+          sessionId: s.sessionId,
+          requestId: s.inFlightSnapshot.requestId,
+        })
+        s.inFlightSnapshot = null
       }
-      refreshLiveDisplay(s)
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
       break
     }
 
@@ -496,12 +716,8 @@ export function dispatchLogSessionEvent(
     case 'disconnected': {
       effects.push({ type: 'clear_confirm_timeout', sessionId: s.sessionId })
       s.connected = false
-      markDirty(s, '实时连接断开')
-      s.bypassThrottleOnce = true
-      if (s.snapshotTimerArmed) {
-        s.snapshotTimerArmed = false
-        effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
-      }
+      markTailDirty(s, '实时连接断开')
+      cancelSnapshotTimer(s, effects)
       if (s.inFlightSnapshot) {
         effects.push({
           type: 'abort_request',
@@ -516,65 +732,74 @@ export function dispatchLogSessionEvent(
       } else {
         s.subState = 'idle'
       }
-      refreshLiveDisplay(s)
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
+      break
+    }
+
+    case 'node_status_changed': {
+      if (s.nodeOnline === event.online) break
+      s.nodeOnline = event.online
+      effects.push({ type: 'clear_confirm_timeout', sessionId: s.sessionId })
+      if (!event.online) {
+        markTailDirty(s, '节点当前离线')
+        s.subState = 'idle'
+        cancelSnapshotTimer(s, effects)
+        if (s.inFlightSnapshot) {
+          effects.push({
+            type: 'abort_request',
+            sessionId: s.sessionId,
+            requestId: s.inFlightSnapshot.requestId,
+          })
+          s.inFlightSnapshot = null
+        }
+      } else {
+        markTailDirty(s, '节点重新上线，等待确认订阅')
+        s.subState = 'waiting_confirm'
+        effects.push({ type: 'arm_confirm_timeout', sessionId: s.sessionId })
+      }
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
       break
     }
 
     case 'resync': {
       if (!s.instanceId || !s.nodeOnline) break
-      markDirty(s, '收到重同步信号，正在补齐日志')
-      refreshLiveDisplay(s)
-      requestSnapshotOrSchedule(s, effects)
-      break
-    }
-
-    case 'logs_ended': {
-      if (!s.instanceId || !s.nodeOnline) break
-      markDirty(s, '日志流结束，等待重新确认')
-      refreshLiveDisplay(s)
-      requestSnapshotOrSchedule(s, effects)
+      markTailDirty(s, '收到重同步信号，待补齐最新日志')
+      scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
       break
     }
 
     case 'realtime_chunk': {
-      const dropped =
-        typeof event.chunk.dropped === 'number' && event.chunk.dropped > 0
-          ? event.chunk.dropped
-          : 0
-      if (dropped > 0) {
-        s.droppedTotal += dropped
-        markDirty(s, `限速丢弃 ${dropped} 行，等待补齐`)
+      const epochResult = handleIncomingLiveEpoch(s, event.chunk.posEpoch)
+      if (epochResult === 'retired') {
+        break
+      }
+      const switchedEpoch = epochResult === 'switched'
+      const hasDrop = event.chunk.dropped > 0 || event.chunk.covered === null
+      if (event.chunk.dropped > 0) {
+        s.droppedTotal += event.chunk.dropped
+      }
+      if (switchedEpoch) {
+        markTailDirty(s, '日志位置代次已变更，重新同步最新日志')
+      } else if (hasDrop) {
+        markTailDirty(
+          s,
+          event.chunk.dropped > 0
+            ? `限速丢弃 ${event.chunk.dropped} 行，待补齐`
+            : '实时块范围不确定，待补齐',
+        )
       }
 
-      const filtered = dedupeDisplayLines(
-        buildDisplayLines(event.chunk.lines).filter((l) =>
-          matchesLogFilter(l.normalizedLevel, l.text, s.levelFilter, s.keyword),
-        ),
-      )
-
-      const knownIds = new Set<string>()
-      for (const l of s.window) knownIds.add(l.lineId)
-      for (const p of s.pending) knownIds.add(p.line.lineId)
-
-      const fresh = filtered.filter((l) => !knownIds.has(l.lineId))
-
-      if (s.dirtySeq > s.cleanSeq) {
-        for (const line of fresh) {
-          s.pending.push({ line, arrivedDirtySeq: s.dirtySeq })
-        }
-      } else {
-        for (const line of fresh) {
-          s.window.push(line)
-        }
+      const added = mergeRowsAndCoverage(s, event.chunk.lines, event.chunk.covered)
+      if (s.paused && added > 0) {
+        s.pausedNewCount += added
       }
-
-      trimLiveWindowToCap(s)
-      if (s.paused && fresh.length > 0) {
-        s.pausedNewCount += fresh.length
+      if (!s.paused) {
+        s.displayItems = buildLiveDisplayItems(s)
+        if (added > 0) s.displayRevision += 1
       }
-      refreshLiveDisplay(s, !s.paused && fresh.length > 0)
-      if (dropped > 0) {
-        requestSnapshotOrSchedule(s, effects)
+      if (switchedEpoch || hasDrop || hasInternalGap(s.rows, s.coveredIntervals)) {
+        scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
       }
       break
     }
@@ -582,26 +807,19 @@ export function dispatchLogSessionEvent(
     case 'snapshot_timer_fired': {
       if (!s.snapshotTimerArmed) break
       s.snapshotTimerArmed = false
-      if (s.dirtySeq > s.cleanSeq && canIssueSnapshot(s) && s.inFlightSnapshot === null) {
-        s.bypassThrottleOnce = true
-        requestSnapshotOrSchedule(s, effects)
-      }
+      s.snapshotTimerTargetAtMs = 0
+      scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
       break
     }
 
     case 'retry_snapshot': {
-      if (s.snapshotTimerArmed) {
-        s.snapshotTimerArmed = false
-        effects.push({ type: 'cancel_snapshot_timer', sessionId: s.sessionId })
-      }
-      if (s.dirtySeq === s.cleanSeq) {
-        markDirty(s, '手动刷新最新日志')
-      }
-      s.bypassThrottleOnce = true
       s.snapshotError = null
       s.snapshotErrorOffline = false
-      refreshLiveDisplay(s)
-      requestSnapshotOrSchedule(s, effects)
+      if (!s.tailDirty && !hasInternalGap(s.rows, s.coveredIntervals)) {
+        markTailDirty(s, '手动触发同步最新日志')
+      }
+      scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
       break
     }
 
@@ -609,93 +827,113 @@ export function dispatchLogSessionEvent(
       if (!s.inFlightSnapshot || s.inFlightSnapshot.requestId !== event.requestId) break
       const req = s.inFlightSnapshot
       s.inFlightSnapshot = null
+      s.lastSnapshotFinishedAtMs = nowMs()
       s.snapshotError = null
       s.snapshotErrorOffline = false
 
-      const hadWindowBefore = s.window.length > 0
-      const historyLines = dedupeDisplayLines(
-        buildDisplayLines(event.lines).filter((l) =>
-          matchesLogFilter(l.normalizedLevel, l.text, s.levelFilter, s.keyword),
-        ),
-      )
-      const hIdSet = new Set(historyLines.map((l) => l.lineId))
-
-      // 1. 更新 window：有共同 id 保留首个共同行之前接 H；否则直接换成 H 并置顶提示
-      const firstCommonIdx = s.window.findIndex((w) => hIdSet.has(w.lineId))
-      if (firstCommonIdx >= 0) {
-        s.window = [...s.window.slice(0, firstCommonIdx), ...historyLines]
-        s.windowReplacedNotice = false
-      } else {
-        s.window = historyLines
-        if (hadWindowBefore) {
-          s.windowReplacedNotice = true
+      const epochResult = handleIncomingLiveEpoch(s, event.posEpoch)
+      if (epochResult === 'retired') {
+        // 已切到更新代次，丢弃旧 epoch 的迟到响应并确保新代次重新补齐
+        scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+        break
+      }
+      if (epochResult === 'switched') {
+        if (req.kind !== 'latest') {
+          // 旧 epoch 翻页探测遇到新 epoch：丢弃旧页并立即从新 epoch 最新页重新补齐
+          markTailDirty(s, '日志位置代次已变更，按新代次重新补齐')
+          if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
+          scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+          break
         }
+        // 最新页请求本身返回新 epoch（如设备重启后首次拉取）：清空旧窗口并继续按新 epoch 合并该页
+        s.tailDirty = true
+        s.tailDirtyReason = '日志位置代次已变更'
       }
 
-      // 2. 发出前已在 pending 中的行：不在 H 内必早于 H[0]，统一丢弃；在 H 内已包含于 window
-      const beforeSet = new Set(req.pendingBeforeIds)
-      const afterRows = s.pending.filter((p) => !beforeSet.has(p.line.lineId))
+      mergeRowsAndCoverage(s, event.lines, event.covered)
 
-      // 3. 发出后收到的行
-      if (afterRows.length === 0) {
-        s.pending = []
-      } else {
-        let lastMatchIdx = -1
-        for (let i = afterRows.length - 1; i >= 0; i -= 1) {
-          if (hIdSet.has(afterRows[i]!.line.lineId)) {
-            lastMatchIdx = i
-            break
-          }
-        }
-        if (lastMatchIdx === -1) {
-          // 发出后有行但无一在 H 中：无法判定先后，留在 pending，dirtySeq + 1 下轮归入“发出前的行”
-          s.pending = afterRows
-          markDirty(s, '最新实时行尚待与历史快照对齐')
+      const emptyBrandNewLog =
+        event.covered === null &&
+        event.lines.length === 0 &&
+        event.nextCursor === null &&
+        s.rows.length === 0 &&
+        s.coveredIntervals.length === 0
+
+      // covered===null（非全空日志）时不推进覆盖范围也不确认尾部
+      const pageHasValidCoverage = event.covered !== null || emptyBrandNewLog
+
+      const tailConfirmedNow =
+        req.kind === 'latest' &&
+        pageHasValidCoverage &&
+        req.issuedConfirmGen === s.confirmGen &&
+        req.issuedTailSeq === s.tailSeq &&
+        canIssueSnapshot(s) &&
+        !hasTrailingUncoveredRow(s.rows, s.coveredIntervals)
+
+      if (tailConfirmedNow) {
+        s.tailDirty = false
+        s.tailDirtyReason = null
+      }
+
+      const needContinueCursor =
+        req.backfillPageNo < MAX_BACKFILL_PAGES_PER_ROUND && event.nextCursor !== null
+
+      if (event.covered === null && !emptyBrandNewLog) {
+        // 预算耗尽未能确定 covered：沿游标继续扫描；用完 3 页保留提示并退避再试，绝不移出旧行
+        if (needContinueCursor) {
+          s.backfillPagesInRound = req.backfillPageNo
+          s.backfillCursor = event.nextCursor
         } else {
-          const afterMatch = afterRows.slice(lastMatchIdx + 1)
-          const windowIds = new Set(s.window.map((l) => l.lineId))
-          const remainingPending: PendingLiveEntry[] = []
-          let hitLaterDirty = false
-          for (const entry of afterMatch) {
-            if (entry.arrivedDirtySeq > req.issuedDirtySeq) {
-              hitLaterDirty = true
-            }
-            if (!hitLaterDirty) {
-              if (!windowIds.has(entry.line.lineId)) {
-                s.window.push(entry.line)
-                windowIds.add(entry.line.lineId)
-              }
-            } else {
-              remainingPending.push(entry)
-            }
+          s.backfillPagesInRound = 0
+          s.backfillCursor = null
+          s.consecutiveFailures += 1
+        }
+        scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+      } else if (s.tailDirty || hasTrailingUncoveredRow(s.rows, s.coveredIntervals)) {
+        s.backfillPagesInRound = 0
+        s.backfillCursor = null
+        scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+      } else if (hasInternalGap(s.rows, s.coveredIntervals)) {
+        if (needContinueCursor) {
+          s.backfillPagesInRound = req.backfillPageNo
+          s.backfillCursor = event.nextCursor
+          scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
+        } else {
+          // 超过 3 页或游标耗尽仍无法盖住断档（本轮已有有效 covered）：移除断档前旧行，顶端提示
+          if (s.coveredIntervals.length > 0) {
+            const latestInterval = s.coveredIntervals[s.coveredIntervals.length - 1]!
+            s.rows = s.rows.filter((r) => comparePos(r.pos, latestInterval.start) >= 0)
+            s.coveredIntervals = [latestInterval]
           }
-          s.pending = remainingPending
+          s.windowReplacedNotice = true
+          s.backfillPagesInRound = 0
+          s.backfillCursor = null
+          s.consecutiveFailures = 0
+        }
+      } else {
+        s.backfillPagesInRound = 0
+        s.backfillCursor = null
+        s.consecutiveFailures = 0
+      }
+
+      if (!s.paused) {
+        s.displayItems = buildLiveDisplayItems(s)
+        if (!s.tailDirty && !hasInternalGap(s.rows, s.coveredIntervals)) {
+          s.displayRevision += 1
         }
       }
-
-      // 4. 核对 dirtySeq 是否在请求期间变化
-      if (s.dirtySeq === req.issuedDirtySeq) {
-        s.cleanSeq = s.dirtySeq
-        s.dirtyReason = null
-        s.consecutiveIncompleteCount = 0
-      } else {
-        s.consecutiveIncompleteCount += 1
-        requestSnapshotOrSchedule(s, effects)
-      }
-
-      trimLiveWindowToCap(s)
-      refreshLiveDisplay(s, !s.paused && s.dirtySeq === s.cleanSeq)
       break
     }
 
     case 'snapshot_failure': {
       if (!s.inFlightSnapshot || s.inFlightSnapshot.requestId !== event.requestId) break
       s.inFlightSnapshot = null
+      s.lastSnapshotFinishedAtMs = nowMs()
       s.snapshotError = event.message || '同步最新日志失败'
       s.snapshotErrorOffline = Boolean(event.isNodeOffline)
-      s.consecutiveIncompleteCount += 1
-      refreshLiveDisplay(s)
-      requestSnapshotOrSchedule(s, effects)
+      s.consecutiveFailures += 1
+      if (!s.paused) s.displayItems = buildLiveDisplayItems(s)
+      scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
       break
     }
 
@@ -704,8 +942,6 @@ export function dispatchLogSessionEvent(
         s.paused = true
         s.pausedNewCount = 0
         s.maxLinesChangedWhilePaused = false
-        s.pausedFrozenDisplay = buildLiveDisplayItems(s)
-        s.displayItems = s.pausedFrozenDisplay
       }
       break
     }
@@ -715,7 +951,6 @@ export function dispatchLogSessionEvent(
         s.paused = false
         s.pausedNewCount = 0
         s.maxLinesChangedWhilePaused = false
-        s.pausedFrozenDisplay = null
         s.displayItems = buildLiveDisplayItems(s)
         s.displayRevision += 1
       }
@@ -723,28 +958,28 @@ export function dispatchLogSessionEvent(
     }
 
     case 'clear_display': {
-      s.window = []
-      s.pending = []
+      s.rows = []
+      s.coveredIntervals = []
       s.droppedTotal = 0
       s.truncatedAtTop = false
       s.windowReplacedNotice = false
       s.pausedNewCount = 0
-      if (s.paused) {
-        s.pausedFrozenDisplay = []
-        s.displayItems = []
-      } else {
-        refreshLiveDisplay(s, true)
-      }
+      s.displayItems = buildLiveDisplayItems(s)
+      if (!s.paused) s.displayRevision += 1
       break
     }
 
     case 'set_max_lines': {
       s.maxLines = Math.max(1, event.maxLines)
-      trimLiveWindowToCap(s)
+      trimLiveRowsToCap(s)
       if (s.paused) {
         s.maxLinesChangedWhilePaused = true
       } else {
-        refreshLiveDisplay(s)
+        s.displayItems = buildLiveDisplayItems(s)
+      }
+      if (s.history.lines.length > s.maxLines) {
+        s.history.lines.splice(s.maxLines)
+        s.history.trimmedNewest = true
       }
       break
     }
@@ -761,6 +996,8 @@ export function dispatchLogSessionEvent(
       const requestId = s.nextRequestSeq
       s.nextRequestSeq += 1
       s.history = {
+        posEpoch: null,
+        epochChangedNotice: false,
         lines: [],
         nextCursor: null,
         trimmedNewest: false,
@@ -774,7 +1011,7 @@ export function dispatchLogSessionEvent(
     }
 
     case 'load_earlier_history': {
-      if (s.history.inFlight !== null || !s.history.nextCursor) break
+      if (s.history.inFlight !== null || !s.history.nextCursor || s.history.epochChangedNotice) break
       const requestId = s.nextRequestSeq
       s.nextRequestSeq += 1
       s.history.loading = true
@@ -805,14 +1042,29 @@ export function dispatchLogSessionEvent(
 
     case 'history_page_success': {
       if (!s.history.inFlight || s.history.inFlight.requestId !== event.requestId) break
-      const older = dedupeDisplayLines(
-        buildDisplayLines(event.lines).filter((l) =>
-          matchesLogFilter(l.normalizedLevel, l.text, s.levelFilter, s.keyword),
-        ),
+      if (s.history.posEpoch === null) {
+        s.history.posEpoch = event.posEpoch
+      } else if (event.posEpoch !== s.history.posEpoch) {
+        // 修订 1：历史列表遇到新 pos_epoch 停止追加，清空游标并提示重新打开历史
+        s.history.epochChangedNotice = true
+        s.history.nextCursor = null
+        finishHistoryRequest(s.history, null, false)
+        break
+      }
+
+      const older = buildDisplayLines(event.lines).filter((l) =>
+        matchesLogFilter(l.normalizedLevel, l.text, s.levelFilter, s.keyword),
       )
-      const existing = new Set(s.history.lines.map((l) => l.lineId))
-      const freshOlder = older.filter((l) => !existing.has(l.lineId))
-      s.history.lines = [...freshOlder, ...s.history.lines]
+      const byId = new Map<string, SessionLogDisplayLine>()
+      for (const l of s.history.lines) byId.set(l.lineId, l)
+      let added = 0
+      for (const l of older) {
+        if (!byId.has(l.lineId)) added += 1
+        byId.set(l.lineId, l)
+      }
+      s.history.lines = [...byId.values()].sort(
+        (a, b) => comparePos(a.pos, b.pos) || comparePos(a.lineId, b.lineId),
+      )
       s.history.nextCursor = event.nextCursor
 
       const cap = Math.max(1, s.maxLines)
@@ -821,13 +1073,12 @@ export function dispatchLogSessionEvent(
         s.history.trimmedNewest = true
       }
       finishHistoryRequest(s.history, null, false)
-      prependedHistoryCount = freshOlder.length
+      prependedHistoryCount = added
       break
     }
 
     case 'history_page_failure': {
       if (!s.history.inFlight || s.history.inFlight.requestId !== event.requestId) break
-      // 主动取消、失败、超时统一走 finishHistoryRequest：必清 loading 且保留 cursor 供重试
       finishHistoryRequest(
         s.history,
         event.message || '加载历史日志失败',

@@ -17,8 +17,10 @@ import { ApiError, api, isNotImplemented, unwrap, type Schemas } from '@/api/cli
 import { useRealtimeStore, useRealtimeSubscription, type UseRealtimeOptions } from '@/api/realtime'
 import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
 import { formatDateTime } from '@/utils/format'
+import { normalizeLogChunk, normalizeLogPage } from './logContract'
 import {
   createLogSession,
+  createSnapshotThrottleMap,
   dispatchLogSessionEvent,
   type LogDisplayItem,
   type LogSessionEffect,
@@ -30,7 +32,6 @@ import VirtualLogViewer, { type LogDisplayLine } from './VirtualLogViewer.vue'
 
 type InstanceItem = Schemas['Instance']
 type NodeItem = Schemas['Node']
-type LogChunk = Schemas['LogChunk']
 
 const LEVEL_OPTIONS: SelectOption[] = [
   { label: '全部级别', value: 'all' },
@@ -82,6 +83,8 @@ let snapshotTimer: ReturnType<typeof setTimeout> | null = null
 let initialQueryHandled = false
 let unmounted = false
 
+const throttleMap = createSnapshotThrottleMap()
+
 interface RequestControllerEntry {
   controller: AbortController
   timedOut: boolean
@@ -103,6 +106,7 @@ const sessionState = shallowRef<LogSessionState>(
     keyword: activeKeyword.value,
     maxLines: maxLines.value,
     connected: realtime.isConnected,
+    throttleMap,
   }).session,
 )
 
@@ -142,7 +146,9 @@ const viewMode = computed(() => sessionState.value.viewMode)
 const paused = computed(() => sessionState.value.paused)
 const pausedNewCount = computed(() => sessionState.value.pausedNewCount)
 const maxLinesChangedWhilePaused = computed(() => sessionState.value.maxLinesChangedWhilePaused)
-const isIncomplete = computed(() => sessionState.value.dirtySeq > sessionState.value.cleanSeq)
+const isIncomplete = computed(
+  () => sessionState.value.tailDirty || sessionState.value.coveredIntervals.length > 1,
+)
 const droppedTotal = computed(() => sessionState.value.droppedTotal)
 const truncatedAtTop = computed(() => sessionState.value.truncatedAtTop)
 const windowReplacedNotice = computed(() => sessionState.value.windowReplacedNotice)
@@ -154,7 +160,7 @@ const isLogsOfflineError = computed(
 )
 const loadingLive = computed(
   () =>
-    sessionState.value.window.length === 0 &&
+    sessionState.value.rows.length === 0 &&
     (sessionState.value.inFlightSnapshot !== null || subState.value === 'waiting_confirm'),
 )
 const historyState = computed(() => sessionState.value.history)
@@ -165,7 +171,7 @@ const lineCount = computed(() =>
     : displayItems.value.filter((item) => item.kind === 'line').length,
 )
 
-const subscriptionBadge = computed(() => {
+const syncBadge = computed(() => {
   if (!selectedInstanceId.value || isNodeOffline.value) {
     return { type: 'default' as const, text: '未订阅实时流' }
   }
@@ -184,8 +190,8 @@ const subscriptionBadge = computed(() => {
   if (subState.value === 'waiting_confirm') {
     return { type: 'info' as const, text: '等待设备确认订阅…' }
   }
-  if (paused.value) {
-    return { type: 'warning' as const, text: `已暂停，新增 ${pausedNewCount.value} 行` }
+  if (snapshotError.value) {
+    return { type: 'warning' as const, text: '实时同步失败，等待重试' }
   }
   if (isIncomplete.value) {
     return { type: 'warning' as const, text: '实时窗口同步中' }
@@ -259,11 +265,21 @@ function flushPendingChunksForSession(targetSessionId: number) {
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!.chunk
     const dropped = (item.dropped > 0 ? item.dropped : 0) + (i === 0 ? carryDropped : 0)
+    const covered = dropped > 0 ? null : item.covered
     const last = coalesced[coalesced.length - 1]
-    if (last && dropped === 0) {
+    if (
+      last &&
+      last.posEpoch === item.posEpoch &&
+      last.dropped === 0 &&
+      dropped === 0 &&
+      last.covered !== null &&
+      covered !== null &&
+      last.covered.end === covered.start
+    ) {
       last.lines.push(...item.lines)
+      last.covered = { start: last.covered.start, end: covered.end }
     } else {
-      coalesced.push({ lines: [...item.lines], dropped })
+      coalesced.push({ posEpoch: item.posEpoch, lines: [...item.lines], dropped, covered })
     }
   }
   for (const chunk of coalesced) {
@@ -295,7 +311,7 @@ function applyEffects(effects: LogSessionEffect[]) {
         }, effect.delayMs)
         break
       case 'fetch_snapshot':
-        void executeLogsGet(effect.sessionId, effect.requestId, 'snapshot')
+        void executeLogsGet(effect.sessionId, effect.requestId, 'snapshot', effect.cursor)
         break
       case 'fetch_history_page':
         void executeLogsGet(effect.sessionId, effect.requestId, 'history', effect.cursor)
@@ -308,8 +324,8 @@ const FLUSH_BEFORE_EVENTS = new Set<LogSessionEvent['type']>([
   'subscribed',
   'subscribe_error',
   'disconnected',
+  'node_status_changed',
   'resync',
-  'logs_ended',
   'snapshot_timer_fired',
   'retry_snapshot',
   'pause',
@@ -323,14 +339,16 @@ function dispatchEvent(event: LogSessionEvent) {
   if (FLUSH_BEFORE_EVENTS.has(event.type)) {
     flushPendingChunksForSession(event.sessionId)
   }
-  const prevWasDirty = sessionState.value.dirtySeq > sessionState.value.cleanSeq
-  const transition = dispatchLogSessionEvent(sessionState.value, event)
+  const prevWasIncomplete = sessionState.value.tailDirty || sessionState.value.coveredIntervals.length > 1
+  const transition = dispatchLogSessionEvent(sessionState.value, event, { throttleMap })
   sessionState.value = transition.session
 
+  const nowComplete = !sessionState.value.tailDirty && sessionState.value.coveredIntervals.length <= 1
   if (
     event.type === 'snapshot_success' &&
-    prevWasDirty &&
-    sessionState.value.dirtySeq === sessionState.value.cleanSeq &&
+    prevWasIncomplete &&
+    nowComplete &&
+    !sessionState.value.paused &&
     sessionState.value.sessionId === event.sessionId
   ) {
     autoScroll.value = true
@@ -361,6 +379,7 @@ function startNewSession(opts?: { alreadySubscribed?: boolean }) {
     maxLines: maxLines.value,
     alreadySubscribed: opts?.alreadySubscribed ?? false,
     connected: realtime.isConnected,
+    throttleMap,
   })
   sessionState.value = transition.session
   applyEffects(transition.effects)
@@ -374,7 +393,8 @@ async function executeLogsGet(
 ) {
   const session = sessionState.value
   const targetId = session.instanceId
-  if (session.sessionId !== sessionId || !targetId || !session.nodeOnline) return
+  if (session.sessionId !== sessionId || !targetId) return
+  if (mode === 'snapshot' && !session.nodeOnline) return
 
   const key = makeControllerKey(sessionId, requestId)
   const entry: RequestControllerEntry = {
@@ -389,7 +409,7 @@ async function executeLogsGet(
   }, HISTORY_REQUEST_TIMEOUT_MS)
 
   try {
-    const res = await unwrap(
+    const raw = await unwrap(
       api.GET('/instances/{id}/logs', {
         params: {
           path: { id: targetId },
@@ -410,18 +430,28 @@ async function executeLogsGet(
     if (activeControllers.get(key) === entry) activeControllers.delete(key)
     if (unmounted || entry.abortedBySession || sessionState.value.sessionId !== sessionId) return
 
+    const page = normalizeLogPage(raw)
     if (mode === 'snapshot') {
       flushPendingChunksForSession(sessionId)
       snapshotRawError.value = null
-      dispatchEvent({ type: 'snapshot_success', sessionId, requestId, lines: res.lines })
+      dispatchEvent({
+        type: 'snapshot_success',
+        sessionId,
+        requestId,
+        posEpoch: page.posEpoch,
+        lines: page.lines,
+        covered: page.covered,
+        nextCursor: page.nextCursor,
+      })
     } else {
       historyRawError.value = null
       dispatchEvent({
         type: 'history_page_success',
         sessionId,
         requestId,
-        lines: res.lines,
-        nextCursor: res.next_cursor,
+        posEpoch: page.posEpoch,
+        lines: page.lines,
+        nextCursor: page.nextCursor,
       })
     }
   } catch (err) {
@@ -459,16 +489,11 @@ async function executeLogsGet(
   }
 }
 
-function enqueueRealtimeChunk(chunk: LogChunk) {
+function enqueueRealtimeChunk(rawChunk: unknown) {
   const sid = sessionState.value.sessionId
   if (!sessionState.value.instanceId || !sessionState.value.nodeOnline) return
-  pendingRawChunks.push({
-    sessionId: sid,
-    chunk: {
-      lines: Array.isArray(chunk.lines) ? chunk.lines : [],
-      dropped: typeof chunk.dropped === 'number' && chunk.dropped > 0 ? chunk.dropped : 0,
-    },
-  })
+  const chunk = normalizeLogChunk(rawChunk)
+  pendingRawChunks.push({ sessionId: sid, chunk })
 
   let queuedLineCount = 0
   for (const item of pendingRawChunks) queuedLineCount += item.chunk.lines.length
@@ -526,11 +551,21 @@ function retryHistory() {
 }
 
 async function retrySubscription() {
-  if (!selectedInstanceId.value || isNodeOffline.value) return
+  const sid = sessionState.value.sessionId
+  const targetInstanceId = selectedInstanceId.value
+  if (!targetInstanceId || isNodeOffline.value) return
   subSuspended.value = true
   await nextTick()
   subSuspended.value = false
-  startNewSession({ alreadySubscribed: false })
+  if (
+    unmounted ||
+    sessionState.value.sessionId !== sid ||
+    selectedInstanceId.value !== targetInstanceId ||
+    isNodeOffline.value
+  ) {
+    return
+  }
+  dispatchEvent({ type: 'retry_subscribe', sessionId: sid })
 }
 
 function handleFilterOrRefresh() {
@@ -557,9 +592,7 @@ function handleClearKeyword() {
 
 function handleSelectInstance(nextId: string | null) {
   selectedInstanceId.value = nextId
-  void router.replace({
-    query: { ...route.query, instance_id: nextId || undefined },
-  })
+  void router.replace({ query: { ...route.query, instance_id: nextId || undefined } })
 }
 
 async function fetchAllNodes(): Promise<NodeItem[]> {
@@ -624,8 +657,17 @@ watch(maxLines, (limit) => {
   dispatchEvent({ type: 'set_max_lines', sessionId: sessionState.value.sessionId, maxLines: limit })
 })
 
-watch([selectedInstanceId, isNodeOffline], () => {
+// 仅实例变化新建会话；节点上下线只通过 node_status_changed 更新实时状态，保留历史列表与游标
+watch(selectedInstanceId, () => {
   startNewSession({ alreadySubscribed: false })
+})
+
+watch(isNodeOffline, (offline) => {
+  dispatchEvent({
+    type: 'node_status_changed',
+    sessionId: sessionState.value.sessionId,
+    online: !offline,
+  })
 })
 
 watch(
@@ -644,18 +686,8 @@ const realtimeOptions: UseRealtimeOptions = {
       scheduleMetadataRefresh()
       return
     }
-    if (event.topic === 'logs.ended') {
-      dispatchEvent({ type: 'logs_ended', sessionId: sessionState.value.sessionId })
-      return
-    }
-    if (expectedLogTopic.value && event.topic === expectedLogTopic.value) {
-      const raw = event.data as Record<string, unknown> | undefined
-      if (raw && (raw.ended === true || raw.type === 'logs.ended')) {
-        dispatchEvent({ type: 'logs_ended', sessionId: sessionState.value.sessionId })
-        return
-      }
-      const payload = event.data as LogChunk | undefined
-      if (payload) enqueueRealtimeChunk(payload)
+    if (expectedLogTopic.value && event.topic === expectedLogTopic.value && event.data) {
+      enqueueRealtimeChunk(event.data)
     }
   },
   onSubscribed(topic) {
@@ -667,7 +699,7 @@ const realtimeOptions: UseRealtimeOptions = {
     dispatchEvent({
       type: 'subscribe_error',
       sessionId: sessionState.value.sessionId,
-      message: err.message || err.code || '日志订阅失败',
+      message: err.message || err.code || '日志订阅已结束',
     })
   },
   onResync() {
@@ -749,7 +781,7 @@ onUnmounted(() => {
         <template v-if="viewMode === 'history'">
           <NButton
             size="small"
-            :disabled="!historyState.nextCursor || historyState.loading || isNodeOffline"
+            :disabled="!historyState.nextCursor || historyState.loading || isNodeOffline || historyState.epochChangedNotice"
             :loading="historyState.loading"
             @click="loadEarlierHistory"
           >
@@ -819,8 +851,11 @@ onUnmounted(() => {
         <template v-if="selectedInstance">
           <StatusBadge kind="instance" :value="selectedInstance.state" />
           <StatusBadge v-if="selectedNode" kind="online" :value="selectedNode.online" />
-          <NTag size="small" :type="subscriptionBadge.type" :bordered="false">
-            {{ subscriptionBadge.text }}
+          <NTag size="small" :type="syncBadge.type" :bordered="false">
+            {{ syncBadge.text }}
+          </NTag>
+          <NTag v-if="paused" size="small" type="warning" :bordered="false">
+            已暂停，新增 {{ pausedNewCount }} 行
           </NTag>
           <NTag v-if="viewMode === 'history'" size="small" type="info" :bordered="false">
             独立历史视图（后台实时流继续运行）
@@ -854,7 +889,7 @@ onUnmounted(() => {
 
       <NAlert v-else-if="subState === 'sub_error'" type="error" class="truncated-alert">
         <div class="sub-alert-row">
-          <span>日志订阅失败：{{ subErrorDetail }}</span>
+          <span>日志订阅已结束或失败：{{ subErrorDetail }}</span>
           <NButton size="small" type="error" secondary @click="retrySubscription">重试订阅</NButton>
         </div>
       </NAlert>
@@ -896,7 +931,7 @@ onUnmounted(() => {
       </NAlert>
 
       <ErrorAlert
-        v-else-if="snapshotRawError && sessionState.window.length === 0"
+        v-else-if="snapshotRawError && sessionState.rows.length === 0"
         :error="snapshotRawError"
         retryable
         @retry="retrySnapshot"
@@ -904,8 +939,19 @@ onUnmounted(() => {
     </template>
 
     <template v-else>
+      <NAlert v-if="historyState.epochChangedNotice" type="warning" class="truncated-alert">
+        <div class="sub-alert-row">
+          <span>设备日志位置代次已变更，已停止继续追加旧历史；请重新打开历史视图查看完整记录。</span>
+          <NButton size="small" type="warning" secondary @click="enterHistory">重新打开历史</NButton>
+        </div>
+      </NAlert>
+
       <NAlert v-if="historyState.trimmedNewest" type="info" class="truncated-alert">
         已达到历史视图保留上限（{{ maxLines }} 行），较新端记录已裁剪；点击「回到实时」可查看当前实时窗口。
+      </NAlert>
+
+      <NAlert v-if="selectedInstance && isNodeOffline" type="warning" class="truncated-alert">
+        节点当前离线，已保留当前历史记录与游标；节点重新上线后可点击「加载更早历史」继续翻页。
       </NAlert>
 
       <ErrorAlert
@@ -936,7 +982,7 @@ onUnmounted(() => {
             : subState === 'timed_out'
               ? '等待订阅确认超时，请重试'
               : subState === 'sub_error'
-                ? '日志订阅失败，请重试'
+                ? '日志订阅已结束或失败，请重试'
                 : loadingLive
                   ? '正在加载日志…'
                   : '暂无匹配的日志记录'
@@ -952,7 +998,7 @@ onUnmounted(() => {
       :loading="historyState.loading && historyState.lines.length === 0"
       :empty-text="
         isNodeOffline
-          ? '设备离线，无法查看历史日志'
+          ? '设备离线，暂无更多历史记录'
           : historyState.loading
             ? '正在加载历史日志…'
             : '暂无匹配的历史日志记录'

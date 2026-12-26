@@ -1,16 +1,14 @@
-import type { Schemas } from '@/api/client'
-
-export type LogLine = Schemas['LogLine']
-export type LogChunk = Schemas['LogChunk']
-
 export {
-  SNAPSHOT_MAX_DELAY_MS,
-  SNAPSHOT_MIN_DELAY_MS,
+  MAX_BACKFILL_PAGES_PER_ROUND,
+  SNAPSHOT_MAX_BACKOFF_MS,
+  SNAPSHOT_MIN_INTERVAL_MS,
   buildDisplayLines,
   createLogSession,
+  createSnapshotThrottleMap,
   dispatchLogSessionEvent,
   formatLogTime,
   matchesLogFilter,
+  normalizeCoveredIntervals,
   normalizeLevel,
   type HistoryListState,
   type InFlightSnapshot,
@@ -20,11 +18,12 @@ export {
   type LogSessionEvent,
   type LogSessionState,
   type LogSessionTransition,
-  type PendingLiveEntry,
   type SessionLogChunk,
   type SessionLogDisplayLine,
   type SessionLogGapItem,
   type SessionLogLine,
+  type SessionLogRange,
+  type SnapshotThrottleMap,
   type SubState,
   type ViewMode,
 } from './logSession'
