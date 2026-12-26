@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dingding229/ZFrp/backend/internal/agent/state"
+	agentstate "github.com/dingding229/ZFrp/backend/internal/agent/state"
 )
 
 type frpsZone struct {
@@ -80,7 +80,7 @@ func (s *Supervisor) frpsTimezone(dir string) (string, *time.Location, error) {
 	// at each start, not consulted to restore state after an agent restart.
 	path, err := filepath.Abs(filepath.Join(dir, ".frps-localtime"))
 	if err == nil {
-		err = state.WriteFile(path, z.data)
+		err = agentstate.WriteFile(path, z.data)
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("固定 frps 进程时区: %w", err)
