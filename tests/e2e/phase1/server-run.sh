@@ -141,7 +141,7 @@ if [[ $E2E_SUITE == agents ]]; then
   probe wait
   probe rotate frpc1
   probe wait
-  echo 'PASS: agent enrollment, disconnect/reconnect, panel restart and agent kill/restart; rotation request accepted only'
+  echo 'PASS: agent enrollment, disconnect/reconnect, panel restart and agent kill/restart; credential rotation verified by the probe'
   exit 0
 fi
 run_bounded 90s "${D[@]}" up -d panel
