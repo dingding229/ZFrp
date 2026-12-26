@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -47,6 +48,26 @@ func TestFallbackTimezoneDataPreservesDST(t *testing.T) {
 		at := time.Date(2026, m, 1, 0, 0, 0, 0, time.UTC)
 		if got, want := at.In(copy).Format(time.RFC3339), at.In(original).Format(time.RFC3339); got != want {
 			t.Fatalf("fallback: got %s, want %s", got, want)
+		}
+	}
+}
+
+func TestMissingLocaltimeOnlyQuietForUTC(t *testing.T) {
+	missing := &os.PathError{Path: "/etc/localtime", Err: os.ErrNotExist}
+	at := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !missingSystemUTC(missing, fixedUTC(time.UTC, at)) || missingSystemUTC(missing, fixedUTC(london, at)) {
+		t.Fatal("only fixed UTC may silently fall back when /etc/localtime is missing")
+	}
+	for _, other := range []error{
+		&os.PathError{Path: "/etc/localtime", Err: os.ErrPermission},
+		&os.PathError{Path: "/not/a/timezone", Err: os.ErrNotExist},
+	} {
+		if missingSystemUTC(other, true) {
+			t.Errorf("unexpectedly ignored %v", other)
 		}
 	}
 }

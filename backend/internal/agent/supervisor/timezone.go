@@ -66,9 +66,12 @@ func readFrpsZone() (frpsZone, error) {
 func (s *Supervisor) frpsTimezone(dir string) (string, *time.Location, error) {
 	z, err := readFrpsZone()
 	if err != nil {
-		s.Log.Warn("无法读取 frps 系统时区，沿用 agent 本地时区", "error", err)
 		z = frpsZone{location: time.Local}
-		if z.location.String() != "UTC" {
+		utc := fixedUTC(z.location, time.Now())
+		if !missingSystemUTC(err, utc) {
+			s.Log.Warn("无法读取 frps 系统时区，沿用 agent 本地时区", "error", err)
+		}
+		if !utc {
 			z.data = localTimezoneData(z.location, time.Now())
 		}
 	}
@@ -86,6 +89,18 @@ func (s *Supervisor) frpsTimezone(dir string) (string, *time.Location, error) {
 		return "", nil, fmt.Errorf("固定 frps 进程时区: %w", err)
 	}
 	return path, z.location, nil
+}
+
+func fixedUTC(loc *time.Location, at time.Time) bool {
+	local := at.In(loc)
+	_, offset := local.Zone()
+	start, end := local.ZoneBounds()
+	return offset == 0 && start.IsZero() && end.IsZero()
+}
+
+func missingSystemUTC(err error, utc bool) bool {
+	var pathErr *os.PathError
+	return utc && errors.Is(err, os.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == "/etc/localtime"
 }
 
 // localTimezoneData is only needed when no readable TZif is available

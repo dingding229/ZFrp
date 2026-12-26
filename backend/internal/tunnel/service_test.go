@@ -609,3 +609,49 @@ func TestBatchPartialAndVisitorBindClaims(t *testing.T) {
 		t.Fatal("disabled target still rendered visitors")
 	}
 }
+
+func TestSingleTunnelTrafficTodayResponses(t *testing.T) {
+	f := newFixture(t)
+	var ids []string
+	var failLookup bool
+	f.RegisterTrafficToday(func(_ context.Context, got []string) (map[string]*TrafficAmount, error) {
+		if len(got) != 1 {
+			t.Fatalf("single response must look up one tunnel, got %v", got)
+		}
+		ids = append(ids, got[0])
+		amounts := map[string]*TrafficAmount{got[0]: {In: 0, Out: 7}}
+		if failLookup {
+			return amounts, errors.New("statistics unavailable")
+		}
+		return amounts, nil
+	})
+	check := func(method, id, body string, handler func(http.ResponseWriter, *http.Request) error, status int) tunnelView {
+		t.Helper()
+		r := httptest.NewRequest(method, "/tunnels/"+id, strings.NewReader(body))
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		if err := handler(w, r); err != nil {
+			t.Fatal(err)
+		}
+		var out tunnelView
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != status {
+			t.Fatalf("%s: HTTP %d, %s (%v)", method, w.Code, w.Body.String(), err)
+		}
+		if failLookup {
+			if !strings.Contains(w.Body.String(), `"traffic_today":null`) {
+				t.Fatalf("lookup failure did not preserve null: %s", w.Body.String())
+			}
+		} else if out.TrafficToday == nil || *out.TrafficToday != (TrafficAmount{Out: 7}) {
+			t.Fatalf("%s: traffic_today=%+v", method, out.TrafficToday)
+		}
+		return out
+	}
+	created := check(http.MethodPost, "", `{"frpc_id":"a","type":"tcp","name":"tcp","local_port":9010,"remote_port":9132}`, f.createTunnel, 201)
+	check(http.MethodGet, created.ID, "", f.getTunnel, 200)
+	check(http.MethodPatch, created.ID, `{"name":"rename"}`, f.patchTunnel, 200)
+	failLookup = true
+	check(http.MethodGet, created.ID, "", f.getTunnel, 200)
+	if !reflect.DeepEqual(ids, []string{created.ID, created.ID, created.ID, created.ID}) {
+		t.Fatalf("wrong lookup IDs: %v", ids)
+	}
+}
