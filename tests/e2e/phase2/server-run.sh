@@ -289,7 +289,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
         done
       done
       run_bounded 60s "${A[@]}" stop panel2
-      printf '%s\n' 'T2-portable-restore-passphrase' | run_bounded 120s "${A[@]}" run -T --rm --no-deps panel2 restore-offline /work/portable.zfrpbak
+      printf '%s\n' 'T2-portable-restore-passphrase' | run_bounded 120s "${A[@]}" run -T --rm --no-deps --user 0:0 panel2 restore-offline /work/portable.zfrpbak
       run_bounded 90s "${A[@]}" start panel2
       run_bounded 480s "${A[@]}" run --rm probe python -u /tests/pr35_probe.py verify
     else
