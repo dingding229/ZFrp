@@ -1,0 +1,14 @@
+services:
+  panel2:
+    image: ${E2E_IMAGE:?}
+    command: [server]
+    environment:
+      ZFRP_SETUP_TOKEN: ${E2E_SETUP_TOKEN:?}
+    volumes: [new-panel-data:/data]
+    networks:
+      isolated:
+        aliases: [panel]
+    cpus: 0.5
+    mem_limit: 512m
+volumes:
+  new-panel-data:
