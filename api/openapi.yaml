@@ -1667,11 +1667,7 @@ paths:
           description: 成功
           content:
             application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items: {type: array, items: {$ref: '#/components/schemas/FrpRelease'}}
+              schema: {$ref: '#/components/schemas/FrpReleaseList'}
         default: {$ref: '#/components/responses/Error'}
   /frp-releases/refresh:
     post:
@@ -1684,11 +1680,12 @@ paths:
           description: 成功
           content:
             application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items: {type: array, items: {$ref: '#/components/schemas/FrpRelease'}}
+              schema: {$ref: '#/components/schemas/FrpReleaseList'}
+        '409':
+          description: '有另一次刷新正在执行（`release_refresh_in_progress`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '502':
           description: '无法访问官方仓库（`upstream_unavailable`）'
           content:
@@ -1736,7 +1733,19 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/UpgradeJob'}
         '409':
-          description: '实例正在切换或节点离线（`upgrade_in_progress`、`node_offline`）'
+          description: >-
+            无法创建（`upgrade_in_progress`、`node_offline`、`instance_deleting`、`version_unavailable`、
+            `release_checksum_changed`、`untested_version`）。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '422':
+          description: '版本号或实例列表无效（`validation_failed`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '501':
+          description: '真实升级下发尚未装配（`not_implemented`）'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -2742,6 +2751,20 @@ components:
         keep_count: {type: integer, minimum: 1, maximum: 365}
         passphrase: {type: string, writeOnly: true, minLength: 10, description: 首次启用必填，加密保存}
     # ---------- 版本 ----------
+    FrpReleaseList:
+      type: object
+      required: [items, cache_status, last_success_at, error_reason]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/FrpRelease'}}
+        cache_status:
+          type: string
+          enum: [empty, fresh, stale]
+          description: empty 为没有成功读取过上游目录；内置基准仍可能可用。stale 包含过期、有部分失败或有隔离版本的缓存。
+        last_success_at: {type: [string, 'null'], format: date-time, description: 最近一次完整刷新或校验成功时间}
+        error_reason:
+          type: [string, 'null']
+          enum: [rate_limited, unavailable, invalid_response, partial_refresh, checksum_changed, null]
+          description: 最近的目录刷新错误优先显示；没有刷新错误时，checksum_changed 表示存在校验值变化的隔离版本。两者并存时，隔离版本仍显示 support=blocked。
     FrpRelease:
       type: object
       required: [version, support, prerelease, published_at, notes_url, platforms]
@@ -2777,7 +2800,12 @@ components:
               node_name: {type: string}
               from_version: {type: string}
               status: {type: string, enum: [pending, downloading, verifying, switching, checking, succeeded, rolled_back, failed]}
-              error_code: {type: string}
+              error_code:
+                type: string
+                description: >-
+                  失败原因，例如 `asset_unavailable`、`upgrade_asset_changed`、`release_checksum_changed`、`upgrade_unsupported`、
+                  `node_credential_unavailable`、`node_offline`、`instance_deleting`、`instance_removed`、`expired`、
+                  `waiting_dependency`、`port_occupied`、`upgrade_enqueue_failed`、`restored` 或 agent 错误码。
               error_message: {type: string}
         created_at: {type: string, format: date-time}
         finished_at: {type: [string, 'null'], format: date-time}

@@ -25,8 +25,9 @@ nodes ─┬─ node_credentials / enrollments / node_commands / node_events / o
                            └─ visitors ─▶ tunnels（必须在同一台 frps）
 alert_rules ─ alert_rule_channels ─ alert_channels
       └─ alert_events ─ alert_deliveries
-frp_releases ─ frp_release_assets
-upgrade_jobs ─ upgrade_job_items ─▶ instances
+frp_releases ─ frp_release_assets / frp_release_issues
+upgrade_jobs ─┬─ upgrade_item_runs ─▶ node_commands（仅未对账时）
+              └─ upgrade_job_items ─▶ instances
 ```
 
 `frps_servers.id` 和 `frpc_clients.id` 就是 `instances.id`。
@@ -58,8 +59,10 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 | `alert_channels` `alert_rules` `alert_rule_channels` | 通知渠道、规则及其关联 |
 | `alert_events` `alert_deliveries` | 告警记录、逐渠道发送状态与重试 |
 | `backups` `backup_schedule` | 备份记录、定时设置 |
-| `frp_releases` `frp_release_assets` | frp 版本与官方校验值 |
-| `upgrade_jobs` `upgrade_job_items` | 版本切换任务及每个实例的进度 |
+| `frp_releases` `frp_release_assets` | frp 版本与官方校验值。同一版本和平台的校验值写入后不再改变；基准版以内置值为准 |
+| `frp_release_refresh` `frp_release_issues` | 版本目录的刷新状态与退避；版本异常标记。`checksum_changed` 对非基准版永久禁止新安装和升级到该版本，对基准版仅作为警告 |
+| `upgrade_jobs` `upgrade_item_runs` | 版本切换任务及每个实例的进度，以此为准；实例删除后仍保留 |
+| `upgrade_job_items` | `upgrade_item_runs` 的同步副本，兼容旧结构，不用于决定是否下发 |
 | `schema_migrations` | 已执行的迁移 |
 
 ## 由数据库保证的约束
@@ -92,8 +95,8 @@ upgrade_jobs ─ upgrade_job_items ─▶ instances
 
 ## 清理
 
-`login_attempts` 保留 24 小时；`node_commands` 完成后保留 7 天；每个实例保留最近 50 个修订，
-始终保留正在使用的；其余按 `settings` 中的天数。各模块清理自己的表。
+`login_attempts` 保留 24 小时；`node_commands` 完成后保留 7 天，升级任务尚未对账的除外；每个实例保留最近 50 个修订，
+始终保留正在使用的；版本切换任务结束后保留 90 天，并始终保留现存实例最近一次的结果；其余按 `settings` 中的天数。各模块清理自己的表。
 
 ### 管理员与设置（S1）
 
