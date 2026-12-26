@@ -137,7 +137,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     exit 0
   fi
   if [[ $E2E_SUITE == traffic-real ]]; then
-    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 60s "${A[@]}" up -d target https-target
     run_bounded 900s "${A[@]}" run --rm probe python -u /tests/provision_traffic.py
     exit 0
   fi

@@ -1,5 +1,7 @@
 """Private TCP, UDP and HTTP echo targets for real frp traffic."""
 import http.server
+import os
+import ssl
 import socketserver
 import threading
 
@@ -30,6 +32,14 @@ class ThreadTCP(socketserver.ThreadingTCPServer):
 class ThreadUDP(socketserver.ThreadingUDPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+if os.environ.get('E2E_HTTPS'):
+    server = http.server.ThreadingHTTPServer(('0.0.0.0', 9004), HTTP)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain('/tmp/e2e.crt', '/tmp/e2e.key')
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
+    raise SystemExit
 
 servers = [ThreadTCP(('0.0.0.0', 9001), TCP), ThreadUDP(('0.0.0.0', 9002), UDP),
            http.server.ThreadingHTTPServer(('0.0.0.0', 9003), HTTP)]

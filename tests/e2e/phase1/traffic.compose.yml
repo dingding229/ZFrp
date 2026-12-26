@@ -10,5 +10,18 @@ services:
     networks: [isolated]
     cpus: 0.1
     mem_limit: 128m
+  https-target:
+    image: python:3.13-alpine
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        apk add --no-cache openssl >/dev/null
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=t1-e2e.invalid' -keyout /tmp/e2e.key -out /tmp/e2e.crt >/dev/null 2>&1
+        exec python -u /tests/target.py
+    environment: {E2E_HTTPS: '1'}
+    volumes: [.:/tests:ro]
+    networks: [isolated, egress]
+    cpus: 0.1
+    mem_limit: 128m
 networks:
   egress: {}
