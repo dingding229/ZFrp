@@ -1,6 +1,9 @@
 services:
   frps1:
-    networks: [isolated, egress]
+    networks:
+      isolated:
+        aliases: [ui.t1.invalid]
+      egress: {}
   frpc1:
     networks: [isolated, egress]
   target:

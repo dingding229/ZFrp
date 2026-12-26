@@ -1,6 +1,9 @@
 // Fresh isolated panel for each viewport. No credentials are printed.
 import { test, expect } from '@playwright/test'
 import { createHmac } from 'node:crypto'
+import { fullFlow } from './full-flow.mjs'
+
+test.setTimeout(900000)
 
 const base = process.env.E2E_BASE_URL
 const setup = process.env.E2E_SETUP_TOKEN
@@ -80,6 +83,7 @@ test('fresh setup, two-factor login and session return without secret leakage', 
     await page.getByRole('button', { name: '验证并登录' }).click()
     await expect(page).toHaveURL(/\/tunnels(?:[?#]|$)/)
     await fits(page)
+    if (process.env.E2E_FULL === '1') await fullFlow(page, context, secrets)
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage }, url: location.href }))
     for (const secretValue of secrets) {
       expect(storage.includes(secretValue), 'secret in URL or browser storage').toBe(false)
