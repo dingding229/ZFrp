@@ -149,7 +149,7 @@ onMounted(() => {
         @click="theme.toggle()"
       >
         <template #icon>
-          <NIcon :component="theme.isDark ? Sun : Moon" :size="18" />
+          <NIcon :component="theme.isDark ? Sun : Moon" :size="18" aria-hidden="true" />
         </template>
       </NButton>
     </header>
@@ -250,7 +250,7 @@ onMounted(() => {
               @click="resetToCredentials"
             >
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               返回重新输入账号密码
             </NButton>

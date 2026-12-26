@@ -459,6 +459,7 @@ const columns: DataTableColumns<AlertRule> = [
       const switchNode = h(NSwitch, {
         value: row.enabled,
         size: 'small',
+        'aria-label': `启用规则 ${row.name}`,
         loading: togglingId.value === row.id,
         'onUpdate:value': (val: boolean) => void toggleEnabled(row, val),
       })
@@ -679,6 +680,7 @@ defineExpose({
       :show="modalOpen"
       preset="card"
       :title="isEdit ? '编辑告警规则' : '新建告警规则'"
+      :aria-label="isEdit ? '编辑告警规则' : '新建告警规则'"
       :mask-closable="!saving"
       :closable="!saving"
       style="width: min(580px, calc(100vw - 24px))"
@@ -821,10 +823,10 @@ defineExpose({
 
         <div class="switches-row">
           <NFormItem label="启用规则">
-            <NSwitch v-model:value="form.enabled" />
+            <NSwitch v-model:value="form.enabled" aria-label="启用规则" />
           </NFormItem>
           <NFormItem label="恢复时发送通知">
-            <NSwitch v-model:value="form.notifyRecovery" />
+            <NSwitch v-model:value="form.notifyRecovery" aria-label="恢复时发送通知" />
           </NFormItem>
         </div>
       </NForm>

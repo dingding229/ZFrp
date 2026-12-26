@@ -37,7 +37,7 @@ import {
 import { computed, h, ref, watch, type Component } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useRealtimeStore } from '@/api/realtime'
-import { useViewport } from '@/composables/useViewport'
+import { provideSidebarCollapsed, useViewport } from '@/composables/useViewport'
 import { pages, type NavGroup } from '@/router/pages'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
@@ -51,6 +51,7 @@ const realtime = useRealtimeStore()
 const { isMobile } = useViewport()
 
 const collapsed = ref(false)
+provideSidebarCollapsed(collapsed)
 const drawerOpen = ref(false)
 const contentRef = ref<LayoutInst | null>(null)
 
@@ -239,7 +240,7 @@ watch(
       class="app-main-layout"
       content-style="display: flex; flex-direction: column; height: 100%; min-width: 0;"
     >
-      <NLayoutHeader bordered class="app-header">
+      <NLayoutHeader bordered class="app-header" role="banner">
         <div class="header-left">
           <NButton
             v-if="isMobile"
@@ -333,7 +334,7 @@ watch(
                 @click="retrySession"
               >
                 <template #icon>
-                  <NIcon :component="RefreshCw" />
+                  <NIcon :component="RefreshCw" aria-hidden="true" />
                 </template>
                 重试
               </NButton>
@@ -394,7 +395,7 @@ watch(
             @click="handleUserAction('logout')"
           >
             <template #icon>
-              <NIcon :component="LogOut" />
+              <NIcon :component="LogOut" aria-hidden="true" />
             </template>
             退出
           </NButton>

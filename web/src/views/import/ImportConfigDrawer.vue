@@ -986,6 +986,7 @@ defineExpose({
     :width="isMobile ? '100%' : 'min(900px, calc(100vw - 32px))'"
     :mask-closable="!confirming"
     :close-on-esc="!confirming"
+    aria-label="导入现有 frp 配置"
     @update:show="handleDrawerUpdateShow"
   >
     <NDrawerContent
@@ -1044,7 +1045,7 @@ defineExpose({
             <NSpace wrap>
               <NButton type="primary" secondary @click="triggerFilePicker">
                 <template #icon>
-                  <NIcon :component="Upload" />
+                  <NIcon :component="Upload" aria-hidden="true" />
                 </template>
                 选择配置文件（≤ 1 MiB）
               </NButton>
@@ -1053,7 +1054,7 @@ defineExpose({
               </NButton>
             </NSpace>
             <span v-if="draft.fileName" class="import-file-pill mono">
-              <NIcon :component="FileText" :size="14" />
+              <NIcon :component="FileText" :size="14" aria-hidden="true" />
               {{ draft.fileName }}
             </span>
           </div>
@@ -1132,7 +1133,7 @@ defineExpose({
             >
               下一步：选择目标设备
               <template #icon>
-                <NIcon :component="ArrowRight" />
+                <NIcon :component="ArrowRight" aria-hidden="true" />
               </template>
             </NButton>
           </div>
@@ -1283,21 +1284,21 @@ defineExpose({
           <div class="import-footer">
             <NButton @click="draft.step = 1">
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               上一步
             </NButton>
             <NSpace wrap>
               <NButton secondary :loading="previewLoading" @click="schedulePreview(true)">
                 <template #icon>
-                  <NIcon :component="RefreshCw" />
+                  <NIcon :component="RefreshCw" aria-hidden="true" />
                 </template>
                 立即刷新预览
               </NButton>
               <NButton type="primary" :disabled="!canProceedStep2" @click="goNextFromStep2">
                 下一步：查看预览明细
                 <template #icon>
-                  <NIcon :component="ArrowRight" />
+                  <NIcon :component="ArrowRight" aria-hidden="true" />
                 </template>
               </NButton>
             </NSpace>
@@ -1368,7 +1369,7 @@ defineExpose({
                             @click="locateIssue(issue)"
                           >
                             <template #icon>
-                              <NIcon :component="Crosshair" />
+                              <NIcon :component="Crosshair" aria-hidden="true" />
                             </template>
                             定位
                           </NButton>
@@ -1609,14 +1610,14 @@ defineExpose({
           <div class="import-footer">
             <NButton @click="draft.step = 2">
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               上一步
             </NButton>
             <NButton type="primary" :disabled="!canProceedStep3" @click="goNextFromStep3">
               下一步：确认导入
               <template #icon>
-                <NIcon :component="ArrowRight" />
+                <NIcon :component="ArrowRight" aria-hidden="true" />
               </template>
             </NButton>
           </div>
@@ -1626,7 +1627,7 @@ defineExpose({
         <section v-else-if="draft.step === 4" class="import-step-section">
           <NAlert type="warning" title="导入前必须确认的运行与凭证说明">
             <template #icon>
-              <NIcon :component="ShieldAlert" />
+              <NIcon :component="ShieldAlert" aria-hidden="true" />
             </template>
             <ul class="risk-list">
               <li>
@@ -1667,7 +1668,7 @@ defineExpose({
             title="导入结果待确认（请先到列表核对，不要直接重试）"
           >
             <template #icon>
-              <NIcon :component="HelpCircle" />
+              <NIcon :component="HelpCircle" aria-hidden="true" />
             </template>
             <p class="confirm-alert-text">{{ confirmUncertainMessage }}</p>
             <NSpace wrap>
@@ -1730,7 +1731,7 @@ defineExpose({
           <div class="import-footer">
             <NButton :disabled="confirming" @click="draft.step = 3">
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               返回预览调整
             </NButton>
@@ -1749,7 +1750,7 @@ defineExpose({
         <section v-else class="import-step-section">
           <NAlert type="success" title="配置导入完成">
             <template #icon>
-              <NIcon :component="CheckCircle2" />
+              <NIcon :component="CheckCircle2" aria-hidden="true" />
             </template>
             <p class="confirm-alert-text">
               实例 <strong class="mono">{{ confirmResult?.instance_id }}</strong>（类型：
@@ -1814,7 +1815,7 @@ defineExpose({
     <template #default>
       <NAlert type="warning">
         <template #icon>
-          <NIcon :component="AlertTriangle" />
+          <NIcon :component="AlertTriangle" aria-hidden="true" />
         </template>
         未提交的敏感内容不会保存到浏览器本地存储。
       </NAlert>

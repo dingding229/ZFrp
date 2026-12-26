@@ -190,7 +190,7 @@ defineExpose({
       @click="jumpToBottom"
     >
       <template #icon>
-        <NIcon :component="ArrowDown" />
+        <NIcon :component="ArrowDown" aria-hidden="true" />
       </template>
       回到底部
     </NButton>

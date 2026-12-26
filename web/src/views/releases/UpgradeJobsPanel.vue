@@ -268,7 +268,7 @@ defineExpose({
       </span>
       <NButton size="small" :loading="loading" @click="fetchJobs()">
         <template #icon>
-          <NIcon :component="RefreshCw" />
+          <NIcon :component="RefreshCw" aria-hidden="true" />
         </template>
         刷新
       </NButton>
@@ -333,7 +333,7 @@ defineExpose({
                   @click="refreshSingleJob(job.id)"
                 >
                   <template #icon>
-                    <NIcon :component="RefreshCw" />
+                    <NIcon :component="RefreshCw" aria-hidden="true" />
                   </template>
                 </NButton>
               </div>
@@ -360,6 +360,7 @@ defineExpose({
 
               <NProgress
                 type="line"
+                :aria-label="`${item.instance_name} 升级进度`"
                 :percentage="UPGRADE_ITEM_STEP_PERCENT[item.status]"
                 :status="progressStatus(item)"
                 :processing="
@@ -383,7 +384,7 @@ defineExpose({
                 class="job-item-alert"
               >
                 <template #icon>
-                  <NIcon :component="RotateCcw" />
+                  <NIcon :component="RotateCcw" aria-hidden="true" />
                 </template>
                 <div>
                   <strong>已自动回退至 {{ item.from_version || '原版本' }}：</strong>
@@ -413,7 +414,8 @@ defineExpose({
         :page="page"
         :page-size="pageSize"
         :item-count="total"
-        :simple="isMobile"
+        :simple="false"
+        :page-slot="isMobile ? 5 : 7"
         @update:page="(p) => { page = p; void fetchJobs() }"
       />
     </div>

@@ -1031,11 +1031,11 @@ onUnmounted(() => {
 
           <template #card-actions="{ item }">
             <NButton size="small" secondary @click="openDetail(item)">
-              <template #icon><NIcon :component="Eye" /></template>
+              <template #icon><NIcon :component="Eye" aria-hidden="true" /></template>
               详情
             </NButton>
             <NButton size="small" secondary @click="openEditTunnel(item)">
-              <template #icon><NIcon :component="Edit3" /></template>
+              <template #icon><NIcon :component="Edit3" aria-hidden="true" /></template>
               编辑
             </NButton>
             <NButton
@@ -1053,7 +1053,7 @@ onUnmounted(() => {
               quaternary
               @click="(deleteError = null), (deleteTarget = item)"
             >
-              <template #icon><NIcon :component="Trash2" /></template>
+              <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
               删除
             </NButton>
           </template>
@@ -1131,7 +1131,7 @@ onUnmounted(() => {
 
           <template #card-actions="{ item }">
             <NButton size="small" secondary @click="openEditVisitor(item)">
-              <template #icon><NIcon :component="Edit3" /></template>
+              <template #icon><NIcon :component="Edit3" aria-hidden="true" /></template>
               编辑
             </NButton>
             <NButton
@@ -1140,7 +1140,7 @@ onUnmounted(() => {
               quaternary
               @click="(deleteVisitorError = null), (deleteVisitorTarget = item)"
             >
-              <template #icon><NIcon :component="Trash2" /></template>
+              <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
               删除
             </NButton>
           </template>

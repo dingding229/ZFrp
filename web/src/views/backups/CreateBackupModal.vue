@@ -128,6 +128,7 @@ defineExpose({ clearSecrets })
     :show="show"
     preset="card"
     title="立即创建加密备份"
+    aria-label="立即创建加密备份"
     :mask-closable="!submitting"
     :close-on-esc="!submitting"
     :closable="!submitting"
@@ -137,7 +138,7 @@ defineExpose({ clearSecrets })
     <div class="create-backup-body">
       <NAlert type="warning" title="请妥善保存备份文件与加密口令">
         <template #icon>
-          <NIcon :component="ShieldAlert" />
+          <NIcon :component="ShieldAlert" aria-hidden="true" />
         </template>
         <ul class="create-backup-notes">
           <li>备份文件包含数据库快照与主密钥等<strong>敏感数据</strong>，请下载后保存在安全位置。</li>

@@ -256,6 +256,7 @@ function goTunnels() {
     :show="show"
     :width="drawerWidth"
     placement="right"
+    :aria-label="frpc ? `frpc 连接详情：${frpc.name}` : 'frpc 详情'"
     @update:show="(v) => emit('update:show', v)"
   >
     <NDrawerContent :title="frpc ? `frpc 连接详情：${frpc.name}` : 'frpc 详情'" closable>
@@ -322,7 +323,7 @@ function goTunnels() {
                   :loading="actionLoading"
                   @click="handleRetryDelete"
                 >
-                  <template #icon><NIcon :component="RotateCw" /></template>
+                  <template #icon><NIcon :component="RotateCw" aria-hidden="true" /></template>
                   重试删除
                 </NButton>
               </div>
@@ -363,7 +364,7 @@ function goTunnels() {
                   @click="handleRedeploy"
                 >
                   <template #icon>
-                    <NIcon :component="RefreshCw" />
+                    <NIcon :component="RefreshCw" aria-hidden="true" />
                   </template>
                   重新下发当前配置
                 </NButton>
@@ -384,7 +385,7 @@ function goTunnels() {
               @click="handleControl('start')"
             >
               <template #icon>
-                <NIcon :component="Play" />
+                <NIcon :component="Play" aria-hidden="true" />
               </template>
               启动
             </NButton>
@@ -396,7 +397,7 @@ function goTunnels() {
               @click="handleControl('restart')"
             >
               <template #icon>
-                <NIcon :component="RotateCw" />
+                <NIcon :component="RotateCw" aria-hidden="true" />
               </template>
               重启
             </NButton>
@@ -409,7 +410,7 @@ function goTunnels() {
               @click="handleControl('stop')"
             >
               <template #icon>
-                <NIcon :component="Square" />
+                <NIcon :component="Square" aria-hidden="true" />
               </template>
               停止
             </NButton>
@@ -421,7 +422,7 @@ function goTunnels() {
               @click="handleRedeploy"
             >
               <template #icon>
-                <NIcon :component="RefreshCw" />
+                <NIcon :component="RefreshCw" aria-hidden="true" />
               </template>
               重新下发
             </NButton>
@@ -434,7 +435,7 @@ function goTunnels() {
             >
               新建隧道
               <template #icon>
-                <NIcon :component="ArrowRight" />
+                <NIcon :component="ArrowRight" aria-hidden="true" />
               </template>
             </NButton>
           </div>
@@ -488,7 +489,7 @@ function goTunnels() {
                   </div>
                   <NButton size="small" secondary @click="viewRevisionConfig(rev.revision)">
                     <template #icon>
-                      <NIcon :component="Eye" />
+                      <NIcon :component="Eye" aria-hidden="true" />
                     </template>
                     查看配置
                   </NButton>
@@ -512,6 +513,7 @@ function goTunnels() {
     v-model:show="configModalOpen"
     preset="card"
     :title="revisionDetail ? `修订 #${revisionDetail.revision} 配置内容（已脱敏）` : '修订配置'"
+    :aria-label="revisionDetail ? `修订 #${revisionDetail.revision} 配置内容（已脱敏）` : '修订配置'"
     style="width: min(720px, calc(100vw - 24px))"
   >
     <ErrorAlert :error="configError" />

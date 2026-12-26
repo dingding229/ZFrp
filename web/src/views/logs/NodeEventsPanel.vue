@@ -222,6 +222,7 @@ onUnmounted(() => {
             filterable
             placeholder="全部节点"
             aria-label="按节点筛选"
+            :input-props="{ 'aria-label': '按节点筛选' }"
             class="filter-node"
             @update:value="resetAndFetch"
           />
@@ -243,7 +244,7 @@ onUnmounted(() => {
         </div>
         <NButton size="small" :loading="loading" @click="fetchEvents">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           刷新
         </NButton>

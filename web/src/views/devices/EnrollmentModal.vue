@@ -236,6 +236,13 @@ function goNextRoute() {
           ? `重新接入节点：${targetNode?.name}`
           : '创建节点注册码'
     "
+    :aria-label="
+      result
+        ? '注册码已生成，请复制安装命令'
+        : isReEnroll
+          ? `重新接入节点：${targetNode?.name}`
+          : '创建节点注册码'
+    "
     :mask-closable="!submitting && !result"
     :close-on-esc="!submitting && !result"
     :closable="!submitting"
@@ -264,7 +271,7 @@ function goNextRoute() {
                 :disabled="revokingOldId !== null && revokingOldId !== old.id"
                 @click="handleRevokeOldEnrollment(old)"
               >
-                <template #icon><NIcon :component="Trash2" /></template>
+                <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
                 一键吊销旧注册码
               </NButton>
             </div>
@@ -371,7 +378,7 @@ function goNextRoute() {
                 :disabled="revokingOldId !== null && revokingOldId !== old.id"
                 @click="handleRevokeOldEnrollment(old)"
               >
-                <template #icon><NIcon :component="Trash2" /></template>
+                <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
                 一键吊销旧注册码
               </NButton>
             </div>
@@ -410,7 +417,7 @@ function goNextRoute() {
 
       <NAlert type="success" title="下一步操作提示">
         <template #icon>
-          <NIcon :component="CheckCircle2" />
+          <NIcon :component="CheckCircle2" aria-hidden="true" />
         </template>
         <div class="next-tip">
           <span>{{ nextStepGuidance.text }}</span>
@@ -423,7 +430,7 @@ function goNextRoute() {
           >
             {{ nextStepGuidance.actionLabel }}
             <template #icon>
-              <NIcon :component="ArrowRight" />
+              <NIcon :component="ArrowRight" aria-hidden="true" />
             </template>
           </NButton>
         </div>
@@ -440,7 +447,7 @@ function goNextRoute() {
         </template>
         <template v-else>
           <NButton secondary @click="goBackToRecreate">
-            <template #icon><NIcon :component="RotateCcw" /></template>
+            <template #icon><NIcon :component="RotateCcw" aria-hidden="true" /></template>
             返回重新创建
           </NButton>
           <NButton type="primary" @click="close">我已复制，关闭</NButton>

@@ -544,6 +544,7 @@ async function resolveAffectedTargets(
     :show="show"
     preset="card"
     :title="isEdit ? `编辑服务端：${editing?.name}` : '新建服务端（frps）'"
+    :aria-label="isEdit ? `编辑服务端：${editing?.name}` : '新建服务端（frps）'"
     :mask-closable="!saving"
     :close-on-esc="!saving"
     :closable="!saving"
@@ -567,7 +568,7 @@ async function resolveAffectedTargets(
         class="form-alert"
       >
         <template #icon>
-          <NIcon :component="AlertTriangle" />
+          <NIcon :component="AlertTriangle" aria-hidden="true" />
         </template>
         frps 修改端口或运行参数不支持热重载，保存后会重启进程（当前关联 {{ editing.frpc_count }} 个 frpc、
         {{ editing.tunnel_count }} 条隧道）；若仅修改名称则不会重启。若端口范围或域名收缩导致现有隧道失效，保存将被拒绝。
@@ -745,13 +746,13 @@ async function resolveAffectedTargets(
               <NInputNumber v-model:value="range.end" :min="1" :max="65535" :precision="0" placeholder="结束端口" />
               <NButton quaternary type="error" aria-label="删除端口范围" @click="removePortRange(idx)">
                 <template #icon>
-                  <NIcon :component="Trash2" />
+                  <NIcon :component="Trash2" aria-hidden="true" />
                 </template>
               </NButton>
             </div>
             <NButton size="small" secondary @click="addPortRange">
               <template #icon>
-                <NIcon :component="Plus" />
+                <NIcon :component="Plus" aria-hidden="true" />
               </template>
               添加端口段
             </NButton>
@@ -768,7 +769,7 @@ async function resolveAffectedTargets(
             @click="advancedExpanded = !advancedExpanded"
           >
             <template #icon>
-              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" aria-hidden="true" />
             </template>
             高级选项（传输、连接限制与日志）
           </NButton>

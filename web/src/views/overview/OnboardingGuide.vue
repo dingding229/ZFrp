@@ -279,7 +279,7 @@ function toggleCollapsed() {
 
 .next-step-label {
   font-weight: 600;
-  color: var(--zfrp-accent);
+  color: var(--zfrp-link);
 }
 
 .steps-grid {
