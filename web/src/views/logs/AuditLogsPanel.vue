@@ -240,7 +240,7 @@ onUnmounted(() => {
 
         <NButton size="small" :loading="loading" @click="fetchAuditLogs">
           <template #icon>
-            <NIcon :component="RefreshCw" />
+            <NIcon :component="RefreshCw" aria-hidden="true" />
           </template>
           刷新
         </NButton>

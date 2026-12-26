@@ -239,7 +239,7 @@ watch(
       class="app-main-layout"
       content-style="display: flex; flex-direction: column; height: 100%; min-width: 0;"
     >
-      <NLayoutHeader bordered class="app-header">
+      <NLayoutHeader bordered class="app-header" role="banner">
         <div class="header-left">
           <NButton
             v-if="isMobile"

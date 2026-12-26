@@ -268,7 +268,7 @@ defineExpose({
       </span>
       <NButton size="small" :loading="loading" @click="fetchJobs()">
         <template #icon>
-          <NIcon :component="RefreshCw" />
+          <NIcon :component="RefreshCw" aria-hidden="true" />
         </template>
         刷新
       </NButton>
@@ -333,7 +333,7 @@ defineExpose({
                   @click="refreshSingleJob(job.id)"
                 >
                   <template #icon>
-                    <NIcon :component="RefreshCw" />
+                    <NIcon :component="RefreshCw" aria-hidden="true" />
                   </template>
                 </NButton>
               </div>
@@ -383,7 +383,7 @@ defineExpose({
                 class="job-item-alert"
               >
                 <template #icon>
-                  <NIcon :component="RotateCcw" />
+                  <NIcon :component="RotateCcw" aria-hidden="true" />
                 </template>
                 <div>
                   <strong>已自动回退至 {{ item.from_version || '原版本' }}：</strong>

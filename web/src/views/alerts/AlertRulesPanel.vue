@@ -459,6 +459,7 @@ const columns: DataTableColumns<AlertRule> = [
       const switchNode = h(NSwitch, {
         value: row.enabled,
         size: 'small',
+        'aria-label': `启用规则 ${row.name}`,
         loading: togglingId.value === row.id,
         'onUpdate:value': (val: boolean) => void toggleEnabled(row, val),
       })
