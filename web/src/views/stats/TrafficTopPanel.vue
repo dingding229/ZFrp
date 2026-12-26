@@ -236,6 +236,7 @@ onUnmounted(() => {
       :loading="loading"
       :scroll-x="720"
       empty-title="暂无流量排行数据"
+      aria-label="流量排行"
     >
       <template #card="{ item, index }">
         <div class="top-card">
@@ -249,7 +250,12 @@ onUnmounted(() => {
             <span>出站：{{ formatMetric(item.bytes_out) }}</span>
             <strong class="mono">合计：{{ formatMetric(item.bytes_in + item.bytes_out) }}</strong>
           </div>
-          <NProgress :percentage="totalPercent(item)" :show-indicator="false" :height="6" />
+          <NProgress
+            :aria-label="`${item.name || item.id} 流量占比`"
+            :percentage="totalPercent(item)"
+            :show-indicator="false"
+            :height="6"
+          />
         </div>
       </template>
     </ResponsiveTable>

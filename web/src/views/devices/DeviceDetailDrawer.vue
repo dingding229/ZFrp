@@ -396,6 +396,7 @@ async function handleRevokeCredential() {
     :show="show"
     :width="drawerWidth"
     placement="right"
+    :aria-label="node ? `设备详情：${node.name}` : '设备详情'"
     @update:show="(v) => emit('update:show', v)"
   >
     <NDrawerContent :title="node ? `设备详情：${node.name}` : '设备详情'" closable>
@@ -445,7 +446,7 @@ async function handleRevokeCredential() {
               @click="handleRotateCredential"
             >
               <template #icon>
-                <NIcon :component="KeyRound" />
+                <NIcon :component="KeyRound" aria-hidden="true" />
               </template>
               更换凭证
             </NButton>
@@ -455,7 +456,7 @@ async function handleRevokeCredential() {
               @click="emit('reEnroll', node)"
             >
               <template #icon>
-                <NIcon :component="RefreshCw" />
+                <NIcon :component="RefreshCw" aria-hidden="true" />
               </template>
               生成重新接入码
             </NButton>
@@ -468,7 +469,7 @@ async function handleRevokeCredential() {
               @click="handleRevokeCredential"
             >
               <template #icon>
-                <NIcon :component="ShieldOff" />
+                <NIcon :component="ShieldOff" aria-hidden="true" />
               </template>
               吊销凭证
             </NButton>
@@ -478,15 +479,22 @@ async function handleRevokeCredential() {
         <NCard size="small" title="名称与备注">
           <ErrorAlert :error="profileError" />
           <NForm label-placement="top" :disabled="savingProfile" @submit.prevent="saveProfile">
-            <NFormItem label="显示名称" required>
-              <NInput v-model:value="editForm.name" maxlength="64" />
+            <NFormItem label="显示名称" required :label-props="{ for: 'device-detail-name' }">
+              <NInput
+                v-model:value="editForm.name"
+                maxlength="64"
+                placeholder="输入设备显示名称"
+                :input-props="{ id: 'device-detail-name' }"
+              />
             </NFormItem>
-            <NFormItem label="备注">
+            <NFormItem label="备注" :label-props="{ for: 'device-detail-remark' }">
               <NInput
                 v-model:value="editForm.remark"
                 type="textarea"
                 :autosize="{ minRows: 2, maxRows: 4 }"
                 maxlength="500"
+                placeholder="可选备注信息"
+                :input-props="{ id: 'device-detail-remark' }"
               />
             </NFormItem>
             <NSpace justify="end">
@@ -505,7 +513,7 @@ async function handleRevokeCredential() {
           <template #header-extra>
             <NButton size="small" type="primary" secondary @click="emit('connectFrps', node)">
               <template #icon>
-                <NIcon :component="Link2" />
+                <NIcon :component="Link2" aria-hidden="true" />
               </template>
               连接 frps
             </NButton>
@@ -542,7 +550,7 @@ async function handleRevokeCredential() {
                     :loading="retryDeleteId === c.id"
                     @click="handleRetryDeleteInstance('frpc', c.id, c.name)"
                   >
-                    <template #icon><NIcon :component="RotateCw" /></template>
+                    <template #icon><NIcon :component="RotateCw" aria-hidden="true" /></template>
                     重试删除
                   </NButton>
                   <NButton size="small" secondary @click="emit('inspectFrpc', c)">查看详情</NButton>
@@ -610,7 +618,7 @@ async function handleRevokeCredential() {
                   :loading="retryDeleteId === s.id"
                   @click="handleRetryDeleteInstance('frps', s.id, s.name ?? s.id)"
                 >
-                  <template #icon><NIcon :component="RotateCw" /></template>
+                  <template #icon><NIcon :component="RotateCw" aria-hidden="true" /></template>
                   重试删除
                 </NButton>
               </div>
@@ -676,7 +684,7 @@ async function handleRevokeCredential() {
                     :loading="removingOrphanId === o.instance_id"
                     @click="handleRemoveOrphan(o)"
                   >
-                    <template #icon><NIcon :component="Trash2" /></template>
+                    <template #icon><NIcon :component="Trash2" aria-hidden="true" /></template>
                     {{
                       o.detached_at
                         ? '等待重新接入'
@@ -739,7 +747,7 @@ async function handleRevokeCredential() {
             <div>
               <NButton type="error" secondary @click="openDetachDialog">
                 <template #icon>
-                  <NIcon :component="AlertTriangle" />
+                  <NIcon :component="AlertTriangle" aria-hidden="true" />
                 </template>
                 解除管理
               </NButton>

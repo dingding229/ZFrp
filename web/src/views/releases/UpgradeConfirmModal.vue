@@ -163,6 +163,13 @@ async function submitUpgrade() {
           : `确认切换到 frp v${release.version}`
         : '切换版本'
     "
+    :aria-label="
+      release
+        ? step === 'select'
+          ? `选择要切换到 v${release.version} 的实例`
+          : `确认切换到 frp v${release.version}`
+        : '切换版本'
+    "
     :mask-closable="!submitting"
     :closable="!submitting"
     style="width: min(680px, calc(100vw - 24px))"
@@ -260,7 +267,7 @@ async function submitUpgrade() {
       <template v-else>
         <NAlert type="warning" title="操作确认：切换版本将短暂中断隧道连接">
           <template #icon>
-            <NIcon :component="AlertTriangle" />
+            <NIcon :component="AlertTriangle" aria-hidden="true" />
           </template>
           <ul class="warning-list">
             <li>以下每个实例在切换时都会重启对应 frp 进程，所承载的隧道将短暂断开。</li>

@@ -751,7 +751,7 @@ defineExpose({
     <template v-if="phase === 'wizard'">
       <NAlert type="error" title="高风险操作提醒">
         <template #icon>
-          <NIcon :component="ShieldAlert" />
+          <NIcon :component="ShieldAlert" aria-hidden="true" />
         </template>
         从备份恢复会用备份文件中的数据库和主密钥<strong>整体替换当前面板数据</strong>，并触发面板重启。请按以下步骤核对确认后再执行。
       </NAlert>
@@ -801,7 +801,7 @@ defineExpose({
             <NSpace justify="center">
               <NButton type="primary" secondary @click="triggerFilePicker">
                 <template #icon>
-                  <NIcon :component="Upload" />
+                  <NIcon :component="Upload" aria-hidden="true" />
                 </template>
                 {{ selectedFile ? '重新选择文件' : '选择备份文件' }}
               </NButton>
@@ -828,7 +828,7 @@ defineExpose({
             <NButton type="primary" :disabled="!selectedFile" @click="nextFromStep1">
               下一步：确认恢复影响
               <template #icon>
-                <NIcon :component="ArrowRight" />
+                <NIcon :component="ArrowRight" aria-hidden="true" />
               </template>
             </NButton>
           </div>
@@ -838,7 +838,7 @@ defineExpose({
         <div v-else-if="currentStep === 2" class="step-body">
           <NAlert type="warning" title="执行恢复前请仔细阅读以下全部影响">
             <template #icon>
-              <NIcon :component="AlertTriangle" />
+              <NIcon :component="AlertTriangle" aria-hidden="true" />
             </template>
             <ul class="impact-list">
               <li>
@@ -881,14 +881,14 @@ defineExpose({
           <div class="step-footer">
             <NButton @click="currentStep = 1">
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               上一步
             </NButton>
             <NButton type="primary" :disabled="!acknowledgedImpact" @click="nextFromStep2">
               下一步：身份与备份口令
               <template #icon>
-                <NIcon :component="ArrowRight" />
+                <NIcon :component="ArrowRight" aria-hidden="true" />
               </template>
             </NButton>
           </div>
@@ -921,7 +921,7 @@ defineExpose({
                 }"
               >
                 <template #prefix>
-                  <NIcon :component="Lock" />
+                  <NIcon :component="Lock" aria-hidden="true" />
                 </template>
               </NInput>
             </NFormItem>
@@ -947,7 +947,7 @@ defineExpose({
                 :input-props="{ id: 'restore-totp-code', autocomplete: 'one-time-code' }"
               >
                 <template #prefix>
-                  <NIcon :component="KeyRound" />
+                  <NIcon :component="KeyRound" aria-hidden="true" />
                 </template>
               </NInput>
             </NFormItem>
@@ -990,14 +990,14 @@ defineExpose({
             <div class="step-footer">
               <NButton @click="currentStep = 2">
                 <template #icon>
-                  <NIcon :component="ArrowLeft" />
+                  <NIcon :component="ArrowLeft" aria-hidden="true" />
                 </template>
                 上一步
               </NButton>
               <NButton type="primary" attr-type="submit">
                 下一步：最终确认
                 <template #icon>
-                  <NIcon :component="ArrowRight" />
+                  <NIcon :component="ArrowRight" aria-hidden="true" />
                 </template>
               </NButton>
             </div>
@@ -1059,7 +1059,7 @@ defineExpose({
           <div class="step-footer">
             <NButton @click="currentStep = 3">
               <template #icon>
-                <NIcon :component="ArrowLeft" />
+                <NIcon :component="ArrowLeft" aria-hidden="true" />
               </template>
               上一步
             </NButton>
@@ -1087,6 +1087,7 @@ defineExpose({
 
         <NProgress
           type="line"
+          aria-label="备份上传与恢复进度"
           :percentage="uploadStage === 'awaiting_server' ? 100 : uploadProgress.percent"
           :indicator-placement="'inside'"
           processing
@@ -1139,7 +1140,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="warning" title="结果待确认：无法确定服务端是否已受理或执行恢复">
           <template #icon>
-            <NIcon :component="HelpCircle" />
+            <NIcon :component="HelpCircle" aria-hidden="true" />
           </template>
           <p class="error-summary">
             本次恢复未能取得可验证来自 ZFrp 的 202 受理响应或明确拒绝响应。
@@ -1156,7 +1157,7 @@ defineExpose({
         <div class="status-actions">
           <NButton type="primary" @click="beginHealthPolling({ has202: false, timeoutMs: 30_000 })">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             核实面板状态
           </NButton>
@@ -1170,7 +1171,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="error" :title="errorGuidance.title">
           <template #icon>
-            <NIcon :component="errorGuidance.kind === 'disk_or_server' ? HardDrive : XCircle" />
+            <NIcon :component="errorGuidance.kind === 'disk_or_server' ? HardDrive : XCircle" aria-hidden="true" />
           </template>
           <p class="error-summary">{{ errorGuidance.summary }}</p>
           <ul class="error-tips">
@@ -1216,7 +1217,7 @@ defineExpose({
               @click="retryFromError(2)"
             >
               <template #icon>
-                <NIcon :component="RotateCcw" />
+                <NIcon :component="RotateCcw" aria-hidden="true" />
               </template>
               返回向导重新确认
             </NButton>
@@ -1262,7 +1263,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="success" title="面板已连通，旧登录已失效，请重新登录并核对数据">
           <template #icon>
-            <NIcon :component="CheckCircle2" />
+            <NIcon :component="CheckCircle2" aria-hidden="true" />
           </template>
           <p class="error-summary">
             面板服务已重新连通，且旧会话已被 ZFrp 验证拒绝（401）。请点击下方按钮前往登录页，使用备份时间点对应的管理员密码（及当时有效的两步验证或恢复码）登录后核对面板数据。
@@ -1281,7 +1282,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="warning" title="无法确认恢复是否执行">
           <template #icon>
-            <NIcon :component="HelpCircle" />
+            <NIcon :component="HelpCircle" aria-hidden="true" />
           </template>
           <p class="error-summary">
             面板当前可以连通，但由于此前未收到服务端返回的 202 受理确认，前端无法确认本次恢复是否已被执行或已回退，页面不会自动登出或跳转。
@@ -1306,7 +1307,7 @@ defineExpose({
             @click="beginHealthPolling({ has202: false, timeoutMs: 30_000, continueObservations: true })"
           >
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             核实面板状态
           </NButton>
@@ -1321,7 +1322,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="error" title="已到探测时限，旧会话仍有效（恢复可能未生效）">
           <template #icon>
-            <NIcon :component="AlertTriangle" />
+            <NIcon :component="AlertTriangle" aria-hidden="true" />
           </template>
           <p class="error-summary">
             在探测时限结束时，ZFrp 面板仍接受当前旧会话（正常恢复生效会清空全部会话），恢复可能未生效，请立即查看面板日志。
@@ -1340,7 +1341,7 @@ defineExpose({
             @click="beginHealthPolling({ has202: true, timeoutMs: 30_000, continueObservations: true })"
           >
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             继续探测
           </NButton>
@@ -1353,7 +1354,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="warning" title="等待面板恢复探测超时">
           <template #icon>
-            <NIcon :component="AlertTriangle" />
+            <NIcon :component="AlertTriangle" aria-hidden="true" />
           </template>
           <p class="error-summary">
             {{
@@ -1382,13 +1383,13 @@ defineExpose({
             @click="beginHealthPolling({ has202: true, timeoutMs: 60_000, continueObservations: true })"
           >
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             继续探测
           </NButton>
           <NButton secondary @click="goLoginManually">
             <template #icon>
-              <NIcon :component="CheckCircle2" />
+              <NIcon :component="CheckCircle2" aria-hidden="true" />
             </template>
             手动前往登录页
           </NButton>
@@ -1401,7 +1402,7 @@ defineExpose({
       <div class="status-panel">
         <NAlert type="warning" title="核实面板状态超时（无法确认恢复是否执行）">
           <template #icon>
-            <NIcon :component="AlertTriangle" />
+            <NIcon :component="AlertTriangle" aria-hidden="true" />
           </template>
           <p class="error-summary">
             在超时时间内未能与 ZFrp 面板建立可验证的连接，且此前未收到 202 受理确认，无法确认恢复是否执行。
@@ -1419,7 +1420,7 @@ defineExpose({
             @click="beginHealthPolling({ has202: false, timeoutMs: 30_000, continueObservations: true })"
           >
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             继续探测
           </NButton>

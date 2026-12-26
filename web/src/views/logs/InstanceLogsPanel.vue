@@ -975,7 +975,7 @@ onUnmounted(() => {
         class="offline-alert"
       >
         <template #icon>
-          <NIcon :component="WifiOff" />
+          <NIcon :component="WifiOff" aria-hidden="true" />
         </template>
         frp 运行日志保存在节点设备本地而不上传面板数据库，因此设备离线时无法读取历史日志或订阅实时日志；节点重新上线后将自动恢复查看。您仍可在「节点事件」或「审计日志」中查阅面板保存的记录。
       </NAlert>
@@ -1074,6 +1074,7 @@ onUnmounted(() => {
       :show="!!inspectedLine"
       preset="card"
       title="日志详情（纯文本）"
+      aria-label="日志详情（纯文本）"
       style="width: min(640px, calc(100vw - 24px))"
       @update:show="(val) => !val && (inspectedLine = null)"
     >

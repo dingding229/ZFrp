@@ -56,6 +56,7 @@ function close() {
     :show="show"
     preset="card"
     :title="title"
+    :aria-label="title"
     :mask-closable="!loading"
     :close-on-esc="!loading"
     :closable="!loading"

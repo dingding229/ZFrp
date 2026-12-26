@@ -492,7 +492,7 @@ onUnmounted(() => {
         <NButton size="small" type="primary" @click="goConnectDevice(nextStepFrps)">
           去连接设备
           <template #icon>
-            <NIcon :component="ArrowRight" />
+            <NIcon :component="ArrowRight" aria-hidden="true" />
           </template>
         </NButton>
       </div>
@@ -595,13 +595,13 @@ onUnmounted(() => {
       <template #card-actions="{ item }">
         <NButton size="small" secondary @click="openDetail(item)">
           <template #icon>
-            <NIcon :component="Eye" />
+            <NIcon :component="Eye" aria-hidden="true" />
           </template>
           详情
         </NButton>
         <NButton size="small" secondary :disabled="Boolean(item.instance.deleting)" @click="openEdit(item)">
           <template #icon>
-            <NIcon :component="Edit3" />
+            <NIcon :component="Edit3" aria-hidden="true" />
           </template>
           编辑
         </NButton>
@@ -622,7 +622,7 @@ onUnmounted(() => {
           @click="openDelete(item)"
         >
           <template #icon>
-            <NIcon :component="Trash2" />
+            <NIcon :component="Trash2" aria-hidden="true" />
           </template>
           {{ item.instance.deleting ? '重试删除' : '删除' }}
         </NButton>

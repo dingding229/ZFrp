@@ -473,6 +473,7 @@ onUnmounted(() => {
         :data="buckets"
         :row-key="(row) => row.key"
         :scroll-x="620"
+        aria-label="时段数据明细"
       >
         <template #card="{ item }">
           <div class="bucket-card">

@@ -353,6 +353,7 @@ function goCreateFrps() {
     :show="show"
     preset="card"
     :title="isEdit ? `编辑 frpc 连接：${editing?.name}` : '连接设备到服务端（新建 frpc）'"
+    :aria-label="isEdit ? `编辑 frpc 连接：${editing?.name}` : '连接设备到服务端（新建 frpc）'"
     :mask-closable="!saving"
     :close-on-esc="!saving"
     :closable="!saving"
@@ -365,7 +366,7 @@ function goCreateFrps() {
       </NAlert>
       <NAlert v-else-if="isEdit" type="warning" title="修改公共参数会重启 frpc（仅改名称不重启）">
         <template #icon>
-          <NIcon :component="AlertTriangle" />
+          <NIcon :component="AlertTriangle" aria-hidden="true" />
         </template>
         frpc 公共连接参数更改无法热重载，保存后将重启该 frpc 实例并导致其隧道短暂中断；若仅修改连接名称则不会重启。
       </NAlert>
@@ -457,7 +458,7 @@ function goCreateFrps() {
             @click="advancedExpanded = !advancedExpanded"
           >
             <template #icon>
-              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" aria-hidden="true" />
             </template>
             高级选项（连接地址覆盖、心跳、日志）
           </NButton>

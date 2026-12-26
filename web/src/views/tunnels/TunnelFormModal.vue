@@ -1568,6 +1568,7 @@ function goConnectFrps() {
     :show="show"
     preset="card"
     :title="isEdit ? `编辑隧道：${editing?.name}` : '新建隧道'"
+    :aria-label="isEdit ? `编辑隧道：${editing?.name}` : '新建隧道'"
     :mask-closable="!busy"
     :close-on-esc="!busy"
     :closable="!busy"
@@ -1727,7 +1728,7 @@ function goConnectFrps() {
         title="冲突检查通过"
       >
         <template #icon>
-          <NIcon :component="CheckCircle2" />
+          <NIcon :component="CheckCircle2" aria-hidden="true" />
         </template>
         <div class="check-ok-row">
           <span>未发现名称、端口或域名冲突。</span>
@@ -1804,7 +1805,7 @@ function goConnectFrps() {
 
           <NFormItem label="启用状态">
             <div class="switch-row">
-              <NSwitch v-model:value="form.enabled" :disabled="formDisabled" />
+              <NSwitch v-model:value="form.enabled" :disabled="formDisabled" aria-label="启用状态" />
               <span class="switch-label">{{ form.enabled ? '启用（下发到设备）' : '停用（仅保留记录，仍占用固定端口）' }}</span>
             </div>
           </NFormItem>
@@ -1813,7 +1814,7 @@ function goConnectFrps() {
         <!-- 本地目标或插件开关（UDP / SUDP 不支持客户端插件） -->
         <NFormItem v-if="typeMeta.supportsPlugin" label="本地服务映射方式">
           <div class="switch-row">
-            <NSwitch v-model:value="form.use_plugin" :disabled="formDisabled" />
+            <NSwitch v-model:value="form.use_plugin" :disabled="formDisabled" aria-label="使用客户端插件" />
             <span class="switch-label">
               {{ form.use_plugin ? '使用 frpc 客户端插件（无需填写本地 IP 和端口）' : '映射本地 IP 与端口' }}
             </span>
@@ -2177,17 +2178,17 @@ function goConnectFrps() {
             @click="advancedExpanded = !advancedExpanded"
           >
             <template #icon>
-              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" />
+              <NIcon :component="advancedExpanded ? ChevronDown : ChevronRight" aria-hidden="true" />
             </template>
             高级选项（加密、压缩、限速、健康检查、请求头）
           </NButton>
           <div v-show="advancedExpanded" id="tunnel-advanced-panel" class="advanced-panel">
             <div class="form-row-2">
               <NFormItem label="传输加密（use_encryption）">
-                <NSwitch v-model:value="form.use_encryption" :disabled="formDisabled" />
+                <NSwitch v-model:value="form.use_encryption" :disabled="formDisabled" aria-label="传输加密" />
               </NFormItem>
               <NFormItem label="传输压缩（use_compression）">
-                <NSwitch v-model:value="form.use_compression" :disabled="formDisabled" />
+                <NSwitch v-model:value="form.use_compression" :disabled="formDisabled" aria-label="传输压缩" />
               </NFormItem>
             </div>
 
@@ -2258,7 +2259,7 @@ function goConnectFrps() {
           @click="runConflictCheck"
         >
           <template #icon>
-            <NIcon :component="ShieldCheck" />
+            <NIcon :component="ShieldCheck" aria-hidden="true" />
           </template>
           检查冲突
         </NButton>
@@ -2281,6 +2282,7 @@ function goConnectFrps() {
     :show="groupConfirmOpen"
     preset="card"
     :title="groupConfirmTitle"
+    :aria-label="groupConfirmTitle"
     :mask-closable="false"
     style="width: min(520px, calc(100vw - 24px))"
     @update:show="(v) => !v && resolveGroupConfirm(false)"

@@ -32,6 +32,7 @@ const emit = defineEmits<{
     :show="true"
     preset="card"
     :title="`${label}加载失败`"
+    :aria-label="`${label}加载失败`"
     style="width: min(460px, 92vw)"
     :mask-closable="true"
     @update:show="(v) => !v && emit('close')"

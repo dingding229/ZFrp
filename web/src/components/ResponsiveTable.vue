@@ -8,8 +8,19 @@ import {
   type DataTableBaseColumn,
   type DataTableColumns,
 } from 'naive-ui'
-import { computed, defineComponent, type PropType, type VNodeChild } from 'vue'
-import { useViewport } from '@/composables/useViewport'
+import {
+  computed,
+  defineComponent,
+  h,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type PropType,
+  type VNodeChild,
+} from 'vue'
+import { useSidebarCollapsed, useViewport } from '@/composables/useViewport'
 import EmptyState from './EmptyState.vue'
 
 export interface TablePagination {
@@ -30,6 +41,7 @@ const props = withDefaults(
     scrollX?: number
     emptyTitle?: string
     emptyDescription?: string
+    ariaLabel?: string
   }>(),
   {
     loading: false,
@@ -46,8 +58,173 @@ const emit = defineEmits<{
 }>()
 
 const { isMobile } = useViewport()
+const sidebarCollapsed = useSidebarCollapsed()
+const desktopWrapRef = ref<HTMLElement | null>(null)
+const effectiveScrollX = computed(() => (props.data.length > 0 ? props.scrollX : undefined))
+const scrollRegionLabel = computed(() =>
+  props.ariaLabel ? `${props.ariaLabel}（可横向滚动）` : '表格内容（可横向滚动）',
+)
+
+interface ManagedScrollAttrs {
+  tabindex: string | null
+  role: string | null
+  ariaLabel: string | null
+}
+
+const managedOriginals = new WeakMap<HTMLElement, ManagedScrollAttrs>()
+const managedElements = new Set<HTMLElement>()
+let resizeRafId: number | null = null
+
+function restoreManagedElement(el: HTMLElement) {
+  const orig = managedOriginals.get(el)
+  if (!orig) return
+  if (orig.tabindex === null) el.removeAttribute('tabindex')
+  else el.setAttribute('tabindex', orig.tabindex)
+  if (orig.role === null) el.removeAttribute('role')
+  else el.setAttribute('role', orig.role)
+  if (orig.ariaLabel === null) el.removeAttribute('aria-label')
+  else el.setAttribute('aria-label', orig.ariaLabel)
+  managedOriginals.delete(el)
+  managedElements.delete(el)
+}
+
+function clearAllManagedElements() {
+  for (const el of [...managedElements]) {
+    restoreManagedElement(el)
+  }
+}
+
+function findScrollContainer(wrap: HTMLElement): HTMLElement {
+  return (
+    wrap.querySelector<HTMLElement>('.n-data-table-base-table-body .n-scrollbar-container') ??
+    wrap.querySelector<HTMLElement>('.n-scrollbar-container') ??
+    wrap
+  )
+}
+
+function syncScrollAccessibility() {
+  const wrap = desktopWrapRef.value
+  const shouldFocusScroll = !isMobile.value && Boolean(props.scrollX) && props.data.length > 0
+  if (!wrap || !shouldFocusScroll) {
+    clearAllManagedElements()
+    return
+  }
+
+  const target = findScrollContainer(wrap)
+  for (const el of [...managedElements]) {
+    if (el !== target) restoreManagedElement(el)
+  }
+
+  if (!managedOriginals.has(target)) {
+    managedOriginals.set(target, {
+      tabindex: target.getAttribute('tabindex'),
+      role: target.getAttribute('role'),
+      ariaLabel: target.getAttribute('aria-label'),
+    })
+  }
+  const label = scrollRegionLabel.value
+  if (target.getAttribute('tabindex') !== '0') target.setAttribute('tabindex', '0')
+  if (target.getAttribute('role') !== 'region') target.setAttribute('role', 'region')
+  if (target.getAttribute('aria-label') !== label) target.setAttribute('aria-label', label)
+  managedElements.add(target)
+}
+
+function handleWindowResize() {
+  if (typeof window === 'undefined') return
+  if (resizeRafId !== null) {
+    window.cancelAnimationFrame(resizeRafId)
+  }
+  resizeRafId = window.requestAnimationFrame(() => {
+    resizeRafId = null
+    syncScrollAccessibility()
+  })
+}
+
+onMounted(() => {
+  window.addEventListener('resize', handleWindowResize, { passive: true })
+  void nextTick().then(() => {
+    syncScrollAccessibility()
+  })
+})
+
+watch(
+  [
+    () => props.data,
+    () => props.data.length,
+    () => props.columns,
+    () => props.loading,
+    () => props.scrollX,
+    () => props.ariaLabel,
+    isMobile,
+    sidebarCollapsed,
+  ],
+  () => {
+    void nextTick().then(() => {
+      syncScrollAccessibility()
+    })
+  },
+)
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', handleWindowResize)
+    if (resizeRafId !== null) {
+      window.cancelAnimationFrame(resizeRafId)
+      resizeRafId = null
+    }
+  }
+  clearAllManagedElements()
+})
 
 const hasSelection = computed(() => props.checkedRowKeys !== undefined)
+
+function toggleSelectionGroup(rows: T[], checked: boolean) {
+  if (!props.checkedRowKeys) return
+  const set = new Set(props.checkedRowKeys)
+  for (const row of rows) {
+    const key = props.rowKey(row)
+    if (checked) set.add(key)
+    else set.delete(key)
+  }
+  emit('update:checkedRowKeys', [...set])
+}
+
+const desktopColumns = computed<DataTableColumns<T>>(() =>
+  props.columns.map((col) => {
+    if ('type' in col && col.type === 'selection' && col.multiple !== false) {
+      const selectable = props.data.filter((row) => !(col.disabled?.(row) ?? false))
+      const checkedCount = selectable.filter((row) => isRowChecked(row)).length
+      const allChecked = selectable.length > 0 && checkedCount === selectable.length
+      const indeterminate = checkedCount > 0 && checkedCount < selectable.length
+
+      const selectionCol: DataTableBaseColumn<T> = {
+        key: '__zfrp_selection',
+        width: col.width ?? 44,
+        fixed: col.fixed,
+        align: 'center',
+        titleAlign: 'center',
+        className: 'n-data-table-td--selection',
+        title: () =>
+          h(NCheckbox, {
+            checked: allChecked,
+            indeterminate,
+            disabled: selectable.length === 0,
+            'aria-label': '全选本页',
+            'onUpdate:checked': (checked: boolean) => toggleSelectionGroup(selectable, checked),
+          }),
+        render: (row: T) =>
+          h(NCheckbox, {
+            checked: isRowChecked(row),
+            disabled: col.disabled ? col.disabled(row) : false,
+            'aria-label': '选择此行',
+            'onUpdate:checked': (checked: boolean) => toggleRow(row, checked),
+          }),
+      }
+      return selectionCol
+    }
+    return col
+  }),
+)
 
 const displayColumns = computed(() => {
   return props.columns.filter(
@@ -136,14 +313,18 @@ function readCellText(row: T, key: string): string {
     </div>
 
     <template v-if="!isMobile">
-      <div class="desktop-table-wrap">
+      <div
+        ref="desktopWrapRef"
+        class="desktop-table-wrap"
+        :class="{ 'desktop-table-wrap--empty': data.length === 0 }"
+      >
         <NDataTable
-          :columns="columns"
+          :columns="desktopColumns"
           :data="data"
           :row-key="rowKey"
           :loading="loading"
           :checked-row-keys="checkedRowKeys"
-          :scroll-x="scrollX"
+          :scroll-x="effectiveScrollX"
           :row-props="rowProps"
           :bordered="true"
           :single-line="false"
@@ -221,7 +402,8 @@ function readCellText(row: T, key: string): string {
         :item-count="pagination.total"
         :page-sizes="pagination.pageSizes ?? [10, 20, 50, 100]"
         :show-size-picker="!isMobile"
-        :simple="isMobile"
+        :simple="false"
+        :page-slot="isMobile ? 5 : 7"
         @update:page="(p) => emit('update:page', p)"
         @update:page-size="(s) => emit('update:pageSize', s)"
       />
@@ -248,6 +430,16 @@ function readCellText(row: T, key: string): string {
 .desktop-table-wrap {
   width: 100%;
   overflow-x: auto;
+}
+
+.desktop-table-wrap--empty :deep(table) {
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+.desktop-table-wrap--empty :deep(col) {
+  width: auto !important;
+  min-width: 0 !important;
 }
 
 .mobile-card-list {
