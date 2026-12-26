@@ -9,7 +9,8 @@ deploy/test/remote.sh o6-report  # tests/load/results/，本地不入 Git
 deploy/test/remote.sh o6-stop    # 保存报告后再删测试容器和数据
 
 deploy/test/remote.sh o6-short   # 后台 30 分钟，自准备完成后计时
-deploy/test/remote.sh o6-status  # 随时查看
+deploy/test/remote.sh o6-status # 随时查看
+deploy/test/remote.sh o6-wait   # 可选，等待自然退出并输出结论
 # 结束后下载报告并执行 o6-stop；最后执行 clean。
 ```
 

@@ -674,6 +674,17 @@ o6_status_readonly() {
   done
 }
 
+o6_wait_readonly() {
+  [ "$task" = o6 ] || fail 'O6 steps require ZFRP_TEST_TASK=o6'
+  check_task
+  local found status
+  found=$(inspect_owned container "$prefix-load") || fail 'no O6 load container'
+  [ "${found#* }" = "$ident" ] || fail 'O6 container ownership mismatch'
+  status=$(timeout 25h docker wait "${found%% *}") || fail 'O6 wait failed or timed out'
+  o6_status_readonly
+  [ "$status" = 0 ] || fail "O6 exited with status $status"
+}
+
 main() {
   step=$1 root=$2 task=$3 owner=$4 run=$5 want_port=${6:-}
   check_args
@@ -690,6 +701,7 @@ main() {
     claim) claim_task; return ;;
     verify) check_task; return ;; # 清理类步骤使用：只核对，不建立任务
     o6-status) o6_status_readonly; return ;;
+    o6-wait) o6_wait_readonly; return ;;
   esac
   # 连接中断会让写输出失败。忽略 SIGPIPE，使脚本走正常的退出流程，在仍持有各把锁时停掉未结束的临时容器。
   trap '' PIPE

@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image up smoke logs down clean selftest o6-fmt o6-build o6-scale o6-short o6-soak o6-status o6-report o6-stop"
+steps="init claim gen fmt backend web api check image up smoke logs down clean selftest o6-fmt o6-build o6-scale o6-short o6-soak o6-status o6-wait o6-report o6-stop"
 
 usage() {
   cat >&2 <<EOF
@@ -31,6 +31,7 @@ usage() {
   o6-scale           运行规模测试并输出结果；先执行 image、o6-build
   o6-short / o6-soak  启动 30 分钟 / 24 小时混合连续运行；先执行 image、o6-build
   o6-status          查看运行状态与最近采样
+  o6-wait            等待容器自然结束并输出报告，不取消正在运行的测试
   o6-report          下载报告（不含数据库与凭证）至 tests/load/results/
   o6-stop            删除本次负载测试容器和数据；请先下载报告
 EOF
@@ -124,11 +125,13 @@ sync_up() {
 
 if [ "$1" = init ]; then on_server init; shift; fi
 [ $# -gt 0 ] || exit 0
-# Read-only status is available even while check or image holds the task lock.
-if [ "$#" = 1 ] && [ "$1" = o6-status ]; then on_server o6-status; exit; fi
+# Read-only status/wait remain available while check or image holds the task lock.
+if [ "$#" = 1 ]; then
+  case $1 in o6-status | o6-wait) on_server "$1"; exit ;; esac
+fi
 case $1 in
   claim) on_server claim; shift ;;
-  down | clean | logs | o6-status | o6-report | o6-stop) on_server verify ;; # 没有任务标记就退出，不会新建
+  down | clean | logs | o6-status | o6-wait | o6-report | o6-stop) on_server verify ;; # 没有任务标记就退出，不会新建
   *) on_server open ;;
 esac
 [ $# -gt 0 ] || exit 0
@@ -138,7 +141,7 @@ synced=
 for step in "$@"; do
   case $step in
     init | claim) echo "$step 只能放在最前面" >&2; exit 2 ;;
-    clean | down | logs | o6-status | o6-report | o6-stop) ;;
+    clean | down | logs | o6-status | o6-wait | o6-report | o6-stop) ;;
     *) if [ -z "$synced" ]; then sync_up; synced=1; fi ;;
   esac
   echo "== $step ($task)"
