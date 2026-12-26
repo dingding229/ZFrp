@@ -407,7 +407,7 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 			return failure(deliveryRetry, "SMTP 暂未接受收件人，请检查服务器策略")
 		}
 		if len(n.recipients) > 0 {
-			return failure(deliveryPartial, "SMTP 此前已投递给部分收件人，其余收件人被永久拒绝")
+			return failure(deliveryMessage, "SMTP 永久拒绝此通知的待发收件人")
 		}
 		return failure(deliveryConfig, "SMTP 拒绝所有收件人，请检查地址和中继权限")
 	}

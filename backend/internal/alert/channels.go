@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -315,6 +316,10 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		var oldRecipients []string
+		if c.config.Email != nil {
+			oldRecipients = slices.Clone(c.config.Email.To)
+		}
 		if err = c.apply(p, false); err != nil {
 			return err
 		}
@@ -323,12 +328,23 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 			c.LastError = ""
 			c.LastErrorAt = sql.NullInt64{}
 			c.Blocked = false
-			c.ConfigRevision++
+			if c.config.Email != nil {
+				oldOrder, newOrder := slices.Clone(oldRecipients), slices.Clone(c.config.Email.To)
+				slices.Sort(oldOrder)
+				slices.Sort(newOrder)
+				if slices.Equal(oldOrder, newOrder) {
+					// Keep ordinal-based receipts valid on a reorder or a
+					// credential/endpoint update that keeps the recipients.
+					c.config.Email.To = oldRecipients
+				} else {
+					c.ConfigRevision++
+				}
+			}
 			c.PauseUntil, c.PauseStarted = sql.NullInt64{}, sql.NullInt64{}
-			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_deliveries SET refusal_success_count=NULL,refusal_count=0 WHERE channel_id=? AND status='pending'`, c.ID); err != nil {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_deliveries SET refusal_success_count=NULL,refusal_rounds=0 WHERE channel_id=? AND status='pending'`, c.ID); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_channels SET error_sticky=0 WHERE id=?`, c.ID); err != nil {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_channels SET error_sticky=0,last_refused_delivery=NULL WHERE id=?`, c.ID); err != nil {
 				return err
 			}
 		}
