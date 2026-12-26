@@ -38,6 +38,34 @@ def main():
         fields['exclude_tunnel_id'] = original['id']
         result = expect(c, 'POST', '/tunnels/check', 200, fields)
         assert result['ok'], result
+    # A successful preflight is not a reservation: saving must independently
+    # reject a port/domain already held by another tunnel.
+    for fields, code in [
+        ({'name': 'e2e-port-conflict', 'type': 'tcp', 'local_ip': target,
+          'local_port': 9001, 'remote_port': 12001}, 'port_conflict'),
+        ({'name': 'e2e-domain-conflict', 'type': 'http', 'local_ip': target,
+          'local_port': 9003, 'custom_domains': ['t1-e2e.invalid']}, 'domain_conflict'),
+    ]:
+        error = expect(c, 'POST', '/tunnels', 409, dict(frpc_id=frpc, **fields))
+        assert error['error']['code'] == code, error
+        real_traffic()
+
+    group1 = create(name='e2e-group-1', type='tcp', local_ip=target, local_port=9001,
+                    remote_port=12003, lb_group='e2e-group')
+    group2 = create(name='e2e-group-2', type='tcp', local_ip=target, local_port=9001,
+                    remote_port=12003, lb_group='e2e-group')
+    eventually(lambda: probe_tcp(host, 12003))
+    error = expect(c, 'PATCH', '/tunnels/' + group1['id'], 409, {'remote_port': 12004})
+    assert error['error']['code'] == 'lb_group_mismatch', error
+    for item in (group1, group2):
+        assert expect(c, 'GET', '/tunnels/' + item['id'], 200)['remote_port'] == 12003
+    probe_tcp(host, 12003)
+    expect(c, 'PATCH', '/tunnels/' + group1['id'], 200,
+           {'remote_port': 12004, 'apply_to_group': True})
+    for item in (group1, group2):
+        assert expect(c, 'GET', '/tunnels/' + item['id'], 200)['remote_port'] == 12004
+    eventually(lambda: probe_tcp(host, 12004))
+    real_traffic()
     expect(c, 'PATCH', '/tunnels/' + tcp['id'], 422, {'local_port': 0})
     real_traffic()
     with sqlite3.connect('file:/data/zfrp.db?mode=ro', uri=True) as db:
