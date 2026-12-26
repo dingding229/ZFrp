@@ -112,6 +112,16 @@ if [[ $E2E_SUITE == typecheck ]]; then
     '
   exit 0
 fi
+if [[ $E2E_SUITE == backend-install ]]; then
+  run_bounded 600s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src:/src:ro" -v "$artifact:/artifacts:ro" \
+    -w /src/backend/internal/agent golang:1.27-alpine sh -euc '
+      apk add --no-cache curl wget >/dev/null
+      export ZFRP_E2E_BINARY=/artifacts/zfrp
+      /artifacts/tests/github.com_dingding229_ZFrp_backend_internal_agent.test -test.v -test.count=1 -test.timeout=8m -test.run "^(TestInstallScript|TestInstallCommandRefusesDowngrade)$"
+    '
+  exit 0
+fi
 if [[ $E2E_SUITE == migration ]]; then
   # The old and new panels share only this invocation's named data volume.
   # The source archive has no .git; the runner supplies the exact approved ID.
