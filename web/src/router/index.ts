@@ -1,11 +1,35 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
-import { pages } from './pages'
+import { pages, type NavGroup } from './pages'
 
 declare module 'vue-router' {
   interface RouteMeta {
     title: string
     public?: boolean
+    group?: NavGroup
+  }
+}
+
+/** 仅允许站内相对路径，拒绝 //、/\ 开头及带协议的地址。 */
+export function sanitizeRedirect(raw: unknown): string {
+  if (typeof raw !== 'string') return '/'
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return '/'
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return '/'
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://zfrp.invalid')
+    if (parsed.origin !== 'https://zfrp.invalid') return '/'
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`
+    if (!normalized.startsWith('/') || normalized.startsWith('//') || normalized.startsWith('/\\')) {
+      return '/'
+    }
+    return normalized
+  } catch {
+    return '/'
   }
 }
 
@@ -20,10 +44,41 @@ export const router = createRouter({
 })
 
 router.beforeEach(async (to) => {
-  if (to.meta.public) return true
   const session = useSessionStore()
+
+  if (to.name === 'setup') {
+    const initialized = await session.checkSetup()
+    if (initialized === true) {
+      return { name: 'login' }
+    }
+    return true
+  }
+
+  if (to.name === 'login') {
+    if (session.status === 'unknown') {
+      await session.load()
+    }
+    if (session.status === 'authenticated') {
+      return sanitizeRedirect(to.query.redirect)
+    }
+    const initialized = await session.checkSetup()
+    if (initialized === false) {
+      return { name: 'setup' }
+    }
+    return true
+  }
+
+  if (to.meta.public) return true
+
   await session.load()
-  return session.status === 'anonymous' ? { name: 'login', query: { redirect: to.fullPath } } : true
+  if (session.status === 'anonymous') {
+    const initialized = await session.checkSetup()
+    if (initialized === false) {
+      return { name: 'setup' }
+    }
+    return { name: 'login', query: { redirect: to.fullPath } }
+  }
+  return true
 })
 
 router.afterEach((to) => {

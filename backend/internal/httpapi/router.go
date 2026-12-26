@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 )
@@ -76,7 +77,8 @@ type Options struct {
 
 type server struct {
 	Options
-	mux *http.ServeMux
+	mux            *http.ServeMux
+	proxyWarningAt atomic.Int64
 }
 
 // New 组装完整的 HTTP 处理器。

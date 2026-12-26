@@ -348,8 +348,8 @@ smoke() {
   expect /readyz 200 ready
   expect / 200 '<div id="app">'
   expect /tunnels 200 '<div id="app">'
-  expect /api/v1/auth/setup 501 not_implemented
-  expect /api/v1/nodes 501 not_implemented
+  expect /api/v1/auth/setup 200 initialized
+  expect /api/v1/nodes 401 unauthorized
   expect /api/v1/none 404 not_found
   asset=$(curl -sS "http://$addr/" | grep -o '/assets/[^"]*\.js' | head -1)
   [ -n "$asset" ] || fail "首页没有引用脚本"
@@ -393,11 +393,26 @@ check_backend() {
     go mod tidy -diff
     go vet ./...
     go build ./...
-    go test ./...'
+    # TestE2E 前缀为真实二进制联调，模块可在自己的目录添加。临时路径每次不同，
+    # 读取该变量的包不复用联调结果缓存，未读取的普通测试仍可复用缓存。
+    e2e_dir=$(mktemp -d)
+    trap "rm -rf -- \"$e2e_dir\"" EXIT
+    go build -o "$e2e_dir/zfrp" ./cmd/zfrp
+    export ZFRP_E2E_BINARY="$e2e_dir/zfrp"
+    rc=0
+    go test -v ./... >"$e2e_dir/tests.log" 2>&1 || rc=$?
+    cat "$e2e_dir/tests.log"
+    count=$(grep -cE "^--- (PASS|FAIL): TestE2E" "$e2e_dir/tests.log" || true)
+    echo "实际运行的 Go 二进制联调用例：$count"
+    test "$rc" -eq 0 && test "$count" -gt 0'
 }
 
 check_web() {
-  in_node 'cd web; pnpm install --frozen-lockfile --store-dir /cache/pnpm; npm run type-check; npm run build'
+  in_node 'cd web; pnpm install --frozen-lockfile --store-dir /cache/pnpm
+    count=$(find src -type f -name "*.test.mjs" | wc -l)
+    echo "前端测试文件：$count"
+    find src -type f -name "*.test.mjs" -exec node --test {} +
+    npm run type-check; npm run build'
 }
 
 check_all() { # 接口校验先行；后端与前端在同一次持锁内并行，各用一半资源
