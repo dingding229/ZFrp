@@ -274,14 +274,14 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 				malformed++
 				continue
 			}
-			if o.Status != "failed" && o.Status != "succeeded" && o.Status != "applied" && o.Status != "synced" && o.Status != "rolled_back" {
+			if !terminalOutcome(o.Status) {
 				continue
 			}
 			key := o.InstanceID
 			if kind == "backup" {
 				key = "panel"
 			}
-			if key == "" || o.FinishedAt.IsZero() {
+			if key == "" || o.ID == "" || o.FinishedAt.IsZero() {
 				malformed++
 				continue
 			}
@@ -306,7 +306,7 @@ func (m *Module) snapshot(ctx context.Context, r rule, now time.Time) ([]snapsho
 			if name == "" {
 				name = key
 			}
-			s.values[conditionKey{kind, key}] = condition{name: name, bad: o.Status == "failed" || o.Status == "rolled_back", historical: historicalOutcome(o, r)}
+			s.values[conditionKey{kind, key}] = condition{name: name, bad: o.Status == "failed" || o.Status == "rolled_back", historical: historicalOutcome(key, o, r)}
 		}
 		if malformed > 0 {
 			err := errors.New("告警结果缺少实例 ID 或结束时间")
@@ -581,9 +581,13 @@ func laterOutcome(a, b Outcome) bool {
 	return a.FinishedAt.After(b.FinishedAt) || (a.FinishedAt.Equal(b.FinishedAt) && a.ID > b.ID)
 }
 
-func historicalOutcome(o Outcome, r rule) bool {
-	if r.OutcomeWatermark.Valid && o.Sequence > 0 {
+func historicalOutcome(key string, o Outcome, r rule) bool {
+	if r.Type == backupFailed && r.OutcomeWatermark.Valid && o.Sequence > 0 {
 		return o.Sequence <= r.OutcomeWatermark.Int64
+	}
+	if r.OutcomeBaseline != nil {
+		baseline, ok := r.OutcomeBaseline[key]
+		return ok && baseline == keyForOutcome(o)
 	}
 	return o.FinishedAt.Before(r.EnabledAt)
 }

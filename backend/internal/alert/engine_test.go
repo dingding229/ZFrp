@@ -443,7 +443,7 @@ func TestOutcomeWatermarkSurvivesRollbackAndUpgradeDeletion(t *testing.T) {
 	before := time.Now().Add(time.Hour)
 	earlier := time.Now().Add(-time.Hour)
 	backups := []Outcome{{ID: "old", Status: "failed", Sequence: 10, FinishedAt: before}}
-	upgrades := []Outcome{{ID: "old", InstanceID: "ins_1", Status: "failed", Sequence: 20, FinishedAt: before}}
+	upgrades := []Outcome{{ID: "old", InstanceID: "ins_1", Status: "failed", FinishedAt: before}}
 	m.Backups = func(context.Context) ([]Outcome, error) { return backups, nil }
 	m.Upgrades = func(context.Context) ([]Outcome, error) { return upgrades, nil }
 	create(t, m.createRule, `{"name":"backup","type":"backup_failed","channel_ids":[]}`)
@@ -453,7 +453,7 @@ func TestOutcomeWatermarkSurvivesRollbackAndUpgradeDeletion(t *testing.T) {
 	}
 	count(t, m, `SELECT count(*) FROM alert_events`, 0)
 	backups = append(backups, Outcome{ID: "new", Status: "failed", Sequence: 11, FinishedAt: earlier})
-	upgrades = append(upgrades, Outcome{ID: "new", InstanceID: "ins_1", Status: "failed", Sequence: 21, FinishedAt: earlier})
+	upgrades = []Outcome{{ID: "old", InstanceID: "ins_1", Status: "failed", FinishedAt: earlier}} // O4 returns only its latest result for this instance.
 	if err := m.reconcile(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
 	}

@@ -2565,12 +2565,14 @@ components:
       allOf:
         - $ref: '#/components/schemas/AlertChannelFields'
         - type: object
-          required: [id, name, type, enabled, created_at, updated_at]
+          required: [id, name, type, enabled, created_at, updated_at, last_error, last_error_at]
           properties:
             id: {type: string}
             type: {$ref: '#/components/schemas/AlertChannelType'}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
+            last_error: {type: [string, 'null'], readOnly: true, description: 最近一次未清除的渠道错误（脱敏原因）}
+            last_error_at: {type: [string, 'null'], format: date-time, readOnly: true, description: 渠道错误记录时间}
     AlertChannelCreate:
       allOf:
         - $ref: '#/components/schemas/AlertChannelFields'

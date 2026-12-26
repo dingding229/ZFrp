@@ -289,19 +289,21 @@ func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key str
 	probe := at + channelProbeInterval.Milliseconds()
 	if result == nil || result.class == deliveryPartial || result.class == deliveryPartialRetry {
 		text := ""
+		var errorAt any
 		if result != nil {
 			text = result.message
+			errorAt = at
 		}
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,config_blocked=0,probe_until=NULL,probe_started_at=NULL WHERE id=? AND updated_at=?`, text, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,config_blocked=0,probe_until=NULL,probe_started_at=NULL WHERE id=? AND updated_at=?`, text, errorAt, key, version)
 		return err
 	}
 	if result.class == deliveryRate {
 		pause := store.Millis(now.Add(result.delay))
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,pause_until=max(CASE WHEN pause_started_at>? THEN 0 ELSE COALESCE(pause_until,0) END,?),pause_started_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, pause, at, probe, at, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,pause_until=max(CASE WHEN pause_started_at>? THEN 0 ELSE COALESCE(pause_until,0) END,?),pause_started_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, at, pause, at, probe, at, key, version)
 		return err
 	}
 	if result.class == deliveryConfig {
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,config_blocked=1,probe_until=?,probe_started_at=? WHERE id=? AND updated_at=?`, result.message, probe, at, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,config_blocked=1,probe_until=?,probe_started_at=? WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
 		return err
 	}
 	// A message-specific rejection never affects a healthy channel. If already
@@ -310,7 +312,7 @@ func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key str
 		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET probe_until=?,probe_started_at=? WHERE id=? AND updated_at=? AND config_blocked=1`, probe, at, key, version)
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, probe, at, key, version)
+	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
 	return err
 }
 func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliveryError) error {

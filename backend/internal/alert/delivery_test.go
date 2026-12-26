@@ -367,7 +367,11 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	}
 	m := fixture(t)
 	ctx := t.Context()
-	c, _ := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"dummy"}}`)
+	c, created := create(t, m.createChannel, `{"name":"tg","type":"telegram","telegram":{"chat_id":"42","bot_token":"dummy"}}`)
+	if !strings.Contains(created, `"last_error":null`) || !strings.Contains(created, `"last_error_at":null`) {
+		t.Fatal("new channel has an error or no nullable properties")
+	}
+
 	r, _ := create(t, m.createRule, `{"name":"deploy","type":"deploy_failed","channel_ids":["`+c+`"]}`)
 	now := time.Now().Truncate(time.Millisecond)
 	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('one',?,'deploy_failed','instance','ins_1','firing','error',?)`, r, now.UnixMilli())
@@ -393,7 +397,7 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending' AND attempts=1`, 1)
 	body := call(t, m.listChannels, "", "", 200)
-	if !strings.Contains(body, "HTTP 404") || strings.Contains(body, "private-credential-marker") {
+	if !strings.Contains(body, "HTTP 404") || strings.Contains(body, "private-credential-marker") || !strings.Contains(body, now.UTC().Format(time.RFC3339Nano)) {
 		t.Fatal("channel diagnostics not safely exposed")
 	}
 	exec(t, m, `INSERT INTO alert_events(id,rule_id,rule_type,target_type,target_id,status,message,fired_at) VALUES('two',?,'deploy_failed','instance','ins_2','firing','error',?)`, r, now.UnixMilli())
@@ -417,7 +421,12 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 		}
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent'`, 2)
-	count(t, m, `SELECT count(*) FROM alert_channels WHERE config_blocked=0 AND last_error=''`, 1)
+	count(t, m, `SELECT count(*) FROM alert_channels WHERE config_blocked=0 AND last_error='' AND last_error_at IS NULL`, 1)
+	body = call(t, m.listChannels, "", "", 200)
+	if !strings.Contains(body, `"last_error":null`) || !strings.Contains(body, `"last_error_at":null`) {
+		t.Fatal("successful probe left prior error diagnostics")
+	}
+
 }
 
 func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {

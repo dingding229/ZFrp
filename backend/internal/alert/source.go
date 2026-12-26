@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
+	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
 var errSourceMissing = errors.New("未接入告警数据源")
@@ -64,9 +65,16 @@ func (m *Module) sourceView(ctx context.Context, r *rule) {
 	r.SourceStatus, r.SourceMessage = h.status, h.message
 }
 
-// Producers supplying durable sequence numbers must order terminal results
-// globally per source. A read that lacks that contract falls back to wall time.
-func (m *Module) outcomeWatermark(ctx context.Context, typ string) sql.NullInt64 {
+// outcomeKey identifies the latest result already visible when a rule was
+// enabled. Upgrade readers need no synthetic ordering field.
+type outcomeKey struct {
+	ID         string `json:"id"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
+func keyForOutcome(o Outcome) outcomeKey { return outcomeKey{o.ID, store.Millis(o.FinishedAt)} }
+
+func (m *Module) outcomeBaseline(ctx context.Context, typ string) (sql.NullInt64, map[string]outcomeKey) {
 	var source func(context.Context) ([]Outcome, error)
 	switch typ {
 	case backupFailed:
@@ -75,26 +83,53 @@ func (m *Module) outcomeWatermark(ctx context.Context, typ string) sql.NullInt64
 		source = m.Upgrades
 	}
 	if source == nil {
-		return sql.NullInt64{}
+		return sql.NullInt64{}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	rows, err := source(ctx)
 	if err != nil {
-		return sql.NullInt64{}
+		return sql.NullInt64{}, nil
 	}
+	latest := make(map[string]Outcome)
 	var limit int64
+	sequenced := typ == backupFailed
 	for _, o := range rows {
-		if typ == upgradeFailed && (o.InstanceID == "" || o.Status == "partial") {
-			return sql.NullInt64{}
+		key := "panel"
+		if typ == upgradeFailed {
+			if o.InstanceID == "" || o.Status == "partial" {
+				return sql.NullInt64{}, nil
+			}
+			key = o.InstanceID
 		}
-		if o.Status != "failed" && o.Status != "succeeded" && o.Status != "rolled_back" && o.Status != "applied" && o.Status != "synced" {
+		if !terminalOutcome(o.Status) {
 			continue
 		}
-		if o.Sequence <= 0 || typ == upgradeFailed && o.InstanceID == "" || o.FinishedAt.IsZero() {
-			return sql.NullInt64{}
+		if o.ID == "" || o.FinishedAt.IsZero() {
+			return sql.NullInt64{}, nil
+		}
+		if o.Sequence <= 0 {
+			sequenced = false
 		}
 		limit = max(limit, o.Sequence)
+		if prev, ok := latest[key]; !ok || laterOutcome(o, prev) {
+			latest[key] = o
+		}
 	}
-	return sql.NullInt64{Int64: limit, Valid: true}
+	baseline := make(map[string]outcomeKey, len(latest))
+	for key, o := range latest {
+		baseline[key] = keyForOutcome(o)
+	}
+	// S4b already exposes a durable sequence for real ordering after wall-clock
+	// rollback. O4 already selects one terminal result per instance, and needs
+	// only the operation ID plus end time to identify that result.
+	return sql.NullInt64{Int64: limit, Valid: sequenced}, baseline
+}
+
+func terminalOutcome(status string) bool {
+	switch status {
+	case "failed", "succeeded", "rolled_back", "applied", "synced":
+		return true
+	}
+	return false
 }

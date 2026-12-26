@@ -51,6 +51,6 @@ func ResetAfterRestore(ctx context.Context, q store.Querier) error {
 	if _, err := q.ExecContext(ctx, `DELETE FROM alert_login_buckets`); err != nil {
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error=''`)
+	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error='',last_error_at=NULL`)
 	return err
 }
