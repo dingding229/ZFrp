@@ -255,16 +255,23 @@ func (s *binarySite) provision(token string) runningSite {
 }
 
 func (s *binarySite) traffic(addr string) {
+	frptest.Eventually(s.t, "官方 frps/frpc 代理真实 HTTP 流量", func() bool { return transferW3(addr) })
+}
+
+func transferW3(addr string) bool {
 	c := &http.Client{Timeout: 600 * time.Millisecond}
-	frptest.Eventually(s.t, "官方 frps/frpc 代理真实 HTTP 流量", func() bool {
-		res, err := c.Get(addr)
-		if err != nil {
-			return false
-		}
-		defer res.Body.Close()
-		b, err := io.ReadAll(res.Body)
-		return err == nil && res.StatusCode == 200 && string(b) == "w3-real-tunnel"
-	})
+	req, err := http.NewRequest(http.MethodGet, addr, nil)
+	if err != nil {
+		return false
+	}
+	req.Close = true // frps finalizes the byte count when the proxy connection closes.
+	res, err := c.Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	return err == nil && res.StatusCode == 200 && string(b) == "w3-real-tunnel"
 }
 
 func (s *binarySite) sql() *store.DB {
@@ -339,9 +346,12 @@ func validMonthRule(s *binarySite) {
 	}
 }
 
-func waitAlertW3(s *binarySite, ruleType string, timeout time.Duration) {
+func waitAlertW3(s *binarySite, ruleType string, timeout time.Duration, generate func()) {
 	s.t.Helper()
-	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
+	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		if generate != nil {
+			generate()
+		}
 		status, raw := s.api("GET", "/alert-events", nil)
 		var page struct {
 			Items []struct {
@@ -358,7 +368,7 @@ func waitAlertW3(s *binarySite, ruleType string, timeout time.Duration) {
 			}
 		}
 	}
-	s.t.Fatalf("真实输入未触发告警 %s", ruleType)
+	s.t.Errorf("真实输入未触发告警 %s", ruleType)
 }
 
 func TestE2EStage3Restore(t *testing.T) {
@@ -393,10 +403,10 @@ func TestE2EStage3Restore(t *testing.T) {
 	validMonthRule(s)
 	// Wait through one real collector interval and verify the monthly rule
 	// fires from the bytes sent through the provisioned tunnel.
-	waitAlertW3(s, "traffic_threshold", 48*time.Second)
+	waitAlertW3(s, "traffic_threshold", 48*time.Second, func() { transferW3(v.trafficURL) })
 	s.call("POST", "/alert-rules", obj{"name": "w3-auth", "type": "login_failed", "channel_ids": []string{}, "params": obj{"failure_count": 1}}, 201)
 	s.call("POST", "/auth/login", obj{"username": "w3-test", "password": rand.Text()}, 401)
-	waitAlertW3(s, "login_failed", 10*time.Second)
+	waitAlertW3(s, "login_failed", 10*time.Second, nil)
 	v.device.stop(t)
 	s.online(v.client.NodeID, false)
 	// Seed exact pre-restore states that would otherwise require racing the live workers.
