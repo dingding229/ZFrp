@@ -347,3 +347,23 @@ func (c config) server() server {
 }
 
 const kind = protocol.KindFRPS
+
+// ImportCandidates lists managed frps addresses from the caller’s snapshot.
+func (m *Module) ImportCandidates(ctx context.Context, q store.Querier) ([]Server, error) {
+	list, err := queryServers(ctx, q, "ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Server, 0, len(list))
+	for _, s := range list {
+		i, err := m.Instances.Lookup(ctx, q, s.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !i.Deleting {
+			s.Name = i.Name
+			out = append(out, s.Server)
+		}
+	}
+	return out, nil
+}

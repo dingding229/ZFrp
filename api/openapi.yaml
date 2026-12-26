@@ -847,7 +847,7 @@ paths:
       tags: [instances]
       operationId: previewConfigImport
       summary: 预览已有 frp 配置，不保存改动
-      description: 无法解析也返回 200，诊断见 issues；敏感值仅返回字段已填写的标记。
+      description: 通常无法解析也返回 200，诊断见 issues；超出 TOML 键与表头预算时返回 422。敏感值仅返回字段已填写的标记。
       x-access: admin
       requestBody:
         required: true
@@ -861,6 +861,11 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ConfigImportPreview"}
         "413": {$ref: "#/components/responses/Error"}
+        "422":
+          description: TOML 结构超限，validation_failed，诊断见 issues
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConfigImportRejected"}
         default: {$ref: "#/components/responses/Error"}
   /config-import/confirm:
     post:

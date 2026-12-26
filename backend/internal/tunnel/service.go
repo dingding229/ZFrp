@@ -17,6 +17,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/events"
 	"github.com/dingding229/ZFrp/backend/internal/frps"
 	"github.com/dingding229/ZFrp/backend/internal/id"
+	"github.com/dingding229/ZFrp/backend/internal/instance"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
@@ -28,9 +29,29 @@ func freshKey() string {
 }
 
 func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in *tunnelInput, p *tunnelPatch) (tunnelRow, error) {
+	ctx, committed := instance.WithTransactionEffects(ctx, false)
+	var row tunnelRow
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		row, err = m.tunnelMutationInTx(ctx, tx, action, tunnelID, in, p)
+		return err
+	})
+	if err == nil {
+		committed()
+	}
+	return row, err
+}
+
+// CreateTunnelInTx uses the same creation path as the HTTP endpoint.
+func (m *Module) CreateTunnelInTx(ctx context.Context, tx store.Querier, in TunnelCreateInput) (string, error) {
+	row, err := m.tunnelMutationInTx(ctx, tx, "tunnel.create", "", &in, nil)
+	return row.ID, err
+}
+
+func (m *Module) tunnelMutationInTx(ctx context.Context, tx store.Querier, action, tunnelID string, in *tunnelInput, p *tunnelPatch) (tunnelRow, error) {
 	var t tunnelRow
 	changedIDs := map[string]bool{}
-	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := func() error {
 		create := in != nil
 		var previous tunnelRow
 		if create {
@@ -146,14 +167,17 @@ func (m *Module) tunnelMutation(ctx context.Context, action, tunnelID string, in
 
 		changedIDs[t.ID] = true
 		return m.commitEffects(ctx, tx, action, "tunnel", t.ID, t.Name, t.Type, t.FrpcID, toDeploy)
-	})
+	}()
 	if err == nil {
-		m.publish(changedIDs)
+		instance.AfterCommit(ctx, func() { m.publish(changedIDs) })
 	}
 	return t, err
 }
 
 func (m *Module) recordMutation(ctx context.Context, q store.Querier, action, target, id, name, typ, frpcID string) error {
+	if instance.IsPreview(ctx) {
+		return nil
+	}
 	return m.Audit.Record(ctx, q, auth.AuditEntry{Actor: "admin", Action: action, TargetType: target, TargetID: id, Detail: map[string]any{"name": name, "type": typ, "frpc_id": frpcID}})
 }
 
@@ -371,8 +395,28 @@ func (m *Module) publish(ids map[string]bool) {
 }
 
 func (m *Module) visitorMutation(ctx context.Context, action, visitorID string, in *visitorInput, p *visitorPatch) (visitorRow, error) {
-	var v visitorRow
+	ctx, committed := instance.WithTransactionEffects(ctx, false)
+	var row visitorRow
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		row, err = m.visitorMutationInTx(ctx, tx, action, visitorID, in, p)
+		return err
+	})
+	if err == nil {
+		committed()
+	}
+	return row, err
+}
+
+// CreateVisitorInTx uses the same creation path as the HTTP endpoint.
+func (m *Module) CreateVisitorInTx(ctx context.Context, tx store.Querier, in VisitorCreateInput) (string, error) {
+	row, err := m.visitorMutationInTx(ctx, tx, "visitor.create", "", &in, nil)
+	return row.ID, err
+}
+
+func (m *Module) visitorMutationInTx(ctx context.Context, tx store.Querier, action, visitorID string, in *visitorInput, p *visitorPatch) (visitorRow, error) {
+	var v visitorRow
+	err := func() error {
 		create := in != nil
 		var previous visitorRow
 		if create {
@@ -431,9 +475,9 @@ func (m *Module) visitorMutation(ctx context.Context, action, visitorID string, 
 			}
 		}
 		return m.commitEffects(ctx, tx, action, "visitor", v.ID, v.Name, v.Type, v.FrpcID, toDeploy)
-	})
+	}()
 	if err == nil {
-		m.publish(map[string]bool{v.ID: true, v.TunnelID: true})
+		instance.AfterCommit(ctx, func() { m.publish(map[string]bool{v.ID: true, v.TunnelID: true}) })
 	}
 	return v, err
 }

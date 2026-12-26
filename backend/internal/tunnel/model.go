@@ -294,3 +294,7 @@ type visitorView struct {
 	CreatedAt  time.Time       `json:"created_at"`
 	UpdatedAt  time.Time       `json:"updated_at"`
 }
+
+// Creation inputs share the normal HTTP JSON shape.
+type TunnelCreateInput = tunnelInput
+type VisitorCreateInput = visitorInput

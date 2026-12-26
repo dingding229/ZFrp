@@ -46,10 +46,11 @@ type Sync struct {
 }
 
 type NewInstance struct {
-	NodeID  string
-	Kind    protocol.Kind
-	Name    string
-	Version string
+	NodeID       string
+	Kind         protocol.Kind
+	Name         string
+	Version      string
+	InitialState protocol.DesiredState // 默认为 running。
 }
 
 // Rendered 是渲染结果。Config 为 frp JSON 配置，字段范围见 protocol.InstanceApply。
