@@ -219,6 +219,14 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
     run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py offline
     run_bounded 30s docker network connect "$network" "$id"
     probe wait
+    server=$(timeout 10s "${A[@]}" ps -q frps1)
+    [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
+    run_bounded 30s docker network disconnect "$network" "$server"
+    probe wait frps1
+    run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py server-offline
+    run_bounded 30s docker network connect "$network" "$server"
+    probe wait
+    run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py server-finish
     run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
     exit 0
   fi
