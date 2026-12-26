@@ -53,10 +53,13 @@ type (
 type optionalError struct{ error }
 
 // Optional 包装非核心模块（如流量统计）的对账：失败或 panic 只记录日志，不断开节点，也不影响其他模块。
-// 失败后要到下次连接才会再次对账。
+// 处理函数须响应 ctx 取消；超时也视作一次可选失败。
 func Optional(h ConnectHandler) ConnectHandler {
 	return func(ctx context.Context, nodeID string, hello protocol.Hello) error {
 		if err := guard(func() error { return h(ctx, nodeID, hello) }); err != nil {
+			return optionalError{err}
+		}
+		if err := ctx.Err(); err != nil {
 			return optionalError{err}
 		}
 		return nil
@@ -95,18 +98,19 @@ type timing struct {
 	heartbeat  time.Duration // 三个周期没有消息即离线
 	write      time.Duration
 	probe      time.Duration // 判断被取代的旧连接是否仍存活
+	offline    time.Duration // 等待节点锁并保存离线记录
 	closeGrace time.Duration // 等待对方确认关闭
 	retry      time.Duration // 处理函数暂时失败后，重新向 agent 索取结果的间隔
 	call       time.Duration
 	sweep      time.Duration
-	handler    time.Duration // 对账或处理一条消息的总时限
+	handler    time.Duration // 一次对账回调或处理一条消息的时限
 	shutdown   time.Duration // 等待连接处理退出的上限
 	fence      time.Duration // 让凭证失效之前，等待在途处理函数退出的上限
 }
 
 var defaultTiming = timing{
 	hello: protocol.HelloTimeout, heartbeat: 15 * time.Second, write: 30 * time.Second, probe: 3 * time.Second,
-	closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute, fence: 5 * time.Second, handler: handlerTimeout, shutdown: handlerTimeout + 5*time.Second,
+	offline: 30 * time.Second, closeGrace: 2 * time.Second, retry: 30 * time.Second, call: 30 * time.Second, sweep: 5 * time.Minute, fence: 5 * time.Second, handler: handlerTimeout, shutdown: handlerTimeout + 5*time.Second,
 }
 
 type Module struct {

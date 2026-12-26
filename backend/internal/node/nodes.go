@@ -72,7 +72,7 @@ func (m *Module) queryNodes(ctx context.Context, q store.Querier, rest string, a
 		if active {
 			v.CredentialStatus = "active"
 		}
-		if c := m.current(v.ID); c != nil {
+		if c := m.current(v.ID); c.active() {
 			t := time.UnixMilli(c.lastMessage.Load()).UTC()
 			v.Online, v.LastSeenAt = true, &t
 		}
