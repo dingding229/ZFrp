@@ -4,6 +4,7 @@ import { lookup } from 'node:dns/promises'
 import { operations } from './operations.mjs'
 import { offlineFlow } from './offline.mjs'
 import { controls } from './controls.mjs'
+import { deletes } from './deletes.mjs'
 
 // The host-side fixture waits for these UI-created one-time codes and only
 // then starts the real agents; it never creates or substitutes enrollments.
@@ -91,6 +92,7 @@ export async function fullFlow(page, context, secrets) {
   } finally { await remote.close() }
   await expect.poll(async () => (await get('/tunnels'))?.items?.find(x => x.name === 'ui-http')?.sync?.status, { timeout: 120000 }).toBe('synced')
   if (process.env.E2E_CONTROLS === '1') await controls(page, context, get)
+  if (process.env.E2E_DELETES === '1') await deletes(page, context, get)
   if (process.env.E2E_OPERATIONS === '1') await operations(page, context, get)
   if (process.env.E2E_OFFLINE === '1') await offlineFlow(page, get)
 }
