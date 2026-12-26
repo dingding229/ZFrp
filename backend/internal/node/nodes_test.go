@@ -500,14 +500,23 @@ func TestInstallScript(t *testing.T) {
 		t.Fatal("找不到需替换的 systemd 探测代码")
 	}
 	script = []byte(strings.Replace(string(script), original, "systemd=true", 1))
+	// 测试根目录的所有者就是运行测试的人，不要求在其他 Linux 测试环境使用 root。
+	script = []byte(strings.Replace(string(script), "= 0:0:700 ]", fmt.Sprintf("= %d:%d:700 ]", os.Geteuid(), os.Getegid()), 1))
 	const mock = `#!/bin/sh
+if [ "$1" = --version ]; then
+  if [ -s "$DESTDIR/systemd.version" ]; then version=$(cat "$DESTDIR/systemd.version"); else version=252; fi
+  printf 'systemd %s\n' "$version"
+  exit 0
+fi
 printf '%s\n' "$*" >> "$DESTDIR/systemctl.log"
 if [ "$1" = restart ]; then
   state=$DESTDIR/var/lib/zfrp-agent
   mkdir -p "$state"
   code=$(sed -n 's/^ZFRP_ENROLL_CODE=//p' "$DESTDIR/etc/zfrp-agent/agent.env")
-  hash=$(printf %s "$code" | sha256sum | awk '{ print $1 }')
-  printf '{"code_sha256":"%s"}\n' "$hash" > "$state/identity.json"
+  if [ -n "$code" ]; then
+    hash=$(printf %s "$code" | sha256sum | awk '{ print $1 }')
+    printf '{"code_sha256":"%s"}\n' "$hash" > "$state/identity.json"
+  fi
 fi
 `
 	if err := os.WriteFile(filepath.Join(tools, "systemctl"), []byte(mock), 0o700); err != nil {
@@ -531,6 +540,90 @@ fi
 	if got, _ := os.ReadFile(filepath.Join(root, "systemctl.log")); string(got) != wantCalls {
 		t.Fatalf("systemctl 调用不符: %q", got)
 	}
+
+	put := func(path, value string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertFile := func(path, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s: %q %v", path, got, err)
+		}
+	}
+	unit := filepath.Join(root, "etc/systemd/system/zfrp-agent.service")
+	privateState := filepath.Join(root, "var/lib/private/zfrp-agent")
+	logFile := filepath.Join(root, "systemctl.log")
+	versionFile := filepath.Join(root, "systemd.version")
+	mkdir(state)
+	mkdir(privateState)
+	put(identity, "old-credential", 0o600)
+	put(filepath.Join(privateState, "identity.json"), "keep-private", 0o600)
+	put(unit, "old-unit", 0o644)
+	put(logFile, "", 0o600)
+	put(versionFile, "235", 0o600)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "状态目录同时存在") {
+		t.Fatalf("应在停服前拒绝冲突: %v\n%s", err, out)
+	}
+	assertFile(logFile, "")
+	assertFile(unit, "old-unit")
+	assertFile(identity, "old-credential")
+	assertFile(filepath.Join(privateState, "identity.json"), "keep-private")
+	if err := os.RemoveAll(privateState); err != nil {
+		t.Fatal(err)
+	}
+	put(filepath.Join(tools, "ln"), "#!/bin/sh\nexit 1\n", 0o700)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "无法建立状态目录链接") {
+		t.Fatalf("应报告链接失败: %v\n%s", err, out)
+	}
+	const stopped = "is-active --quiet zfrp-agent.service\nstop zfrp-agent.service\n"
+	assertFile(logFile, stopped+"start zfrp-agent.service\n")
+	assertFile(unit, "old-unit")
+	assertFile(identity, "old-credential")
+	if _, err := os.Stat(privateState); !os.IsNotExist(err) {
+		t.Fatal("迁移失败后应移回目录", err)
+	}
+	if err := os.Remove(filepath.Join(tools, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	put(logFile, "", 0o600)
+	put(versionFile, "234", 0o600)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "要求 systemd 235") {
+		t.Fatalf("应拒绝不支持的 systemd: %v\n%s", err, out)
+	}
+	assertFile(logFile, "")
+	put(versionFile, "235", 0o600)
+	if out, err := run(args...); err != nil {
+		t.Fatalf("v235 兼容迁移失败: %v\n%s", err, out)
+	}
+	const restarted = "daemon-reload\nenable zfrp-agent.service\nrestart zfrp-agent.service\n"
+	assertFile(logFile, stopped+restarted)
+	if target, err := os.Readlink(state); err != nil || target != "private/zfrp-agent" {
+		t.Fatalf("迁移后链接不正确: %q %v", target, err)
+	}
+	assertFile(filepath.Join(privateState, "identity.json"), "old-credential")
+	assertFile(identity, "old-credential")
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(privateState, state); err != nil {
+		t.Fatal(err)
+	}
+	put(logFile, "", 0o600)
+	put(versionFile, "236", 0o600)
+	if out, err := run(args...); err != nil {
+		t.Fatalf("v236 应交由 systemd 自己迁移: %v\n%s", err, out)
+	}
+	assertFile(logFile, restarted)
+	assertFile(identity, "old-credential")
 }
 
 // 安装脚本会执行下载到的程序的 version 子命令；下载到的正是本测试程序。

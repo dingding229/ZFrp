@@ -390,16 +390,16 @@ smoke() {
 }
 
 down() {
+  remove_owned container "$prefix-agent-1"
   remove_owned container "$prefix-panel-1"
   remove_owned network "${prefix}_default"
+  remove_owned volume "${prefix}_agent"
   remove_owned volume "${prefix}_data"
 }
 
 clean() {
   local name
   down
-  remove_owned container "$prefix-agent-1"
-  remove_owned volume "${prefix}_agent"
   for name in go node version; do remove_owned container "$prefix-$name"; done
   remove_owned volume "$prefix-web"
   remove_owned image "$image"
