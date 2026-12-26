@@ -121,7 +121,7 @@ func TestTOMLPreflightBudget(t *testing.T) {
 		n      int
 		format string
 	}{
-		{"flat", 120000, "k%s=1\n"}, {"tables", 60000, "[k%d]\n"}, {"dotted", 30000, "a.k%d.b=1\n"}, {"inline", 6000, "k%d=1,"},
+		{"flat", 120000, "k%s=1\n"}, {"tables", 60000, "[k%d]\n"}, {"dotted", 30000, "a.k%d.b=1\n"}, {"inline", 10000, "k%d=1,"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var b strings.Builder
@@ -166,10 +166,38 @@ func TestTOMLPreflightBudget(t *testing.T) {
 	var valid strings.Builder
 	valid.WriteString("serverAddr=\"relay.test\"\n")
 	for i := range maxEntries {
-		fmt.Fprintf(&valid, "[[proxies]]\nname=\"p%d\"\ntype=\"tcp\"\nlocalIP=\"127.0.0.1\"\nlocalPort=22\nremotePort=%d\ntransport.useEncryption=true\n", i, 10000+i)
+		// Twenty fields per proxy, including nested transport, health and headers.
+		fmt.Fprintf(&valid, `[[proxies]]
+name="p%d"
+type="http"
+localIP="127.0.0.1"
+localPort=8080
+enabled=true
+customDomains=["proxy%d.test"]
+locations=["/"]
+hostHeaderRewrite="service.test"
+transport.useEncryption=true
+transport.useCompression=true
+transport.bandwidthLimit="1MB"
+transport.bandwidthLimitMode="client"
+healthCheck.type="http"
+healthCheck.timeoutSeconds=3
+healthCheck.maxFailed=3
+healthCheck.intervalSeconds=10
+healthCheck.path="/health"
+httpUser="example"
+requestHeaders.set.X-Test="example"
+responseHeaders.set.X-Test="example"
+`, i, i)
 	}
 	if p := interpret(request{Content: valid.String()}); p.blocked() || len(p.Tunnels) != maxEntries {
-		t.Fatalf("256 normal proxies must fit: count=%d issues=%+v", len(p.Tunnels), p.Issues)
+		t.Fatalf("256 proxies with twenty fields must fit: count=%d issues=%+v", len(p.Tunnels), p.Issues)
+	} else {
+		for _, e := range p.Tunnels {
+			if !e.Importable {
+				t.Fatalf("proxy %d is not importable: %+v", e.Index, p.Issues)
+			}
+		}
 	}
 }
 

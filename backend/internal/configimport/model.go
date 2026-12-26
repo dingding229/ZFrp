@@ -124,7 +124,7 @@ func interpret(in request) *preview {
 	p.lines = lines
 	if err != nil {
 		e := err.(problem)
-		messages := map[string]string{"invalid_syntax": "配置无法解析", "duplicate_field": "配置含重复字段", "template_unsupported": "不支持模板，需手动处理", "yaml_alias_unsupported": "不支持 YAML 锚点或别名", "complexity_limit": "配置嵌套过深或过于复杂", "entry_limit": "代理和访问端总数超过限制", "toml_structure_limit": "TOML 键和表头合计不得超过 4096，结构节点不得超过 8192", "invalid_format": "无法识别配置格式"}
+		messages := map[string]string{"invalid_syntax": "配置无法解析", "duplicate_field": "配置含重复字段", "template_unsupported": "不支持模板，需手动处理", "yaml_alias_unsupported": "不支持 YAML 锚点或别名", "complexity_limit": "配置嵌套过深或过于复杂", "entry_limit": "代理和访问端总数超过限制", "toml_structure_limit": fmt.Sprintf("TOML 键和表头合计不得超过 %d，结构节点不得超过 %d", maxTOMLStatements, maxTOMLNodes), "invalid_format": "无法识别配置格式"}
 		p.Issues = append(p.Issues, issue{Severity: "error", Code: e.code, Line: e.line, Message: messages[e.code]})
 		return p
 	}
