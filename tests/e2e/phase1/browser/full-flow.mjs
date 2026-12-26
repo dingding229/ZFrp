@@ -88,6 +88,7 @@ export async function fullFlow(page, context, secrets) {
       } catch { return false }
     }, { timeout: 180000, intervals: [2000] }).toBe(true)
   } finally { await remote.close() }
+  await expect.poll(async () => (await get('/tunnels'))?.items?.find(x => x.name === 'ui-http')?.sync?.status, { timeout: 120000 }).toBe('synced')
   if (process.env.E2E_OPERATIONS === '1') await operations(page, context, get)
   if (process.env.E2E_OFFLINE === '1') await offlineFlow(page, get)
 }
