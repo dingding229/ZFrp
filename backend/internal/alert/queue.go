@@ -109,6 +109,8 @@ func readDue(scan func(...any) error) (deliveryRow, int64, error) {
 	d.firedAt = fired
 	d.combined = d.payload.Kind == "firing" && resolved.Valid
 	if d.combined {
+		// Only the wire ID changes; leases and SMTP recipient state use d.key.
+		d.payload.ID += "_recovered"
 		d.payload.Message = "发生过告警（现已恢复）：" + d.payload.Message
 		d.payload.Message += "\n恢复时间：" + store.FromMillis(resolved.Int64).Format(time.RFC3339)
 	}

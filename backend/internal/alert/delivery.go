@@ -443,16 +443,12 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 
 func invalidMailbox(reply string) bool {
 	code, _, _ := strings.Cut(strings.TrimSpace(reply), " ")
-	detail, ok := strings.CutPrefix(code, "5.1.")
-	if !ok || detail == "" {
+	switch code {
+	case "5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10":
+		return true
+	default:
 		return false
 	}
-	for _, b := range detail {
-		if b < '0' || b > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func smtpRecipientProgress(accepted, remaining []int, invalid int, refused bool) *deliveryError {

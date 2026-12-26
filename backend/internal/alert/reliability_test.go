@@ -494,3 +494,247 @@ func simulateSMTPReceipts(t *testing.T, seed int64) {
 		}
 	}
 }
+
+// The receiving application deduplicates by ID even if our HTTP response is lost.
+type recoveryReceiver struct {
+	mu                sync.Mutex
+	ids               map[string]bool
+	firing, recovered map[string]bool
+	messages, batches int
+}
+
+func newRecoveryReceiver() *recoveryReceiver {
+	return &recoveryReceiver{ids: map[string]bool{}, firing: map[string]bool{}, recovered: map[string]bool{}}
+}
+
+func (s *recoveryReceiver) accept(n notification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids[n.ID] {
+		return
+	}
+	s.ids[n.ID] = true
+	s.messages++
+	if len(n.Targets) == 0 {
+		s.firing[n.TargetID] = true
+		if n.Kind == "resolved" || strings.Contains(n.Message, "已恢复") {
+			s.recovered[n.TargetID] = true
+		}
+		return
+	}
+	s.batches++
+	for _, target := range n.Targets {
+		s.firing[target.ID] = true
+		if target.Kind == "resolved" || strings.Contains(n.Message, "• "+target.ID+"（曾触发，已恢复") {
+			s.recovered[target.ID] = true
+		}
+	}
+}
+
+func resolveTestEvent(t *testing.T, m *Module, rule, key string, at time.Time) {
+	t.Helper()
+	exec(t, m, `UPDATE alert_events SET status='resolved',resolved_at=? WHERE id=?`, at.UnixMilli(), key)
+	if err := enqueue(t.Context(), m.DB, rule, key, "resolved", at.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLostResponseThenRecoveryChangesWireID(t *testing.T) {
+	m := fixture(t)
+	receiver := newRecoveryReceiver()
+	var requests atomic.Int32
+	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+		var n notification
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		receiver.accept(n)
+		if requests.Add(1) == 1 {
+			w.WriteHeader(504)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	rule := alertTestRule(t, m, c, "deploy_failed")
+	now := time.Now().Truncate(time.Millisecond)
+	queueTestEvent(t, m, rule, "instance", "deployment failed", now)
+	first := mustClaimAt(t, m, now)
+	if err := processTestJob(t, m, first, now); err == nil {
+		t.Fatal("expected lost response")
+	}
+	resolveTestEvent(t, m, rule, "instance", now.Add(time.Second))
+	at := now.Add(time.Minute)
+	retry := mustClaimAt(t, m, at)
+	if retry.key != first.key || retry.rows[0].key != first.rows[0].key {
+		t.Fatal("recovery changed the internal delivery key")
+	}
+	processTestJob(t, m, retry, at)
+	drainAt(t, m, at)
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	if !receiver.firing["instance"] || !receiver.recovered["instance"] || receiver.messages != 2 || requests.Load() != 2 || !receiver.ids[first.payload.ID+"_recovered"] {
+		t.Fatalf("receiver did not retain both firing and recovery: messages=%d recovered=%v", receiver.messages, receiver.recovered)
+	}
+}
+
+func TestOnlyOneDeliveryInFlightPerChannel(t *testing.T) {
+	m := fixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var requests, active, peak atomic.Int32
+	c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		if requests.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		w.WriteHeader(204)
+	})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	rule := alertTestRule(t, m, c, "deploy_failed")
+	now := time.Now().Truncate(time.Millisecond)
+	for i := range 6 {
+		key := fmt.Sprint(i)
+		queueTestEvent(t, m, rule, key, key, now)
+	}
+	first := mustClaimAt(t, m, now)
+	done := make(chan *deliveryError, 1)
+	go func() { done <- m.deliver(t.Context(), first) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first delivery never started")
+	}
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Go(func() {
+			j, err := m.claimAt(t.Context(), now)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if j.key != "" {
+				_ = m.deliver(t.Context(), j)
+			}
+		})
+	}
+	workers.Wait()
+	if n := peak.Load(); n != 1 || requests.Load() != 1 {
+		t.Errorf("same-channel peak in flight=%d, requests before releasing first=%d", n, requests.Load())
+	}
+	releaseOnce.Do(func() { close(release) })
+	if err := m.finish(t.Context(), first, now, <-done); err != nil {
+		t.Fatal(err)
+	}
+	drainAt(t, m, now)
+	allSent(t, m, 6)
+}
+
+func TestInvalidMailboxEnhancedStatus(t *testing.T) {
+	for _, suffix := range []string{"1", "2", "3", "6", "10", "0", "4", "5", "7", "8", "9", "11", "01"} {
+		want := suffix == "1" || suffix == "2" || suffix == "3" || suffix == "6" || suffix == "10"
+		if got := invalidMailbox("5.1." + suffix + " mailbox status"); got != want {
+			t.Errorf("5.1.%s: invalid mailbox=%v; want %v", suffix, got, want)
+		}
+	}
+}
+
+func TestMixedOutagesWithRecoveries(t *testing.T) {
+	for _, seed := range []int64{5, 21, 43} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			m := fixture(t)
+			sink := newRecoveryReceiver()
+			var mode, lost atomic.Int32
+			c := webhookFixture(t, m, func(w http.ResponseWriter, r *http.Request) {
+				var n notification
+				if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				code := int(mode.Load())
+				if code == 204 || code == 504 {
+					sink.accept(n)
+				}
+				if code == 504 {
+					lost.Add(1)
+				}
+				if code == 429 {
+					w.Header().Set("Retry-After", "300")
+				}
+				w.WriteHeader(code)
+			})
+			rules := []string{alertTestRule(t, m, c, "node_offline"), alertTestRule(t, m, c, "deploy_failed")}
+			type event struct{ rule, key string }
+			due := map[int][]event{}
+			wantFiring, wantRecovered := map[string]bool{}, map[string]bool{}
+			start := time.Now().Truncate(time.Millisecond)
+			until := 0
+			for step := range 200 {
+				at := start.Add(time.Duration(step) * 5 * time.Minute)
+				if step >= until {
+					mode.Store([]int32{204, 403, 503, 429, 504}[rng.Intn(5)])
+					until = step + 1 + rng.Intn(9)
+				}
+				if step >= 140 {
+					mode.Store(204)
+				}
+				if step == 0 {
+					mode.Store(504)
+				} // accept the first burst, but lose its acknowledgements
+				if step == 1 {
+					mode.Store(204)
+				}
+				if step == 0 || step < 120 && rng.Intn(6) == 0 {
+					for i := range 4 {
+						key := fmt.Sprintf("n%d-%d", step, i)
+						typ := i / 2 // two node notifications and two deployment alerts per burst
+						rule := rules[typ]
+						queueTestEvent(t, m, rule, key, "fault", at)
+						if typ == 0 {
+							exec(t, m, `UPDATE alert_events SET rule_type='node_offline',target_type='node' WHERE id=?`, key)
+						}
+						wantFiring[key] = true
+						if step == 0 || rng.Intn(3) != 0 {
+							recoveryStep := step + 1
+							if step != 0 {
+								recoveryStep += rng.Intn(8)
+							}
+							due[recoveryStep] = append(due[recoveryStep], event{rule, key})
+							wantRecovered[key] = true
+						}
+					}
+				}
+				for _, e := range due[step] {
+					resolveTestEvent(t, m, e.rule, e.key, at)
+				}
+				drainAt(t, m, at.Add(5*time.Second))
+			}
+			count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 0)
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			for key := range wantFiring {
+				if !sink.firing[key] {
+					t.Errorf("receiver never got notification for %s", key)
+				}
+			}
+			for key := range wantRecovered {
+				if !sink.recovered[key] {
+					t.Errorf("receiver never got recovery for %s", key)
+				}
+			}
+			if sink.batches == 0 || lost.Load() == 0 {
+				t.Fatal("simulation did not exercise batching and lost responses")
+			}
+		})
+	}
+}
