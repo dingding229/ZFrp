@@ -106,6 +106,20 @@ wait_lock() {
 }
 wait_lock 9 root
 wait_lock 8 host
+if [[ $E2E_SUITE == backend ]]; then
+  # A timeout kills the Docker client, not necessarily its container. Label the
+  # isolated test container so the EXIT cleanup removes it even on timeout.
+  run_bounded 1800s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 2 --memory 3g --memory-swap 3g \
+    -v "$src:/src" -v zfrp-gocache:/cache -w /src/backend \
+    -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 \
+    golang:1.27-alpine sh -euc '
+      d=$(mktemp -d); trap "rm -rf -- $d" EXIT
+      go build -o "$d/zfrp" ./cmd/zfrp
+      ZFRP_E2E_BINARY="$d/zfrp" go test -count=1 -v ./...
+    '
+  exit 0
+fi
 run_bounded 60s docker buildx create --name "$builder" --driver docker-container \
   --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
 run_bounded 900s docker buildx build --builder "$builder" --load --label "zfrp.e2e.owner=$COMPOSE_PROJECT_NAME" -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
