@@ -88,6 +88,20 @@ export async function matrix(page, context, get, width) {
   await expect(page.getByText('检测到配置冲突')).toBeVisible()
   await page.getByRole('button', { name: '取消', exact: true }).last().click()
   console.log('matrix: TCP conflict checked')
+  await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
+  await page.locator('.n-form-item').filter({ hasText: '隧道类型（type）' }).locator('.n-base-selection').click()
+  await page.locator('.n-base-select-option').filter({ hasText: /^HTTP —/ }).first().click()
+  await page.getByPlaceholder('例如：办公室 SSH / NAS Web').fill('matrix-domain-conflict')
+  await page.getByPlaceholder('127.0.0.1').fill((await lookup('target')).address)
+  await page.getByPlaceholder('例如 22 / 8080').fill('9003')
+  const domains = page.locator('.n-form-item').filter({ hasText: '自定义域名（custom_domains）' })
+  await domains.getByRole('button').click()
+  await domains.locator('input').fill('ui.t1.invalid')
+  await domains.locator('input').press('Enter')
+  await page.getByRole('button', { name: '检查冲突', exact: true }).click()
+  await expect(page.getByText('检测到配置冲突')).toBeVisible()
+  await page.getByRole('button', { name: '取消', exact: true }).last().click()
+  console.log('matrix: domain conflict checked')
   // Explicit UI-only response injection; the live server and agent state are
   // unchanged, so this tests rendering rather than deployment semantics.
   let injected
