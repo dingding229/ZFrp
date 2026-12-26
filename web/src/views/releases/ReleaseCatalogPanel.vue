@@ -164,7 +164,7 @@ const columns: DataTableColumns<FrpRelease> = [
         },
         [
           h('span', null, 'Release'),
-          h(NIcon, { component: ExternalLink, size: 13 }),
+          h(NIcon, { component: ExternalLink, size: 13, 'aria-hidden': 'true' }),
         ],
       )
     },
@@ -187,7 +187,7 @@ const columns: DataTableColumns<FrpRelease> = [
           },
         },
         {
-          icon: () => h(NIcon, { component: ArrowUpDown }),
+          icon: () => h(NIcon, { component: ArrowUpDown, 'aria-hidden': 'true' }),
           default: () => (row.support === 'blocked' ? '已禁用' : '切换至此版本'),
         },
       ),

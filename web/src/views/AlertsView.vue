@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { defineAsyncComponent, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import AlertEventsPanel from './alerts/AlertEventsPanel.vue'
 import type AlertRulesPanelType from './alerts/AlertRulesPanel.vue'
 
-const AlertChannelsPanel = defineAsyncComponent(() => import('./alerts/AlertChannelsPanel.vue'))
-const AlertRulesPanel = defineAsyncComponent(() => import('./alerts/AlertRulesPanel.vue'))
+const AlertChannelsPanel = defineRetryableAsyncComponent(() => import('./alerts/AlertChannelsPanel.vue'), {
+  label: '通知渠道',
+})
+const AlertRulesPanel = defineRetryableAsyncComponent(() => import('./alerts/AlertRulesPanel.vue'), {
+  label: '告警规则',
+})
 
 type AlertTab = 'events' | 'rules' | 'channels'
 

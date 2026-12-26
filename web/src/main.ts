@@ -1,5 +1,6 @@
 import { createPinia } from 'pinia'
 import { createApp } from 'vue'
+import { installDynamicImportRetry } from './utils/retryDynamicImport'
 import { setUnauthorizedHandler } from './api/client'
 import { useRealtimeStore } from './api/realtime'
 import { isUnauthorizedRedirectSuspended } from './api/unauthorizedGuard'
@@ -7,6 +8,8 @@ import App from './App.vue'
 import { router } from './router'
 import { useSessionStore } from './stores/session'
 import './styles/main.css'
+
+installDynamicImportRetry()
 
 const pinia = createPinia()
 const app = createApp(App).use(pinia).use(router)

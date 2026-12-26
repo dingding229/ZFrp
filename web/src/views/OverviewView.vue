@@ -16,6 +16,7 @@ import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { EmptyState, ErrorAlert, PageHeader, StatusBadge } from '@/components'
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/utils/format'
+import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
 import OnboardingGuide, { type OnboardingKnown } from './overview/OnboardingGuide.vue'
 
 type OverviewData = Schemas['Overview']
@@ -29,9 +30,11 @@ const overviewError = ref<unknown>(null)
 const systemInfo = ref<SystemInfoData | null>(null)
 const systemInfoError = ref<unknown>(null)
 
-let loadSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart = 0
+const overviewChannel = createVersionedChannel()
+const systemInfoChannel = createVersionedChannel()
+const refreshScheduler = createCoalescedScheduler(() => {
+  void loadOverviewOnly()
+})
 
 // 当 /overview 返回异常时，分别记录各个接口是否成功，失败项不视为 0
 const fallbackCounts = ref<{
@@ -50,7 +53,7 @@ const fallbackCounts = ref<{
   known: { nodes: false, frps: false, frpc: false, tunnels: false },
 })
 
-async function loadFallbackCounts(seq: number) {
+async function loadFallbackCounts(token: number) {
   const [nodesRes, frpsRes, frpcRes, tunnelsRes] = await Promise.allSettled([
     unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })),
     unwrap(api.GET('/frps')),
@@ -58,17 +61,18 @@ async function loadFallbackCounts(seq: number) {
     unwrap(api.GET('/tunnels', { params: { query: { page: 1, page_size: 1 } } })),
   ])
 
-  if (seq !== loadSeq) return
+  if (!overviewChannel.isCurrent(token)) return
 
   let onlineCount = 0
   let nodesKnown = nodesRes.status === 'fulfilled'
   if (nodesRes.status === 'fulfilled') {
     onlineCount = nodesRes.value.items.filter((n) => n.online).length
     if (nodesRes.value.total > nodesRes.value.items.length) {
+      if (!overviewChannel.isCurrent(token)) return
       const onlineRes = await unwrap(
         api.GET('/nodes', { params: { query: { page: 1, page_size: 1, online: true } } }),
       ).catch(() => null)
-      if (seq !== loadSeq) return
+      if (!overviewChannel.isCurrent(token)) return
       if (onlineRes) {
         onlineCount = onlineRes.total
       } else {
@@ -93,28 +97,36 @@ async function loadFallbackCounts(seq: number) {
 }
 
 async function loadOverviewOnly() {
-  const seq = ++loadSeq
+  const token = overviewChannel.begin()
+  if (token < 0) return
   loading.value = true
   overviewError.value = null
   try {
-    overview.value = await unwrap(api.GET('/overview'))
+    const data = await unwrap(api.GET('/overview'))
+    if (!overviewChannel.isCurrent(token)) return
+    overview.value = data
   } catch (err) {
-    if (seq !== loadSeq) return
+    if (!overviewChannel.isCurrent(token)) return
     overview.value = null
     overviewError.value = err
-    await loadFallbackCounts(seq)
+    await loadFallbackCounts(token)
   } finally {
-    if (seq === loadSeq) {
+    if (overviewChannel.isCurrent(token)) {
       loading.value = false
     }
   }
 }
 
 async function loadSystemInfo() {
+  const token = systemInfoChannel.begin()
+  if (token < 0) return
   systemInfoError.value = null
   try {
-    systemInfo.value = await unwrap(api.GET('/system/info'))
+    const data = await unwrap(api.GET('/system/info'))
+    if (!systemInfoChannel.isCurrent(token)) return
+    systemInfo.value = data
   } catch (err) {
+    if (!systemInfoChannel.isCurrent(token)) return
     systemInfo.value = null
     systemInfoError.value = err
   }
@@ -125,16 +137,7 @@ async function loadAll() {
 }
 
 function scheduleRefresh() {
-  const now = Date.now()
-  if (refreshWindowStart === 0) refreshWindowStart = now
-  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
-  const delay = Math.min(250, remaining)
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null
-    refreshWindowStart = 0
-    void loadOverviewOnly()
-  }, delay)
+  refreshScheduler.schedule('overview')
 }
 
 const guideCounts = computed(() => {
@@ -173,11 +176,7 @@ useRealtimeSubscription(
       scheduleRefresh()
     },
     onResync: () => {
-      if (refreshTimer !== null) {
-        clearTimeout(refreshTimer)
-        refreshTimer = null
-      }
-      refreshWindowStart = 0
+      refreshScheduler.cancelPending()
       void loadAll()
     },
   },
@@ -188,7 +187,9 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshScheduler.dispose()
+  overviewChannel.dispose()
+  systemInfoChannel.dispose()
 })
 </script>
 

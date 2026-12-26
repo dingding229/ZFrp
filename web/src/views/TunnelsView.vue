@@ -14,7 +14,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, defineAsyncComponent, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -29,6 +29,12 @@ import {
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import {
+  createCoalescedScheduler,
+  createStaleResource,
+  createVersionedChannel,
+} from '@/utils/requestGuard'
 import {
   formatTrafficCompact,
   getTunnelTypeMeta,
@@ -37,9 +43,18 @@ import {
   TUNNEL_TYPES,
 } from './tunnels/tunnelMeta'
 
-const TunnelDetailDrawer = defineAsyncComponent(() => import('./tunnels/TunnelDetailDrawer.vue'))
-const TunnelFormModal = defineAsyncComponent(() => import('./tunnels/TunnelFormModal.vue'))
-const VisitorFormModal = defineAsyncComponent(() => import('./tunnels/VisitorFormModal.vue'))
+const TunnelDetailDrawer = defineRetryableAsyncComponent(
+  () => import('./tunnels/TunnelDetailDrawer.vue'),
+  { overlay: true, label: '隧道详情' },
+)
+const TunnelFormModal = defineRetryableAsyncComponent(
+  () => import('./tunnels/TunnelFormModal.vue'),
+  { overlay: true, label: '隧道配置表单' },
+)
+const VisitorFormModal = defineRetryableAsyncComponent(
+  () => import('./tunnels/VisitorFormModal.vue'),
+  { overlay: true, label: '访问端配置表单' },
+)
 
 type Frpc = Schemas['Frpc']
 type Frps = Schemas['Frps']
@@ -111,15 +126,11 @@ const deleteVisitorError = ref<unknown>(null)
 // 新建成功后的下一步与访问地址引导
 const createdBannerTunnel = ref<Tunnel | null>(null)
 
-// 请求序号与合并刷新状态，防止旧响应覆盖新响应和事件风暴
-let tunnelsSeq = 0
-let refsSeq = 0
-let visitorsSeq = 0
-let selectedTunnelSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart: number | null = null
-const MAX_REFRESH_WAIT_MS = 1500
-const pendingTopics = new Set<string>()
+// 请求序号与过期状态，防止旧响应覆盖新响应并支持按可见消费按需刷新
+const tunnelsRes = createStaleResource()
+const refsRes = createStaleResource()
+const visitorsRes = createStaleResource()
+const selectedTunnelChannel = createVersionedChannel()
 
 // 缓存已打开详情抽屉的隧道对象，避免筛选/翻页引起空白
 const cachedSelectedTunnel = ref<Tunnel | null>(null)
@@ -159,10 +170,11 @@ const enabledFilterOptions: SelectOption[] = [
 ]
 
 async function refreshSelectedTunnel(tunnelId: string) {
-  const seq = ++selectedTunnelSeq
+  const token = selectedTunnelChannel.begin()
+  if (token < 0) return
   try {
     const item = await unwrap(api.GET('/tunnels/{id}', { params: { path: { id: tunnelId } } }))
-    if (seq !== selectedTunnelSeq || selectedTunnelId.value !== tunnelId) return
+    if (!selectedTunnelChannel.isCurrent(token) || selectedTunnelId.value !== tunnelId) return
     cachedSelectedTunnel.value = item
   } catch {
     // 单独刷新失败时保留现有缓存，避免详情闪断
@@ -170,7 +182,8 @@ async function refreshSelectedTunnel(tunnelId: string) {
 }
 
 async function loadTunnels() {
-  const seq = ++tunnelsSeq
+  const attempt = tunnelsRes.begin()
+  if (attempt.token < 0) return
   loading.value = true
   loadError.value = null
   try {
@@ -196,57 +209,67 @@ async function loadTunnels() {
     if (filters.q.trim()) query.q = filters.q.trim()
 
     const res = await unwrap(api.GET('/tunnels', { params: { query } }))
-    if (seq !== tunnelsSeq) return
+    if (!attempt.isCurrent()) return
     if (res.items.length === 0 && pagination.page > 1 && res.total > 0) {
       pagination.page -= 1
-      await loadTunnels()
+      if (!tunnelsRes.isDisposed()) {
+        await loadTunnels()
+      }
       return
     }
+    attempt.markSucceeded()
     tunnels.value = res.items
     pagination.total = res.total
     const idSet = new Set(res.items.map((t) => t.id))
     checkedIds.value = checkedIds.value.filter((id) => idSet.has(String(id)))
-    if (detailOpen.value && selectedTunnelId.value) {
+    if (detailOpen.value && selectedTunnelId.value && !tunnelsRes.isDisposed()) {
       const fresh = res.items.find((t) => t.id === selectedTunnelId.value)
       if (fresh) {
-        selectedTunnelSeq += 1
+        selectedTunnelChannel.invalidate()
         cachedSelectedTunnel.value = fresh
       } else {
         void refreshSelectedTunnel(selectedTunnelId.value)
       }
     }
   } catch (err) {
-    if (seq !== tunnelsSeq) return
+    if (!attempt.markFailed()) return
     loadError.value = err
   } finally {
-    if (seq === tunnelsSeq) loading.value = false
+    if (attempt.isCurrent()) loading.value = false
   }
 }
 
 async function loadRefs() {
-  const seq = ++refsSeq
-  const [frpsRes, frpcRes] = await Promise.allSettled([
+  const attempt = refsRes.begin()
+  if (attempt.token < 0) return
+  const [frpsOut, frpcOut] = await Promise.allSettled([
     unwrap(api.GET('/frps')),
     unwrap(api.GET('/frpc')),
   ])
-  if (seq !== refsSeq) return
-  if (frpsRes.status === 'fulfilled') frpsList.value = frpsRes.value.items
-  if (frpcRes.status === 'fulfilled') frpcList.value = frpcRes.value.items
+  if (!attempt.isCurrent()) return
+  if (frpsOut.status === 'fulfilled') frpsList.value = frpsOut.value.items
+  if (frpcOut.status === 'fulfilled') frpcList.value = frpcOut.value.items
+  if (frpsOut.status === 'fulfilled' && frpcOut.status === 'fulfilled') {
+    attempt.markSucceeded()
+  } else {
+    attempt.markFailed()
+  }
 }
 
 async function loadVisitors() {
-  const seq = ++visitorsSeq
+  const attempt = visitorsRes.begin()
+  if (attempt.token < 0) return
   visitorsLoading.value = true
   visitorsError.value = null
   try {
     const res = await unwrap(api.GET('/visitors'))
-    if (seq !== visitorsSeq) return
+    if (!attempt.markSucceeded()) return
     visitors.value = res.items
   } catch (err) {
-    if (seq !== visitorsSeq) return
+    if (!attempt.markFailed()) return
     visitorsError.value = err
   } finally {
-    if (seq === visitorsSeq) visitorsLoading.value = false
+    if (attempt.isCurrent()) visitorsLoading.value = false
   }
 }
 
@@ -254,77 +277,48 @@ async function loadAll() {
   await Promise.all([loadTunnels(), loadRefs(), loadVisitors()])
 }
 
-const staleTabs = reactive({
-  tunnels: false,
-  visitors: false,
-})
-
 const tunnelFormLoaded = ref(false)
 const detailLoaded = ref(false)
 const visitorFormLoaded = ref(false)
 
-function flushTopicRefresh() {
-  if (refreshTimer !== null) {
-    clearTimeout(refreshTimer)
-    refreshTimer = null
-  }
-  refreshWindowStart = null
-  const topics = new Set(pendingTopics)
-  pendingTopics.clear()
-  if (topics.size === 0) return
-
-  if (topics.has('*')) {
-    staleTabs.tunnels = false
-    staleTabs.visitors = false
-    void loadAll()
-    return
-  }
+const topicScheduler = createCoalescedScheduler((topics) => {
+  const isResync = topics.has('*')
   const tunnelsTouched =
+    isResync ||
     topics.has('traffic.updated') ||
     topics.has('tunnel.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed') ||
     topics.has('node.changed')
   const visitorsTouched =
+    isResync ||
     topics.has('tunnel.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed') ||
     topics.has('node.changed')
-  const needRefs = topics.has('instance.changed') || topics.has('node.changed')
+  const needRefs = isResync || topics.has('instance.changed') || topics.has('node.changed')
 
-  if (tunnelsTouched) {
-    if (activeTab.value === 'tunnels' || detailOpen.value) {
-      staleTabs.tunnels = false
-      void loadTunnels()
-    } else {
-      staleTabs.tunnels = true
-    }
-  }
-  if (visitorsTouched) {
-    if (activeTab.value === 'visitors') {
-      staleTabs.visitors = false
-      void loadVisitors()
-    } else {
-      staleTabs.visitors = true
-    }
-  }
-  if (needRefs) void loadRefs()
-}
+  if (tunnelsTouched) tunnelsRes.markStale()
+  if (visitorsTouched) visitorsRes.markStale()
+  if (needRefs) refsRes.markStale()
 
-function scheduleTopicRefresh(topic: string) {
-  pendingTopics.add(topic)
-  const now = Date.now()
-  if (refreshWindowStart === null) {
-    refreshWindowStart = now
-  }
-  const elapsed = now - refreshWindowStart
-  if (elapsed >= MAX_REFRESH_WAIT_MS) {
-    flushTopicRefresh()
+  if (isResync) {
+    void loadAll()
     return
   }
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  const delay = Math.min(250, MAX_REFRESH_WAIT_MS - elapsed)
-  refreshTimer = setTimeout(flushTopicRefresh, delay)
+  if (tunnelsTouched && (activeTab.value === 'tunnels' || detailOpen.value)) {
+    void loadTunnels()
+  }
+  if (visitorsTouched && (activeTab.value === 'visitors' || detailOpen.value)) {
+    void loadVisitors()
+  }
+  if (needRefs) {
+    void loadRefs()
+  }
+})
+
+function scheduleTopicRefresh(topic: string) {
+  topicScheduler.schedule(topic)
 }
 
 function applyFilters() {
@@ -347,10 +341,16 @@ function openEditTunnel(tunnel: Tunnel) {
 
 function openDetail(tunnel: Tunnel) {
   detailLoaded.value = true
-  selectedTunnelSeq += 1
+  selectedTunnelChannel.invalidate()
   selectedTunnelId.value = tunnel.id
   cachedSelectedTunnel.value = tunnel
   detailOpen.value = true
+  if (tunnelsRes.needsRefresh()) {
+    void loadTunnels()
+  }
+  if (visitorsRes.needsRefresh()) {
+    void loadVisitors()
+  }
 }
 
 function openCreateVisitor(tunnel?: Tunnel) {
@@ -744,12 +744,13 @@ watch(
 )
 
 watch(activeTab, (tab) => {
-  if (tab === 'tunnels' && staleTabs.tunnels) {
-    staleTabs.tunnels = false
+  if (tab === 'tunnels' && tunnelsRes.needsRefresh()) {
     void loadTunnels()
-  } else if (tab === 'visitors' && staleTabs.visitors) {
-    staleTabs.visitors = false
+  } else if (tab === 'visitors' && visitorsRes.needsRefresh()) {
     void loadVisitors()
+  }
+  if (refsRes.needsRefresh()) {
+    void loadRefs()
   }
 })
 
@@ -770,7 +771,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  topicScheduler.dispose()
+  tunnelsRes.dispose()
+  refsRes.dispose()
+  visitorsRes.dispose()
+  selectedTunnelChannel.dispose()
 })
 </script>
 

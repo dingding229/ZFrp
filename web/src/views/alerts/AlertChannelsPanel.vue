@@ -372,7 +372,7 @@ const columns: DataTableColumns<AlertChannel> = [
             },
           },
           {
-            icon: () => h(NIcon, { component: Send }),
+            icon: () => h(NIcon, { component: Send, 'aria-hidden': 'true' }),
             default: () => '测试',
           },
         ),
@@ -387,7 +387,7 @@ const columns: DataTableColumns<AlertChannel> = [
             },
           },
           {
-            icon: () => h(NIcon, { component: Pencil }),
+            icon: () => h(NIcon, { component: Pencil, 'aria-hidden': 'true' }),
             default: () => '编辑',
           },
         ),
@@ -404,7 +404,7 @@ const columns: DataTableColumns<AlertChannel> = [
             },
           },
           {
-            icon: () => h(NIcon, { component: Trash2 }),
+            icon: () => h(NIcon, { component: Trash2, 'aria-hidden': 'true' }),
             default: () => '删除',
           },
         ),

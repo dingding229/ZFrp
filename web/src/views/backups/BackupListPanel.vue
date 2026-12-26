@@ -229,7 +229,7 @@ const columns: DataTableColumns<BackupItem> = [
             title: describeBackupError(row).downloadHint || '下载加密备份文件',
           },
           {
-            icon: () => h(NIcon, { component: Download }),
+            icon: () => h(NIcon, { component: Download, 'aria-hidden': 'true' }),
             default: () => '下载',
           },
         ),
@@ -243,7 +243,7 @@ const columns: DataTableColumns<BackupItem> = [
             onClick: () => openDeleteConfirm(row),
           },
           {
-            icon: () => h(NIcon, { component: Trash2 }),
+            icon: () => h(NIcon, { component: Trash2, 'aria-hidden': 'true' }),
             default: () => '删除',
           },
         ),

@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { defineAsyncComponent, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader } from '@/components'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import InstanceLogsPanel from './logs/InstanceLogsPanel.vue'
 
-const AuditLogsPanel = defineAsyncComponent(() => import('./logs/AuditLogsPanel.vue'))
-const NodeEventsPanel = defineAsyncComponent(() => import('./logs/NodeEventsPanel.vue'))
+const AuditLogsPanel = defineRetryableAsyncComponent(() => import('./logs/AuditLogsPanel.vue'), {
+  label: '审计日志',
+})
+const NodeEventsPanel = defineRetryableAsyncComponent(() => import('./logs/NodeEventsPanel.vue'), {
+  label: '节点事件',
+})
 
 type LogTab = 'instance' | 'events' | 'audit'
 

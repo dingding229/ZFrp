@@ -1,20 +1,28 @@
 <script setup lang="ts">
 import { HelpCircle, Plus } from 'lucide-vue-next'
 import { NAlert, NButton, NIcon, NTabPane, NTabs } from 'naive-ui'
-import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { PageHeader } from '@/components'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import BackupListPanel from './backups/BackupListPanel.vue'
 import type { RestoreBannerState } from './backups/BackupRestorePanel.vue'
 import type BackupRestorePanelType from './backups/BackupRestorePanel.vue'
 import type BackupSchedulePanelType from './backups/BackupSchedulePanel.vue'
 import type CreateBackupModalType from './backups/CreateBackupModal.vue'
 
-const BackupRestorePanel = defineAsyncComponent(() => import('./backups/BackupRestorePanel.vue'))
-const BackupSchedulePanel = defineAsyncComponent(() => import('./backups/BackupSchedulePanel.vue'))
-const CreateBackupModal = defineAsyncComponent(() => import('./backups/CreateBackupModal.vue'))
+const BackupRestorePanel = defineRetryableAsyncComponent(() => import('./backups/BackupRestorePanel.vue'), {
+  label: '恢复面板',
+})
+const BackupSchedulePanel = defineRetryableAsyncComponent(() => import('./backups/BackupSchedulePanel.vue'), {
+  label: '定时备份设置',
+})
+const CreateBackupModal = defineRetryableAsyncComponent(() => import('./backups/CreateBackupModal.vue'), {
+  overlay: true,
+  label: '创建备份弹窗',
+})
 
 const TAB_NAMES = ['list', 'schedule', 'restore'] as const
 
@@ -113,9 +121,9 @@ onBeforeRouteLeave(() => {
   if (guardMessage && !window.confirm(guardMessage)) {
     return false
   }
-  clearAllSecrets()
 })
 
+// 仅在页面真正卸载（路由导航已成功完成）时再清除口令与待核对状态，避免目标 chunk 加载失败时误清现场
 onUnmounted(() => {
   clearAllSecrets()
 })

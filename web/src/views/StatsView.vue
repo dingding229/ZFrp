@@ -15,14 +15,19 @@ import {
   NStatistic,
   type SelectOption,
 } from 'naive-ui'
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import { ErrorAlert, PageHeader } from '@/components'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import { formatBytes, formatDateTime } from '@/utils/format'
 
-const TrafficChart = defineAsyncComponent(() => import('./stats/TrafficChart.vue'))
-const TrafficTopPanel = defineAsyncComponent(() => import('./stats/TrafficTopPanel.vue'))
+const TrafficChart = defineRetryableAsyncComponent(() => import('./stats/TrafficChart.vue'), {
+  label: '流量图表',
+})
+const TrafficTopPanel = defineRetryableAsyncComponent(() => import('./stats/TrafficTopPanel.vue'), {
+  label: '流量排行',
+})
 import {
   addDaysInZoneMs,
   alignTrafficBounds,

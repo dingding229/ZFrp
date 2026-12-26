@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Chart as ChartInstance, ChartConfiguration } from 'chart.js'
-import { NButton, NCard, NTag, type DataTableColumns } from 'naive-ui'
+import { NAlert, NButton, NCard, NSpace, NTag, type DataTableColumns } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { EmptyState, ResponsiveTable } from '@/components'
 import { useViewport } from '@/composables/useViewport'
@@ -11,18 +11,24 @@ import type { TrafficBucket } from './trafficTime'
 let chartCtorPromise: Promise<typeof import('chart.js').Chart> | null = null
 async function getChartConstructor(): Promise<typeof import('chart.js').Chart> {
   if (!chartCtorPromise) {
-    chartCtorPromise = import('chart.js').then((mod) => {
-      mod.Chart.register(
-        mod.LineController,
-        mod.LineElement,
-        mod.PointElement,
-        mod.CategoryScale,
-        mod.LinearScale,
-        mod.Tooltip,
-        mod.Legend,
-      )
-      return mod.Chart
-    })
+    chartCtorPromise = import('chart.js')
+      .then((mod) => {
+        mod.Chart.register(
+          mod.LineController,
+          mod.LineElement,
+          mod.PointElement,
+          mod.CategoryScale,
+          mod.LinearScale,
+          mod.Tooltip,
+          mod.Legend,
+        )
+        return mod.Chart
+      })
+      .catch((err) => {
+        // 失败的 Promise 不能持久缓存，否则后续重试与刷新无法重新加载图库
+        chartCtorPromise = null
+        throw err
+      })
   }
   return chartCtorPromise
 }
@@ -40,6 +46,7 @@ const { isMobile } = useViewport()
 const trafficCanvasRef = ref<HTMLCanvasElement | null>(null)
 const connsCanvasRef = ref<HTMLCanvasElement | null>(null)
 const showTable = ref(false)
+const chartLoadError = ref<unknown>(null)
 
 let trafficChart: ChartInstance<'line', Array<number | null>, string> | null = null
 let connsChart: ChartInstance<'line', Array<number | null>, string> | null = null
@@ -270,6 +277,7 @@ function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, st
 
 async function renderCharts() {
   const seq = ++renderSeq
+  chartLoadError.value = null
   if (!props.hasLoaded || !hasAnyPoint.value) {
     trafficChart?.destroy()
     trafficChart = null
@@ -278,7 +286,15 @@ async function renderCharts() {
     return
   }
 
-  const ChartCtor = await getChartConstructor()
+  let ChartCtor: typeof import('chart.js').Chart
+  try {
+    ChartCtor = await getChartConstructor()
+  } catch (err) {
+    if (!unmounted && seq === renderSeq) {
+      chartLoadError.value = err
+    }
+    return
+  }
   if (unmounted || seq !== renderSeq || !props.hasLoaded || !hasAnyPoint.value) {
     return
   }
@@ -291,6 +307,10 @@ async function renderCharts() {
     connsChart?.destroy()
     connsChart = new ChartCtor(connsCanvasRef.value, buildConnsConfig())
   }
+}
+
+function reloadPage() {
+  window.location.reload()
 }
 
 const tableColumns: DataTableColumns<TrafficBucket> = [
@@ -382,6 +402,16 @@ onUnmounted(() => {
         compact
       />
 
+      <NAlert v-else-if="hasLoaded && hasAnyPoint && chartLoadError" type="error" title="图表库加载失败">
+        <p style="margin: 0 0 10px">
+          未能加载图表渲染模块（可能面板已升级或网络波动），您仍可点击右上角“查看数据明细”查看表格数据。
+        </p>
+        <NSpace size="small">
+          <NButton size="small" type="primary" @click="renderCharts">重试加载</NButton>
+          <NButton size="small" secondary @click="reloadPage">刷新页面</NButton>
+        </NSpace>
+      </NAlert>
+
       <template v-else-if="hasLoaded && hasAnyPoint">
         <p class="chart-a11y-hint">
           入站为实线圆点，出站为虚线三角，无数据时段保持断开（不计为 0）。支持点击或悬停查看数值。
@@ -396,7 +426,7 @@ onUnmounted(() => {
       </template>
     </NCard>
 
-    <NCard v-if="hasLoaded && hasAnyPoint" title="最大并发连接数" size="small">
+    <NCard v-if="hasLoaded && hasAnyPoint && !chartLoadError" title="最大并发连接数" size="small">
       <div class="chart-box-sm" :class="{ 'chart-box-sm-mobile': isMobile }">
         <canvas
           ref="connsCanvasRef"

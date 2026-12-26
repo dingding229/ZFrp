@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
 import { pages, type NavGroup } from './pages'
+import { clearRouteLoadError, setRouteLoadError } from './routeLoadState'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -81,6 +82,11 @@ router.beforeEach(async (to) => {
   return true
 })
 
+router.onError((err, to) => {
+  setRouteLoadError(to?.fullPath ?? '/', err)
+})
+
 router.afterEach((to) => {
+  clearRouteLoadError()
   document.title = to.meta.title ? `${to.meta.title} - ZFrp` : 'ZFrp'
 })

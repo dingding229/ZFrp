@@ -1,14 +1,22 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { defineAsyncComponent, ref } from 'vue'
+import { ref } from 'vue'
 import { PageHeader } from '@/components'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import GeneralSettingsPanel from './settings/GeneralSettingsPanel.vue'
 import type SessionsPanelType from './settings/SessionsPanel.vue'
 
-const SecuritySettingsPanel = defineAsyncComponent(() => import('./settings/SecuritySettingsPanel.vue'))
-const SessionsPanel = defineAsyncComponent(() => import('./settings/SessionsPanel.vue'))
-const SystemInfoPanel = defineAsyncComponent(() => import('./settings/SystemInfoPanel.vue'))
+const SecuritySettingsPanel = defineRetryableAsyncComponent(
+  () => import('./settings/SecuritySettingsPanel.vue'),
+  { label: '安全验证设置' },
+)
+const SessionsPanel = defineRetryableAsyncComponent(() => import('./settings/SessionsPanel.vue'), {
+  label: '登录会话列表',
+})
+const SystemInfoPanel = defineRetryableAsyncComponent(() => import('./settings/SystemInfoPanel.vue'), {
+  label: '系统信息',
+})
 
 const TAB_NAMES = ['general', 'security', 'sessions', 'system'] as const
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ArrowRight, Edit3, Eye, Plus, RefreshCw, Trash2, Upload } from 'lucide-vue-next'
 import { NAlert, NButton, NIcon, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -15,12 +15,23 @@ import {
   StatusBadge,
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
 import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import { formatDeletingWait } from './devices/instanceMeta'
 
-const FrpsDetailDrawer = defineAsyncComponent(() => import('./frps/FrpsDetailDrawer.vue'))
-const FrpsFormModal = defineAsyncComponent(() => import('./frps/FrpsFormModal.vue'))
-const ImportConfigDrawer = defineAsyncComponent(() => import('./import/ImportConfigDrawer.vue'))
+const FrpsDetailDrawer = defineRetryableAsyncComponent(() => import('./frps/FrpsDetailDrawer.vue'), {
+  overlay: true,
+  label: '服务端详情',
+})
+const FrpsFormModal = defineRetryableAsyncComponent(() => import('./frps/FrpsFormModal.vue'), {
+  overlay: true,
+  label: '服务端配置表单',
+})
+const ImportConfigDrawer = defineRetryableAsyncComponent(
+  () => import('./import/ImportConfigDrawer.vue'),
+  { overlay: true, label: '导入现有配置' },
+)
 
 type Frps = Schemas['Frps']
 type NodeItem = Schemas['Node']
@@ -35,9 +46,6 @@ const loadError = ref<unknown>(null)
 const items = ref<Frps[]>([])
 const nodes = ref<NodeItem[]>([])
 
-let loadSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart = 0
 const nowTick = ref(Date.now())
 let waitTicker: ReturnType<typeof setInterval> | null = null
 
@@ -59,15 +67,26 @@ const importDrawerOpen = ref(false)
 const importDrawerLoaded = ref(false)
 const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
-const pendingTopics = new Set<string>()
-let nodesSeq = 0
+const frpsChannel = createVersionedChannel()
+const nodesChannel = createVersionedChannel()
+const topicScheduler = createCoalescedScheduler((topics) => {
+  if (topics.has('*')) {
+    void loadAll()
+    return
+  }
+  if (topics.has('instance.changed') || topics.has('revision.changed')) {
+    void loadFrpsOnly()
+  }
+  if (topics.has('node.changed')) {
+    void loadNodesOnly()
+  }
+})
 
 onBeforeRouteLeave(() => {
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false
   }
-  importDrawerRef.value?.clearSecrets()
 })
 
 const nodeMap = computed(() => {
@@ -99,26 +118,28 @@ function formatPortsSummary(frps: Frps): string {
 }
 
 async function loadFrpsOnly() {
-  const seq = ++loadSeq
+  const token = frpsChannel.begin()
+  if (token < 0) return
   loading.value = true
   loadError.value = null
   try {
     const frpsRes = await unwrap(api.GET('/frps'))
-    if (seq !== loadSeq) return
+    if (!frpsChannel.isCurrent(token)) return
     items.value = frpsRes.items
   } catch (err) {
-    if (seq !== loadSeq) return
+    if (!frpsChannel.isCurrent(token)) return
     loadError.value = err
   } finally {
-    if (seq === loadSeq) loading.value = false
+    if (frpsChannel.isCurrent(token)) loading.value = false
   }
 }
 
 async function loadNodesOnly() {
-  const seq = ++nodesSeq
+  const token = nodesChannel.begin()
+  if (token < 0) return
   try {
     const nodesRes = await unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } }))
-    if (seq !== nodesSeq) return
+    if (!nodesChannel.isCurrent(token)) return
     nodes.value = nodesRes.items
   } catch {
     // 节点状态刷新失败不阻塞服务端主列表
@@ -126,58 +147,12 @@ async function loadNodesOnly() {
 }
 
 async function loadAll() {
-  const seq = ++loadSeq
-  const nSeq = ++nodesSeq
-  loading.value = true
-  loadError.value = null
-  try {
-    const [frpsRes, nodesRes] = await Promise.all([
-      unwrap(api.GET('/frps')),
-      unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => ({
-        items: [] as NodeItem[],
-      })),
-    ])
-    if (seq !== loadSeq) return
-    items.value = frpsRes.items
-    if (nSeq === nodesSeq) nodes.value = nodesRes.items
-  } catch (err) {
-    if (seq !== loadSeq) return
-    loadError.value = err
-  } finally {
-    if (seq === loadSeq) loading.value = false
-  }
-}
-
-function flushTopicRefresh() {
-  if (refreshTimer !== null) {
-    clearTimeout(refreshTimer)
-    refreshTimer = null
-  }
-  refreshWindowStart = 0
-  const topics = new Set(pendingTopics)
-  pendingTopics.clear()
-  if (topics.size === 0) return
-
-  if (topics.has('*')) {
-    void loadAll()
-    return
-  }
-  if (topics.has('instance.changed') || topics.has('revision.changed')) {
-    void loadFrpsOnly()
-  }
-  if (topics.has('node.changed')) {
-    void loadNodesOnly()
-  }
+  // 并行调用两个独立加载器，互不作废各自序号
+  await Promise.all([loadFrpsOnly(), loadNodesOnly()])
 }
 
 function scheduleTopicRefresh(topic: string) {
-  pendingTopics.add(topic)
-  const now = Date.now()
-  if (refreshWindowStart === 0) refreshWindowStart = now
-  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
-  const delay = Math.min(250, remaining)
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(flushTopicRefresh, delay)
+  topicScheduler.schedule(topic)
 }
 
 function openCreate() {
@@ -460,7 +435,10 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  topicScheduler.dispose()
+  frpsChannel.dispose()
+  nodesChannel.dispose()
+  importDrawerRef.value?.clearSecrets()
   if (waitTicker !== null) {
     clearInterval(waitTicker)
     waitTicker = null

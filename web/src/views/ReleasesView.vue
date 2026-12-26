@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { NTabPane, NTabs } from 'naive-ui'
-import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { ErrorAlert, PageHeader } from '@/components'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
 import ReleaseCatalogPanel from './releases/ReleaseCatalogPanel.vue'
 import type UpgradeJobsPanelType from './releases/UpgradeJobsPanel.vue'
 import type {
@@ -12,8 +13,13 @@ import type {
   ReleaseErrorReason,
 } from './releases/releaseMeta'
 
-const UpgradeConfirmModal = defineAsyncComponent(() => import('./releases/UpgradeConfirmModal.vue'))
-const UpgradeJobsPanel = defineAsyncComponent(() => import('./releases/UpgradeJobsPanel.vue'))
+const UpgradeConfirmModal = defineRetryableAsyncComponent(
+  () => import('./releases/UpgradeConfirmModal.vue'),
+  { overlay: true, label: '版本切换确认弹窗' },
+)
+const UpgradeJobsPanel = defineRetryableAsyncComponent(() => import('./releases/UpgradeJobsPanel.vue'), {
+  label: '切换任务列表',
+})
 
 type ReleaseTab = 'catalog' | 'jobs'
 

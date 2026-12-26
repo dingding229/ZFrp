@@ -25,7 +25,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { computed, defineAsyncComponent, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, getErrorMessage, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
@@ -39,17 +39,38 @@ import {
 } from '@/components'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import {
+  createCoalescedScheduler,
+  createStaleResource,
+  createVersionedChannel,
+} from '@/utils/requestGuard'
 import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import {
   formatDeletingWait,
   formatOrphanRemoveError,
 } from './devices/instanceMeta'
 
-const DeviceDetailDrawer = defineAsyncComponent(() => import('./devices/DeviceDetailDrawer.vue'))
-const EnrollmentModal = defineAsyncComponent(() => import('./devices/EnrollmentModal.vue'))
-const FrpcDetailDrawer = defineAsyncComponent(() => import('./devices/FrpcDetailDrawer.vue'))
-const FrpcFormModal = defineAsyncComponent(() => import('./devices/FrpcFormModal.vue'))
-const ImportConfigDrawer = defineAsyncComponent(() => import('./import/ImportConfigDrawer.vue'))
+const DeviceDetailDrawer = defineRetryableAsyncComponent(
+  () => import('./devices/DeviceDetailDrawer.vue'),
+  { overlay: true, label: '设备详情' },
+)
+const EnrollmentModal = defineRetryableAsyncComponent(
+  () => import('./devices/EnrollmentModal.vue'),
+  { overlay: true, label: '接入注册码弹窗' },
+)
+const FrpcDetailDrawer = defineRetryableAsyncComponent(
+  () => import('./devices/FrpcDetailDrawer.vue'),
+  { overlay: true, label: '客户端详情' },
+)
+const FrpcFormModal = defineRetryableAsyncComponent(
+  () => import('./devices/FrpcFormModal.vue'),
+  { overlay: true, label: '连接服务端表单' },
+)
+const ImportConfigDrawer = defineRetryableAsyncComponent(
+  () => import('./import/ImportConfigDrawer.vue'),
+  { overlay: true, label: '导入现有配置' },
+)
 
 type NodeItem = Schemas['Node']
 type NodeRole = Schemas['NodeRole']
@@ -74,7 +95,6 @@ onBeforeRouteLeave(() => {
   if (guardMsg && !window.confirm(guardMsg)) {
     return false
   }
-  importDrawerRef.value?.clearSecrets()
 })
 
 const DEVICE_TAB_NAMES = ['nodes', 'frpc', 'enrollments', 'orphans'] as const
@@ -145,12 +165,15 @@ const frpcDetailOpen = ref(false)
 const frpcDetailLoaded = ref(false)
 const selectedFrpcId = ref<string | null>(null)
 
-const staleTabs = reactive({
-  nodes: false,
-  frpc: false,
-  enrollments: false,
-  orphans: false,
+const orphansStale = ref(false)
+const nodesRes = createStaleResource()
+const frpcRes = createStaleResource()
+const enrollmentsRes = createStaleResource()
+const orphansRes = createStaleResource((s) => {
+  orphansStale.value = s
 })
+const selectedNodeChannel = createVersionedChannel()
+const selectedFrpcChannel = createVersionedChannel()
 
 // 删除确认
 const deleteNodeTarget = ref<NodeItem | null>(null)
@@ -168,17 +191,6 @@ const deleteEnrollError = ref<unknown>(null)
 // 下一步引导提示
 const createdFrpcBanner = ref<Frpc | null>(null)
 
-// 请求序号与合并刷新状态，避免旧响应覆盖新响应和事件风暴
-let nodesSeq = 0
-let frpcSeq = 0
-let enrollmentsSeq = 0
-let orphansSeq = 0
-let selectedNodeSeq = 0
-let selectedFrpcSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart: number | null = null
-const MAX_REFRESH_WAIT_MS = 1500
-const pendingTopics = new Set<string>()
 const eventRefreshTick = ref(0)
 const nowTick = ref(Date.now())
 let waitTicker: ReturnType<typeof setInterval> | null = null
@@ -226,10 +238,11 @@ function nodeFrpcCount(nodeId: string): number {
 }
 
 async function refreshSelectedNode(nodeId: string) {
-  const seq = ++selectedNodeSeq
+  const token = selectedNodeChannel.begin()
+  if (token < 0) return
   try {
     const item = await unwrap(api.GET('/nodes/{id}', { params: { path: { id: nodeId } } }))
-    if (seq !== selectedNodeSeq || selectedNodeId.value !== nodeId) return
+    if (!selectedNodeChannel.isCurrent(token) || selectedNodeId.value !== nodeId) return
     cachedSelectedNode.value = item
   } catch {
     // 单独刷新失败时保留现有缓存，避免详情闪断
@@ -237,18 +250,20 @@ async function refreshSelectedNode(nodeId: string) {
 }
 
 async function refreshSelectedFrpc(frpcId: string) {
-  const seq = ++selectedFrpcSeq
+  const token = selectedFrpcChannel.begin()
+  if (token < 0) return
   try {
     const item = await unwrap(api.GET('/frpc/{id}', { params: { path: { id: frpcId } } }))
-    if (seq !== selectedFrpcSeq || selectedFrpcId.value !== frpcId) return
+    if (!selectedFrpcChannel.isCurrent(token) || selectedFrpcId.value !== frpcId) return
     cachedSelectedFrpc.value = item
   } catch {
     // 单独刷新失败时保留现有缓存，避免详情闪断
   }
 }
 
-async function loadNodes() {
-  const seq = ++nodesSeq
+async function loadNodes(): Promise<boolean> {
+  const attempt = nodesRes.begin()
+  if (attempt.token < 0) return false
   nodesLoading.value = true
   nodesError.value = null
   try {
@@ -268,87 +283,101 @@ async function loadNodes() {
     if (nodeFilters.q.trim()) query.q = nodeFilters.q.trim()
 
     const res = await unwrap(api.GET('/nodes', { params: { query } }))
-    if (seq !== nodesSeq) return
+    if (!attempt.isCurrent()) return false
     if (res.items.length === 0 && nodesPagination.page > 1 && res.total > 0) {
       nodesPagination.page -= 1
-      await loadNodes()
-      return
+      if (!nodesRes.isDisposed()) {
+        return await loadNodes()
+      }
+      return false
     }
+    attempt.markSucceeded()
     nodes.value = res.items
     nodesPagination.total = res.total
-    if (nodeDetailOpen.value && selectedNodeId.value) {
+    if (activeTab.value !== 'orphans') {
+      orphansRes.markStale()
+    }
+    if (nodeDetailOpen.value && selectedNodeId.value && !nodesRes.isDisposed()) {
       const fresh = res.items.find((n) => n.id === selectedNodeId.value)
       if (fresh) {
-        selectedNodeSeq += 1
+        selectedNodeChannel.invalidate()
         cachedSelectedNode.value = fresh
       } else {
         void refreshSelectedNode(selectedNodeId.value)
       }
     }
+    return true
   } catch (err) {
-    if (seq !== nodesSeq) return
+    if (!attempt.markFailed()) return false
     nodesError.value = err
+    return false
   } finally {
-    if (seq === nodesSeq) nodesLoading.value = false
+    if (attempt.isCurrent()) nodesLoading.value = false
   }
 }
 
 async function loadFrpcAndFrps() {
-  const seq = ++frpcSeq
+  const attempt = frpcRes.begin()
+  if (attempt.token < 0) return
   frpcLoading.value = true
   frpcError.value = null
   try {
-    const [frpcRes, frpsOutcome] = await Promise.all([
+    const [frpcResData, frpsOutcome] = await Promise.all([
       unwrap(api.GET('/frpc')),
       Promise.allSettled([unwrap(api.GET('/frps'))]).then(([res]) => res),
     ])
-    if (seq !== frpcSeq) return
-    frpcList.value = frpcRes.items
+    if (!attempt.isCurrent()) return
+    frpcList.value = frpcResData.items
     frpcLoaded.value = true
     if (frpsOutcome.status === 'fulfilled') {
       frpsList.value = frpsOutcome.value.items
       frpsLoaded.value = true
+      attempt.markSucceeded()
     } else {
       frpsLoaded.value = false
+      attempt.markFailed()
     }
-    if (frpcDetailOpen.value && selectedFrpcId.value) {
-      const fresh = frpcRes.items.find((c) => c.id === selectedFrpcId.value)
+    if (frpcDetailOpen.value && selectedFrpcId.value && !frpcRes.isDisposed()) {
+      const fresh = frpcResData.items.find((c) => c.id === selectedFrpcId.value)
       if (fresh) {
-        selectedFrpcSeq += 1
+        selectedFrpcChannel.invalidate()
         cachedSelectedFrpc.value = fresh
       } else {
         void refreshSelectedFrpc(selectedFrpcId.value)
       }
     }
   } catch (err) {
-    if (seq !== frpcSeq) return
+    if (!attempt.markFailed()) return
     frpcLoaded.value = false
     frpcError.value = err
   } finally {
-    if (seq === frpcSeq) frpcLoading.value = false
+    if (attempt.isCurrent()) frpcLoading.value = false
   }
 }
 
 async function loadEnrollments() {
-  const seq = ++enrollmentsSeq
+  const attempt = enrollmentsRes.begin()
+  if (attempt.token < 0) return
   enrollmentsLoading.value = true
   enrollmentsError.value = null
   try {
     const res = await unwrap(api.GET('/enrollments'))
-    if (seq !== enrollmentsSeq) return
+    if (!attempt.markSucceeded()) return
     enrollments.value = res.items
   } catch (err) {
-    if (seq !== enrollmentsSeq) return
+    if (!attempt.markFailed()) return
     enrollmentsError.value = err
   } finally {
-    if (seq === enrollmentsSeq) enrollmentsLoading.value = false
+    if (attempt.isCurrent()) enrollmentsLoading.value = false
   }
 }
 
 async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
-  const seq = ++orphansSeq
+  const attempt = orphansRes.begin()
+  if (attempt.token < 0) return
   orphanCheckedCount.value = targetNodes.length
   if (targetNodes.length === 0) {
+    attempt.markSucceeded()
     orphans.value = []
     orphansError.value = null
     failedOrphanNodes.value = []
@@ -371,7 +400,7 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
       }))
     }),
   )
-  if (seq !== orphansSeq) return
+  if (!attempt.isCurrent()) return
 
   const collected: OrphanRow[] = []
   const failed: Array<{ id: string; name: string; message: string }> = []
@@ -395,25 +424,40 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
   failedOrphanNodes.value = failed
   if (okCount === 0 && firstError) {
     orphansError.value = firstError
+    attempt.markFailed()
+  } else if (failed.length > 0) {
+    attempt.markFailed()
+  } else {
+    attempt.markSucceeded()
   }
   orphansLoading.value = false
 }
 
-async function loadAll() {
-  await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
-  await loadOrphans()
+async function refreshOrphansWithFreshNodes() {
+  if (orphansRes.isDisposed()) return
+  let nodesOk = true
+  if (nodesRes.needsRefresh()) {
+    nodesOk = await loadNodes()
+    if (orphansRes.isDisposed()) return
+  }
+  if (!nodesOk) {
+    orphansRes.markStale()
+    return
+  }
+  await loadOrphans(nodes.value)
 }
 
-function flushTopicRefresh() {
-  if (refreshTimer !== null) {
-    clearTimeout(refreshTimer)
-    refreshTimer = null
+async function loadAll() {
+  const [nodesOk] = await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
+  if (orphansRes.isDisposed()) return
+  if (nodesOk) {
+    await loadOrphans(nodes.value)
+  } else {
+    orphansRes.markStale()
   }
-  refreshWindowStart = null
-  const topics = new Set(pendingTopics)
-  pendingTopics.clear()
-  if (topics.size === 0) return
+}
 
+const topicScheduler = createCoalescedScheduler((topics) => {
   const isResync = topics.has('*')
   const nodeTouched = isResync || topics.has('node.changed')
   const frpcTouched =
@@ -424,59 +468,63 @@ function flushTopicRefresh() {
   const enrollTouched = isResync || topics.has('node.changed')
   const orphanTouched = isResync || topics.has('node.changed') || topics.has('instance.changed')
 
-  // 仅刷新当前正在查看的数据或标记非当前标签为待刷新，避免对单个事件扇出全量请求（尤其是 orphans 的 N+1 请求）
+  if (nodeTouched) nodesRes.markStale()
+  if (frpcTouched) frpcRes.markStale()
+  if (enrollTouched) enrollmentsRes.markStale()
+  if (orphanTouched) orphansRes.markStale()
+
+  if (isResync) {
+    void loadAll()
+    return
+  }
+
+  // 按实际正在消费的可见视图刷新；设备表同时展示 frpc 连接数，因此 nodes 页同样刷新 frpcList
   const needNodesNow =
     nodeTouched &&
-    (isResync || activeTab.value === 'nodes' || activeTab.value === 'frpc' || activeTab.value === 'orphans' || nodeDetailOpen.value)
+    (activeTab.value === 'nodes' ||
+      activeTab.value === 'frpc' ||
+      activeTab.value === 'orphans' ||
+      nodeDetailOpen.value)
   const needFrpcNow =
-    frpcTouched && (isResync || activeTab.value === 'frpc' || nodeDetailOpen.value || frpcDetailOpen.value)
-  const needEnrollmentsNow = enrollTouched && (isResync || activeTab.value === 'enrollments')
+    frpcTouched &&
+    (activeTab.value === 'nodes' ||
+      activeTab.value === 'frpc' ||
+      nodeDetailOpen.value ||
+      frpcDetailOpen.value)
+  const needEnrollmentsNow = enrollTouched && activeTab.value === 'enrollments'
   const needOrphansNow = orphanTouched && activeTab.value === 'orphans'
 
-  if (nodeTouched && !needNodesNow) staleTabs.nodes = true
-  if (frpcTouched && !needFrpcNow) staleTabs.frpc = true
-  if (enrollTouched && !needEnrollmentsNow) staleTabs.enrollments = true
-  if (orphanTouched && !needOrphansNow) staleTabs.orphans = true
-
-  const tasks: Array<Promise<void>> = []
+  let nodesPromise: Promise<boolean> | null = null
   if (needNodesNow) {
-    staleTabs.nodes = false
-    tasks.push(loadNodes())
+    nodesPromise = loadNodes()
   }
   if (needFrpcNow) {
-    staleTabs.frpc = false
-    tasks.push(loadFrpcAndFrps())
+    void loadFrpcAndFrps()
   }
   if (needEnrollmentsNow) {
-    staleTabs.enrollments = false
-    tasks.push(loadEnrollments())
+    void loadEnrollments()
   }
-
-  void Promise.all(tasks).then(() => {
-    if (needOrphansNow) {
-      staleTabs.orphans = false
-      return loadOrphans()
+  if (needOrphansNow) {
+    if (nodesPromise) {
+      void nodesPromise.then((ok) => {
+        if (orphansRes.isDisposed() || activeTab.value !== 'orphans') return
+        if (ok) {
+          void loadOrphans(nodes.value)
+        } else {
+          orphansRes.markStale()
+        }
+      })
+    } else {
+      void refreshOrphansWithFreshNodes()
     }
-  })
+  }
   if (topics.has('node.event') && nodeDetailOpen.value) {
     eventRefreshTick.value += 1
   }
-}
+})
 
 function scheduleTopicRefresh(topic: string) {
-  pendingTopics.add(topic)
-  const now = Date.now()
-  if (refreshWindowStart === null) {
-    refreshWindowStart = now
-  }
-  const elapsed = now - refreshWindowStart
-  if (elapsed >= MAX_REFRESH_WAIT_MS) {
-    flushTopicRefresh()
-    return
-  }
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  const delay = Math.min(250, MAX_REFRESH_WAIT_MS - elapsed)
-  refreshTimer = setTimeout(flushTopicRefresh, delay)
+  topicScheduler.schedule(topic)
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
@@ -502,18 +550,22 @@ function openEditFrpc(frpc: Frpc) {
 
 function openNodeDetail(node: NodeItem) {
   nodeDetailLoaded.value = true
-  selectedNodeSeq += 1
+  selectedNodeChannel.invalidate()
   selectedNodeId.value = node.id
   cachedSelectedNode.value = node
   nodeDetailOpen.value = true
+  if (nodesRes.needsRefresh()) void loadNodes()
+  if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
 }
 
 function openFrpcDetail(frpc: Frpc) {
   frpcDetailLoaded.value = true
-  selectedFrpcSeq += 1
+  selectedFrpcChannel.invalidate()
   selectedFrpcId.value = frpc.id
   cachedSelectedFrpc.value = frpc
   frpcDetailOpen.value = true
+  if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  if (nodesRes.needsRefresh()) void loadNodes()
 }
 
 function openImportDrawer() {
@@ -1121,18 +1173,18 @@ watch(
 )
 
 watch(activeTab, (tab) => {
-  if (tab === 'nodes' && staleTabs.nodes) {
-    staleTabs.nodes = false
-    void loadNodes()
-  } else if (tab === 'frpc' && staleTabs.frpc) {
-    staleTabs.frpc = false
-    void loadFrpcAndFrps()
-  } else if (tab === 'enrollments' && staleTabs.enrollments) {
-    staleTabs.enrollments = false
-    void loadEnrollments()
-  } else if (tab === 'orphans' && staleTabs.orphans) {
-    staleTabs.orphans = false
-    void loadOrphans()
+  if (tab === 'nodes') {
+    if (nodesRes.needsRefresh()) void loadNodes()
+    if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  } else if (tab === 'frpc') {
+    if (nodesRes.needsRefresh()) void loadNodes()
+    if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  } else if (tab === 'enrollments') {
+    if (enrollmentsRes.needsRefresh()) void loadEnrollments()
+  } else if (tab === 'orphans') {
+    if (nodesRes.needsRefresh() || orphansRes.needsRefresh()) {
+      void refreshOrphansWithFreshNodes()
+    }
   }
 })
 
@@ -1153,7 +1205,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  topicScheduler.dispose()
+  nodesRes.dispose()
+  frpcRes.dispose()
+  enrollmentsRes.dispose()
+  orphansRes.dispose()
+  selectedNodeChannel.dispose()
+  selectedFrpcChannel.dispose()
+  importDrawerRef.value?.clearSecrets()
   if (waitTicker !== null) {
     clearInterval(waitTicker)
     waitTicker = null
@@ -1218,15 +1277,30 @@ onUnmounted(() => {
     <NAlert
       v-if="orphans.length > 0"
       type="warning"
-      :title="`发现 ${orphans.length} 个未记录的实例`"
+      :title="
+        orphansStale
+          ? `发现 ${orphans.length} 个未记录的实例（自上次检查后有变更，结果可能已过期）`
+          : `发现 ${orphans.length} 个未记录的实例`
+      "
     >
       <div class="next-banner">
         <span>
           节点上存在但面板数据库没有记录的 frp 实例（常见于恢复旧备份之后）。它们仍在运行且不会被自动删除。
         </span>
-        <NButton size="small" type="warning" @click="activeTab = 'orphans'">
-          查看并确认移除
-        </NButton>
+        <NSpace size="small">
+          <NButton
+            v-if="orphansStale"
+            size="small"
+            secondary
+            :loading="orphansLoading"
+            @click="refreshOrphansWithFreshNodes"
+          >
+            重新检查
+          </NButton>
+          <NButton size="small" type="warning" @click="activeTab = 'orphans'">
+            查看并确认移除
+          </NButton>
+        </NSpace>
       </div>
     </NAlert>
 
