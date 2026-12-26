@@ -2173,6 +2173,24 @@ export interface components {
             /** @description 首次启用必填，加密保存 */
             passphrase?: string;
         };
+        FrpReleaseList: {
+            items: components["schemas"]["FrpRelease"][];
+            /**
+             * @description empty 为没有成功读取过上游目录；内置基准仍可能可用。stale 包含过期、有部分失败或有隔离版本的缓存。
+             * @enum {string}
+             */
+            cache_status: "empty" | "fresh" | "stale";
+            /**
+             * Format: date-time
+             * @description 最近一次完整刷新或校验成功时间
+             */
+            last_success_at: string | null;
+            /**
+             * @description 最近的目录刷新错误优先显示；没有刷新错误时，checksum_changed 表示存在校验值变化的隔离版本。两者并存时，隔离版本仍显示 support=blocked。
+             * @enum {string|null}
+             */
+            error_reason: "rate_limited" | "unavailable" | "invalid_response" | "partial_refresh" | "checksum_changed" | null;
+        };
         FrpRelease: {
             /** @example 0.72.1 */
             version: string;
@@ -2210,6 +2228,7 @@ export interface components {
                 from_version: string;
                 /** @enum {string} */
                 status: "pending" | "downloading" | "verifying" | "switching" | "checking" | "succeeded" | "rolled_back" | "failed";
+                /** @description 失败原因，例如 `asset_unavailable`、`upgrade_asset_changed`、`release_checksum_changed`、`upgrade_unsupported`、 `node_credential_unavailable`、`node_offline`、`instance_deleting`、`instance_removed`、`expired`、 `waiting_dependency`、`port_occupied`、`upgrade_enqueue_failed`、`restored` 或 agent 错误码。 */
                 error_code: string;
                 error_message: string;
             }[];
@@ -4563,9 +4582,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        items: components["schemas"]["FrpRelease"][];
-                    };
+                    "application/json": components["schemas"]["FrpReleaseList"];
                 };
             };
             default: components["responses"]["Error"];
@@ -4586,9 +4603,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        items: components["schemas"]["FrpRelease"][];
-                    };
+                    "application/json": components["schemas"]["FrpReleaseList"];
+                };
+            };
+            /** @description 有另一次刷新正在执行（`release_refresh_in_progress`） */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description 无法访问官方仓库（`upstream_unavailable`） */
@@ -4651,8 +4675,26 @@ export interface operations {
                     "application/json": components["schemas"]["UpgradeJob"];
                 };
             };
-            /** @description 实例正在切换或节点离线（`upgrade_in_progress`、`node_offline`） */
+            /** @description 无法创建（`upgrade_in_progress`、`node_offline`、`instance_deleting`、`version_unavailable`、 `release_checksum_changed`、`untested_version`）。 */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 版本号或实例列表无效（`validation_failed`） */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 真实升级下发尚未装配（`not_implemented`） */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };
