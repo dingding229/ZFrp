@@ -109,7 +109,7 @@ func TestPortableRestoreAndLocalUndo(t *testing.T) {
 	sqlExec(t, src.DB, `INSERT INTO node_commands (id,node_id,type,payload_enc,status,created_at,expires_at) VALUES ('c1','node','instance.apply',x'01','pending',1,2),('c2','node','credential.rotate',x'02','sent',1,2),('c3','node','instance.apply',x'03','succeeded',1,2)`)
 	sqlExec(t, src.DB, `INSERT INTO frps_servers (id,public_host,bind_port,auth_token_enc,created_at,updated_at) VALUES ('i','example.test',7000,x'01',1,1)`)
 	sqlExec(t, src.DB, `INSERT INTO traffic_streams (frps_id,stream_id,last_sequence,retired_at,updated_at) VALUES ('i','old-stream',419,2,2),('i','current-stream',77,NULL,3)`)
-	sqlExec(t, src.DB, `INSERT INTO traffic_cursors VALUES ('i','test-proxy','test-epoch','2026-01-01',128,512,3)`)
+	sqlExec(t, src.DB, `INSERT INTO traffic_cursors (frps_id, proxy_name, epoch, server_day, last_in, last_out, sampled_at) VALUES ('i','test-proxy','test-epoch','2026-01-01',128,512,3)`)
 	sqlExec(t, src.DB, `INSERT INTO enrollments (id,code_hash,node_name,role,expires_at,created_at) VALUES ('issued',x'02','new','frps',2,1)`)
 	sqlExec(t, src.DB, `INSERT INTO backup_schedule (id,enabled,time_of_day,interval_days,keep_count,passphrase_enc,updated_at) VALUES (1,1,'02:00',1,2,?,1)`, src.Secrets.Seal(scheduleContext, []byte(testPhrase)))
 	oldKey, err := secret.LoadOrCreateKey(dst.KeyPath, false)

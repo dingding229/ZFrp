@@ -226,7 +226,9 @@ func (s *binarySite) provision(token string) runningSite {
 	for _, dir := range []string{v.frpsDir, v.frpcDir} {
 		versions, err := frpbin.New(filepath.Join(dir, "versions"), nil)
 		mustW3(t, err)
-		mustW3(t, versions.Ensure(t.Context(), a, nil))
+		if err := versions.Ensure(t.Context(), a, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	v.server = s.launchAgent(v.frpsDir, s.enroll(obj{"node_name": "w3-frps", "role": "frps"}))
 	v.device = s.launchAgent(v.frpcDir, s.enroll(obj{"node_name": "w3-frpc", "role": "frpc"}))
