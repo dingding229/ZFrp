@@ -151,14 +151,15 @@ type notificationTarget struct {
 }
 
 type notification struct {
-	ID         string               `json:"id"`
-	Kind       string               `json:"kind"`
-	RuleType   string               `json:"rule_type,omitempty"`
-	TargetType string               `json:"target_type,omitempty"`
-	TargetID   string               `json:"target_id,omitempty"`
-	Message    string               `json:"message"`
-	Targets    []notificationTarget `json:"targets,omitempty"`
-	recipients []int
+	ID                 string               `json:"id"`
+	Kind               string               `json:"kind"`
+	RuleType           string               `json:"rule_type,omitempty"`
+	TargetType         string               `json:"target_type,omitempty"`
+	TargetID           string               `json:"target_id,omitempty"`
+	Message            string               `json:"message"`
+	Targets            []notificationTarget `json:"targets,omitempty"`
+	recipients         []int
+	smtpAcceptedBefore bool
 }
 
 type deliverySender struct {
@@ -229,9 +230,10 @@ func (s deliverySender) send(ctx context.Context, c channel, n notification) *de
 }
 
 type telegramReply struct {
-	OK         bool `json:"ok"`
-	ErrorCode  int  `json:"error_code"`
-	Parameters struct {
+	OK          bool   `json:"ok"`
+	ErrorCode   int    `json:"error_code"`
+	Description string `json:"description"`
+	Parameters  struct {
 		RetryAfter int64 `json:"retry_after"`
 	} `json:"parameters"`
 }
@@ -280,7 +282,7 @@ func post(ctx context.Context, client *http.Client, provider, endpoint string, b
 		if code >= 400 && code < 500 && code != 408 && code != 425 {
 			class = deliveryConfig
 		}
-		if code == 400 || code == 413 || code == 422 {
+		if code == 413 || code == 422 || code == 400 && (!telegram || telegramRejectsContent(reply.Description)) {
 			return failure(deliveryMessage, fmt.Sprintf("%s 拒绝此通知内容（HTTP %d）", provider, code))
 		}
 		if telegram && class == deliveryConfig {
@@ -293,6 +295,14 @@ func post(ctx context.Context, client *http.Client, provider, endpoint string, b
 	}
 	return nil
 }
+
+// Bot API uses HTTP 400 for missing chats as well as invalid messages.
+// Inspect the response only here; no diagnostics include the raw description.
+func telegramRejectsContent(description string) bool {
+	text := strings.ToLower(description)
+	return strings.Contains(text, "message is too long") || strings.Contains(text, "can't parse entities") || strings.Contains(text, "cannot parse entities") || strings.Contains(text, "message text is empty") || strings.Contains(text, "message is empty")
+}
+
 func boundedDelay(seconds int64) time.Duration {
 	return time.Duration(max(0, min(seconds, 86400))) * time.Second
 }
@@ -382,7 +392,7 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 	}
 	accepted := make([]string, 0, len(indexes))
 	acceptedIndexes := make([]int, 0, len(indexes))
-	remaining := make([]int, 0, len(indexes))
+	var remaining, invalid []int
 	refused := false
 	for _, i := range indexes {
 		if i < 0 || i >= len(c.To) {
@@ -390,18 +400,25 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 		}
 		to := c.To[i]
 		if err := client.Rcpt(to); err != nil {
-			remaining = append(remaining, i)
 			var reply *textproto.Error
 			if errors.As(err, &reply) && reply.Code >= 500 && reply.Code < 600 {
+				if invalidMailbox(reply.Msg) {
+					invalid = append(invalid, i)
+					continue
+				}
 				refused = true
 			}
+			remaining = append(remaining, i)
 			continue
 		}
 		accepted = append(accepted, to)
 		acceptedIndexes = append(acceptedIndexes, i)
 	}
 	if len(accepted) == 0 {
-		if refused {
+		if n.smtpAcceptedBefore && len(invalid) > 0 {
+			return smtpRecipientProgress(nil, remaining, len(invalid), refused)
+		}
+		if refused || len(invalid) > 0 {
 			return failure(deliveryConfig, "SMTP 拒绝待发收件人，请检查额度、地址与中继权限")
 		}
 		return failure(deliveryRetry, "SMTP 暂未接受收件人，请检查服务器策略")
@@ -418,10 +435,32 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 	if err = w.Close(); err != nil {
 		return smtpMessageFailure(err, "SMTP 未接受此邮件，请检查服务器策略和网络")
 	}
-	if len(remaining) > 0 {
-		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(remaining)), remaining: remaining, accepted: acceptedIndexes, refused: refused}
+	if len(remaining) > 0 || len(invalid) > 0 {
+		return smtpRecipientProgress(acceptedIndexes, remaining, len(invalid), refused)
 	}
 	return nil
+}
+
+func invalidMailbox(reply string) bool {
+	code, _, _ := strings.Cut(strings.TrimSpace(reply), " ")
+	detail, ok := strings.CutPrefix(code, "5.1.")
+	if !ok || detail == "" {
+		return false
+	}
+	for _, b := range detail {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func smtpRecipientProgress(accepted, remaining []int, invalid int, refused bool) *deliveryError {
+	text := fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(remaining))
+	if invalid > 0 {
+		text = fmt.Sprintf("SMTP 已投递给部分收件人，%d 个收件地址明确无效，另有 %d 位待重试", invalid, len(remaining))
+	}
+	return &deliveryError{class: deliveryPartialRetry, message: text, accepted: accepted, remaining: remaining, refused: refused}
 }
 func smtpMessageFailure(err error, text string) *deliveryError {
 	var reply *textproto.Error

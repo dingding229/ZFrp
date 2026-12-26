@@ -42,7 +42,31 @@ func (m *Module) prune(ctx context.Context, now time.Time) error {
 		}
 	}
 	pendingCutoff := store.Millis(now.UTC().AddDate(0, 0, -max(2, min(7, settings.EventRetentionDays))))
+	if err := m.advanceExpiring(ctx, at, pendingCutoff); err != nil {
+		return err
+	}
 	return m.expirePending(ctx, at, pendingCutoff)
+}
+
+// A last chance for a receiver that silently refuses digests, and for
+// individual retries whose backoff would jump past the retention deadline.
+func (m *Module) advanceExpiring(ctx context.Context, at, cutoff int64) error {
+	window := maxRefusalBackoff.Milliseconds()
+	_, err := m.DB.ExecContext(ctx, `WITH near AS MATERIALIZED(
+    SELECT id,batch_id,is_digest,force_single,next_attempt_at>=created_at+:retention AS late
+    FROM alert_deliveries WHERE status='pending' AND created_at>=:cutoff AND created_at<:cutoff+:window
+      AND (lease_until IS NULL OR lease_until<=:now)
+ ), split AS MATERIALIZED(SELECT id FROM near WHERE force_single=0 AND (is_digest=1 OR batch_id IS NULL)),
+    urgent AS MATERIALIZED(SELECT id FROM near WHERE late UNION
+      SELECT d.id FROM alert_deliveries d JOIN near n ON d.batch_id=n.batch_id WHERE n.late AND n.is_digest=0)
+ UPDATE alert_deliveries SET
+    force_single=CASE WHEN id IN split THEN 1 ELSE force_single END,
+    batch_id=CASE WHEN id IN split THEN NULL ELSE batch_id END,
+    is_digest=CASE WHEN id IN split THEN 0 ELSE is_digest END,
+    next_attempt_at=CASE WHEN id IN urgent THEN min(next_attempt_at,:now) ELSE next_attempt_at END
+ WHERE status='pending' AND (lease_until IS NULL OR lease_until<=:now) AND (id IN split OR id IN urgent)`,
+		sql.Named("now", at), sql.Named("cutoff", cutoff), sql.Named("retention", at-cutoff), sql.Named("window", window))
+	return err
 }
 
 func (m *Module) expirePending(ctx context.Context, at, cutoff int64) error {

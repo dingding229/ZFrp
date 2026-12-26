@@ -348,6 +348,11 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 		if err := m.saveChannel(r.Context(), tx, c, false); err != nil {
 			return err
 		}
+		if c.Enabled && (p.Telegram != nil || p.Email != nil || p.Webhook != nil || p.Enabled != nil) {
+			if err := readyPending(r.Context(), tx, c.ID, c.UpdatedAt, time.Now()); err != nil {
+				return err
+			}
+		}
 		return m.audit(r.Context(), tx, "update", "alert_channel", c.ID, c.Type, c.Enabled, false, p.fields())
 	})
 	if err != nil {
@@ -423,7 +428,16 @@ func (m *Module) testChannel(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(502, "delivery_failed", "此通知渠道仍处于限流暂停期间")
 	}
 	result := m.sender.send(r.Context(), c, notification{ID: id.New(id.Delivery), Kind: "test", Message: "ZFrp 通知渠道测试"})
-	if err := m.saveChannelResult(r.Context(), m.DB, c.ID, c.UpdatedAt, result, time.Now(), true); err != nil {
+	if err := m.DB.Tx(r.Context(), func(tx *sql.Tx) error {
+		now := time.Now()
+		if err := m.saveChannelResult(r.Context(), tx, c.ID, c.UpdatedAt, result, now, true); err != nil {
+			return err
+		}
+		if acceptedDelivery(result) {
+			return readyPending(r.Context(), tx, c.ID, c.UpdatedAt, now)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if result != nil && result.class != deliveryPartialRetry {
@@ -432,6 +446,14 @@ func (m *Module) testChannel(w http.ResponseWriter, r *http.Request) error {
 	}
 	w.WriteHeader(204)
 	return nil
+}
+
+// Releasing per-item backoff never changes the channel pause, an active
+// lease, group membership or the interval between split messages.
+func readyPending(ctx context.Context, q store.Querier, key string, version int64, now time.Time) error {
+	_, err := q.ExecContext(ctx, `UPDATE alert_deliveries SET next_attempt_at=min(next_attempt_at,?)
+ WHERE status='pending' AND channel_id=? AND EXISTS(SELECT 1 FROM alert_channels WHERE id=? AND updated_at=?)`, store.Millis(now), key, key, version)
+	return err
 }
 
 func (p channelMetadata) fields() []string {

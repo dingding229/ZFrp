@@ -2,7 +2,9 @@ package alert
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -176,18 +178,16 @@ func (m *Module) claimWithClock(ctx context.Context, clock func() time.Time) (jo
 			filter := dueFilter
 			limit := maxBatch
 			switch {
-			case digest:
-				limit = maxDigest
-				if d.digest && batchExists {
-					suffix += ` AND d.batch_id=:batch`
-					args = append(args, sql.Named("batch", batch))
-				} else {
-					suffix += ` AND d.created_at<=:expired AND d.is_digest=0`
-					batch, batchExists = id.New(id.Delivery), true
-				}
 			case batchExists:
+				// Retrying an envelope may only use its surviving members.
+				// Newly eligible deliveries must not join this batch.
+				limit = maxDigest
 				suffix += ` AND d.batch_id=:batch`
 				args = append(args, sql.Named("batch", batch))
+			case digest:
+				limit = maxDigest
+				suffix += ` AND d.created_at<=:expired AND d.batch_id IS NULL`
+				batch, batchExists = id.New(id.Delivery), true
 			case d.attempts == 0:
 				// A short window groups bursts, but never advances an explicit
 				// retry or includes a newer class of notification in a retry.
@@ -195,7 +195,10 @@ func (m *Module) claimWithClock(ctx context.Context, clock func() time.Time) (jo
 				args = append(args, sql.Named("kind", d.payload.Kind), sql.Named("typ", d.payload.RuleType), sql.Named("low", d.created-batchWindow.Milliseconds()), sql.Named("high", min(at, d.created+batchWindow.Milliseconds())))
 				filter = strings.Replace(filter, "(d.next_attempt_at<=:now OR d.next_attempt_at>:maxretry OR d.created_at>:now)", "(:maxretry>=:now)", 1)
 			default:
-				limit = 1
+				// Healthy channels can reassemble unbatched probes that are
+				// already due, but never pull a future retry forward.
+				suffix += ` AND d.batch_id IS NULL AND d.attempts>0 AND d.created_at>:expired AND d.kind=:kind AND e.rule_type=:typ`
+				args = append(args, sql.Named("kind", d.payload.Kind), sql.Named("typ", d.payload.RuleType))
 			}
 			if limit > 1 {
 				rows, err := tx.QueryContext(ctx, `SELECT `+dueCols+dueJoin+filter+suffix+` ORDER BY d.id LIMIT :batchLimit`, append(args, sql.Named("batchLimit", limit-1))...)
@@ -216,7 +219,7 @@ func (m *Module) claimWithClock(ctx context.Context, clock func() time.Time) (jo
 				rows.Close()
 			}
 			if !batchExists && len(j.rows) > 1 {
-				batch, batchExists = d.key, true
+				batch, batchExists = id.New(id.Delivery), true
 			}
 		}
 		if d.degraded {
@@ -230,25 +233,53 @@ func (m *Module) claimWithClock(ctx context.Context, clock func() time.Time) (jo
 				return err
 			}
 		}
+		// A batch is one attempt even when its members had different retry
+		// histories. Keep the strictest prior backoff instead of resetting it.
+		for _, row := range j.rows {
+			j.attempts = max(j.attempts, row.attempts)
+		}
+		persistedBatch := sql.NullString{String: batch, Valid: batchExists}
 		for i := range j.rows {
-			if _, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET lease_id=?,lease_until=?,batch_id=?,is_digest=?,created_at=min(created_at,?) WHERE id=?`, j.lease, at+deliveryLease.Milliseconds(), sql.NullString{String: batch, Valid: batchExists}, digest, at, j.rows[i].key); err != nil {
+			row := &j.rows[i]
+			if _, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET lease_id=?,lease_until=?,batch_id=?,is_digest=?,created_at=min(created_at,?),attempts=? WHERE id=?`, j.lease, at+deliveryLease.Milliseconds(), persistedBatch, digest, at, j.attempts, row.key); err != nil {
 				return err
 			}
-			j.rows[i].created = min(j.rows[i].created, at)
-			j.rows[i].batch = sql.NullString{String: batch, Valid: batchExists}
-			j.rows[i].digest = digest
+			row.created, row.batch, row.digest, row.attempts = min(row.created, at), persistedBatch, digest, j.attempts
 		}
 		j.payload = d.payload
 		if batchExists {
-			j.payload.ID = batch
-		}
-		if digest || len(j.rows) > 1 {
-			j.payload = batchNotification(j.payload.ID, j.rows, digest)
+			slices.SortFunc(j.rows, func(a, b deliveryRow) int { return strings.Compare(a.key, b.key) })
+			j.payload = batchNotification(batch, j.rows, digest)
+
 		}
 		if d.remaining.Valid && d.smtpRevision.Valid && d.smtpRevision.Int64 == d.configRevision {
 			if err := json.Unmarshal([]byte(d.remaining.String), &j.payload.recipients); err != nil || len(j.payload.recipients) == 0 {
 				return errors.New("邮件待重试收件人索引无效")
 			}
+			// A firing subset only exists after another address accepted DATA.
+			// A recovery can start with a subset, so require evidence for that delivery.
+			j.payload.smtpAcceptedBefore = true
+			for _, row := range j.rows {
+				if row.payload.Kind != "firing" && !row.delivered.Valid {
+					j.payload.smtpAcceptedBefore = false
+				}
+			}
+		}
+		if batchExists {
+			// Canonical membership order and actual payload are both part of
+			// the wire ID. Recovery, pruning or cancellation can change a
+			// payload without changing its existing batch row IDs.
+			h := sha256.New()
+			if err := json.NewEncoder(h).Encode(struct {
+				notification
+				SMTPIndexes []int
+			}{j.payload, j.payload.recipients}); err != nil {
+				return err
+			}
+			for _, row := range j.rows {
+				fmt.Fprintln(h, row.key)
+			}
+			j.payload.ID = "dlv_" + hex.EncodeToString(h.Sum(nil)[:16])
 		}
 		return nil
 	})
@@ -333,7 +364,7 @@ func refusalBackoff(attempt int) time.Duration {
 
 func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key string, version int64, result *deliveryError, now time.Time, manual bool) error {
 	at := store.Millis(now)
-	if result == nil || result.class == deliveryPartialRetry {
+	if acceptedDelivery(result) {
 		text := ""
 		var errorAt any
 		if result != nil {
@@ -366,12 +397,19 @@ func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key str
 	}
 }
 
+func acceptedDelivery(result *deliveryError) bool {
+	return result == nil || result.class == deliveryPartialRetry && len(result.accepted) > 0
+}
+
 // A refused notification stays pending until retention ends it. The only
 // immediate cancellation here is an intentional channel/configuration change.
 func deliveryDisposition(r deliveryRow, result *deliveryError, at int64, digested bool) (status, reason string, attempt int, next, sent any) {
 	attempt = r.attempts + 1
 	if result == nil {
 		return "sent", "", attempt, nil, at
+	}
+	if result.class == deliveryPartialRetry && len(result.remaining) == 0 {
+		return "sent", result.message, attempt, nil, at
 	}
 	reason = result.message
 	switch result.class {
@@ -399,9 +437,25 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
 		fenced := false
 		split := result != nil && result.class == deliveryMessage && (j.digested || len(j.rows) > 1)
-		accepted := result == nil || result.class == deliveryPartialRetry
+		accepted := acceptedDelivery(result)
+		// The earliest member may reach the digest horizon first. All rows
+		// get that same next attempt, not a per-member horizon adjustment.
+		schedule := j.rows[0]
+		for _, row := range j.rows[1:] {
+			schedule.created = min(schedule.created, row.created)
+		}
+		status, reason, attempt, next, sent := deliveryDisposition(schedule, result, at, j.digested)
+		if status == "pending" {
+			var changed bool
+			err := tx.QueryRowContext(ctx, `SELECT updated_at<>? FROM alert_channels WHERE id=?`, j.updated, j.channel).Scan(&changed)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if changed {
+				next = at
+			}
+		}
 		for _, r := range j.rows {
-			status, reason, attempt, next, sent := deliveryDisposition(r, result, at, j.digested)
 			batch, isDigest, forceSingle := r.batch, r.digest, r.forceSingle
 			if split {
 				batch, isDigest, forceSingle = sql.NullString{}, false, true
@@ -446,6 +500,13 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 					delivered, revision = string(raw), r.configRevision
 					plainReceipts = delivered
 				}
+			}
+			if r.payload.Kind == "resolved" && result != nil && len(result.accepted) > 0 {
+				raw, err := json.Marshal(result.accepted)
+				if err != nil {
+					return err
+				}
+				delivered, revision = string(raw), r.configRevision
 			}
 			res, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET status=?,attempts=?,next_attempt_at=?,sent_at=?,last_error=?,lease_until=NULL,lease_id=NULL,smtp_remaining=?,smtp_delivered=?,smtp_revision=?,batch_id=?,is_digest=?,force_single=? WHERE id=? AND status='pending' AND lease_id=?`, status, attempt, next, sent, reason, remaining, delivered, revision, batch, isDigest, forceSingle, r.key, j.lease)
 			if err != nil {
