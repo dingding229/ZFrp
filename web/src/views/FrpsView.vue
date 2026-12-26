@@ -15,16 +15,31 @@ import {
   StatusBadge,
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
-import FrpsDetailDrawer from './frps/FrpsDetailDrawer.vue'
-import FrpsFormModal from './frps/FrpsFormModal.vue'
-import ImportConfigDrawer from './import/ImportConfigDrawer.vue'
+import { useSessionStore } from '@/stores/session'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
+import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import { formatDeletingWait } from './devices/instanceMeta'
+
+const FrpsDetailDrawer = defineRetryableAsyncComponent(() => import('./frps/FrpsDetailDrawer.vue'), {
+  overlay: true,
+  label: '服务端详情',
+})
+const FrpsFormModal = defineRetryableAsyncComponent(() => import('./frps/FrpsFormModal.vue'), {
+  overlay: true,
+  label: '服务端配置表单',
+})
+const ImportConfigDrawer = defineRetryableAsyncComponent(
+  () => import('./import/ImportConfigDrawer.vue'),
+  { overlay: true, label: '导入现有配置' },
+)
 
 type Frps = Schemas['Frps']
 type NodeItem = Schemas['Node']
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const message = useMessage()
 const confirm = useConfirm()
 
@@ -33,16 +48,15 @@ const loadError = ref<unknown>(null)
 const items = ref<Frps[]>([])
 const nodes = ref<NodeItem[]>([])
 
-let loadSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart = 0
 const nowTick = ref(Date.now())
 let waitTicker: ReturnType<typeof setInterval> | null = null
 
 const formOpen = ref(false)
+const formLoaded = ref(false)
 const editingFrps = ref<Frps | null>(null)
 
 const detailOpen = ref(false)
+const detailLoaded = ref(false)
 const selectedFrpsId = ref<string | null>(null)
 
 const deleteTarget = ref<Frps | null>(null)
@@ -52,16 +66,30 @@ const deleteError = ref<unknown>(null)
 const nextStepFrps = ref<Frps | null>(null)
 
 const importDrawerOpen = ref(false)
-const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawer> | null>(null)
+const importDrawerLoaded = ref(false)
+const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
+
+const frpsChannel = createVersionedChannel()
+const nodesChannel = createVersionedChannel()
+const topicScheduler = createCoalescedScheduler((topics) => {
+  if (topics.has('*')) {
+    void loadAll()
+    return
+  }
+  if (topics.has('instance.changed') || topics.has('revision.changed')) {
+    void loadFrpsOnly()
+  }
+  if (topics.has('node.changed')) {
+    void loadNodesOnly()
+  }
+})
 
 onBeforeRouteLeave(() => {
-  if (
-    importDrawerRef.value?.hasUncommitted() &&
-    !window.confirm('导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？')
-  ) {
+  if (session.status === 'anonymous') return true
+  const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
+  if (guardMsg && !window.confirm(guardMsg)) {
     return false
   }
-  importDrawerRef.value?.clearSecrets()
 })
 
 const nodeMap = computed(() => {
@@ -92,54 +120,65 @@ function formatPortsSummary(frps: Frps): string {
   return parts.join(' · ')
 }
 
-async function loadAll() {
-  const seq = ++loadSeq
+async function loadFrpsOnly() {
+  const token = frpsChannel.begin()
+  if (token < 0) return
   loading.value = true
   loadError.value = null
   try {
-    const [frpsRes, nodesRes] = await Promise.all([
-      unwrap(api.GET('/frps')),
-      unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })).catch(() => ({
-        items: [] as NodeItem[],
-      })),
-    ])
-    if (seq !== loadSeq) return
+    const frpsRes = await unwrap(api.GET('/frps'))
+    if (!frpsChannel.isCurrent(token)) return
     items.value = frpsRes.items
-    nodes.value = nodesRes.items
   } catch (err) {
-    if (seq !== loadSeq) return
+    if (!frpsChannel.isCurrent(token)) return
     loadError.value = err
   } finally {
-    if (seq === loadSeq) loading.value = false
+    if (frpsChannel.isCurrent(token)) loading.value = false
   }
 }
 
-function scheduleRefresh() {
-  const now = Date.now()
-  if (refreshWindowStart === 0) refreshWindowStart = now
-  const remaining = Math.max(0, 1500 - (now - refreshWindowStart))
-  const delay = Math.min(250, remaining)
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null
-    refreshWindowStart = 0
-    void loadAll()
-  }, delay)
+async function loadNodesOnly() {
+  const token = nodesChannel.begin()
+  if (token < 0) return
+  try {
+    const nodesRes = await unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } }))
+    if (!nodesChannel.isCurrent(token)) return
+    nodes.value = nodesRes.items
+  } catch {
+    // 节点状态刷新失败不阻塞服务端主列表
+  }
+}
+
+async function loadAll() {
+  // 并行调用两个独立加载器，互不作废各自序号
+  await Promise.all([loadFrpsOnly(), loadNodesOnly()])
+}
+
+function scheduleTopicRefresh(topic: string) {
+  topicScheduler.schedule(topic)
 }
 
 function openCreate() {
+  formLoaded.value = true
   editingFrps.value = null
   formOpen.value = true
 }
 
 function openEdit(frps: Frps) {
+  formLoaded.value = true
   editingFrps.value = frps
   formOpen.value = true
 }
 
 function openDetail(frps: Frps) {
+  detailLoaded.value = true
   selectedFrpsId.value = frps.id
   detailOpen.value = true
+}
+
+function openImportDrawer() {
+  importDrawerLoaded.value = true
+  importDrawerOpen.value = true
 }
 
 function openDelete(frps: Frps) {
@@ -383,11 +422,11 @@ watch(
 )
 
 useRealtimeSubscription(['instance.changed', 'revision.changed', 'node.changed'], {
-  onEvent: () => {
-    scheduleRefresh()
+  onEvent: (ev) => {
+    scheduleTopicRefresh(ev.topic)
   },
   onResync: () => {
-    scheduleRefresh()
+    scheduleTopicRefresh('*')
   },
 })
 
@@ -399,7 +438,10 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  topicScheduler.dispose()
+  frpsChannel.dispose()
+  nodesChannel.dispose()
+  importDrawerRef.value?.clearSecrets()
   if (waitTicker !== null) {
     clearInterval(waitTicker)
     waitTicker = null
@@ -420,7 +462,7 @@ onUnmounted(() => {
           </template>
           刷新
         </NButton>
-        <NButton secondary @click="importDrawerOpen = true">
+        <NButton secondary @click="openImportDrawer">
           <template #icon>
             <NIcon :component="Upload" aria-hidden="true" />
           </template>
@@ -588,12 +630,14 @@ onUnmounted(() => {
     </ResponsiveTable>
 
     <FrpsFormModal
+      v-if="formLoaded || formOpen"
       v-model:show="formOpen"
       :editing="editingFrps"
       @saved="handleSaved"
     />
 
     <FrpsDetailDrawer
+      v-if="detailLoaded || detailOpen"
       v-model:show="detailOpen"
       :frps="selectedFrps"
       :node-name="selectedFrps ? getNodeInfo(selectedFrps).name : ''"
@@ -624,6 +668,7 @@ onUnmounted(() => {
     />
 
     <ImportConfigDrawer
+      v-if="importDrawerLoaded || importDrawerOpen"
       ref="importDrawerRef"
       v-model:show="importDrawerOpen"
       default-entry="frps"

@@ -1,6 +1,15 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
+import { sanitizeRedirect } from '@/utils/redirect'
 import { pages, type NavGroup } from './pages'
+import {
+  beginRouteNavigation,
+  clearRouteLoadError,
+  getLatestRouteNavSeq,
+  setRouteLoadError,
+} from './routeLoadState'
+
+export { sanitizeRedirect }
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -11,27 +20,6 @@ declare module 'vue-router' {
 }
 
 /** 仅允许站内相对路径，拒绝 //、/\ 开头及带协议的地址。 */
-export function sanitizeRedirect(raw: unknown): string {
-  if (typeof raw !== 'string') return '/'
-  const trimmed = raw.trim()
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
-    return '/'
-  }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    return '/'
-  }
-  try {
-    const parsed = new URL(trimmed, 'https://zfrp.invalid')
-    if (parsed.origin !== 'https://zfrp.invalid') return '/'
-    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`
-    if (!normalized.startsWith('/') || normalized.startsWith('//') || normalized.startsWith('/\\')) {
-      return '/'
-    }
-    return normalized
-  } catch {
-    return '/'
-  }
-}
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -43,7 +31,11 @@ export const router = createRouter({
   ],
 })
 
+const navSeqByRoute = new WeakMap<object, number>()
+
 router.beforeEach(async (to) => {
+  const navSeq = beginRouteNavigation(to.fullPath)
+  navSeqByRoute.set(to, navSeq)
   const session = useSessionStore()
 
   if (to.name === 'setup') {
@@ -81,6 +73,14 @@ router.beforeEach(async (to) => {
   return true
 })
 
-router.afterEach((to) => {
+router.onError((err, to) => {
+  const navSeq = (to && navSeqByRoute.get(to)) ?? getLatestRouteNavSeq()
+  setRouteLoadError(navSeq, to?.fullPath ?? '/', err)
+})
+
+router.afterEach((to, _from, failure) => {
+  if (failure) return
+  const navSeq = navSeqByRoute.get(to)
+  clearRouteLoadError(navSeq)
   document.title = to.meta.title ? `${to.meta.title} - ZFrp` : 'ZFrp'
 })

@@ -8,6 +8,6 @@ const route = useRoute()
 <template>
   <section>
     <h1>{{ route.meta.title }}</h1>
-    <NEmpty description="此页面尚未实现" />
+    <NEmpty description="当前页面暂无可展示内容" />
   </section>
 </template>

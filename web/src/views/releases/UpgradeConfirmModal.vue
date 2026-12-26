@@ -95,6 +95,7 @@ watch(
     // 默认不勾选，避免误全选导致大范围重启
     selectedIds.value = []
   },
+  { immediate: true },
 )
 
 function toggleInstance(id: string, checked: boolean) {

@@ -6,10 +6,11 @@
   --zfrp-text: #0f172a;
   --zfrp-text-muted: #475569;
   --zfrp-accent: #2563eb;
+  --zfrp-link: #2563eb;
   --zfrp-focus-ring: #2563eb;
   --zfrp-danger: #dc2626;
-  --zfrp-success: #16a34a;
-  --zfrp-warning: #d97706;
+  --zfrp-success: #15803d;
+  --zfrp-warning: #b45309;
   --zfrp-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -20,11 +21,12 @@
   --zfrp-border: #1f2937;
   --zfrp-text: #f1f5f9;
   --zfrp-text-muted: #94a3b8;
-  --zfrp-accent: #3b82f6;
+  --zfrp-accent: #2563eb;
+  --zfrp-link: #60a5fa;
   --zfrp-focus-ring: #60a5fa;
-  --zfrp-danger: #ef4444;
-  --zfrp-success: #22c55e;
-  --zfrp-warning: #f59e0b;
+  --zfrp-danger: #f87171;
+  --zfrp-success: #4ade80;
+  --zfrp-warning: #fbbf24;
 }
 
 *,

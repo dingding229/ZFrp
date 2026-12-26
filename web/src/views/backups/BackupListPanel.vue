@@ -229,7 +229,7 @@ const columns: DataTableColumns<BackupItem> = [
             title: describeBackupError(row).downloadHint || '下载加密备份文件',
           },
           {
-            icon: () => h(NIcon, { component: Download }),
+            icon: () => h(NIcon, { component: Download, 'aria-hidden': 'true' }),
             default: () => '下载',
           },
         ),
@@ -243,7 +243,7 @@ const columns: DataTableColumns<BackupItem> = [
             onClick: () => openDeleteConfirm(row),
           },
           {
-            icon: () => h(NIcon, { component: Trash2 }),
+            icon: () => h(NIcon, { component: Trash2, 'aria-hidden': 'true' }),
             default: () => '删除',
           },
         ),
@@ -313,13 +313,13 @@ defineExpose({
         <div class="list-toolbar-actions">
           <NButton size="small" :loading="loading" @click="fetchBackups()">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新
           </NButton>
           <NButton size="small" type="primary" @click="emit('create')">
             <template #icon>
-              <NIcon :component="Plus" />
+              <NIcon :component="Plus" aria-hidden="true" />
             </template>
             立即备份
           </NButton>
@@ -377,7 +377,7 @@ defineExpose({
           :disabled="!canAttemptDownload(item)"
         >
           <template #icon>
-            <NIcon :component="Download" />
+            <NIcon :component="Download" aria-hidden="true" />
           </template>
           下载
         </NButton>
@@ -389,7 +389,7 @@ defineExpose({
           @click="openDeleteConfirm(item)"
         >
           <template #icon>
-            <NIcon :component="Trash2" />
+            <NIcon :component="Trash2" aria-hidden="true" />
           </template>
           删除
         </NButton>
@@ -418,7 +418,7 @@ defineExpose({
         title="额外提醒：当前列表仅见此一份成功备份"
       >
         <template #icon>
-          <NIcon :component="AlertTriangle" />
+          <NIcon :component="AlertTriangle" aria-hidden="true" />
         </template>
         当前列表中仅此一份状态为成功的备份。删除前请确认您已将所需备份下载保存到离线位置。
       </NAlert>

@@ -789,6 +789,7 @@ onUnmounted(() => {
           filterable
           placeholder="选择 frps 或 frpc 实例"
           aria-label="选择实例"
+          :input-props="{ 'aria-label': '搜索并选择实例' }"
           class="filter-instance"
           @update:value="handleSelectInstance"
         />
@@ -812,7 +813,7 @@ onUnmounted(() => {
           @clear="handleClearKeyword"
         >
           <template #prefix>
-            <NIcon :component="Search" />
+            <NIcon :component="Search" aria-hidden="true" />
           </template>
         </NInput>
 
@@ -835,14 +836,14 @@ onUnmounted(() => {
             @click="loadEarlierHistory"
           >
             <template #icon>
-              <NIcon :component="History" />
+              <NIcon :component="History" aria-hidden="true" />
             </template>
             加载更早历史
           </NButton>
 
           <NButton size="small" type="primary" @click="exitHistory">
             <template #icon>
-              <NIcon :component="ArrowLeft" />
+              <NIcon :component="ArrowLeft" aria-hidden="true" />
             </template>
             回到实时
           </NButton>
@@ -855,7 +856,7 @@ onUnmounted(() => {
             @click="enterHistory"
           >
             <template #icon>
-              <NIcon :component="History" />
+              <NIcon :component="History" aria-hidden="true" />
             </template>
             查看历史
           </NButton>
@@ -868,7 +869,7 @@ onUnmounted(() => {
             @click="togglePause"
           >
             <template #icon>
-              <NIcon :component="paused ? Play : Pause" />
+              <NIcon :component="paused ? Play : Pause" aria-hidden="true" />
             </template>
             {{ paused ? `继续（+${pausedNewCount}）` : '暂停实时' }}
           </NButton>
@@ -880,14 +881,14 @@ onUnmounted(() => {
             @click="handleFilterOrRefresh"
           >
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新
           </NButton>
 
           <NButton size="small" quaternary :disabled="displayItems.length === 0" @click="clearDisplay">
             <template #icon>
-              <NIcon :component="Trash2" />
+              <NIcon :component="Trash2" aria-hidden="true" />
             </template>
             清屏
           </NButton>

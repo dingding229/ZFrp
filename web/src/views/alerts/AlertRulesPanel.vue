@@ -542,7 +542,7 @@ const columns: DataTableColumns<AlertRule> = [
               openEdit(row)
             },
           },
-          { icon: () => h(NIcon, { component: Pencil }), default: () => '编辑' },
+          { icon: () => h(NIcon, { component: Pencil, 'aria-hidden': 'true' }), default: () => '编辑' },
         ),
         h(
           NButton,
@@ -556,7 +556,7 @@ const columns: DataTableColumns<AlertRule> = [
               void handleDelete(row)
             },
           },
-          { icon: () => h(NIcon, { component: Trash2 }), default: () => '删除' },
+          { icon: () => h(NIcon, { component: Trash2, 'aria-hidden': 'true' }), default: () => '删除' },
         ),
       ]),
   },
@@ -590,13 +590,13 @@ defineExpose({
         <NSpace size="small">
           <NButton size="small" :loading="loading" @click="fetchData">
             <template #icon>
-              <NIcon :component="RefreshCw" />
+              <NIcon :component="RefreshCw" aria-hidden="true" />
             </template>
             刷新
           </NButton>
           <NButton size="small" type="primary" @click="openCreate">
             <template #icon>
-              <NIcon :component="Plus" />
+              <NIcon :component="Plus" aria-hidden="true" />
             </template>
             新建规则
           </NButton>

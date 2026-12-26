@@ -71,14 +71,15 @@ function clearSecrets() {
 
 watch(
   () => props.show,
-  (open) => {
-    if (!open) {
+  (open, prevOpen) => {
+    if (!open && prevOpen) {
       clearSecrets()
-    } else {
+    } else if (open) {
       submitError.value = null
       fieldErrors.value = {}
     }
   },
+  { immediate: true },
 )
 
 function closeModal() {

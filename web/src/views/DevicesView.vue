@@ -39,15 +39,39 @@ import {
 } from '@/components'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
-import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
-import EnrollmentModal from './devices/EnrollmentModal.vue'
-import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
-import FrpcFormModal from './devices/FrpcFormModal.vue'
-import ImportConfigDrawer from './import/ImportConfigDrawer.vue'
+import { useSessionStore } from '@/stores/session'
+import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import {
+  createCoalescedScheduler,
+  createStaleResource,
+  createVersionedChannel,
+} from '@/utils/requestGuard'
+import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import {
   formatDeletingWait,
   formatOrphanRemoveError,
 } from './devices/instanceMeta'
+
+const DeviceDetailDrawer = defineRetryableAsyncComponent(
+  () => import('./devices/DeviceDetailDrawer.vue'),
+  { overlay: true, label: '设备详情' },
+)
+const EnrollmentModal = defineRetryableAsyncComponent(
+  () => import('./devices/EnrollmentModal.vue'),
+  { overlay: true, label: '接入注册码弹窗' },
+)
+const FrpcDetailDrawer = defineRetryableAsyncComponent(
+  () => import('./devices/FrpcDetailDrawer.vue'),
+  { overlay: true, label: '客户端详情' },
+)
+const FrpcFormModal = defineRetryableAsyncComponent(
+  () => import('./devices/FrpcFormModal.vue'),
+  { overlay: true, label: '连接服务端表单' },
+)
+const ImportConfigDrawer = defineRetryableAsyncComponent(
+  () => import('./import/ImportConfigDrawer.vue'),
+  { overlay: true, label: '导入现有配置' },
+)
 
 type NodeItem = Schemas['Node']
 type NodeRole = Schemas['NodeRole']
@@ -61,19 +85,19 @@ type OrphanRow = Schemas['OrphanInstance'] & {
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const message = useMessage()
 
 const importDrawerOpen = ref(false)
-const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawer> | null>(null)
+const importDrawerLoaded = ref(false)
+const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
 onBeforeRouteLeave(() => {
-  if (
-    importDrawerRef.value?.hasUncommitted() &&
-    !window.confirm('导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？')
-  ) {
+  if (session.status === 'anonymous') return true
+  const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
+  if (guardMsg && !window.confirm(guardMsg)) {
     return false
   }
-  importDrawerRef.value?.clearSecrets()
 })
 
 const DEVICE_TAB_NAMES = ['nodes', 'frpc', 'enrollments', 'orphans'] as const
@@ -117,6 +141,9 @@ const orphansError = ref<unknown>(null)
 const orphans = ref<OrphanRow[]>([])
 const failedOrphanNodes = ref<Array<{ id: string; name: string; message: string }>>([])
 const orphanCheckedCount = ref(0)
+const visibleOrphans = computed(() =>
+  nodesScopeFailed.value || nodesStale.value ? [] : orphans.value,
+)
 const deleteOrphanTarget = ref<OrphanRow | null>(null)
 const deletingOrphan = ref(false)
 const deleteOrphanError = ref<unknown>(null)
@@ -126,19 +153,37 @@ const deleteNodeOrphanCount = ref<number | null>(null)
 
 // 弹窗与抽屉状态
 const enrollOpen = ref(false)
+const enrollLoaded = ref(false)
 const enrollTargetNode = ref<NodeItem | null>(null)
 const enrollDefaultRole = ref<NodeRole>('frpc')
 
 const frpcFormOpen = ref(false)
+const frpcFormLoaded = ref(false)
 const editingFrpc = ref<Frpc | null>(null)
 const defaultFrpcNodeId = ref('')
 const defaultFrpcFrpsId = ref('')
 
 const nodeDetailOpen = ref(false)
+const nodeDetailLoaded = ref(false)
 const selectedNodeId = ref<string | null>(null)
 
 const frpcDetailOpen = ref(false)
+const frpcDetailLoaded = ref(false)
 const selectedFrpcId = ref<string | null>(null)
+
+const nodesStale = ref(true)
+const nodesScopeFailed = ref(false)
+const orphansStale = ref(true)
+const nodesRes = createStaleResource((s) => {
+  nodesStale.value = s
+})
+const frpcRes = createStaleResource()
+const enrollmentsRes = createStaleResource()
+const orphansRes = createStaleResource((s) => {
+  orphansStale.value = s
+})
+const selectedNodeChannel = createVersionedChannel()
+const selectedFrpcChannel = createVersionedChannel()
 
 // 删除确认
 const deleteNodeTarget = ref<NodeItem | null>(null)
@@ -156,17 +201,6 @@ const deleteEnrollError = ref<unknown>(null)
 // 下一步引导提示
 const createdFrpcBanner = ref<Frpc | null>(null)
 
-// 请求序号与合并刷新状态，避免旧响应覆盖新响应和事件风暴
-let nodesSeq = 0
-let frpcSeq = 0
-let enrollmentsSeq = 0
-let orphansSeq = 0
-let selectedNodeSeq = 0
-let selectedFrpcSeq = 0
-let refreshTimer: ReturnType<typeof setTimeout> | null = null
-let refreshWindowStart: number | null = null
-const MAX_REFRESH_WAIT_MS = 1500
-const pendingTopics = new Set<string>()
 const eventRefreshTick = ref(0)
 const nowTick = ref(Date.now())
 let waitTicker: ReturnType<typeof setInterval> | null = null
@@ -214,10 +248,11 @@ function nodeFrpcCount(nodeId: string): number {
 }
 
 async function refreshSelectedNode(nodeId: string) {
-  const seq = ++selectedNodeSeq
+  const token = selectedNodeChannel.begin()
+  if (token < 0) return
   try {
     const item = await unwrap(api.GET('/nodes/{id}', { params: { path: { id: nodeId } } }))
-    if (seq !== selectedNodeSeq || selectedNodeId.value !== nodeId) return
+    if (!selectedNodeChannel.isCurrent(token) || selectedNodeId.value !== nodeId) return
     cachedSelectedNode.value = item
   } catch {
     // 单独刷新失败时保留现有缓存，避免详情闪断
@@ -225,20 +260,27 @@ async function refreshSelectedNode(nodeId: string) {
 }
 
 async function refreshSelectedFrpc(frpcId: string) {
-  const seq = ++selectedFrpcSeq
+  const token = selectedFrpcChannel.begin()
+  if (token < 0) return
   try {
     const item = await unwrap(api.GET('/frpc/{id}', { params: { path: { id: frpcId } } }))
-    if (seq !== selectedFrpcSeq || selectedFrpcId.value !== frpcId) return
+    if (!selectedFrpcChannel.isCurrent(token) || selectedFrpcId.value !== frpcId) return
     cachedSelectedFrpc.value = item
   } catch {
     // 单独刷新失败时保留现有缓存，避免详情闪断
   }
 }
 
-async function loadNodes() {
-  const seq = ++nodesSeq
+async function loadNodes(): Promise<boolean> {
+  // 重新加载设备范围前先标脏并作废任何在途的旧范围 orphans 扫描，防止旧结果回写
+  nodesRes.markStale()
+  const attempt = nodesRes.begin()
+  if (attempt.token < 0) return false
+  orphansRes.invalidate()
+  orphansLoading.value = false
   nodesLoading.value = true
   nodesError.value = null
+  nodesScopeFailed.value = false
   try {
     const query: {
       page: number
@@ -256,87 +298,110 @@ async function loadNodes() {
     if (nodeFilters.q.trim()) query.q = nodeFilters.q.trim()
 
     const res = await unwrap(api.GET('/nodes', { params: { query } }))
-    if (seq !== nodesSeq) return
+    if (!attempt.isCurrent()) return false
     if (res.items.length === 0 && nodesPagination.page > 1 && res.total > 0) {
       nodesPagination.page -= 1
-      await loadNodes()
-      return
+      if (!nodesRes.isDisposed()) {
+        return await loadNodes()
+      }
+      return false
     }
+    attempt.markSucceeded()
+    nodesScopeFailed.value = false
     nodes.value = res.items
     nodesPagination.total = res.total
-    if (nodeDetailOpen.value && selectedNodeId.value) {
+    if (activeTab.value !== 'orphans') {
+      orphansRes.markStale()
+    }
+    if (nodeDetailOpen.value && selectedNodeId.value && !nodesRes.isDisposed()) {
       const fresh = res.items.find((n) => n.id === selectedNodeId.value)
       if (fresh) {
-        selectedNodeSeq += 1
+        selectedNodeChannel.invalidate()
         cachedSelectedNode.value = fresh
       } else {
         void refreshSelectedNode(selectedNodeId.value)
       }
     }
+    return true
   } catch (err) {
-    if (seq !== nodesSeq) return
+    if (!attempt.markFailed()) return false
     nodesError.value = err
+    nodesScopeFailed.value = true
+    orphansRes.invalidate()
+    orphansLoading.value = false
+    orphans.value = []
+    orphansError.value = null
+    failedOrphanNodes.value = []
+    orphanCheckedCount.value = 0
+    orphansRes.markStale()
+    return false
   } finally {
-    if (seq === nodesSeq) nodesLoading.value = false
+    if (attempt.isCurrent()) nodesLoading.value = false
   }
 }
 
 async function loadFrpcAndFrps() {
-  const seq = ++frpcSeq
+  const attempt = frpcRes.begin()
+  if (attempt.token < 0) return
   frpcLoading.value = true
   frpcError.value = null
   try {
-    const [frpcRes, frpsOutcome] = await Promise.all([
+    const [frpcResData, frpsOutcome] = await Promise.all([
       unwrap(api.GET('/frpc')),
       Promise.allSettled([unwrap(api.GET('/frps'))]).then(([res]) => res),
     ])
-    if (seq !== frpcSeq) return
-    frpcList.value = frpcRes.items
+    if (!attempt.isCurrent()) return
+    frpcList.value = frpcResData.items
     frpcLoaded.value = true
     if (frpsOutcome.status === 'fulfilled') {
       frpsList.value = frpsOutcome.value.items
       frpsLoaded.value = true
+      attempt.markSucceeded()
     } else {
       frpsLoaded.value = false
+      attempt.markFailed()
     }
-    if (frpcDetailOpen.value && selectedFrpcId.value) {
-      const fresh = frpcRes.items.find((c) => c.id === selectedFrpcId.value)
+    if (frpcDetailOpen.value && selectedFrpcId.value && !frpcRes.isDisposed()) {
+      const fresh = frpcResData.items.find((c) => c.id === selectedFrpcId.value)
       if (fresh) {
-        selectedFrpcSeq += 1
+        selectedFrpcChannel.invalidate()
         cachedSelectedFrpc.value = fresh
       } else {
         void refreshSelectedFrpc(selectedFrpcId.value)
       }
     }
   } catch (err) {
-    if (seq !== frpcSeq) return
+    if (!attempt.markFailed()) return
     frpcLoaded.value = false
     frpcError.value = err
   } finally {
-    if (seq === frpcSeq) frpcLoading.value = false
+    if (attempt.isCurrent()) frpcLoading.value = false
   }
 }
 
 async function loadEnrollments() {
-  const seq = ++enrollmentsSeq
+  const attempt = enrollmentsRes.begin()
+  if (attempt.token < 0) return
   enrollmentsLoading.value = true
   enrollmentsError.value = null
   try {
     const res = await unwrap(api.GET('/enrollments'))
-    if (seq !== enrollmentsSeq) return
+    if (!attempt.markSucceeded()) return
     enrollments.value = res.items
   } catch (err) {
-    if (seq !== enrollmentsSeq) return
+    if (!attempt.markFailed()) return
     enrollmentsError.value = err
   } finally {
-    if (seq === enrollmentsSeq) enrollmentsLoading.value = false
+    if (attempt.isCurrent()) enrollmentsLoading.value = false
   }
 }
 
 async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
-  const seq = ++orphansSeq
+  const attempt = orphansRes.begin()
+  if (attempt.token < 0) return
   orphanCheckedCount.value = targetNodes.length
   if (targetNodes.length === 0) {
+    attempt.markSucceeded()
     orphans.value = []
     orphansError.value = null
     failedOrphanNodes.value = []
@@ -359,7 +424,7 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
       }))
     }),
   )
-  if (seq !== orphansSeq) return
+  if (!attempt.isCurrent()) return
 
   const collected: OrphanRow[] = []
   const failed: Array<{ id: string; name: string; message: string }> = []
@@ -383,70 +448,129 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
   failedOrphanNodes.value = failed
   if (okCount === 0 && firstError) {
     orphansError.value = firstError
+    attempt.markFailed()
+  } else if (failed.length > 0) {
+    attempt.markFailed()
+  } else {
+    attempt.markSucceeded()
   }
   orphansLoading.value = false
 }
 
-async function loadAll() {
-  await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
-  await loadOrphans()
+async function refreshOrphansWithFreshNodes() {
+  if (orphansRes.isDisposed()) return
+  let nodesOk = !nodesScopeFailed.value && !nodesRes.needsRefresh()
+  if (!nodesOk) {
+    nodesOk = await loadNodes()
+    if (orphansRes.isDisposed()) return
+  }
+  if (!nodesOk) {
+    orphansRes.markStale()
+    return
+  }
+  await loadOrphans(nodes.value)
 }
 
-function flushTopicRefresh() {
-  if (refreshTimer !== null) {
-    clearTimeout(refreshTimer)
-    refreshTimer = null
+async function reloadNodesAndOrphans(resetPage = false) {
+  if (resetPage) nodesPagination.page = 1
+  const nodesOk = await loadNodes()
+  if (orphansRes.isDisposed()) return
+  if (nodesOk) {
+    await loadOrphans(nodes.value)
+  } else {
+    orphansRes.markStale()
   }
-  refreshWindowStart = null
-  const topics = new Set(pendingTopics)
-  pendingTopics.clear()
-  if (topics.size === 0) return
+}
 
-  const needNodes = topics.has('*') || topics.has('node.changed')
-  const needFrpc =
-    topics.has('*') ||
+async function loadAll() {
+  const [nodesOk] = await Promise.all([loadNodes(), loadFrpcAndFrps(), loadEnrollments()])
+  if (orphansRes.isDisposed()) return
+  if (nodesOk) {
+    await loadOrphans(nodes.value)
+  } else {
+    orphansRes.markStale()
+  }
+}
+
+const topicScheduler = createCoalescedScheduler((topics) => {
+  const isResync = topics.has('*')
+  const nodeTouched = isResync || topics.has('node.changed')
+  const frpcTouched =
+    isResync ||
     topics.has('node.changed') ||
     topics.has('instance.changed') ||
     topics.has('revision.changed')
-  const needEnrollments = topics.has('*') || topics.has('node.changed')
-  const needOrphans = needNodes || topics.has('instance.changed')
+  const enrollTouched = isResync || topics.has('node.changed')
+  const orphanTouched = isResync || topics.has('node.changed') || topics.has('instance.changed')
 
-  const tasks: Array<Promise<void>> = []
-  if (needNodes) tasks.push(loadNodes())
-  if (needFrpc) tasks.push(loadFrpcAndFrps())
-  if (needEnrollments) tasks.push(loadEnrollments())
+  if (nodeTouched) nodesRes.markStale()
+  if (frpcTouched) frpcRes.markStale()
+  if (enrollTouched) enrollmentsRes.markStale()
+  if (orphanTouched) orphansRes.markStale()
 
-  void Promise.all(tasks).then(() => {
-    if (needOrphans) return loadOrphans()
-  })
+  if (isResync) {
+    void loadAll()
+    return
+  }
+
+  // 按实际正在消费的可见视图刷新；设备表同时展示 frpc 连接数，因此 nodes 页同样刷新 frpcList
+  const needNodesNow =
+    nodeTouched &&
+    (activeTab.value === 'nodes' ||
+      activeTab.value === 'frpc' ||
+      activeTab.value === 'orphans' ||
+      nodeDetailOpen.value)
+  const needFrpcNow =
+    frpcTouched &&
+    (activeTab.value === 'nodes' ||
+      activeTab.value === 'frpc' ||
+      nodeDetailOpen.value ||
+      frpcDetailOpen.value)
+  const needEnrollmentsNow = enrollTouched && activeTab.value === 'enrollments'
+  const needOrphansNow = orphanTouched && activeTab.value === 'orphans'
+
+  let nodesPromise: Promise<boolean> | null = null
+  if (needNodesNow) {
+    nodesPromise = loadNodes()
+  }
+  if (needFrpcNow) {
+    void loadFrpcAndFrps()
+  }
+  if (needEnrollmentsNow) {
+    void loadEnrollments()
+  }
+  if (needOrphansNow) {
+    if (nodesPromise) {
+      void nodesPromise.then((ok) => {
+        if (orphansRes.isDisposed() || activeTab.value !== 'orphans') return
+        if (ok) {
+          void loadOrphans(nodes.value)
+        } else {
+          orphansRes.markStale()
+        }
+      })
+    } else {
+      void refreshOrphansWithFreshNodes()
+    }
+  }
   if (topics.has('node.event') && nodeDetailOpen.value) {
     eventRefreshTick.value += 1
   }
-}
+})
 
 function scheduleTopicRefresh(topic: string) {
-  pendingTopics.add(topic)
-  const now = Date.now()
-  if (refreshWindowStart === null) {
-    refreshWindowStart = now
-  }
-  const elapsed = now - refreshWindowStart
-  if (elapsed >= MAX_REFRESH_WAIT_MS) {
-    flushTopicRefresh()
-    return
-  }
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
-  const delay = Math.min(250, MAX_REFRESH_WAIT_MS - elapsed)
-  refreshTimer = setTimeout(flushTopicRefresh, delay)
+  topicScheduler.schedule(topic)
 }
 
 function openEnrollModal(targetNode: NodeItem | null = null, role: NodeRole = 'frpc') {
+  enrollLoaded.value = true
   enrollTargetNode.value = targetNode
   enrollDefaultRole.value = role
   enrollOpen.value = true
 }
 
 function openConnectFrps(node?: NodeItem, frpsId?: string) {
+  frpcFormLoaded.value = true
   editingFrpc.value = null
   defaultFrpcNodeId.value = node?.id ?? ''
   defaultFrpcFrpsId.value = frpsId ?? ''
@@ -454,22 +578,34 @@ function openConnectFrps(node?: NodeItem, frpsId?: string) {
 }
 
 function openEditFrpc(frpc: Frpc) {
+  frpcFormLoaded.value = true
   editingFrpc.value = frpc
   frpcFormOpen.value = true
 }
 
 function openNodeDetail(node: NodeItem) {
-  selectedNodeSeq += 1
+  nodeDetailLoaded.value = true
+  selectedNodeChannel.invalidate()
   selectedNodeId.value = node.id
   cachedSelectedNode.value = node
   nodeDetailOpen.value = true
+  if (nodesRes.needsRefresh()) void loadNodes()
+  if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
 }
 
 function openFrpcDetail(frpc: Frpc) {
-  selectedFrpcSeq += 1
+  frpcDetailLoaded.value = true
+  selectedFrpcChannel.invalidate()
   selectedFrpcId.value = frpc.id
   cachedSelectedFrpc.value = frpc
   frpcDetailOpen.value = true
+  if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  if (nodesRes.needsRefresh()) void loadNodes()
+}
+
+function openImportDrawer() {
+  importDrawerLoaded.value = true
+  importDrawerOpen.value = true
 }
 
 async function handleRedeployFrpc(frpc: Frpc) {
@@ -599,7 +735,7 @@ async function confirmDeleteOrphan() {
     )
     message.success(`已受理移除未记录实例「${deleteOrphanTarget.value.instance_id}」`)
     deleteOrphanTarget.value = null
-    await loadOrphans()
+    await refreshOrphansWithFreshNodes()
   } catch (err) {
     deleteOrphanError.value = formatOrphanRemoveError(err)
   } finally {
@@ -624,9 +760,7 @@ function goCreateTunnel(frpc: Frpc) {
 }
 
 async function applyNodeFilters() {
-  nodesPagination.page = 1
-  await loadNodes()
-  await loadOrphans()
+  await reloadNodesAndOrphans(true)
 }
 
 const nodeColumns = computed<DataTableColumns<NodeItem>>(() => [
@@ -1071,6 +1205,22 @@ watch(
   { immediate: true },
 )
 
+watch(activeTab, (tab) => {
+  if (tab === 'nodes') {
+    if (nodesRes.needsRefresh()) void loadNodes()
+    if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  } else if (tab === 'frpc') {
+    if (nodesRes.needsRefresh()) void loadNodes()
+    if (frpcRes.needsRefresh()) void loadFrpcAndFrps()
+  } else if (tab === 'enrollments') {
+    if (enrollmentsRes.needsRefresh()) void loadEnrollments()
+  } else if (tab === 'orphans') {
+    if (nodesScopeFailed.value || nodesRes.needsRefresh() || orphansRes.needsRefresh()) {
+      void refreshOrphansWithFreshNodes()
+    }
+  }
+})
+
 useRealtimeSubscription(['node.changed', 'instance.changed', 'revision.changed', 'node.event'], {
   onEvent: (ev) => {
     scheduleTopicRefresh(ev.topic)
@@ -1088,7 +1238,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  topicScheduler.dispose()
+  nodesRes.dispose()
+  frpcRes.dispose()
+  enrollmentsRes.dispose()
+  orphansRes.dispose()
+  selectedNodeChannel.dispose()
+  selectedFrpcChannel.dispose()
+  importDrawerRef.value?.clearSecrets()
   if (waitTicker !== null) {
     clearInterval(waitTicker)
     waitTicker = null
@@ -1109,7 +1266,7 @@ onUnmounted(() => {
           </template>
           刷新
         </NButton>
-        <NButton secondary @click="importDrawerOpen = true">
+        <NButton secondary @click="openImportDrawer">
           <template #icon>
             <NIcon :component="Upload" aria-hidden="true" />
           </template>
@@ -1151,17 +1308,32 @@ onUnmounted(() => {
     </NAlert>
 
     <NAlert
-      v-if="orphans.length > 0"
+      v-if="visibleOrphans.length > 0"
       type="warning"
-      :title="`发现 ${orphans.length} 个未记录的实例`"
+      :title="
+        orphansStale
+          ? `发现 ${visibleOrphans.length} 个未记录的实例（自上次检查后有变更，结果可能已过期）`
+          : `发现 ${visibleOrphans.length} 个未记录的实例`
+      "
     >
       <div class="next-banner">
         <span>
           节点上存在但面板数据库没有记录的 frp 实例（常见于恢复旧备份之后）。它们仍在运行且不会被自动删除。
         </span>
-        <NButton size="small" type="warning" @click="activeTab = 'orphans'">
-          查看并确认移除
-        </NButton>
+        <NSpace size="small">
+          <NButton
+            v-if="orphansStale"
+            size="small"
+            secondary
+            :loading="orphansLoading"
+            @click="refreshOrphansWithFreshNodes"
+          >
+            重新检查
+          </NButton>
+          <NButton size="small" type="warning" @click="activeTab = 'orphans'">
+            查看并确认移除
+          </NButton>
+        </NSpace>
       </div>
     </NAlert>
 
@@ -1202,7 +1374,7 @@ onUnmounted(() => {
           <NButton secondary @click="applyNodeFilters">筛选</NButton>
         </div>
 
-        <ErrorAlert :error="nodesError" retryable @retry="loadNodes" />
+        <ErrorAlert :error="nodesError" retryable @retry="reloadNodesAndOrphans()" />
 
         <ResponsiveTable
           :columns="nodeColumns"
@@ -1212,12 +1384,11 @@ onUnmounted(() => {
           :pagination="nodesPagination"
           :scroll-x="1000"
           @row-click="openNodeDetail"
-          @update:page="(p) => ((nodesPagination.page = p), void loadNodes().then(() => loadOrphans()))"
+          @update:page="(p) => ((nodesPagination.page = p), void reloadNodesAndOrphans())"
           @update:page-size="
             (s) => {
               nodesPagination.pageSize = s
-              nodesPagination.page = 1
-              void loadNodes().then(() => loadOrphans())
+              void reloadNodesAndOrphans(true)
             }
           "
         >
@@ -1509,22 +1680,41 @@ onUnmounted(() => {
       <NTabPane
         :id="getPanelId('orphans')"
         name="orphans"
-        :tab="orphans.length > 0 ? `未记录的实例 (${orphans.length})` : '未记录的实例'"
+        :tab="visibleOrphans.length > 0 ? `未记录的实例 (${visibleOrphans.length})` : '未记录的实例'"
         role="tabpanel"
         :aria-labelledby="getTabId('orphans')"
         :tab-props="getTabProps('orphans')"
       >
         <NAlert type="info" class="mb-alert">
           节点上存在但面板数据库没有记录的 frp 实例通常出现在恢复旧备份之后。它们会继续运行，需管理员确认后才会停止进程并删除本地文件。
-          <span v-if="orphanCheckedCount > 0">
+          <span v-if="!nodesScopeFailed && !nodesStale && orphanCheckedCount > 0">
             （当前检查范围：设备列表本页筛选结果共 {{ orphanCheckedCount }} 台设备。）
           </span>
         </NAlert>
 
-        <ErrorAlert :error="orphansError" retryable @retry="loadOrphans()" />
+        <NAlert
+          v-if="!nodesLoading && (nodesScopeFailed || nodesStale)"
+          type="error"
+          title="设备列表加载失败，无法判断"
+          class="mb-alert"
+        >
+          <div>{{ nodesError ? getErrorMessage(nodesError) : '当前页设备范围未就绪，请重试加载设备列表后再检查未记录的实例。' }}</div>
+          <div style="margin-top: 8px">
+            <NButton size="small" secondary @click="refreshOrphansWithFreshNodes">
+              重试加载设备列表
+            </NButton>
+          </div>
+        </NAlert>
+
+        <ErrorAlert
+          v-if="!nodesScopeFailed && !nodesStale"
+          :error="orphansError"
+          retryable
+          @retry="refreshOrphansWithFreshNodes"
+        />
 
         <NAlert
-          v-if="!orphansError && failedOrphanNodes.length > 0"
+          v-if="!nodesScopeFailed && !nodesStale && !orphansError && failedOrphanNodes.length > 0"
           type="warning"
           :title="`有 ${failedOrphanNodes.length} 台设备未能查询未记录的实例`"
           class="mb-alert"
@@ -1538,22 +1728,34 @@ onUnmounted(() => {
 
         <ResponsiveTable
           :columns="orphanColumns"
-          :data="orphans"
+          :data="visibleOrphans"
           :row-key="(r) => `${r.node_id}:${r.instance_id}`"
-          :loading="orphansLoading"
+          :loading="nodesLoading || orphansLoading"
           :scroll-x="820"
         >
           <template #empty>
             <EmptyState
               :title="
-                failedOrphanNodes.length > 0
-                  ? '已查询成功的节点暂无未记录的实例'
-                  : '暂无未记录的实例'
+                nodesLoading || orphansLoading
+                  ? '正在检查未记录的实例'
+                  : nodesScopeFailed || nodesStale
+                    ? '设备列表加载失败，无法判断'
+                    : orphansError
+                      ? '未记录的实例检查失败'
+                      : failedOrphanNodes.length > 0
+                        ? '已查询成功的节点暂无未记录的实例'
+                        : '暂无未记录的实例'
               "
               :description="
-                failedOrphanNodes.length > 0
-                  ? `另有 ${failedOrphanNodes.length} 台设备查询失败，请查看上方提示或重试。`
-                  : `当前检查范围（本页 ${orphanCheckedCount} 台设备）上上报的 frp 实例均已在面板中记录。`
+                nodesLoading || orphansLoading
+                  ? '正在获取当前页设备列表并查询节点上未记录的 frp 实例。'
+                  : nodesScopeFailed || nodesStale
+                    ? '当前未能加载本页设备列表，无法判断是否存在未记录的实例，请先重试加载设备列表。'
+                    : orphansError
+                      ? '设备查询未能成功返回，请点击上方重试按钮重新检查。'
+                      : failedOrphanNodes.length > 0
+                        ? `另有 ${failedOrphanNodes.length} 台设备查询失败，请查看上方提示或重试。`
+                        : `当前检查范围（本页 ${orphanCheckedCount} 台设备）上上报的 frp 实例均已在面板中记录。`
               "
             />
           </template>
@@ -1623,6 +1825,7 @@ onUnmounted(() => {
     </NTabs>
 
     <EnrollmentModal
+      v-if="enrollLoaded || enrollOpen"
       v-model:show="enrollOpen"
       :target-node="enrollTargetNode"
       :default-role="enrollDefaultRole"
@@ -1631,6 +1834,7 @@ onUnmounted(() => {
     />
 
     <FrpcFormModal
+      v-if="frpcFormLoaded || frpcFormOpen"
       v-model:show="frpcFormOpen"
       :editing="editingFrpc"
       :default-node-id="defaultFrpcNodeId"
@@ -1639,6 +1843,7 @@ onUnmounted(() => {
     />
 
     <DeviceDetailDrawer
+      v-if="nodeDetailLoaded || nodeDetailOpen"
       v-model:show="nodeDetailOpen"
       :node="selectedNode"
       :frpc-list="frpcList"
@@ -1652,6 +1857,7 @@ onUnmounted(() => {
     />
 
     <FrpcDetailDrawer
+      v-if="frpcDetailLoaded || frpcDetailOpen"
       v-model:show="frpcDetailOpen"
       :frpc="selectedFrpc"
       :node-name="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).name : ''"
@@ -1738,6 +1944,7 @@ onUnmounted(() => {
     />
 
     <ImportConfigDrawer
+      v-if="importDrawerLoaded || importDrawerOpen"
       ref="importDrawerRef"
       v-model:show="importDrawerOpen"
       default-entry="devices"

@@ -39,6 +39,7 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { ConfirmDialog, ErrorAlert } from '@/components'
 import { useViewport } from '@/composables/useViewport'
+import { registerImportStatusProvider } from '@/utils/draftGuard'
 import {
   ConfigImportRejectedError,
   confirmConfigImport,
@@ -56,6 +57,7 @@ import {
   type ImportNodeItem,
 } from './importApi'
 import {
+  areImportPreviewParamsConsistent,
   buildConfigImportRequest,
   buildPreviewFieldRows,
   canProceedFromStep1State,
@@ -66,6 +68,7 @@ import {
   countBlockingIssues,
   createEmptyImportDraft,
   createPreviewCoordinator,
+  decodeStrictUtf8Bytes,
   extractStep1ParseIssues,
   formatIncompleteNodesWarning,
   formatImportIssueMessage,
@@ -169,7 +172,6 @@ const previewCoordinator = createPreviewCoordinator<PreviewTaskParams, ConfigImp
     if (!canProceedAsyncSource(params)) {
       return
     }
-    previewPending.value = false
     previewRejectedIssues.value = []
     previewData.value = res
     draft.previewVersion = params.expectedVersion
@@ -186,8 +188,18 @@ const previewCoordinator = createPreviewCoordinator<PreviewTaskParams, ConfigImp
       draft.step >= 2 &&
       (!res.kind || extractStep1ParseIssues(res, []).length > 0)
     ) {
+      previewPending.value = false
       draft.step = 1
+      return
     }
+    // 识别出真实 kind 后，若当前实际提交参数（frps_id / public_host / bind_port 等）与刚才发出的预览不一致，
+    // 自动补发一次参数完全对齐的预览，确保预览告警与最终提交使用相同参数
+    const reconciledReq = buildConfigImportRequest(draft, res)
+    if (!areImportPreviewParamsConsistent(params.req, reconciledReq, res.kind)) {
+      void schedulePreview(true)
+      return
+    }
+    previewPending.value = false
   },
   onError: (err, _seq, params) => {
     if (!canProceedAsyncSource(params)) {
@@ -489,11 +501,17 @@ async function handleFileSelect(event: Event) {
 
   draft.fileReading = true
   try {
-    const text = await file.text()
+    const buffer = await file.arrayBuffer()
     if (!canProceedAsyncSource({ expectedVersion, expectedSessionId })) {
       return
     }
-    const check = validateImportConfigText(text, file.size)
+    const decoded = decodeStrictUtf8Bytes(buffer)
+    if (!decoded.ok) {
+      draft.fileReading = false
+      fileReadError.value = decoded.error
+      return
+    }
+    const check = validateImportConfigText(decoded.text, file.size)
     if (!check.ok) {
       draft.fileReading = false
       fileReadError.value = check.error
@@ -501,7 +519,7 @@ async function handleFileSelect(event: Event) {
     }
     draft.fileName = file.name
     draft.fileSizeBytes = file.size
-    draft.rawText = text
+    draft.rawText = decoded.text
     draft.fileReading = false
   } catch {
     if (!canProceedAsyncSource({ expectedVersion, expectedSessionId })) {
@@ -797,9 +815,42 @@ function clearSecrets() {
   uncertainNavTarget.value = null
 }
 
-function hasUncommitted(): boolean {
-  return props.show && hasUncommittedImportState(draft)
+function getLeaveGuardMessage(): string | null {
+  if (!props.show) return null
+  if (confirming.value) {
+    return '导入请求正在提交中，此时离开可能导致无法确认是否已创建。确定仍要离开当前页面吗？'
+  }
+  if (confirmUncertainLocked.value) {
+    return '本次导入结果尚待确认（可能已在面板创建），离开将清空当前配置并丢失核对现场，请先前往列表核对。确定要离开吗？'
+  }
+  if (hasUncommittedImportState(draft)) {
+    return '导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？'
+  }
+  return null
 }
+
+function hasUncommitted(): boolean {
+  return Boolean(getLeaveGuardMessage())
+}
+
+const discardDialogMeta = computed(() => {
+  if (confirmUncertainLocked.value) {
+    return {
+      title: '结果待确认：确定放弃并关闭吗？',
+      description:
+        '本次导入结果尚未确认，面板可能已创建实例。关闭后将立即清空当前配置原文与核对提示；建议先前往列表核对，确认没有创建后再关闭。',
+      confirmText: '确认放弃并清空',
+      cancelText: '返回核对',
+    }
+  }
+  return {
+    title: '确认放弃未提交的配置？',
+    description:
+      '关闭后将立即清空当前粘贴或读取的配置原文（包含口令与修改记录），确定要离开吗？',
+    confirmText: '放弃并清空',
+    cancelText: '继续编辑',
+  }
+})
 
 function handleDrawerUpdateShow(nextOpen: boolean) {
   if (nextOpen) {
@@ -885,14 +936,15 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 
 watch(
   () => props.show,
-  (open) => {
+  (open, prevOpen) => {
     if (open) {
       draft.entry = props.defaultEntry
       void loadPanelResources()
-    } else {
+    } else if (prevOpen) {
       clearSecrets()
     }
   },
+  { immediate: true },
 )
 
 watch(
@@ -907,7 +959,16 @@ watch(
   { immediate: true },
 )
 
+const unregisterImportStatus = registerImportStatusProvider(() => {
+  if (!props.show) return 'none'
+  if (confirming.value) return 'submitting'
+  if (confirmUncertainLocked.value) return 'uncertain'
+  if (hasUncommittedImportState(draft)) return 'draft'
+  return 'none'
+})
+
 onUnmounted(() => {
+  unregisterImportStatus()
   window.removeEventListener('beforeunload', handleBeforeUnload)
   clearSecrets()
 })
@@ -915,6 +976,7 @@ onUnmounted(() => {
 defineExpose({
   clearSecrets,
   hasUncommitted,
+  getLeaveGuardMessage,
 })
 </script>
 
@@ -1742,10 +1804,10 @@ defineExpose({
 
   <ConfirmDialog
     v-model:show="discardConfirmOpen"
-    title="确认放弃未提交的配置？"
-    description="关闭后将立即清空当前粘贴或读取的配置原文（包含口令与修改记录），确定要离开吗？"
-    confirm-text="放弃并清空"
-    cancel-text="继续编辑"
+    :title="discardDialogMeta.title"
+    :description="discardDialogMeta.description"
+    :confirm-text="discardDialogMeta.confirmText"
+    :cancel-text="discardDialogMeta.cancelText"
     danger
     @confirm="confirmDiscardAndClose"
   >
