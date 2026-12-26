@@ -9,10 +9,12 @@ cd "$(dirname "$0")/../../.."
 [[ $ZFRP_TEST_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || exit 2
 ref=${1:-HEAD}
 suite=${2:-auth}
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == backend ]] || { echo 'suite must be auth, enrollment, agents or backend' >&2; exit 2; }
+commit=$(git rev-parse "$ref^{commit}")
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == traffic || $suite == cross || $suite == security ]] || { echo 'suite must be auth, enrollment, agents, lifecycle, traffic, cross or security' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-git archive "$ref" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
+git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
 mkdir -p "$tmp/tests/e2e/phase1"
 cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ZFRP_TEST_PORT")
@@ -20,6 +22,6 @@ sshargs=(-i "$ZFRP_TEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTi
 tar_flags=()
 if tar --version | grep -q bsdtar; then tar_flags=(--no-xattrs --no-mac-metadata); fi
 COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -C "$tmp" -czf - . | ssh "${sshargs[@]}" "$ZFRP_TEST_USER@$ZFRP_TEST_HOST" \
-  "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'if [ -f \"\$d/.cleanup-ok\" ]; then rm -rf -- \"\$d\"; else echo \"Test directory retained for cleanup: \$d\" >&2; fi' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\" '$suite'"
+  "set -eu; root='$ZFRP_TEST_ROOT'; test -f \"\$root/.zfrp-test-root\"; test ! -L \"\$root/.build.lock\"; d=\$(mktemp -d \"\$root/zfrp-t1-e2e.XXXXXXXX\"); trap 'if [ -f \"\$d/.cleanup-ok\" ]; then rm -rf -- \"\$d\"; else echo \"Test directory retained for cleanup: \$d\" >&2; fi' EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/tests/e2e/phase1/server-run.sh\" \"\$root\" \"\$d\" '$suite' '$commit'"
 
 }

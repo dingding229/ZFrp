@@ -5,11 +5,14 @@ src=$2
 export E2E_SUITE=${3:-auth}
 cd "$src/tests/e2e/phase1"
 export COMPOSE_PROJECT_NAME="zfrp-t1-$(basename "$src" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | tail -c 16)"
-export E2E_IMAGE="$COMPOSE_PROJECT_NAME-panel:local"
+commit=$4
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
+export E2E_IMAGE="zfrp-t1:$commit"
+artifact="$root/zfrp-t1-artifacts-$commit"
 export E2E_SETUP_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
-builder="$COMPOSE_PROJECT_NAME-builder"
 D=(docker compose -f compose.yml)
 child=''
+watchdog=''
 run_bounded() {
   setsid timeout --signal=TERM --kill-after=10s "$@" &
   child=$!
@@ -33,6 +36,7 @@ trap interrupted HUP INT TERM
 cleanup() {
   local rc=$? failed=0
   trap - EXIT HUP INT TERM
+  if [[ -n $watchdog ]]; then kill "$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true; fi
   # Enumerate only this invocation's projects and recheck each object's label
   # immediately before removing by ID. Never invoke a global prune.
   local project kind id label
@@ -58,15 +62,6 @@ cleanup() {
       done
     done
   done
-  local image_owner
-  image_owner=$(timeout 10s docker image inspect --format '{{ index .Config.Labels "zfrp.e2e.owner" }}' "$E2E_IMAGE" 2>/dev/null || true)
-  if [[ -n $image_owner ]]; then
-    [[ $image_owner == "$COMPOSE_PROJECT_NAME" ]] && timeout 30s docker image rm "$E2E_IMAGE" >/dev/null || failed=1
-  elif timeout 10s docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then
-    echo 'FAIL: refusing unowned test image' >&2; failed=1
-  fi
-  if timeout 10s docker image inspect "$E2E_IMAGE" >/dev/null 2>&1; then echo "FAIL: test image remains" >&2; failed=1; fi
-  timeout 30s docker buildx rm "$builder" >/dev/null 2>&1 || true
   local stable=0 deadline=$((SECONDS + 90)) pass
   while ((SECONDS < deadline && stable < 5)); do
     pass=1
@@ -84,45 +79,32 @@ cleanup() {
     ((stable >= 5)) || sleep 2
   done
   if ((stable < 5)); then echo 'FAIL: project resource cleanup not confirmed' >&2; failed=1; fi
-  if timeout 10s docker buildx inspect "$builder" >/dev/null 2>&1; then echo 'FAIL: builder remains' >&2; failed=1; fi
   if ((failed == 0)); then touch "$src/.cleanup-ok"; else rc=1; fi
   exit "$rc"
 }
 trap cleanup EXIT
-# Match deploy/test: old root lock first, then shared host-wide lock.
-locks=/run/lock/zfrp-test
-mkdir -p -m 700 "$locks"
-[[ -d $locks && ! -L $locks && -O $locks && ! -L $locks/build.lock ]] || { echo 'unsafe host lock' >&2; exit 1; }
-exec 9>>"$root/.build.lock" 8>>"$locks/build.lock"
-wait_lock() {
-  local fd=$1 label=$2 deadline=$((SECONDS + 1800))
-  until flock -n "$fd"; do
-    if ((SECONDS >= deadline)); then echo "FAIL: $label lock wait exceeded 30 minutes" >&2; return 124; fi
-    echo "Waiting for $label build lock (up to 30 minutes)..."
-    sleep 60 & child=$!
-    wait "$child" || true
-    child=''
-  done
-}
-wait_lock 9 root
-wait_lock 8 host
-if [[ $E2E_SUITE == backend ]]; then
-  # A timeout kills the Docker client, not necessarily its container. Label the
-  # isolated test container so the EXIT cleanup removes it even on timeout.
-  run_bounded 1800s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
-    --cpus 2 --memory 3g --memory-swap 3g \
-    -v "$src:/src" -v zfrp-gocache:/cache -w /src/backend \
-    -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -e CGO_ENABLED=0 \
-    golang:1.27-alpine sh -euc '
-      d=$(mktemp -d); trap "rm -rf -- $d" EXIT
-      go build -o "$d/zfrp" ./cmd/zfrp
-      ZFRP_E2E_BINARY="$d/zfrp" go test -count=1 -v ./...
-    '
+# Serialize all T1 suites without holding either shared build lock.
+[[ ! -L $root/.zfrp-t1-suite.lock ]] || exit 1
+exec 7>>"$root/.zfrp-t1-suite.lock"
+flock -w 10800 7 || { echo 'T1 suite lock timed out' >&2; exit 124; }
+until (( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) >= 2621440 )); do
+  echo 'Waiting for 2.5 GiB available memory...'
+  sleep 30 & child=$!; wait "$child" || true; child=''
+done
+( sleep 1800; echo "FAIL: suite timed out" >&2; kill -TERM $$ ) &
+watchdog=$!
+[[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
+[[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t1.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
+if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security ]]; then
+  # The test process runs inside one named, label-checked, resource-limited
+  # container; a timeout cannot leave children running on the host.
+  run_bounded 1500s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g \
+    -v "$src:/src:ro" -v "$artifact:/artifacts:ro" -v zfrp-gocache:/cache \
+    -e GOCACHE=/cache/build -e ZFRP_E2E_BINARY=/artifacts/zfrp \
+    -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-run_bounded 60s docker buildx create --name "$builder" --driver docker-container \
-  --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
-run_bounded 900s docker buildx build --builder "$builder" --load --label "zfrp.e2e.owner=$COMPOSE_PROJECT_NAME" -t "$E2E_IMAGE" -f "$src/deploy/Dockerfile" "$src"
 if [[ $E2E_SUITE == agents ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
