@@ -121,7 +121,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets ]]; then A+=(-f traffic.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
   # Generated exclusively by the probe and restricted to alphanumeric codes.
@@ -132,6 +132,7 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
   if [[ $E2E_SUITE == secrets ]]; then
+    run_bounded 360s "${A[@]}" run --rm probe python -u /tests/provision_secret.py
     run_bounded 30s "${A[@]}" logs --no-color panel frpc1 > "$E2E_WORK/container.log"
     run_bounded 120s "${A[@]}" run --rm probe python -u /tests/secrets_scan.py
     exit 0

@@ -7,6 +7,7 @@ from auth import expect, client
 c = login()
 identity = json.loads(Path('/agent-frpc1/identity.json').read_text())
 values = {b'Initial-password-34!', identity['secret'].encode()}
+values.update(line.encode() for line in Path('/work/known-secrets').read_text().splitlines())
 for line in Path('/work/codes.env').read_text().splitlines():
     values.add(line.partition('=')[2].encode())
 for handler in c.handlers:
