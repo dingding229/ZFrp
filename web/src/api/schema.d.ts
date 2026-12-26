@@ -2139,7 +2139,7 @@ export interface components {
              */
             last_success_at: string | null;
             /**
-             * @description 最近的目录刷新错误；上游无错误时，checksum_changed 提示有校验值变化的隔离版本。
+             * @description 最近的目录刷新错误优先显示；没有刷新错误时，checksum_changed 表示存在校验值变化的隔离版本。两者并存时，隔离版本仍显示 support=blocked。
              * @enum {string|null}
              */
             error_reason: "rate_limited" | "unavailable" | "invalid_response" | "partial_refresh" | "checksum_changed" | null;

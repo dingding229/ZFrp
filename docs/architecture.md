@@ -44,7 +44,7 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 | `stats` | 流量累计与查询 | `traffic_streams` `traffic_cursors` `traffic_hourly` `traffic_daily` |
 | `alert` | 告警规则、渠道、发送 | `alert_*` |
 | `backup` | 备份、定时、恢复 | `backups` `backup_schedule` |
-| `release` | frp 官方版本、校验值、版本切换任务 | `frp_releases` `frp_release_assets` `upgrade_jobs` `upgrade_job_items` |
+| `release` | frp 官方版本、校验值、版本切换任务 | `frp_releases` `frp_release_assets` `frp_release_refresh` `frp_release_issues` `upgrade_jobs` `upgrade_job_items` `upgrade_item_runs` |
 | `overview` | 总览汇总，只读 | 无 |
 | `realtime` | 把进程内事件转发给浏览器 | 无 |
 | `agent` | 节点程序；`agent/protocol` 为双方共用的消息类型 | 无（使用本地文件） |
