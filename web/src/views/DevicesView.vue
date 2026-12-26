@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
 } from 'lucide-vue-next'
 import {
   NAlert,
@@ -25,7 +26,7 @@ import {
   type SelectOption,
 } from 'naive-ui'
 import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, getErrorMessage, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
 import {
@@ -42,6 +43,7 @@ import DeviceDetailDrawer from './devices/DeviceDetailDrawer.vue'
 import EnrollmentModal from './devices/EnrollmentModal.vue'
 import FrpcDetailDrawer from './devices/FrpcDetailDrawer.vue'
 import FrpcFormModal from './devices/FrpcFormModal.vue'
+import ImportConfigDrawer from './import/ImportConfigDrawer.vue'
 import {
   formatDeletingWait,
   formatOrphanRemoveError,
@@ -60,6 +62,19 @@ type OrphanRow = Schemas['OrphanInstance'] & {
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+
+const importDrawerOpen = ref(false)
+const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawer> | null>(null)
+
+onBeforeRouteLeave(() => {
+  if (
+    importDrawerRef.value?.hasUncommitted() &&
+    !window.confirm('导入抽屉中有未提交的配置原文，离开页面将立即清空内容。确定离开吗？')
+  ) {
+    return false
+  }
+  importDrawerRef.value?.clearSecrets()
+})
 
 const DEVICE_TAB_NAMES = ['nodes', 'frpc', 'enrollments', 'orphans'] as const
 const activeTab = ref<string>('nodes')
@@ -1094,6 +1109,12 @@ onUnmounted(() => {
           </template>
           刷新
         </NButton>
+        <NButton secondary @click="importDrawerOpen = true">
+          <template #icon>
+            <NIcon :component="Upload" aria-hidden="true" />
+          </template>
+          导入现有配置
+        </NButton>
         <NButton secondary @click="openConnectFrps()">
           <template #icon>
             <NIcon :component="Link2" aria-hidden="true" />
@@ -1714,6 +1735,13 @@ onUnmounted(() => {
       :error="deleteOrphanError"
       @update:show="(v) => !v && (deleteOrphanTarget = null)"
       @confirm="confirmDeleteOrphan"
+    />
+
+    <ImportConfigDrawer
+      ref="importDrawerRef"
+      v-model:show="importDrawerOpen"
+      default-entry="devices"
+      @imported="loadAll"
     />
   </div>
 </template>
