@@ -835,7 +835,7 @@ export interface paths {
         put?: never;
         /**
          * 批量启用、停用或删除
-         * @description 逐条处理，部分失败时其余仍生效。
+         * @description 逐条处理，部分失败时其余仍生效。批量启用或停用时，所属 frpc 正在删除的条目以 `deleting` 记入 `failed`；不影响批量删除。
          */
         post: operations["batchTunnels"];
         delete?: never;
@@ -3776,7 +3776,7 @@ export interface operations {
                     "application/json": components["schemas"]["Tunnel"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`domain_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3911,6 +3911,7 @@ export interface operations {
              *     - `lb_group_mismatch`：组名未变，但会使同组隧道的共享字段不一致；`error.fields` 的 `field` 为同组隧道 ID，确认后可用 `apply_to_group` 重试。
              *       仅当没有其他冲突时使用；同时还有组外冲突时，错误码为 `port_conflict` 或 `domain_conflict`，`error.fields` 仍列出全部冲突
              *     - `stale_object`：隧道在读取之后已被修改，需重新加载
+             *     - `deleting`：修改涉及的 frpc 正在删除（包括整组修改影响的组员），仅修改启停状态也会被拒绝
              */
             409: {
                 headers: {
@@ -3971,7 +3972,7 @@ export interface operations {
                     "application/json": components["schemas"]["Visitor"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4051,7 +4052,7 @@ export interface operations {
                     "application/json": components["schemas"]["Visitor"];
                 };
             };
-            /** @description 冲突（`port_conflict`、`name_conflict`） */
+            /** @description 冲突（`port_conflict`、`name_conflict`），或所属 frpc 正在删除（`deleting`） */
             409: {
                 headers: {
                     [name: string]: unknown;
