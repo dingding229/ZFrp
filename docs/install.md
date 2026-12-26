@@ -1,0 +1,150 @@
+# 安装、升级与卸载
+
+ZFrp 有两部分：**面板**管理配置；**设备程序（agent）**运行 frps 或 frpc。面板建议在一台长期运行的 Linux 主机上安装。面板镜像支持 Linux amd64/arm64，安装脚本可下载 Linux amd64、arm64、ARMv6/v7 的 agent。ARMv6/v7 只提供单文件 agent，不提供 ARM 32 位面板镜像。
+
+**项目尚未正式发布，也没有已发布镜像。** 以下 `zfrp:local`、`zfrp:new` 均为本地镜像标签示例，不是可从镜像仓库拉取的地址。正式发布前，不要把面板直接以 HTTP 暴露到公网；即使使用 HTTPS，也建议限制面板的访问范围。
+
+## 安装面板
+
+1. 在 Linux 主机上准备 Docker（建议 28 或更新，避免旧版环回端口发布行为）和当前 Docker Compose v2。克隆源码，使用 `deploy/` 作为面板的工作目录。这个目录不需要已有配置或数据，但不能只复制 `compose.yaml`：构建需要上一级的完整源码。
+2. 在 `deploy/` 目录运行：
+
+   ```sh
+   cp .env.example .env
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs --tail 50 panel
+   ```
+
+3. 面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开。如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填日志中的初始化码，创建管理员账号并妥善保存密码。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并把 `.env` 权限收紧；初始化后可删掉该行。
+
+不要使用 `sudo` 直接修改数据库。面板默认以 UID/GID `10001:10001` 运行，Docker 会从镜像为新命名卷初始化权限。数据卷中的 `zfrp.db`（数据库）、`secret.key`（主密钥）和 `backups/` 都很重要。使用空绑定目录代替命名卷时，请先将目录设为 `10001:10001` 所有、权限 `0700`，不要用 `chmod 777`。
+
+## 通过 HTTPS 远程访问
+
+以下以**反向代理装在同一宿主机、面板在 Compose 内**为例。请用实际域名和证书替换 `panel.example.com` 等示例；用独立的面板域名，不要与 frp 隧道共用主机名。
+
+保持 `ZFRP_BIND=127.0.0.1:8080`。先用下面的命令取得面板可见的代理来源地址：
+
+```sh
+docker network inspect zfrp_default --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}'
+```
+
+在 `.env` 中设置，将占位值替换为命令输出的**实际** IPv4 网关地址，不要保留尖括号：
+
+```dotenv
+ZFRP_PUBLIC_URL=https://panel.example.com
+ZFRP_TRUSTED_PROXIES=<实际的网桥网关 IPv4>/32
+```
+
+若使用 IPv6，填 `<实际 IPv6>/128`；多个地址用逗号分隔。改了 Compose 项目名，查询时用实际网络名。重建网络后应重新查询。若代理本身也在容器里，给它与面板配置专用共享网络，代理上游改用 `panel:8080`，并信任代理在该网络中的固定地址，不能填代理容器自身的环回地址。不要信任 `0.0.0.0/0`、`::/0` 或有不可信容器的共享网段。
+
+**Nginx 方案**：将 `map` 放在 `http` 层，`server` 中填写自己的证书路径。示例代理是公网流量进入面板的第一跳，因此直接覆盖客户端提供的转发头。
+
+```nginx
+map $http_upgrade $zfrp_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name panel.example.com;
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+    client_max_body_size 1g;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $zfrp_connection;
+        proxy_read_timeout 120s;
+        proxy_request_buffering off;
+    }
+}
+```
+
+**Caddy 方案**：在 Caddyfile 中配置。Caddy 的 `reverse_proxy` 自动处理 WebSocket 以及 `X-Forwarded-For`、`X-Forwarded-Proto`；不用再手工添加 Upgrade 请求头。若 Caddy 前还有一层代理，另按 Caddy 的可信代理设置精确指定来源，不要信任任意传入的转发头。
+
+```caddyfile
+panel.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+代理不要删除 `Origin`、`Sec-Fetch-Site`、`Cookie` 或 `Authorization`，也不要只代理首页。浏览器的 `/api/v1/ws` 和设备的 `/api/v1/agent/ws` 都需要 WebSocket。改完 `.env` 后执行 `docker compose up -d --no-build`，再通过 HTTPS 登录。
+
+## 接入设备
+
+在面板的设备页面生成一次性注册码，区分新设备和已经存在的设备重新接入。注册码短时有效，用过即失效，请勿贴到公开记录里。**同一设备选下面一种方式，不要同时运行两份 agent。**
+
+### 方式一：Linux 安装脚本（推荐）
+
+在设备上复制并运行面板给的安装命令，按提示输入注册码。需要 `sh`、`curl`（或下载二进制时使用 GNU wget）和 `sha256sum`。自动化可先下载脚本，再用权限 `0600` 的私有文件传入注册码：
+
+```sh
+curl --proto '=https' --proto-redir '=https' -fsSL https://panel.example.com/api/v1/agent/install.sh -o install.sh
+sudo sh install.sh --panel https://panel.example.com --enroll --code-file /path/to/private-enrollment-code
+```
+
+确认设备在面板显示在线后，删除私有注册码文件。systemd 会在安装后启动 agent，服务非 root 运行，仅授予监听低位端口所需的能力。使用 `systemctl status zfrp-agent` 和 `journalctl -u zfrp-agent` 排查问题。没有 systemd 的系统按脚本输出手动运行，并在接入成功后从 `/etc/zfrp-agent/agent.env` 中删除注册码；不要让其他人读取该文件。
+
+### 方式二：Docker Compose
+
+在设备上从对应源码执行 `docker build -f deploy/Dockerfile -t zfrp:local .`（或从自己可信的构建主机传入同架构镜像）。然后在一个空目录放置 `deploy/compose.agent.yaml`，或使用面板提供的 Compose 示例。创建私有 `.env` 文件，写入自己的面板地址和注册码：
+
+```dotenv
+ZFRP_IMAGE=zfrp:local
+ZFRP_PANEL_URL=https://panel.example.com
+ZFRP_ENROLL_CODE=<一次性注册码>
+```
+
+```sh
+docker compose -f compose.agent.yaml up -d --pull never
+```
+
+面板显示在线后，从 `.env` 删除注册码，并加 `--force-recreate` 再执行一次上面的 `up`，从容器配置中去掉注册码。不要删除 `agent` 命名卷。容器健康检查只确认本地已有凭证，**设备是否在线以面板为准**。
+
+agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。Compose 默认去掉全部 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先备份并停机，保留卷，把其文件的所有者迁移到 `10001:10001`，再启动新版；若自定义挂载目录也同样设置权限。
+
+## 升级和回退
+
+1. **面板升级前**：在「备份恢复」创建手动加密备份，下载到主机以外，独立保存口令。还应停机完整备份原数据卷、保存 `.env` 和可启动的旧镜像。为了保留旧镜像，用新标签构建新版（例如在 `.env` 将 `ZFRP_IMAGE` 改为 `zfrp:new`），再运行 `docker compose up -d --build`。不要改项目名或换数据卷。
+2. 新版启动时若需要迁移已有数据库，会先自动生成 `pre_migration` 备份；备份失败则不会继续迁移。该备份用同一主密钥保护，只适合原部署，不代替可移机的手动备份。升级后查看 `docker compose logs panel`、`docker compose ps`，确认能登录、设备在线并检查备份列表。
+3. **回退面板**：旧镜像遇到它不认识的数据库迁移会拒绝启动；不要删迁移记录或仅替换数据库而忽略密钥。先停新版，保留当前完整数据卷用于排查，将升级前完整卷恢复到单独的卷，再用旧镜像与原配置挂载该卷启动。回退会丢失升级后新增的数据；新接入或换过凭证的设备可能要重新接入。
+4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式重新构建或换镜像标签后重建容器，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
+
+## 备份、恢复与忘记密码
+
+- 正常备份用面板的「备份恢复」，把可移机的归档和口令分开保管并定期试恢复。若复制原始数据卷文件，请先用 `docker compose stop panel` 让 SQLite 停止写入，再完整复制数据卷（包含主密钥）；不要只复制一个正在写入的数据库文件。
+- 面板仍可登录时可在「备份恢复」上传、预览、确认恢复。恢复会退回备份时的账号密码和两步验证设置；检查恢复点之后接入的设备及配置。
+- **离线恢复**：先停面板；用能读取该备份版本的镜像。下例的归档须可由容器内的 UID `10001` 读取，口令文件只留在宿主机并设为 `0600`；改为自己的绝对路径。
+
+  ```sh
+  docker compose stop panel
+  docker compose run --rm --no-deps -T \
+    -v /path/to/restore-input:/restore:ro panel \
+    restore-offline /restore/backup.zfrpbak < /path/to/private-passphrase.txt
+  docker compose up -d --no-build
+  ```
+
+  若使用本机自动备份，原主密钥必须存在，将归档路径换成 `/data/backups/<文件名>`，将输入重定向改为 `< /dev/null`。如果要回退旧镜像，优先用升级前完整卷恢复，而不是让旧镜像打开新数据库。
+- 忘了两步验证器但还记得密码：登录时使用一条未使用的恢复码（它不能重置密码）。忘了管理员密码：初始化码不能重置已初始化的账号，目前也没有独立的密码重置命令。可离线恢复到仍知道旧密码且可解密的备份。如果没有这样的备份，先保留完整旧卷，使用**新卷**重新初始化；原配置不会自动迁移，设备需要重新接入。不要手工改 SQLite 密码字段。
+
+## 卸载
+
+- 面板：`docker compose down` 保留数据，重新 `up` 可以恢复。只有确认已备份且不再需要数据时，才用 `docker compose down -v` 删除本项目数据卷。
+- Compose agent：`docker compose -f compose.agent.yaml down` 保留凭证和配置；只有确定不再需要时才加 `-v`。
+- 脚本安装的 agent：用可信来源下载的 `install.sh` 执行 `sudo sh install.sh --uninstall`，默认保留凭证与配置；`sudo sh install.sh --uninstall --purge` 也删除设备数据。永久下线时按面板提示先处理关联实例，并撤销不再使用的凭证。
+
+## 常见问题
+
+- **面板只在本机可见？** 这是默认行为。请用上面的 HTTPS 代理，或从可信网络用 SSH 本地转发；不要将面板端口改绑到公网。
+- **页面可打开但设备不在线？** 检查设备是否能访问面板的 HTTPS 地址、证书是否可信、代理是否放行 `/api/v1/agent/ws`，以及注册码是否已过期。不要为了绕过证书错误而关闭校验。
+- **安装提示下载失败、跳转或校验不符？** 使用面板最终的 HTTPS 地址（不要经过登录跳转），再检查代理和下载完整性；不要跳过 SHA-256 校验。
+- **安装提示端口占用或权限不足？** 核对宿主机已有监听、容器是否使用 host 网络，以及 frps 是否试图使用低位端口。更换端口或使用 systemd 安装。
+- **启动后一直不健康？** 先看相应服务日志，再检查数据卷权限、磁盘空间、反向代理地址与可信来源设置。不确定数据是否还要用时，不要删除数据卷。
