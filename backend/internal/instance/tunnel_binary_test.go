@@ -30,8 +30,8 @@ import (
 
 // In the isolated Linux test container, build the release entry point:
 // go build -o /tmp/zfrp-s2 ./cmd/zfrp
-// ZFRP_E2E_BINARY=/tmp/zfrp-s2 go test -count=1 -run '^TestE2ES2Tunnels$' ./internal/instance
-func TestE2ES2Tunnels(t *testing.T) {
+// ZFRP_E2E_BINARY=/tmp/zfrp-s2 go test -count=1 -run '^TestE2ES2TunnelBinaries$' ./internal/instance
+func TestE2ES2TunnelBinaries(t *testing.T) {
 	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
 		t.Skip("设置 ZFRP_E2E_BINARY 运行隧道流量测试")
