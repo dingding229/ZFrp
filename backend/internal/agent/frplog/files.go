@@ -1,6 +1,7 @@
 package frplog
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxFiles = 128
@@ -19,6 +21,7 @@ const anchorBytes = 4096
 const indexName = ".zfrp-log-generations.json"
 
 var errSnapshotChanged = errors.New("log files changed during snapshot")
+var errInvalidIndex = errors.New("invalid log generation index")
 
 type generation struct {
 	Key     string
@@ -46,7 +49,9 @@ type snapshot struct {
 
 func (s snapshot) close() {
 	for _, f := range s.files {
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
 	}
 }
 
@@ -63,9 +68,32 @@ func readIndex(dir string) (index, error) {
 	err = json.NewDecoder(io.LimitReader(f, 128<<10)).Decode(&idx)
 	b, e := hex.DecodeString(idx.Epoch)
 	if err == nil && (e != nil || len(b) != 12 || idx.Next == 0 || len(idx.Files) > maxFiles) {
-		err = errors.New("invalid log generation index")
+		err = errInvalidIndex
 	}
-	return idx, err
+	if err == nil {
+		known := make(map[uint64]bool, len(idx.Files))
+		for _, g := range idx.Files {
+			if g.Key == "" || g.Number == 0 || g.Number >= idx.Next || g.Length < 0 || known[g.Number] {
+				err = errInvalidIndex
+				break
+			}
+			known[g.Number] = true
+		}
+	}
+	if err != nil {
+		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			var syntax *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &typeErr) && !errors.Is(err, errInvalidIndex) {
+				return idx, err
+			}
+		}
+		if e := recoverIndex(dir); e != nil {
+			return idx, e
+		}
+		return index{Epoch: randomEpoch(), Next: 1}, nil
+	}
+	return idx, nil
 }
 func saveIndex(dir string, idx index) error {
 	f, err := os.CreateTemp(dir, ".zfrp-log-index-*")
@@ -113,23 +141,15 @@ func matches(f *file, g generation) bool {
 	return err == nil && sum == g.Anchor
 }
 
-// rotated names include frp day-suffixed logs and common rename/copy-truncate
-// conventions. Only regular, uncompressed files in the resolved log directory
-// are considered. A custom (already chronologically sorted) list is injectable.
-func rotationName(base, name string) bool {
-	if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".zip") {
-		return false
-	}
-	if tail, ok := strings.CutPrefix(name, base+"."); ok && len(tail) > 0 && tail[0] >= 48 && tail[0] <= 57 {
-		return true
-	}
+// golib's RotateFileWriter renames frp.log to frp.YYYYMMDD-HHMMSS.log.
+func rotationTime(base, name string) (time.Time, error) {
 	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	if !strings.HasSuffix(name, ext) {
-		return false
+	tail, ok := strings.CutPrefix(name, strings.TrimSuffix(base, ext)+".")
+	stamp, suffix := strings.CutSuffix(tail, ext)
+	if !ok || !suffix || len(stamp) != len("20060102-150405") {
+		return time.Time{}, errSnapshotChanged
 	}
-	tail, ok := strings.CutPrefix(strings.TrimSuffix(name, ext), stem+"-")
-	return ok && len(tail) > 0 && tail[0] >= 48 && tail[0] <= 57
+	return time.Parse("20060102-150405", stamp)
 }
 
 type named struct {
@@ -137,7 +157,7 @@ type named struct {
 	info os.FileInfo
 }
 
-func names(src Source) ([]named, error) {
+func names(ctx context.Context, src Source) ([]named, error) {
 	dir, base := filepath.Dir(src.Path), filepath.Base(src.Path)
 	var out []named
 	if src.Rotated != nil {
@@ -173,9 +193,12 @@ func names(src Source) ([]named, error) {
 		}
 		defer d.Close()
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			entries, err := d.ReadDir(128)
 			for _, e := range entries {
-				if !rotationName(base, e.Name()) || !e.Type().IsRegular() {
+				if _, invalid := rotationTime(base, e.Name()); invalid != nil || !e.Type().IsRegular() {
 					continue
 				}
 				info, err := e.Info()
@@ -198,19 +221,9 @@ func names(src Source) ([]named, error) {
 			}
 		}
 		sort.Slice(out, func(i, j int) bool {
-			a, b := out[i], out[j]
-			if !a.info.ModTime().Equal(b.info.ModTime()) {
-				return a.info.ModTime().Before(b.info.ModTime())
-			}
-			ai, ae := strconv.Atoi(strings.TrimPrefix(a.name, base+"."))
-			bi, be := strconv.Atoi(strings.TrimPrefix(b.name, base+"."))
-			if ae == nil || be == nil {
-				if ae != be {
-					return ae == nil
-				}
-				return ai > bi
-			}
-			return a.name < b.name
+			a, _ := rotationTime(base, out[i].name)
+			b, _ := rotationTime(base, out[j].name)
+			return a.Before(b)
 		})
 	}
 	if len(out) >= maxFiles {
@@ -225,19 +238,22 @@ func names(src Source) ([]named, error) {
 	return out, nil
 }
 
-func scanFiles(src Source, idx *index) (s snapshot, changed bool, err error) {
+func scanFiles(ctx context.Context, src Source, idx *index) (s snapshot, changed bool, err error) {
 	s.epoch = idx.Epoch
 	defer func() {
 		if err != nil {
 			s.close()
 		}
 	}()
-	entries, err := names(src)
+	entries, err := names(ctx, src)
 	if err != nil {
 		return s, false, err
 	}
 	dir := filepath.Dir(src.Path)
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return s, false, err
+		}
 		handle, openErr := os.Open(filepath.Join(dir, e.name))
 		if errors.Is(openErr, os.ErrNotExist) {
 			return s, false, errSnapshotChanged
@@ -274,7 +290,29 @@ func scanFiles(src Source, idx *index) (s snapshot, changed bool, err error) {
 	keys := make(map[string]bool)
 	activeRotated := false
 	for _, f := range s.files {
-		if g, ok := old[f.Key]; ok && matches(f, g) {
+		g, ok := old[f.Key]
+		if !ok {
+			// Migrate older device-qualified xattr keys; the xattr is unique.
+			if _, tag, tagged := strings.Cut(f.Key, "tag:"); tagged {
+				for _, candidate := range idx.Files {
+					if strings.HasSuffix(candidate.Key, ":"+tag) {
+						g, ok = candidate, true
+						break
+					}
+				}
+			} else {
+				// Without a persistent tag, tolerate changed device numbers when
+				// an unclaimed inode and its nonempty content anchor both agree.
+				_, inode, _ := strings.Cut(f.Key, ":")
+				for _, candidate := range idx.Files {
+					if _, oldInode, found := strings.Cut(candidate.Key, ":"); inode != "" && found && oldInode == inode && candidate.Length > 0 {
+						g, ok = candidate, true
+						break
+					}
+				}
+			}
+		}
+		if ok && matches(f, g) {
 			f.Number = g.Number
 			if g.Number == active.Number {
 				activeRotated = true
@@ -339,7 +377,6 @@ func scanFiles(src Source, idx *index) (s snapshot, changed bool, err error) {
 		}
 		kept = append(kept, f)
 	}
-	sort.Slice(kept, func(i, j int) bool { return kept[i].Number < kept[j].Number })
 	next := make([]generation, len(kept))
 	for i, f := range kept {
 		next[i] = f.generation
@@ -347,7 +384,7 @@ func scanFiles(src Source, idx *index) (s snapshot, changed bool, err error) {
 	changed = len(next) != len(idx.Files)
 	if !changed {
 		for i, g := range next {
-			if g != idx.Files[i] {
+			if old := idx.Files[i]; g.Key != old.Key || g.Number != old.Number || g.Current != old.Current || old.Length == 0 && g.Length > 0 {
 				changed = true
 				break
 			}

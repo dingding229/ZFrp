@@ -24,7 +24,7 @@ func fileKey(f *os.File, info os.FileInfo) (string, error) {
 		}
 	}
 	if tag := birthTag(f); tag != "" {
-		return fmt.Sprintf("%x:%x:%s", s.Dev, s.Ino, tag), nil
+		return "tag:" + tag, nil
 	}
 	return fmt.Sprintf("%x:%x", s.Dev, s.Ino), nil
 }

@@ -4,20 +4,18 @@ package frplog
 import (
 	"bufio"
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 )
@@ -41,19 +39,22 @@ type Source struct {
 	Rotated func() ([]string, error)
 }
 type Resolver func(ctx context.Context, instanceID string) (Source, error)
-type Sender func(context.Context, protocol.LogChunk) error
+
+// Sender must use the session that received the subscription command.
+type Sender func(context.Context, protocol.Type, any) error
 
 type Service struct {
-	resolve Resolver
-	poll    time.Duration
-	files   sync.Mutex // serializes generation metadata writes, not line scans
-	mu      sync.Mutex
-	subs    map[string]*live
-	slots   chan struct{}
+	resolve          Resolver
+	poll             time.Duration
+	readFailureLimit time.Duration
+	files            sync.Map // resolved directory -> *fileState; unrelated instances never wait
+	mu               sync.Mutex
+	subs             map[string]*live
+	slots            chan struct{}
 }
 
 func New(resolve Resolver) *Service {
-	return &Service{resolve: resolve, poll: defaultPoll, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
+	return &Service{resolve: resolve, poll: defaultPoll, readFailureLimit: 30 * time.Second, subs: make(map[string]*live), slots: make(chan struct{}, maxSubscriptions)}
 }
 func randomEpoch() string { var b [12]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func invalid() *protocol.Error {
@@ -79,63 +80,147 @@ func (s *Service) source(ctx context.Context, id string) (Source, error) {
 	}
 	return src, nil
 }
-func (s *Service) snapshot(src Source) (snapshot, error) {
-	s.files.Lock()
-	defer s.files.Unlock()
+
+type fileState struct {
+	gate chan struct{}
+	idx  index
+	disk os.FileInfo
+}
+
+func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (snapshot, error) {
 	dir := filepath.Dir(src.Path)
-	// A known instance may not yet have a log directory. Never create it:
-	// the supervisor owns its lifecycle, including concurrent removal.
+	v, _ := s.files.LoadOrStore(dir, &fileState{gate: make(chan struct{}, 1)})
+	state := v.(*fileState)
+	select {
+	case state.gate <- struct{}{}:
+		defer func() { <-state.gate }()
+	case <-ctx.Done():
+		return snapshot{}, ctx.Err()
+	}
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		state.idx = index{}
+		state.disk = nil
 		return snapshot{}, nil
 	} else if err != nil {
 		return snapshot{}, err
 	}
-	var idx index
-	var out snapshot
-	var changed bool
-	var err error
+	disk, err := activeInfo(filepath.Join(dir, indexName))
+	if err != nil {
+		return snapshot{}, err
+	}
+	if disk == nil || state.disk == nil || !os.SameFile(disk, state.disk) || disk.Size() != state.disk.Size() || !disk.ModTime().Equal(state.disk.ModTime()) {
+		state.idx = index{}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		idx, err = readIndex(dir)
+		if err := ctx.Err(); err != nil {
+			return snapshot{}, err
+		}
+		idx := state.idx
+		fresh := idx.Epoch == ""
+		if fresh {
+			var err error
+			idx, err = readIndex(dir)
+			if err != nil {
+				return snapshot{}, err
+			}
+		}
+		before, err := activeInfo(src.Path)
 		if err != nil {
 			return snapshot{}, err
 		}
-		before, e := activeInfo(src.Path)
-		if e != nil {
-			return snapshot{}, e
+		// Stable active inode: do not reopen the entire rotation catalog on a tail poll.
+		if !fresh && src.Rotated == nil && len(liveFile) > 0 && liveFile[0] != nil && before != nil && before.Mode().IsRegular() {
+			old := liveFile[0]
+			for j, g := range idx.Files {
+				if !g.Current || g.Number != old.Number || g.Key != old.Key {
+					continue
+				}
+				f, e := os.Open(src.Path)
+				if errors.Is(e, os.ErrNotExist) {
+					break
+				}
+				if e != nil {
+					return snapshot{}, e
+				}
+				info, e := f.Stat()
+				if e != nil {
+					f.Close()
+					return snapshot{}, e
+				}
+				prior, e := old.Stat()
+				if e != nil {
+					f.Close()
+					return snapshot{}, e
+				}
+				active := &file{File: f, generation: g, size: info.Size(), current: true}
+				if !os.SameFile(info, before) || !os.SameFile(info, prior) || !matches(active, g) {
+					f.Close()
+					break
+				}
+				if active.size != g.Length {
+					active.Length = active.size
+					active.Anchor, e = fingerprint(active, active.size)
+					if e != nil {
+						f.Close()
+						if errors.Is(e, io.EOF) {
+							break
+						}
+						return snapshot{}, e
+					}
+					if g.Length == 0 {
+						copyIdx := idx
+						copyIdx.Files = append([]generation(nil), idx.Files...)
+						copyIdx.Files[j] = active.generation
+						if e = saveIndex(dir, copyIdx); e != nil {
+							f.Close()
+							return snapshot{}, e
+						}
+					}
+					if g.Length == 0 {
+						state.disk, _ = activeInfo(filepath.Join(dir, indexName))
+					}
+					state.idx.Files[j] = active.generation
+				}
+				return snapshot{epoch: idx.Epoch, files: []*file{active}}, nil
+			}
 		}
-		out, changed, err = scanFiles(src, &idx)
+		out, changed, err := scanFiles(ctx, src, &idx)
 		if errors.Is(err, errSnapshotChanged) {
 			continue
 		}
 		if err != nil {
 			return snapshot{}, err
 		}
-		after, e := activeInfo(src.Path)
-		if e != nil {
-			out.close()
-			return snapshot{}, e
-		}
-		if before == nil && after == nil || before != nil && after != nil && os.SameFile(before, after) {
-			break
-		}
-		out.close()
-		err = errSnapshotChanged
-	}
-	if err != nil {
-		return snapshot{}, err
-	}
-	if !changed {
-		if _, e := os.Stat(filepath.Join(dir, indexName)); errors.Is(e, os.ErrNotExist) {
-			changed = true
-		}
-	}
-	if changed {
-		if err = saveIndex(dir, idx); err != nil {
+		after, err := activeInfo(src.Path)
+		if err != nil {
 			out.close()
 			return snapshot{}, err
 		}
+		if (before == nil) != (after == nil) || before != nil && !os.SameFile(before, after) {
+			out.close()
+			continue
+		}
+		if changed || fresh {
+			if err := saveIndex(dir, idx); err != nil {
+				out.close()
+				return snapshot{}, err
+			}
+		}
+		state.idx = idx
+		state.disk, _ = activeInfo(filepath.Join(dir, indexName))
+		return out, nil
 	}
-	return out, nil
+	return snapshot{}, errSnapshotChanged
+}
+
+// Device metadata is advisory. Preserve corruption for investigation, then rebuild.
+func recoverIndex(dir string) error {
+	backup := filepath.Join(dir, indexName+".corrupt-"+randomEpoch())
+	if err := os.Rename(filepath.Join(dir, indexName), backup); err != nil {
+		return err
+	}
+	slog.Warn("corrupt frp log generation index preserved and rebuilt")
+	return nil
 }
 
 func activeInfo(path string) (os.FileInfo, error) {
@@ -199,11 +284,9 @@ func (a *scanner) scan(ctx context.Context, f *file, limit int64, visit func(int
 }
 
 var (
-	header     = regexp.MustCompile(`^(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d{1,9})?)\s+\[([TDIWE]|TRACE|DEBUG|INFO|WARN|ERROR)\]`)
-	sensitive  = regexp.MustCompile(`(?i)\b(?:[a-z_.-]*(?:token|password|passwd|secret|authorization|api[_-]?key|cookie|credential)[a-z_.-]*\s*["\x27]?\s*[:=]|(?:basic|bearer)\s+\S+|[a-z][a-z0-9+.-]*://[^\s/]+@)`)
-	headerOnly = regexp.MustCompile(`(?i)\b(?:token|password|passwd|secret|authorization|api[_-]?key|cookie|credential)\b`)
-	levels     = map[string]string{"T": "trace", "D": "debug", "I": "info", "W": "warn", "E": "error", "TRACE": "trace", "DEBUG": "debug", "INFO": "info", "WARN": "warn", "ERROR": "error"}
-	severity   = map[string]int{"trace": 1, "debug": 2, "info": 3, "warn": 4, "error": 5}
+	header   = regexp.MustCompile(`^(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d{1,9})?)\s+\[([TDIWE]|TRACE|DEBUG|INFO|WARN|ERROR)\]`)
+	levels   = map[string]string{"T": "trace", "D": "debug", "I": "info", "W": "warn", "E": "error", "TRACE": "trace", "DEBUG": "debug", "INFO": "info", "WARN": "warn", "ERROR": "error"}
+	severity = map[string]int{"trace": 1, "debug": 2, "info": 3, "warn": 4, "error": 5}
 )
 
 // terminalText strips terminal escapes before matching credentials, so ANSI cannot
@@ -260,112 +343,6 @@ func levelTime(raw []byte, curr *string) *time.Time {
 	}
 	t = t.UTC()
 	return &t
-}
-func line(raw []byte, long bool, level *string, src Source, id string) protocol.LogLine {
-	var stamp *time.Time
-	if len(raw) > 0 {
-		raw = terminalText(raw)
-		stamp = levelTime(raw, level)
-	}
-	text := "[REDACTED: oversized log line]"
-	if !long {
-		text = strings.ToValidUTF8(string(raw), "\uFFFD")
-		// Fail closed for credential-bearing lines, including unlabeled continuation
-		// syntax and quoted values with spaces. Never include a partial match or key.
-		if sensitive.MatchString(text) || headerOnly.MatchString(text) {
-			text = "[REDACTED]"
-		} else {
-			for _, secret := range src.Secrets {
-				parts := strings.FieldsFunc(secret, func(r rune) bool { return r == 10 || r == 13 })
-				for _, part := range parts {
-					if strings.Contains(text, part) || strings.Contains(string(raw), part) {
-						text = "[REDACTED]"
-						break
-					}
-				}
-			}
-		}
-	}
-	if len(text) > maxLine {
-		text = "[REDACTED: oversized log line]"
-	}
-	return protocol.LogLine{ID: id, Level: *level, Time: stamp, Text: text}
-}
-
-// Query returns a stable exclusive cursor and ascending physical log order.
-// A forward scan retains only the newest matching page, preserving inherited
-// levels across files and across arbitrarily many continuation lines.
-func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.LogsResult, error) {
-	out := protocol.LogsResult{Lines: []protocol.LogLine{}}
-	if q.Limit < 1 || q.Limit > 1000 || q.Level != "" && severity[q.Level] == 0 || !utf8.ValidString(q.Contains) || utf8.RuneCountInString(q.Contains) > 200 || len(q.Cursor) > 256 {
-		return out, invalid()
-	}
-	src, err := s.source(ctx, q.InstanceID)
-	if err != nil {
-		return out, err
-	}
-	snap, err := s.snapshot(src)
-	if err != nil {
-		return out, err
-	}
-	defer snap.close()
-	before := position{^uint64(0), 0}
-	if q.Cursor != "" {
-		var ok bool
-		before.gen, before.off, ok = parseCursor(q.Cursor, snap.epoch)
-		if !ok {
-			return out, invalid()
-		}
-	}
-	var page list.List
-	type row struct {
-		line protocol.LogLine
-		n    int
-	}
-	var used int
-	var more bool
-	filter := strings.ToLower(q.Contains)
-	var level string
-	for _, f := range snap.files {
-		if f.Number > before.gen {
-			break
-		}
-		end := f.size
-		if f.Number == before.gen {
-			end = min(end, before.off)
-		}
-		var sc scanner
-		err = sc.scan(ctx, f, end, func(off int64, b []byte, long bool) error {
-			l := line(b, long, &level, src, cursor(snap.epoch, f.Number, off))
-			if q.Level != "" && severity[l.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(l.Text), filter) {
-				return nil
-			}
-			raw, _ := json.Marshal(l)
-			n := len(raw) + 1
-			page.PushBack(row{l, n})
-			used += n
-			for page.Len() > q.Limit || used > historyBytes {
-				head := page.Front()
-				used -= head.Value.(row).n
-				page.Remove(head)
-				more = true
-			}
-			return nil
-		})
-		if err != nil {
-			return out, err
-		}
-		if !matches(f, f.generation) {
-			return out, errors.New("log file changed during query; retry")
-		}
-	}
-	for e := page.Front(); e != nil; e = e.Next() {
-		out.Lines = append(out.Lines, e.Value.(row).line)
-	}
-	if more && len(out.Lines) > 0 {
-		out.NextCursor = out.Lines[0].ID
-	}
-	return out, nil
 }
 
 // HandleQuery adapts the O1 wire command to Query without depending on O1 link.

@@ -2,12 +2,14 @@ package frplog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -113,7 +115,7 @@ func TestGenerationsAcrossRestart(t *testing.T) {
 	put(t, path, "one\ntwo\nthree\n")
 	p := query(t, s, 2, "", "", "")
 	original := query(t, s, 10, "", "", "")
-	if err := os.Rename(path, path+".1"); err != nil {
+	if err := os.Rename(path, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log")); err != nil {
 		t.Fatal(err)
 	}
 	put(t, path, "four\nfive\n")
@@ -127,7 +129,7 @@ func TestGenerationsAcrossRestart(t *testing.T) {
 		t.Fatal(earlier)
 	}
 	// Capture copy-truncate, then truncate the live inode again without an archive.
-	put(t, path+".2", "four\nfive\n")
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260103-000000.log"), "four\nfive\n")
 	if copying := query(t, s, 10, "", "", ""); !slices.Equal(ids(copying.Lines), ids(all.Lines)) {
 		t.Fatal("copied archive listed before truncate")
 	}
@@ -175,7 +177,8 @@ func TestLiveBarrierPartialAndRate(t *testing.T) {
 	s.poll = 5 * time.Millisecond
 	put(t, path, "2026-01-01 03:00:00 [I] historical\nliteral-")
 	out := make(chan protocol.LogChunk, 100)
-	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "sub_one"}, func(ctx context.Context, c protocol.LogChunk) error {
+	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "sub_one"}, func(ctx context.Context, typ protocol.Type, payload any) error {
+		c := payload.(protocol.LogChunk)
 		select {
 		case out <- c:
 			return nil
@@ -246,7 +249,8 @@ func TestLiveRotationUsesHistoryIDs(t *testing.T) {
 	s.poll = 8 * time.Millisecond
 	put(t, path, "2026-01-01 03:00:00 [W] old\n")
 	out := make(chan protocol.LogChunk, 8)
-	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "sub_roll"}, func(ctx context.Context, c protocol.LogChunk) error {
+	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "sub_roll"}, func(ctx context.Context, typ protocol.Type, payload any) error {
+		c := payload.(protocol.LogChunk)
 		select {
 		case out <- c:
 			return nil
@@ -259,7 +263,7 @@ func TestLiveRotationUsesHistoryIDs(t *testing.T) {
 	}
 	closeOnCleanup(t, s, "sub_roll")
 	appendTo(t, path, "before rotate\n")
-	if err = os.Rename(path, path+".1"); err != nil {
+	if err = os.Rename(path, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log")); err != nil {
 		t.Fatal(err)
 	}
 	put(t, path, "after rotate\n")
@@ -278,5 +282,307 @@ func TestLiveRotationUsesHistoryIDs(t *testing.T) {
 	history := query(t, s, 2, "", "", "")
 	if !reflect.DeepEqual(got, history.Lines) || got[0].Text != "before rotate" || got[1].Text != "after rotate" || got[1].Level != "warn" {
 		t.Fatalf("rotated tail=%v history=%v", got, history.Lines)
+	}
+}
+
+func TestRotationNamesOverrideMtime(t *testing.T) {
+	s, path, _ := fixture(t)
+	put(t, path, "active\n")
+	first := query(t, s, 1, "", "", "").Lines[0]
+	a := filepath.Join(filepath.Dir(path), "frp.20260102-000000.log")
+	b := filepath.Join(filepath.Dir(path), "frp.20260103-000000.log")
+	put(t, a, "first\n")
+	put(t, b, "second\n")
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260231-000000.log"), "invalid calendar date\n")
+	if err := os.Chtimes(b, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	all := query(t, s, 5, "", "", "").Lines
+	if len(all) != 3 || all[0].Text != "first" || all[1].Text != "second" || all[2].ID != first.ID {
+		t.Fatal(all)
+	}
+	p := query(t, s, 1, "", "", "")
+	if older := query(t, s, 2, p.NextCursor, "", ""); len(older.Lines) != 2 || older.Lines[0].ID != all[0].ID {
+		t.Fatal(older)
+	}
+}
+
+func TestReverseBudgetAndEmptyFilteredPage(t *testing.T) {
+	s, path, _ := fixture(t)
+	// A complete oversize line spans multiple byte-budgeted calls. The old
+	// matching row is before it and the latest row takes only one ReadAt block.
+	put(t, path, "wanted\n"+strings.Repeat("x", 2*historyScanBytes)+"\nlast\n")
+	snap, err := s.snapshot(t.Context(), Source{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.close()
+	b := &scanBudget{ctx: t.Context(), left: historyScanBytes, deadline: time.Now().Add(time.Second)}
+	r := backwards(snap.files, position{^uint64(0), 0}, 0, b)
+	row, err := r.next()
+	if err != nil || string(row.raw) != "last" || historyScanBytes-b.left != reverseBlock {
+		t.Fatal(row, err, b.left)
+	}
+	before := ""
+	blanks := 0
+	for i := 0; i < 8; i++ {
+		p := query(t, s, 2, before, "", "wanted")
+		if len(p.Lines) > 0 {
+			if p.Lines[0].Text != "wanted" || blanks == 0 || p.NextCursor != "" {
+				t.Fatal(p, blanks)
+			}
+			break
+		}
+		if p.NextCursor == "" || p.NextCursor == before || i == 7 {
+			t.Fatal("no forward cursor progress", p.NextCursor, before)
+		}
+		before = p.NextCursor
+		blanks++
+	}
+	p := query(t, s, 1, "", "", "")
+	var lines []protocol.LogLine
+	for i := 0; i < 8 && p.NextCursor != ""; i++ {
+		p = query(t, s, 1, p.NextCursor, "", "")
+		lines = append(lines, p.Lines...)
+	}
+	if len(lines) != 2 || lines[0].Text != oversized || lines[1].Text != "wanted" {
+		t.Fatal(lines)
+	}
+}
+
+func TestQueryCancelDoesNotBlockAnotherInstance(t *testing.T) {
+	_, first, _ := fixture(t)
+	second := filepath.Join(t.TempDir(), "frp.log")
+	put(t, first, "first\n")
+	put(t, second, "second\n")
+	s := New(func(_ context.Context, id string) (Source, error) {
+		if id == "first" {
+			return Source{Path: first}, nil
+		}
+		return Source{Path: second}, nil
+	})
+	blocked := &fileState{gate: make(chan struct{}, 1)}
+	blocked.gate <- struct{}{}
+	s.files.Store(filepath.Dir(first), blocked)
+	ctx, cancel := context.WithCancel(t.Context())
+	results := make(chan error, 1)
+	go func() { _, err := s.Query(ctx, protocol.LogsQuery{InstanceID: "first", Limit: 1}); results <- err }()
+	page, err := s.Query(t.Context(), protocol.LogsQuery{InstanceID: "second", Limit: 1})
+	if err != nil || len(page.Lines) != 1 || page.Lines[0].Text != "second" {
+		t.Fatal(page, err)
+	}
+	cancel()
+	select {
+	case e := <-results:
+		if e != context.Canceled {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("query ignored cancellation")
+	}
+}
+
+func TestLiveAndHistoryRedactSameValues(t *testing.T) {
+	_, path, _ := fixture(t)
+	s := New(func(context.Context, string) (Source, error) {
+		return Source{Path: path, Secrets: []string{`a"b&c`, "xy"}}, nil
+	})
+	s.poll = 5 * time.Millisecond
+	put(t, path, "2026-01-01 13:00:00 [W] prefix\n")
+	out := make(chan protocol.LogChunk, 16)
+	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "redact"}, func(ctx context.Context, typ protocol.Type, v any) error {
+		select {
+		case out <- v.(protocol.LogChunk):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOnCleanup(t, s, "redact")
+	ack(true)
+	rows := []string{
+		`cause {\"secretKey\":\"hide-one\"}`,
+		`cause {\"accessToken\":\"hide-two\"} {\"refresh_token\":\"hide-three\"}`,
+		`token2=hide-four; access_token hide-five`,
+		`serialized a\"b\u0026c and URL a%22b%26c`,
+		`ordinary error xy retained`,
+		`"token":`,
+		`  "hide-six", "reason": "visible"`,
+		`-----BEGIN PRIVATE KEY-----`,
+		`hide-seven`,
+		`-----END PRIVATE KEY-----`,
+		`error token in login doesn't match token from configuration`,
+	}
+	appendTo(t, path, strings.Join(rows, "\n")+"\n")
+	var liveRows []protocol.LogLine
+	timeout := time.After(3 * time.Second)
+	for len(liveRows) < len(rows) {
+		select {
+		case x := <-out:
+			liveRows = append(liveRows, x.Lines...)
+		case <-timeout:
+			t.Fatal("tail stalled")
+		}
+	}
+	history := query(t, s, len(rows), "", "", "")
+	if !reflect.DeepEqual(history.Lines, liveRows) {
+		t.Fatal(history.Lines, liveRows)
+	}
+	for _, r := range liveRows {
+		for _, v := range []string{"hide-", `a\"b\u0026c`, "a%22b%26c", "xy"} {
+			if strings.Contains(r.Text, v) {
+				t.Fatal("unredacted test value", r.Text)
+			}
+		}
+	}
+	if liveRows[4].Text != "ordinary error [REDACTED] retained" || !strings.Contains(liveRows[6].Text, `"reason": "visible"`) || liveRows[10].Text != rows[10] {
+		t.Fatal(liveRows)
+	}
+	// Start exactly after a key on an existing log, then compare the next value.
+	appendTo(t, path, "password:\n")
+	second := make(chan protocol.LogChunk, 4)
+	ack2, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "second"}, func(ctx context.Context, _ protocol.Type, v any) error {
+		select {
+		case second <- v.(protocol.LogChunk):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOnCleanup(t, s, "second")
+	ack2(true)
+	appendTo(t, path, "hidden-after-prepare\n")
+	select {
+	case c := <-second:
+		hist := query(t, s, 1, "", "", "")
+		if !reflect.DeepEqual(c.Lines, hist.Lines) || strings.Contains(c.Lines[0].Text, "hidden") {
+			t.Fatal(c, hist)
+		}
+	case <-timeout:
+		t.Fatal("second reader stalled")
+	}
+}
+
+func TestLiveRetriesWritesAndReadsAndReportsTerminalFailure(t *testing.T) {
+	_, path, _ := fixture(t)
+	put(t, path, "start\n")
+	var readFails atomic.Bool
+	failedRead := make(chan struct{}, 1)
+	s := New(func(context.Context, string) (Source, error) {
+		if readFails.Load() {
+			select {
+			case failedRead <- struct{}{}:
+			default:
+			}
+			return Source{}, errors.New("simulated read error")
+		}
+		return Source{Path: path}, nil
+	})
+	s.poll = 5 * time.Millisecond
+	s.readFailureLimit = 150 * time.Millisecond
+	out := make(chan any, 16)
+	didFailWrite := make(chan struct{}, 1)
+	failNext := true
+	ack, err := s.Prepare(t.Context(), protocol.LogsSubscribe{InstanceID: "ins_test", SubscriptionID: "retry"}, func(ctx context.Context, _ protocol.Type, p any) error {
+		if chunk, ok := p.(protocol.LogChunk); ok && failNext && len(chunk.Lines) > 0 {
+			failNext = false
+			didFailWrite <- struct{}{}
+			return context.DeadlineExceeded
+		}
+		select {
+		case out <- p:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOnCleanup(t, s, "retry")
+	ack(true)
+	appendTo(t, path, "dropped write\n")
+	timeout := time.After(3 * time.Second)
+	select {
+	case <-didFailWrite:
+	case <-timeout:
+		t.Fatal("write was never attempted")
+	}
+	appendTo(t, path, "after timeout\n")
+	loss := 0
+	waitFor := func(text string) {
+		t.Helper()
+		for {
+			select {
+			case value := <-out:
+				c, ok := value.(protocol.LogChunk)
+				if !ok {
+					t.Fatalf("premature end: %+v", value)
+				}
+				loss += c.Dropped
+				for _, line := range c.Lines {
+					if line.Text == text {
+						return
+					}
+				}
+			case <-timeout:
+				t.Fatal("missing line", text)
+			}
+		}
+	}
+	waitFor("after timeout")
+	if loss != 1 {
+		t.Fatal("want exactly one lost write, got", loss)
+	}
+	readFails.Store(true)
+	select {
+	case <-failedRead:
+	case <-timeout:
+		t.Fatal("read was never attempted")
+	}
+	appendTo(t, path, "after read failure\n")
+	readFails.Store(false)
+	waitFor("after read failure")
+	if loss < 2 {
+		t.Fatal("read failure was not signaled")
+	}
+	readFails.Store(true)
+	for {
+		select {
+		case v := <-out:
+			if end, ok := v.(protocol.LogsEnded); ok {
+				if end.SubscriptionID != "retry" || end.Code != protocol.LogsReadFailed {
+					t.Fatal(end)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("terminal error not delivered")
+		}
+	}
+}
+
+func TestCorruptIndexPreservedAndRebuilt(t *testing.T) {
+	s, path, resolve := fixture(t)
+	put(t, path, "one\n")
+	before := query(t, s, 1, "", "", "").Lines[0].ID
+	indexPath := filepath.Join(filepath.Dir(path), indexName)
+	put(t, indexPath, "{ broken metadata")
+	rebuilt := query(t, New(resolve), 1, "", "", "")
+	if len(rebuilt.Lines) != 1 || rebuilt.Lines[0].ID == before {
+		t.Fatal(rebuilt)
+	}
+	backup, err := filepath.Glob(indexPath + ".corrupt-*")
+	if err != nil || len(backup) != 1 {
+		t.Fatal(backup, err)
+	}
+	if b, err := os.ReadFile(backup[0]); err != nil || string(b) != "{ broken metadata" {
+		t.Fatal(string(b), err)
 	}
 }

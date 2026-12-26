@@ -304,3 +304,4 @@ agent 可同时持有当前密钥与待启用密钥（`identity.json` 的 `next`
   `result` 必须先于该订阅的第一条 `logs.chunk` 发出。因此收到确认后再查历史，两者按 `id` 合并不会漏行。
 - 断线后订阅失效，agent 丢弃它的缓存。重新连接后由面板以新的 `subscription_id` 重新订阅，成功后再次通知浏览器补齐历史。
 - 实时日志每个订阅每秒最多 200 行，超出计入 `dropped`；浏览器断开后面板立即取消订阅。
+- `logs.ended`（agent → 面板，无需确认）：载荷为 `{ "subscription_id": "…", "code": "log_read_failed" }`。已确认的订阅连续读取失败 30 秒后停止读取并发送此消息；面板向仍订阅该主题的浏览器发送 `error`，保留各自的 `request_id`。

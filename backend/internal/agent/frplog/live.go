@@ -1,27 +1,30 @@
 package frplog
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 )
 
 type live struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	ack        chan bool
-	done       chan struct{}
-	epoch      string
-	gen        uint64
-	scan       scanner
-	level      string
-	keep       *file // keep previous active inode alive through rename/unlink
-	queued     []protocol.LogLine
-	dropped    int
-	next, used int
-	sent       [rate]time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
+	ack         chan bool
+	done        chan struct{}
+	epoch       string
+	gen         uint64
+	scan        scanner
+	state       lineState
+	skipPartial bool
+	keep        *file // keep previous active inode alive through rename/unlink
+	queued      []protocol.LogLine
+	dropped     int
+	next, used  int
+	sent        [rate]time.Time
 }
 
 // Prepare fixes a read position and starts buffering before returning success.
@@ -43,11 +46,13 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 			<-s.slots
 		}
 	}()
-	src, err := s.source(ctx, q.InstanceID)
+	init, stop := context.WithTimeout(ctx, historyScanTime)
+	defer stop()
+	src, err := s.source(init, q.InstanceID)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := s.snapshot(src)
+	snap, err := s.snapshot(init, src)
 	if err != nil {
 		return nil, err
 	}
@@ -57,14 +62,28 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 			snap.close()
 		}
 	}()
-	for _, f := range snap.files {
-		l.scan = scanner{}
+	if len(snap.files) > 0 {
+		f := snap.files[len(snap.files)-1]
 		l.gen = f.Number
-		if err = l.scan.scan(ctx, f, f.size, func(_ int64, b []byte, _ bool) error { levelTime(terminalText(b), &l.level); return nil }); err != nil {
+		size := min(f.size, int64(contextBytes))
+		data := make([]byte, size)
+		if _, err = f.ReadAt(data, f.size-size); err != nil && !(size == 0 && err == io.EOF) {
 			return nil, err
 		}
-		if !matches(f, f.generation) {
-			return nil, errors.New("log file changed during subscribe; retry")
+		end := bytes.LastIndexByte(data, '\n') + 1
+		start := f.size - size + int64(end)
+		l.scan = scanner{off: f.size, start: start, long: len(data)-end > maxLine, raw: append([]byte(nil), data[end:min(len(data), end+maxLine)]...)}
+		l.skipPartial = end == 0 && f.size > size
+		if l.skipPartial {
+			start = 0
+		}
+		deadline, _ := init.Deadline()
+		l.state, err = seedContext(init, snap.files, position{f.Number, start}, deadline, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err = checkHistory(init, snap); err != nil {
+			return nil, err
 		}
 		if f.current {
 			l.keep = f
@@ -138,6 +157,7 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 	defer deadline.Stop()
 	var ack <-chan bool = l.ack
 	var wait <-chan time.Time = deadline.C
+	var failingSince time.Time
 	for {
 		select {
 		case <-l.ctx.Done():
@@ -150,102 +170,159 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 			}
 			ack = nil
 			wait = nil
-			if l.flush(q.SubscriptionID, send) != nil {
-				return
-			}
+			l.flush(q.SubscriptionID, send)
 		case <-tick.C:
-			src, err := s.source(l.ctx, q.InstanceID)
+			rctx, stop := context.WithTimeout(l.ctx, 500*time.Millisecond)
+			src, err := s.source(rctx, q.InstanceID)
+			if err == nil {
+				var snap snapshot
+				var active *file
+				if l.keep != nil && l.gen == l.keep.Number {
+					active = l.keep
+				}
+				snap, err = s.snapshot(rctx, src, active)
+				if err == nil {
+					err = l.read(rctx, snap, src)
+				}
+			}
+			stop()
 			if err != nil {
+				l.drop(1) // unknown line count; signal the reader to backfill
+				if failingSince.IsZero() {
+					failingSince = time.Now()
+				}
+				if ack == nil && time.Since(failingSince) >= s.readFailureLimit {
+					l.end(q.SubscriptionID, send, tick.C)
+					return
+				}
 				continue
 			}
-			snap, err := s.snapshot(src)
-			if err != nil {
-				continue
-			}
-			l.read(snap, src)
-			if ack == nil && l.flush(q.SubscriptionID, send) != nil {
-				return
+			failingSince = time.Time{}
+			if ack == nil {
+				l.flush(q.SubscriptionID, send)
 			}
 		}
 	}
 }
 
-func (l *live) read(snap snapshot, src Source) {
+func (l *live) end(id string, send Sender, tick <-chan time.Time) {
+	for l.ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
+		err := send(ctx, protocol.TypeLogsEnded, protocol.LogsEnded{SubscriptionID: id, Code: protocol.LogsReadFailed})
+		cancel()
+		if err == nil {
+			return
+		}
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-tick:
+		}
+	}
+}
+
+func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
+	defer func() { snap.close() }()
 	if snap.epoch == "" {
-		return
+		if l.epoch != "" {
+			return errors.New("log directory disappeared")
+		}
+		return nil
 	}
 	if l.epoch != snap.epoch {
 		if l.keep != nil {
 			l.keep.Close()
 			l.keep = nil
 		}
-		l.gen, l.scan, l.level, l.epoch = 0, scanner{}, "", snap.epoch
+		l.gen, l.scan, l.state, l.epoch, l.skipPartial = 0, scanner{}, lineState{}, snap.epoch, false
 	}
-	// If an old file is no longer visible, consume its final bytes from the open
-	// inode before proceeding. With copy-truncate the anchor invalidates that inode.
+	scrub := newScrubber(src.Secrets)
+	budget := int64(1 << 20)
+	start := 0
 	found := false
-	for _, f := range snap.files {
+	for i, f := range snap.files {
 		if f.Number == l.gen {
+			start = i
 			found = true
 			break
 		}
 	}
+	if !found && l.gen != 0 {
+		for start < len(snap.files) && snap.files[start].Number < l.gen {
+			start++
+		}
+	}
 	if !found && l.keep != nil && l.keep.Number == l.gen {
-		if st, err := l.keep.Stat(); err == nil && st.Size() >= l.scan.off {
-			l.keep.size = st.Size()
-			if matches(l.keep, l.keep.generation) {
-				l.consume(snap.epoch, l.keep, src)
+		st, err := l.keep.Stat()
+		if err != nil {
+			return err
+		}
+		l.keep.size = st.Size()
+		if matches(l.keep, l.keep.generation) {
+			if err = l.consume(ctx, snap.epoch, l.keep, scrub, &budget); err != nil {
+				return err
+			}
+			if l.scan.off < l.keep.size {
+				return nil
 			}
 		}
 	}
-	var keep *file
-	for _, f := range snap.files {
-		if f.Number >= l.gen {
-			if f.Number != l.gen {
-				l.gen = f.Number
-				l.scan = scanner{}
-			}
-			l.consume(snap.epoch, f, src)
+	for i := start; i < len(snap.files); i++ {
+		f := snap.files[i]
+		if f.Number != l.gen {
+			l.gen, l.scan, l.skipPartial = f.Number, scanner{}, false
+		}
+		if err := l.consume(ctx, snap.epoch, f, scrub, &budget); err != nil {
+			return err
 		}
 		if f.current {
-			keep = f
-		} else {
-			f.Close()
+			if l.keep != nil {
+				l.keep.Close()
+			}
+			l.keep = f
+			snap.files[i] = nil // transfer ownership
 		}
-	}
-	if l.keep != nil && (keep != nil || found) {
-		l.keep.Close()
-		l.keep = nil
-	}
-	if keep != nil {
-		l.keep = keep
-	}
-}
-
-func (l *live) consume(epoch string, f *file, src Source) {
-	oldScan := l.scan
-	oldScan.raw = append([]byte(nil), oldScan.raw...)
-	oldLevel, n, dropped := l.level, len(l.queued), l.dropped
-	err := l.scan.scan(l.ctx, f, f.size, func(off int64, b []byte, long bool) error {
-		if len(l.queued) >= rate {
-			if l.dropped < 1<<30 {
-				l.dropped++
-			}
-			if len(b) > 0 {
-				levelTime(terminalText(b), &l.level)
-			}
+		if l.scan.off < f.size {
 			return nil
 		}
-		l.queued = append(l.queued, line(trimCR(b), long, &l.level, src, cursor(epoch, f.Number, off)))
+	}
+	return nil
+}
+
+func (l *live) consume(ctx context.Context, epoch string, f *file, scrub scrubber, budget *int64) error {
+	oldScan := l.scan
+	oldScan.raw = append([]byte(nil), oldScan.raw...)
+	oldState, n, dropped, skip := l.state, len(l.queued), l.dropped, l.skipPartial
+	limit := min(f.size, l.scan.off+*budget)
+	err := l.scan.scan(ctx, f, limit, func(off int64, b []byte, long bool) error {
+		if l.skipPartial {
+			l.skipPartial = false
+			l.drop(1)
+			return nil
+		}
+		row := rawLine{pos: position{f.Number, off}, raw: b, long: long, size: l.scan.off - off}
+		if len(l.queued) >= rate {
+			l.drop(1)
+			l.state.observe(row)
+			return nil
+		}
+		l.queued = append(l.queued, l.state.render(row, scrub, cursor(epoch, f.Number, off)))
 		return nil
 	})
 	if err != nil || !matches(f, f.generation) {
-		// Do not expose lines read across a concurrent truncation/rewrite.
-		l.scan, l.level, l.dropped = oldScan, oldLevel, dropped
+		l.scan, l.state, l.dropped, l.skipPartial = oldScan, oldState, dropped, skip
 		clear(l.queued[n:])
 		l.queued = l.queued[:n]
+		if err == nil {
+			err = errSnapshotChanged
+		}
+		return err
 	}
+	*budget -= l.scan.off - oldScan.off
+	return nil
 }
+
+func (l *live) drop(n int) { l.dropped = min(l.dropped+n, 1<<30) }
 
 func (l *live) allow(now time.Time) bool {
 	if l.used == rate && now.Sub(l.sent[l.next]) < time.Second {
@@ -271,16 +348,17 @@ func (l *live) flush(id string, send Sender) error {
 			if l.allow(time.Now()) {
 				batch = append(batch, row)
 			} else {
-				l.dropped++
+				l.drop(1)
 			}
 		}
 		clear(l.queued[:n])
 		l.queued = l.queued[n:]
 		if len(batch) > 0 || len(l.queued) == 0 && l.dropped > 0 {
-			ctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
-			err := send(ctx, protocol.LogChunk{SubscriptionID: id, Lines: batch, Dropped: l.dropped})
+			ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
+			err := send(ctx, protocol.TypeLogChunk, protocol.LogChunk{SubscriptionID: id, Lines: batch, Dropped: l.dropped})
 			cancel()
 			if err != nil {
+				l.drop(len(batch))
 				return err
 			}
 			l.dropped = 0

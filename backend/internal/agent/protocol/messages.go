@@ -240,6 +240,15 @@ type LogChunk struct {
 	Dropped        int       `json:"dropped,omitempty"` // 因限速丢弃的行数
 }
 
+// TypeLogsEnded is emitted by an agent when a confirmed log stream stops.
+const TypeLogsEnded Type = "logs.ended"
+const LogsReadFailed = "log_read_failed"
+
+type LogsEnded struct {
+	SubscriptionID string `json:"subscription_id"`
+	Code           string `json:"code"`
+}
+
 type CredentialRotate struct{}
 
 // CredentialRotateResult 只返回新密钥的哈希；agent 用新密钥重连成功后旧凭证才失效。
