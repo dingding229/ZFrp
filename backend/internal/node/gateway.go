@@ -653,12 +653,6 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 	if t == protocol.TypeCredentialRotate {
 		return c.handleRotateResult(e)
 	}
-	if _, err := c.invoke(e); err != nil {
-		return false, err
-	}
-	if m.beforeAccept != nil {
-		m.beforeAccept()
-	}
 	status := "succeeded"
 	if e.Error != nil {
 		status = "failed"
@@ -666,8 +660,28 @@ func (c *conn) handleResult(e protocol.Envelope) (ack bool, err error) {
 			status = "expired"
 		}
 	}
-	if err := m.acceptResult(c.ctx, c.principal.CredentialID, e.ReplyTo, status, e.Error); err != nil {
-		return false, err
+	if t == protocol.TypeInstanceUpgrade && m.upgradeResult != nil {
+		ctx, leave := c.enter(string(e.Type))
+		defer leave()
+		if m.beforeAccept != nil {
+			m.beforeAccept()
+		}
+		if !m.isCurrent(c) || ctx.Err() != nil {
+			return false, nil
+		}
+		if err := m.finishUpgrade(ctx, c.principal.NodeID, c.principal.CredentialID, status, e); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := c.invoke(e); err != nil {
+			return false, err
+		}
+		if m.beforeAccept != nil {
+			m.beforeAccept()
+		}
+		if err := m.acceptResult(c.ctx, c.principal.CredentialID, e.ReplyTo, status, e.Error); err != nil {
+			return false, err
+		}
 	}
 	c.mu.Lock()
 	delete(c.sent, e.ReplyTo)

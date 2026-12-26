@@ -82,6 +82,9 @@ type Gateway interface {
 	OnConnect(h ConnectHandler)
 }
 
+// UpgradeResultHandler 写入实例侧终态；返回的通知只在命令和实例事务提交后调用。
+type UpgradeResultHandler func(context.Context, store.Querier, string, protocol.Envelope) (func(), error)
+
 type Deps struct {
 	Log         *slog.Logger
 	DB          *store.DB
@@ -115,10 +118,11 @@ var defaultTiming = timing{
 
 type Module struct {
 	Deps
-	timing    timing
-	handlers  map[protocol.Type][]MessageHandler
-	onConnect []ConnectHandler
-	binaries  binaries
+	timing        timing
+	handlers      map[protocol.Type][]MessageHandler
+	onConnect     []ConnectHandler
+	upgradeResult UpgradeResultHandler
+	binaries      binaries
 
 	mu           sync.Mutex
 	conns        map[string]*conn // 每个节点当前有效的连接
