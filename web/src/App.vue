@@ -11,21 +11,29 @@ import {
   zhCN,
 } from 'naive-ui'
 import { useRouter } from 'vue-router'
-import { clearRouteLoadError, routeLoadError } from '@/router/routeLoadState'
+import {
+  clearRouteLoadError,
+  markRouteRetryAttempt,
+  routeLoadError,
+} from '@/router/routeLoadState'
 import { useThemeStore } from '@/stores/theme'
+import { sanitizeRedirect } from '@/utils/redirect'
 
 const theme = useThemeStore()
 const router = useRouter()
 
 function retryRootRoute() {
-  const target = routeLoadError.value?.targetPath || '/'
+  const current = routeLoadError.value
+  if (!current || current.retryExhausted) return
+  const safeTarget = sanitizeRedirect(current.targetPath)
+  markRouteRetryAttempt(safeTarget)
   clearRouteLoadError()
-  void router.push(target).catch(() => undefined)
+  void router.push(safeTarget).catch(() => undefined)
 }
 
 function reloadRootRoute() {
-  const target = routeLoadError.value?.targetPath || '/'
-  window.location.assign(target)
+  const safeTarget = sanitizeRedirect(routeLoadError.value?.targetPath)
+  window.location.assign(safeTarget)
 }
 </script>
 
@@ -55,12 +63,26 @@ function reloadRootRoute() {
             type="error"
             title="页面打开失败"
             closable
-            @close="clearRouteLoadError"
+            @close="clearRouteLoadError()"
           >
             <p style="margin: 0 0 12px">{{ routeLoadError.message }}</p>
             <NSpace size="small">
-              <NButton size="small" type="primary" @click="retryRootRoute">重试打开</NButton>
-              <NButton size="small" secondary @click="reloadRootRoute">刷新页面</NButton>
+              <NButton
+                v-if="!routeLoadError.retryExhausted"
+                size="small"
+                type="primary"
+                @click="retryRootRoute"
+              >
+                重试打开
+              </NButton>
+              <NButton
+                size="small"
+                :type="routeLoadError.retryExhausted ? 'primary' : 'default'"
+                :secondary="!routeLoadError.retryExhausted"
+                @click="reloadRootRoute"
+              >
+                刷新页面
+              </NButton>
             </NSpace>
           </NAlert>
         </div>

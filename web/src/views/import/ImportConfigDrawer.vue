@@ -39,6 +39,7 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { ConfirmDialog, ErrorAlert } from '@/components'
 import { useViewport } from '@/composables/useViewport'
+import { registerImportStatusProvider } from '@/utils/draftGuard'
 import {
   ConfigImportRejectedError,
   confirmConfigImport,
@@ -958,7 +959,16 @@ watch(
   { immediate: true },
 )
 
+const unregisterImportStatus = registerImportStatusProvider(() => {
+  if (!props.show) return 'none'
+  if (confirming.value) return 'submitting'
+  if (confirmUncertainLocked.value) return 'uncertain'
+  if (hasUncommittedImportState(draft)) return 'draft'
+  return 'none'
+})
+
 onUnmounted(() => {
+  unregisterImportStatus()
   window.removeEventListener('beforeunload', handleBeforeUnload)
   clearSecrets()
 })

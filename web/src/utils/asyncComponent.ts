@@ -1,6 +1,7 @@
 import { NModal, NSpin } from 'naive-ui'
-import { defineComponent, h, ref, shallowRef, type Component } from 'vue'
+import { defineComponent, h, onUnmounted, ref, shallowRef, type Component } from 'vue'
 import AsyncLoadError from '@/components/AsyncLoadError.vue'
+import { hasActiveUnsavedDraft } from '@/utils/draftGuard'
 
 export interface RetryableAsyncOptions {
   /** 弹窗/抽屉类组件设 true，以可见弹窗展示加载态与失败恢复入口。 */
@@ -10,9 +11,10 @@ export interface RetryableAsyncOptions {
 }
 
 /**
- * 封装带可见错误提示与无缓存重试能力的懒加载组件：
- * - 拒绝的 loader Promise 绝不缓存，点击“重试加载”会重新发起加载，不静默整页刷新；
- * - 通过 expose(Proxy) 向父组件透传内部组件暴露的方法（如 clearSecrets、refresh）。
+ * 封装带可见错误提示与一次原地重试能力的懒加载组件：
+ * - 拒绝的 loader Promise 绝不缓存；
+ * - 保留一次原地重试；若重试仍失败，则隐藏同一重试按钮，改由用户决定是否刷新页面；
+ * - 卸载时清理定时器并丢弃迟到的加载结果。
  */
 export function defineRetryableAsyncComponent<T extends Component>(
   loader: () => Promise<T | { default: T }>,
@@ -30,8 +32,10 @@ export function defineRetryableAsyncComponent<T extends Component>(
       const loading = ref(false)
       const showSpinner = ref(false)
       const loadError = ref<unknown>(null)
+      const retryAttempted = ref(false)
       const innerRef = ref<Record<string, unknown> | null>(null)
       let attemptToken = 0
+      let disposed = false
       let spinnerTimer: ReturnType<typeof setTimeout> | null = null
 
       function clearSpinnerTimer() {
@@ -41,31 +45,35 @@ export function defineRetryableAsyncComponent<T extends Component>(
         }
       }
 
-      async function startLoad() {
+      async function startLoad(isRetry = false) {
+        if (disposed) return
+        if (isRetry) {
+          retryAttempted.value = true
+        }
         const token = ++attemptToken
         loading.value = true
         loadError.value = null
         showSpinner.value = false
         clearSpinnerTimer()
         spinnerTimer = setTimeout(() => {
-          if (token === attemptToken && loading.value) {
+          if (!disposed && token === attemptToken && loading.value) {
             showSpinner.value = true
           }
         }, 150)
 
         try {
           const mod = await loader()
-          if (token !== attemptToken) return
+          if (disposed || token !== attemptToken) return
           const comp =
             mod && typeof mod === 'object' && 'default' in mod ? mod.default : (mod as Component)
           resolved.value = comp
           loadError.value = null
         } catch (err) {
-          if (token !== attemptToken) return
+          if (disposed || token !== attemptToken) return
           resolved.value = null
           loadError.value = err
         } finally {
-          if (token === attemptToken) {
+          if (!disposed && token === attemptToken) {
             clearSpinnerTimer()
             loading.value = false
             showSpinner.value = false
@@ -73,7 +81,13 @@ export function defineRetryableAsyncComponent<T extends Component>(
         }
       }
 
-      void startLoad()
+      void startLoad(false)
+
+      onUnmounted(() => {
+        disposed = true
+        attemptToken += 1
+        clearSpinnerTimer()
+      })
 
       function callInner(method: string, ...args: unknown[]): unknown {
         const target = innerRef.value
@@ -113,8 +127,12 @@ export function defineRetryableAsyncComponent<T extends Component>(
             overlay,
             label,
             detail,
+            allowRetry: !retryAttempted.value,
+            hasDraft: hasActiveUnsavedDraft(),
             onRetry: () => {
-              void startLoad()
+              if (!retryAttempted.value) {
+                void startLoad(true)
+              }
             },
             onReload: reloadPage,
             onClose: () => {

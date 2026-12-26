@@ -40,6 +40,7 @@ import {
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { useTabKeyboard } from '@/composables/useTabKeyboard'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import { isForcedAuthRedirect } from '@/utils/draftGuard'
 import {
   createCoalescedScheduler,
   createStaleResource,
@@ -91,6 +92,7 @@ const importDrawerLoaded = ref(false)
 const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
 onBeforeRouteLeave(() => {
+  if (isForcedAuthRedirect()) return true
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false
@@ -165,8 +167,12 @@ const frpcDetailOpen = ref(false)
 const frpcDetailLoaded = ref(false)
 const selectedFrpcId = ref<string | null>(null)
 
-const orphansStale = ref(false)
-const nodesRes = createStaleResource()
+const nodesStale = ref(true)
+const nodesScopeFailed = ref(false)
+const orphansStale = ref(true)
+const nodesRes = createStaleResource((s) => {
+  nodesStale.value = s
+})
 const frpcRes = createStaleResource()
 const enrollmentsRes = createStaleResource()
 const orphansRes = createStaleResource((s) => {
@@ -266,6 +272,7 @@ async function loadNodes(): Promise<boolean> {
   if (attempt.token < 0) return false
   nodesLoading.value = true
   nodesError.value = null
+  nodesScopeFailed.value = false
   try {
     const query: {
       page: number
@@ -292,6 +299,7 @@ async function loadNodes(): Promise<boolean> {
       return false
     }
     attempt.markSucceeded()
+    nodesScopeFailed.value = false
     nodes.value = res.items
     nodesPagination.total = res.total
     if (activeTab.value !== 'orphans') {
@@ -310,6 +318,12 @@ async function loadNodes(): Promise<boolean> {
   } catch (err) {
     if (!attempt.markFailed()) return false
     nodesError.value = err
+    nodesScopeFailed.value = true
+    orphans.value = []
+    orphansError.value = null
+    failedOrphanNodes.value = []
+    orphanCheckedCount.value = 0
+    orphansRes.markStale()
     return false
   } finally {
     if (attempt.isCurrent()) nodesLoading.value = false
@@ -435,8 +449,8 @@ async function loadOrphans(targetNodes: NodeItem[] = nodes.value) {
 
 async function refreshOrphansWithFreshNodes() {
   if (orphansRes.isDisposed()) return
-  let nodesOk = true
-  if (nodesRes.needsRefresh()) {
+  let nodesOk = !nodesScopeFailed.value && !nodesRes.needsRefresh()
+  if (!nodesOk) {
     nodesOk = await loadNodes()
     if (orphansRes.isDisposed()) return
   }
@@ -445,6 +459,17 @@ async function refreshOrphansWithFreshNodes() {
     return
   }
   await loadOrphans(nodes.value)
+}
+
+async function reloadNodesAndOrphans(resetPage = false) {
+  if (resetPage) nodesPagination.page = 1
+  const nodesOk = await loadNodes()
+  if (orphansRes.isDisposed()) return
+  if (nodesOk) {
+    await loadOrphans(nodes.value)
+  } else {
+    orphansRes.markStale()
+  }
 }
 
 async function loadAll() {
@@ -725,9 +750,7 @@ function goCreateTunnel(frpc: Frpc) {
 }
 
 async function applyNodeFilters() {
-  nodesPagination.page = 1
-  await loadNodes()
-  await loadOrphans()
+  await reloadNodesAndOrphans(true)
 }
 
 const nodeColumns = computed<DataTableColumns<NodeItem>>(() => [
@@ -1182,7 +1205,7 @@ watch(activeTab, (tab) => {
   } else if (tab === 'enrollments') {
     if (enrollmentsRes.needsRefresh()) void loadEnrollments()
   } else if (tab === 'orphans') {
-    if (nodesRes.needsRefresh() || orphansRes.needsRefresh()) {
+    if (nodesScopeFailed.value || nodesRes.needsRefresh() || orphansRes.needsRefresh()) {
       void refreshOrphansWithFreshNodes()
     }
   }
@@ -1341,7 +1364,7 @@ onUnmounted(() => {
           <NButton secondary @click="applyNodeFilters">筛选</NButton>
         </div>
 
-        <ErrorAlert :error="nodesError" retryable @retry="loadNodes" />
+        <ErrorAlert :error="nodesError" retryable @retry="reloadNodesAndOrphans()" />
 
         <ResponsiveTable
           :columns="nodeColumns"
@@ -1351,12 +1374,11 @@ onUnmounted(() => {
           :pagination="nodesPagination"
           :scroll-x="1000"
           @row-click="openNodeDetail"
-          @update:page="(p) => ((nodesPagination.page = p), void loadNodes().then(() => loadOrphans()))"
+          @update:page="(p) => ((nodesPagination.page = p), void reloadNodesAndOrphans())"
           @update:page-size="
             (s) => {
               nodesPagination.pageSize = s
-              nodesPagination.page = 1
-              void loadNodes().then(() => loadOrphans())
+              void reloadNodesAndOrphans(true)
             }
           "
         >
@@ -1655,15 +1677,34 @@ onUnmounted(() => {
       >
         <NAlert type="info" class="mb-alert">
           节点上存在但面板数据库没有记录的 frp 实例通常出现在恢复旧备份之后。它们会继续运行，需管理员确认后才会停止进程并删除本地文件。
-          <span v-if="orphanCheckedCount > 0">
+          <span v-if="!nodesScopeFailed && !nodesStale && orphanCheckedCount > 0">
             （当前检查范围：设备列表本页筛选结果共 {{ orphanCheckedCount }} 台设备。）
           </span>
         </NAlert>
 
-        <ErrorAlert :error="orphansError" retryable @retry="loadOrphans()" />
+        <NAlert
+          v-if="!nodesLoading && (nodesScopeFailed || nodesStale)"
+          type="error"
+          title="设备列表加载失败，无法判断"
+          class="mb-alert"
+        >
+          <div>{{ nodesError ? getErrorMessage(nodesError) : '当前页设备范围未就绪，请重试加载设备列表后再检查未记录的实例。' }}</div>
+          <div style="margin-top: 8px">
+            <NButton size="small" secondary @click="refreshOrphansWithFreshNodes">
+              重试加载设备列表
+            </NButton>
+          </div>
+        </NAlert>
+
+        <ErrorAlert
+          v-if="!nodesScopeFailed && !nodesStale"
+          :error="orphansError"
+          retryable
+          @retry="refreshOrphansWithFreshNodes"
+        />
 
         <NAlert
-          v-if="!orphansError && failedOrphanNodes.length > 0"
+          v-if="!nodesScopeFailed && !nodesStale && !orphansError && failedOrphanNodes.length > 0"
           type="warning"
           :title="`有 ${failedOrphanNodes.length} 台设备未能查询未记录的实例`"
           class="mb-alert"
@@ -1679,20 +1720,32 @@ onUnmounted(() => {
           :columns="orphanColumns"
           :data="orphans"
           :row-key="(r) => `${r.node_id}:${r.instance_id}`"
-          :loading="orphansLoading"
+          :loading="nodesLoading || orphansLoading"
           :scroll-x="820"
         >
           <template #empty>
             <EmptyState
               :title="
-                failedOrphanNodes.length > 0
-                  ? '已查询成功的节点暂无未记录的实例'
-                  : '暂无未记录的实例'
+                nodesLoading || orphansLoading
+                  ? '正在检查未记录的实例'
+                  : nodesScopeFailed || nodesStale
+                    ? '设备列表加载失败，无法判断'
+                    : orphansError
+                      ? '未记录的实例检查失败'
+                      : failedOrphanNodes.length > 0
+                        ? '已查询成功的节点暂无未记录的实例'
+                        : '暂无未记录的实例'
               "
               :description="
-                failedOrphanNodes.length > 0
-                  ? `另有 ${failedOrphanNodes.length} 台设备查询失败，请查看上方提示或重试。`
-                  : `当前检查范围（本页 ${orphanCheckedCount} 台设备）上上报的 frp 实例均已在面板中记录。`
+                nodesLoading || orphansLoading
+                  ? '正在获取当前页设备列表并查询节点上未记录的 frp 实例。'
+                  : nodesScopeFailed || nodesStale
+                    ? '当前未能加载本页设备列表，无法判断是否存在未记录的实例，请先重试加载设备列表。'
+                    : orphansError
+                      ? '设备查询未能成功返回，请点击上方重试按钮重新检查。'
+                      : failedOrphanNodes.length > 0
+                        ? `另有 ${failedOrphanNodes.length} 台设备查询失败，请查看上方提示或重试。`
+                        : `当前检查范围（本页 ${orphanCheckedCount} 台设备）上上报的 frp 实例均已在面板中记录。`
               "
             />
           </template>

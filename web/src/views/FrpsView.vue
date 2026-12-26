@@ -16,6 +16,7 @@ import {
 } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
 import { defineRetryableAsyncComponent } from '@/utils/asyncComponent'
+import { isForcedAuthRedirect } from '@/utils/draftGuard'
 import { createCoalescedScheduler, createVersionedChannel } from '@/utils/requestGuard'
 import type ImportConfigDrawerType from './import/ImportConfigDrawer.vue'
 import { formatDeletingWait } from './devices/instanceMeta'
@@ -83,6 +84,7 @@ const topicScheduler = createCoalescedScheduler((topics) => {
 })
 
 onBeforeRouteLeave(() => {
+  if (isForcedAuthRedirect()) return true
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false

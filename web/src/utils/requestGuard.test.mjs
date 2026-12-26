@@ -9,6 +9,15 @@ import {
   resetDynamicImportFailuresForTest,
   retryableDynamicImport,
 } from './retryDynamicImport.ts'
+import { sanitizeRedirect } from './redirect.ts'
+import {
+  getImportSessionStatus,
+  hasActiveUnsavedDraft,
+  isForcedAuthRedirect,
+  registerImportStatusProvider,
+  registerUnsavedDraftChecker,
+  setForcedAuthRedirect,
+} from './draftGuard.ts'
 
 test('总览独立数据源序号校验：旧响应晚于新响应返回时不得覆盖新告警计数', async () => {
   const overviewChannel = createVersionedChannel()
@@ -233,4 +242,49 @@ test('动态导入 404 失败后重试使用递增查询参数绕过 ES 模块�
     'https://panel.local/assets/BackupsView-123.js',
   )
   assert.deepEqual(again, { default: 'primary-ok' })
+})
+
+test('sanitizeRedirect：允许站内相对路径并拒绝协议相对及外部跳转', () => {
+  assert.equal(sanitizeRedirect('/devices?tab=orphans#top'), '/devices?tab=orphans#top')
+  assert.equal(sanitizeRedirect('  /frps/123  '), '/frps/123')
+  assert.equal(sanitizeRedirect('//evil.example/phish'), '/')
+  assert.equal(sanitizeRedirect('/\\evil.example/phish'), '/')
+  assert.equal(sanitizeRedirect('https://evil.example/login'), '/')
+  assert.equal(sanitizeRedirect('javascript:alert(1)'), '/')
+  assert.equal(sanitizeRedirect(''), '/')
+  assert.equal(sanitizeRedirect(null), '/')
+})
+
+test('draftGuard：导入会话状态优先级与强制会话失效跳转标志仅在内存协同', () => {
+  setForcedAuthRedirect(false)
+  assert.equal(isForcedAuthRedirect(), false)
+  assert.equal(getImportSessionStatus(), 'none')
+  assert.equal(hasActiveUnsavedDraft(), false)
+
+  const unregDraft = registerImportStatusProvider(() => 'draft')
+  const unregSub = registerImportStatusProvider(() => 'submitting')
+  assert.equal(getImportSessionStatus(), 'submitting')
+  assert.equal(hasActiveUnsavedDraft(), true)
+
+  unregSub()
+  assert.equal(getImportSessionStatus(), 'draft')
+
+  const unregUncertain = registerImportStatusProvider(() => 'uncertain')
+  assert.equal(getImportSessionStatus(), 'uncertain')
+
+  unregUncertain()
+  unregDraft()
+  assert.equal(getImportSessionStatus(), 'none')
+  assert.equal(hasActiveUnsavedDraft(), false)
+
+  const unregOtherDraft = registerUnsavedDraftChecker(() => true)
+  assert.equal(getImportSessionStatus(), 'none')
+  assert.equal(hasActiveUnsavedDraft(), true)
+  unregOtherDraft()
+  assert.equal(hasActiveUnsavedDraft(), false)
+
+  setForcedAuthRedirect(true)
+  assert.equal(isForcedAuthRedirect(), true)
+  setForcedAuthRedirect(false)
+  assert.equal(isForcedAuthRedirect(), false)
 })

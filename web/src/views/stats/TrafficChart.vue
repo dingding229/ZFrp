@@ -47,6 +47,7 @@ const trafficCanvasRef = ref<HTMLCanvasElement | null>(null)
 const connsCanvasRef = ref<HTMLCanvasElement | null>(null)
 const showTable = ref(false)
 const chartLoadError = ref<unknown>(null)
+const chartRetryExhausted = ref(false)
 
 let trafficChart: ChartInstance<'line', Array<number | null>, string> | null = null
 let connsChart: ChartInstance<'line', Array<number | null>, string> | null = null
@@ -275,10 +276,11 @@ function buildConnsConfig(): ChartConfiguration<'line', Array<number | null>, st
   }
 }
 
-async function renderCharts() {
+async function renderCharts(isRetry = false) {
   const seq = ++renderSeq
   chartLoadError.value = null
   if (!props.hasLoaded || !hasAnyPoint.value) {
+    chartRetryExhausted.value = false
     trafficChart?.destroy()
     trafficChart = null
     connsChart?.destroy()
@@ -291,6 +293,9 @@ async function renderCharts() {
     ChartCtor = await getChartConstructor()
   } catch (err) {
     if (!unmounted && seq === renderSeq) {
+      if (isRetry) {
+        chartRetryExhausted.value = true
+      }
       chartLoadError.value = err
     }
     return
@@ -298,6 +303,8 @@ async function renderCharts() {
   if (unmounted || seq !== renderSeq || !props.hasLoaded || !hasAnyPoint.value) {
     return
   }
+
+  chartRetryExhausted.value = false
 
   if (trafficCanvasRef.value) {
     trafficChart?.destroy()
@@ -307,6 +314,11 @@ async function renderCharts() {
     connsChart?.destroy()
     connsChart = new ChartCtor(connsCanvasRef.value, buildConnsConfig())
   }
+}
+
+function retryLoadChart() {
+  if (chartRetryExhausted.value) return
+  void renderCharts(true)
 }
 
 function reloadPage() {
@@ -404,11 +416,30 @@ onUnmounted(() => {
 
       <NAlert v-else-if="hasLoaded && hasAnyPoint && chartLoadError" type="error" title="图表库加载失败">
         <p style="margin: 0 0 10px">
-          未能加载图表渲染模块（可能面板已升级或网络波动），您仍可点击右上角“查看数据明细”查看表格数据。
+          <template v-if="!chartRetryExhausted">
+            未能加载图表渲染模块（可能面板已升级或网络波动），您仍可点击右上角“查看数据明细”查看表格数据。
+          </template>
+          <template v-else>
+            原地重试仍失败（可能是共享依赖文件失效或面板已升级），请手动刷新页面以重新加载图表模块（当前筛选条件需在刷新后重新选择）。
+          </template>
         </p>
         <NSpace size="small">
-          <NButton size="small" type="primary" @click="renderCharts">重试加载</NButton>
-          <NButton size="small" secondary @click="reloadPage">刷新页面</NButton>
+          <NButton
+            v-if="!chartRetryExhausted"
+            size="small"
+            type="primary"
+            @click="retryLoadChart"
+          >
+            重试加载
+          </NButton>
+          <NButton
+            size="small"
+            :type="chartRetryExhausted ? 'primary' : 'default'"
+            :secondary="!chartRetryExhausted"
+            @click="reloadPage"
+          >
+            刷新页面
+          </NButton>
         </NSpace>
       </NAlert>
 

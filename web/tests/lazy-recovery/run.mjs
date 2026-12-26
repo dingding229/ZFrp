@@ -29,8 +29,8 @@ function json(res, status, data) {
 function startMockServer() {
   const now = new Date().toISOString()
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const p = url.pathname
+    const rawPath = (req.url || '/').split('?')[0]
+    const p = rawPath.startsWith('/') ? rawPath : '/'
 
     if (p === '/api/v1/auth/setup') return json(res, 200, { initialized: true })
     if (p === '/api/v1/auth/me') {
@@ -190,6 +190,58 @@ try {
   assert.equal(await page.getByText('图表库加载失败').count(), 0)
   await page.unroute('**/assets/chart-*.js*', chartHandler)
   console.log('✓ Chart.js chunk 404 -> retry recovery passed!')
+
+  // 4) 共享依赖子 chunk 加载失败（例如 ImportConfigDrawer 静态依赖 Step-*.js 404）：
+  // 首次展示重试按钮；点击“重试加载”后若仍失败，移除重试按钮，仅保留手动“刷新页面”提示
+  let failSharedDep = true
+  const sharedDepHandler = async (route) => {
+    if (failSharedDep) {
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+    } else {
+      await route.continue()
+    }
+  }
+  await page.route('**/assets/Step-*.js*', sharedDepHandler)
+
+  await page.goto(`${baseUrl}/frps`, { waitUntil: 'networkidle' })
+  await page.getByRole('button', { name: '导入现有配置' }).click()
+  await page.getByText('导入现有配置加载失败').waitFor({ state: 'visible', timeout: 8000 })
+  assert.equal(await page.getByRole('button', { name: '重试加载' }).count(), 1)
+  assert.equal(await page.getByRole('button', { name: '刷新页面' }).count(), 1)
+
+  failSharedDep = false
+  await page.getByRole('button', { name: '重试加载' }).click()
+  await page.getByText('请手动刷新页面').waitFor({ state: 'visible', timeout: 8000 })
+  assert.equal(
+    await page.getByRole('button', { name: '重试加载' }).count(),
+    0,
+    'after one-shot retry fails on shared dependency chunk, retry button must disappear',
+  )
+  assert.equal(await page.getByRole('button', { name: '刷新页面' }).isVisible(), true)
+  await page.unroute('**/assets/Step-*.js*', sharedDepHandler)
+  console.log('✓ Shared dependency chunk exhaustion hides Retry and instructs manual reload!')
+
+  // 5) 非法双斜杠路径（如 //evil.example/missing）路由模块失败 -> 点“刷新页面”必须落回站内安全路径 /
+  let failNotFoundChunk = true
+  const notFoundHandler = async (route) => {
+    if (failNotFoundChunk) {
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+    } else {
+      await route.continue()
+    }
+  }
+  await page.route('**/assets/NotFoundView-*.js*', notFoundHandler)
+
+  await page.goto(`${baseUrl}//evil.example/missing`, { waitUntil: 'domcontentloaded' })
+  await page.getByText('页面打开失败', { exact: true }).waitFor({ state: 'visible', timeout: 8000 })
+  failNotFoundChunk = false
+  await page.getByRole('button', { name: '刷新页面' }).click()
+  await page.waitForURL((u) => u.origin === baseUrl && u.pathname === '/', { timeout: 8000 })
+  assert.equal(new URL(page.url()).origin, baseUrl)
+  assert.equal(new URL(page.url()).pathname, '/')
+  await page.unroute('**/assets/NotFoundView-*.js*', notFoundHandler)
+  console.log('✓ Unsafe // target path sanitizes reload to /!')
+
   console.log('ALL_LAZY_RECOVERY_TESTS_PASSED')
 } finally {
   await browser.close()
