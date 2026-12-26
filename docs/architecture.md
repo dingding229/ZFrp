@@ -44,7 +44,7 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 | `stats` | 流量累计与查询 | `traffic_streams` `traffic_cursors` `traffic_hourly` `traffic_daily` |
 | `alert` | 告警规则、渠道、发送 | `alert_*` |
 | `backup` | 备份、定时、恢复 | `backups` `backup_schedule` |
-| `release` | frp 官方版本、校验值、版本切换任务 | `frp_releases` `frp_release_assets` `upgrade_jobs` `upgrade_job_items` |
+| `release` | frp 官方版本、校验值、版本切换任务 | `frp_releases` `frp_release_assets` `frp_release_refresh` `frp_release_issues` `upgrade_jobs` `upgrade_job_items` `upgrade_item_runs` |
 | `overview` | 总览汇总，只读 | 无 |
 | `realtime` | 把进程内事件转发给浏览器 | 无 |
 | `agent` | 节点程序；`agent/protocol` 为双方共用的消息类型 | 无（使用本地文件） |
@@ -142,10 +142,11 @@ ZFrp 是 frp 的可视化管理面板，单管理员。不修改 frp 源码，�
 
 ### 流量统计
 
-frps 的流量计数保存在内存中，按 frps 所在机器的日期归零，重启也归零。agent 定期上报当日累计值、日期和进程启动标识，
+frps 的流量计数保存在内存中，按该进程启动时的本机时区计算日期，到零点或重启时归零。agent 定期上报当日累计值、日期和进程启动标识，
 面板与上次样本比较：日期和标识都相同且数值未变小时取差值，否则取当前值。
 样本按 agent 持久保存的序号去重和排序，设备时钟回拨不会丢数据；去重、游标、汇总在同一事务中更新，提交后才回复 ack。
-最后一次采样到重启或零点之间的流量会丢失，误差上限为一个采样周期。
+TCP 等长连接在关闭时才计入字节，HTTP 在工作连接关闭时计入。关闭前面板看不到这部分流量；frps 重启会丢失尚未关闭连接的全部未计字节。
+最后一次采样至重启或零点之间已经计入、但尚未采集的增量也会丢失。一个采样周期的误差上限仅适用于 frps 已计入且能及时采样的流量。
 
 ### 备份与恢复
 

@@ -273,6 +273,40 @@ func TestApplyWaitsForUpgrade(t *testing.T) {
 	}
 }
 
+// 启停、移除不需要前面有 apply 才受升级屏障限制；到期则依序放行。
+func TestUpgradeBarrierExpiresWithoutApply(t *testing.T) {
+	t.Parallel()
+	p := newPanel(t, nil)
+	c := newNode(t, p, "upgrade")
+	up := enqueue(t, p, c.nodeID, protocol.TypeInstanceUpgrade, protocol.InstanceUpgrade{Apply: apply("i1", 1)})
+	stop := enqueue(t, p, c.nodeID, protocol.TypeInstanceControl, protocol.InstanceControl{InstanceID: "i1", Action: protocol.ActionStop})
+	remove := enqueue(t, p, c.nodeID, protocol.TypeInstanceRemove, protocol.InstanceRemove{InstanceID: "i1"})
+	conn := open(t, p, c)
+	h := hello()
+	h.Capabilities = append(h.Capabilities, protocol.CapUpgrade)
+	conn.send(protocol.TypeHello, "", h)
+	conn.recv()
+	if got := conn.recv(); got.ID != up {
+		t.Fatal(got)
+	}
+	// A canceled websocket Read closes the connection; inspect persisted delivery state instead.
+	if got, next := status(p, stop), status(p, remove); got != "pending" || next != "pending" {
+		t.Fatalf("upgrade barrier let commands through: %s, %s", got, next)
+	}
+	if _, err := p.DB.Exec("UPDATE node_commands SET expires_at=1 WHERE id=?", up); err != nil {
+		t.Fatal(err)
+	}
+	p.Node.Sweep(t.Context())
+	for _, want := range []string{stop, remove} {
+		if got := conn.recv(); got.ID != want {
+			t.Fatal(got)
+		}
+	}
+	if got := status(p, up); got != "expired/expired" {
+		t.Fatal(got)
+	}
+}
+
 // 更换过期或失败时，待启用的凭证一并作废，旧凭证不受影响。
 func TestFailedRotateRevokesPending(t *testing.T) {
 	t.Parallel()
@@ -1166,5 +1200,41 @@ func TestUpgradeCommandExpiresInOneHour(t *testing.T) {
 	}
 	if ttl != time.Hour.Milliseconds() {
 		t.Fatalf("instance.upgrade 有效期 %d ms，应为一小时", ttl)
+	}
+}
+
+func TestReadyForDeployWaitsForHelloReconciliation(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	allow := sync.OnceFunc(func() { close(release) })
+	defer allow()
+	p := newPanel(t, func(n *node.Module) {
+		n.OnConnect(func(ctx context.Context, _ string, _ protocol.Hello) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	})
+	c := newNode(t, p, "deploy-ready")
+	conn := open(t, p, c)
+	conn.send(protocol.TypeHello, "", hello())
+	conn.recv()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hello reconciliation did not start")
+	}
+	if !p.Node.Online(c.nodeID) || p.Node.ReadyForDeploy(c.nodeID) {
+		t.Fatal("connected node looked ready before reconciliation committed")
+	}
+	allow()
+	for end := time.Now().Add(5 * time.Second); !p.Node.ReadyForDeploy(c.nodeID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("node did not become ready after reconciliation")
+		}
 	}
 }

@@ -36,18 +36,19 @@ type Options struct {
 
 // timing 集中存放等待时间，测试会缩短它们。
 type timing struct {
-	poll    time.Duration // 运行中的检查周期
-	ready   time.Duration // 本地接口可用的期限
-	stable  time.Duration // 至少稳定运行多久
-	login   time.Duration // 连接方式变化后登录 frps 的期限
-	verify  time.Duration
-	backoff time.Duration // 崩溃重启的初始间隔
-	term    time.Duration // 请求退出后等待多久再强制结束
-	kill    time.Duration // 强制结束后最多等待多久
+	poll          time.Duration // 运行中的检查周期
+	ready         time.Duration // 本地接口可用的期限
+	upgradeStable time.Duration // 升级观察期，长于普通下发
+	stable        time.Duration // 至少稳定运行多久
+	login         time.Duration // 连接方式变化后登录 frps 的期限
+	verify        time.Duration
+	backoff       time.Duration // 崩溃重启的初始间隔
+	term          time.Duration // 请求退出后等待多久再强制结束
+	kill          time.Duration // 强制结束后最多等待多久
 }
 
 var defaultTiming = timing{
-	poll: 3 * time.Second, ready: 15 * time.Second, stable: 2 * time.Second,
+	poll: 3 * time.Second, ready: 15 * time.Second, stable: 2 * time.Second, upgradeStable: 8 * time.Second,
 	login: 30 * time.Second, verify: 15 * time.Second, backoff: time.Second,
 	term: 5 * time.Second, kill: 5 * time.Second,
 }
@@ -60,8 +61,9 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type Supervisor struct {
 	Options
-	time     timing
-	versions *frpbin.Store
+	time        timing
+	versions    *frpbin.Store
+	upgradeSlot chan struct{}
 
 	mu        sync.Mutex
 	instances map[string]*instance
@@ -94,12 +96,15 @@ func New(o Options) (*Supervisor, error) {
 	}
 	s := &Supervisor{Options: o, time: defaultTiming, versions: versions,
 		instances: map[string]*instance{}, unknown: map[string]bool{}, doubt: map[string]bool{},
-		started:  make(chan struct{}),
+		started: make(chan struct{}), upgradeSlot: make(chan struct{}, 1),
 		fault:    func(string) error { return nil },
 		signal:   func(p *process, sig syscall.Signal) { _ = p.cmd.Process.Signal(sig) },
 		pickPort: freePort,
 		ready:    func(ctx context.Context, e endpoint, k protocol.Kind) bool { return e.ready(ctx, k) },
 		reload:   func(ctx context.Context, e endpoint) error { return e.reload(ctx) }}
+	// Initialize Go's cached local zone while the agent starts, so the
+	// fallback remains the agent's original local timezone.
+	_ = time.Local.String()
 	graves, err := s.readGraves()
 	if err != nil {
 		return nil, fmt.Errorf("读取墓碑: %w", err)
@@ -423,6 +428,12 @@ func (s *Supervisor) remove(id, cmdID string, seq int64) (any, *protocol.Error) 
 
 func (s *Supervisor) root() string { return filepath.Join(s.Dir, "instances") }
 
+// SupportsUpgrade 只有能够安全启动并收回本地子进程的平台才声明升级能力。
+func (s *Supervisor) SupportsUpgrade() bool {
+	_, err := sysProcAttr()
+	return err == nil && s.versions != nil && s.upgradeSlot != nil
+}
+
 // Started 在 Run 完成初始看护登记后关闭；此后可以执行面板命令。
 func (s *Supervisor) Started() <-chan struct{} { return s.started }
 
@@ -475,8 +486,30 @@ func (s *Supervisor) Execute(ctx context.Context, commandID string, t protocol.T
 				return nil, err
 			}
 			return s.withInstance(p.InstanceID, p.Seq, &p, func(i *instance) (any, *protocol.Error) {
-				return i.apply(ctx, commandID, p, progress)
+				return i.apply(ctx, commandID, p, progress, false)
 			})
+		})
+	case protocol.TypeInstanceUpgrade:
+		result, e = decode(payload, func(p protocol.InstanceUpgrade) (any, *protocol.Error) {
+			if p.JobID == "" {
+				return nil, invalid("缺少升级任务 ID")
+			}
+			if err := checkApply(p.Apply); err != nil {
+				return nil, err
+			}
+			select {
+			case s.upgradeSlot <- struct{}{}:
+				defer func() { <-s.upgradeSlot }()
+			case <-ctx.Done():
+				return nil, internal("等待升级中断", ctx.Err())
+			}
+			r, e := s.withInstance(p.Apply.InstanceID, p.Apply.Seq, nil, func(i *instance) (any, *protocol.Error) {
+				return i.apply(ctx, commandID, p.Apply, progress, true)
+			})
+			if rep, ok := r.(protocol.InstanceReport); ok {
+				r = protocol.ApplyResult{Report: rep, Method: "none"}
+			}
+			return r, e
 		})
 	case protocol.TypeInstanceControl:
 		result, e = decode(payload, func(p protocol.InstanceControl) (any, *protocol.Error) {
@@ -654,12 +687,21 @@ func (s *Supervisor) Reports() []protocol.InstanceReport {
 	return out
 }
 
+// InstanceRemoved reports a completed removal, not a stop, a detach, or
+// absence due to a quarantined instance. Re-created instances are live again.
+func (s *Supervisor) InstanceRemoved(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.graves[id].Stage == stageDone && s.instances[id] == nil && !s.unknown[id] && !s.doubt[id]
+}
+
 // Admin 是运行中的 frp 进程的本地管理接口，供流量采集使用。
 type Admin struct {
 	URL      string // http://127.0.0.1:端口
 	User     string
 	Password string
 	Epoch    string
+	Location *time.Location // identical for repeated reads of one frps process
 }
 
 // Admin 返回实例的本地管理接口，进程未运行时 ok 为假。端口与口令在每次启动时更换，不要缓存。
@@ -675,7 +717,7 @@ func (s *Supervisor) Admin(instanceID string) (a Admin, ok bool) {
 	if i.report.State != protocol.StateRunning {
 		return a, false
 	}
-	return Admin{URL: "http://" + i.admin.addr(), User: i.admin.User, Password: i.admin.Password, Epoch: i.report.Epoch}, true
+	return Admin{URL: "http://" + i.admin.addr(), User: i.admin.User, Password: i.admin.Password, Epoch: i.report.Epoch, Location: i.location}, true
 }
 
 // LogPath 返回实例的 frp 日志文件。frp 按天轮转，旧文件在同一目录。

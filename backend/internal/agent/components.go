@@ -21,9 +21,6 @@ type Component interface {
 }
 
 // newComponents 列出全部功能，新增功能只需在这里加一行。
-//
-// 流量采集也在此接入：Register 中用 link.Streams 提供流 ID，Run 中运行采集。任一组件返回错误都会停止整个 agent，
-// 因此统计这类非核心功能打不开本地数据时，应记录日志并停用自己，而不是返回错误。
 func newComponents(dir state.Dir, log *slog.Logger) ([]Component, error) {
 	c := &frpComponent{log: log.With("module", "supervisor"), changed: make(chan struct{}, 1)}
 	s, err := supervisor.New(supervisor.Options{Dir: dir.Path(), Log: c.log,
@@ -39,7 +36,7 @@ func newComponents(dir state.Dir, log *slog.Logger) ([]Component, error) {
 		return nil, err
 	}
 	c.supervisor = s
-	return []Component{c}, nil
+	return []Component{c, newTrafficComponent(dir, s, log.With("module", "collector"))}, nil
 }
 
 type frpComponent struct {
@@ -53,7 +50,13 @@ func (c *frpComponent) Register(l *link.Link) {
 	c.link = l
 	l.Capability(string(protocol.KindFRPS), string(protocol.KindFRPC))
 	l.Reports(c.supervisor.Reports)
-	for _, typ := range []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove} {
+	registerLogs(l, c.supervisor)
+	types := []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove}
+	if c.supervisor.SupportsUpgrade() {
+		l.Capability(protocol.CapUpgrade)
+		types = append(types, protocol.TypeInstanceUpgrade)
+	}
+	for _, typ := range types {
 		l.Handle(typ, func(ctx context.Context, cmd protocol.Envelope, progress func(string)) (any, error) {
 			select {
 			case <-ctx.Done():

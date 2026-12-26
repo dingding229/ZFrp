@@ -142,7 +142,6 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 		}
 		upgrading, blocked := map[string]bool{}, map[string]bool{}
 		for _, c := range open {
-			isApply := c.typ == protocol.TypeInstanceApply
 			switch {
 			case sent(c.id):
 				upgrading[c.instance] = upgrading[c.instance] || c.typ == protocol.TypeInstanceUpgrade
@@ -150,7 +149,7 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 			case superseded[c.id]:
 				b.superseded = append(b.superseded, c.id)
 				continue
-			case c.instance != "" && (blocked[c.instance] || isApply && upgrading[c.instance]):
+			case c.instance != "" && (blocked[c.instance] || upgrading[c.instance]):
 				blocked[c.instance] = true
 				continue
 			case len(b.send) == maxBatch:
@@ -207,6 +206,43 @@ func (m *Module) acceptResult(ctx context.Context, credentialID, cmdID, status s
 	})
 }
 
+// HandleUpgradeResult 在启动时注册唯一的升级事务处理器。
+func (m *Module) HandleUpgradeResult(h UpgradeResultHandler) { m.upgradeResult = h }
+
+func (m *Module) finishUpgrade(ctx context.Context, nodeID, credentialID, status string, e protocol.Envelope) error {
+	var notify func()
+	if err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if credentialID != "" {
+			if ok, err := credentialActive(ctx, tx, credentialID); err != nil || !ok {
+				return err
+			}
+		}
+		var expires int64
+		err := tx.QueryRowContext(ctx, `SELECT expires_at FROM node_commands
+			WHERE id=? AND node_id=? AND type=? AND status IN ('pending','sent')`, e.ReplyTo, nodeID, protocol.TypeInstanceUpgrade).Scan(&expires)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if credentialID != "" && expires <= store.Millis(time.Now()) {
+			status, e.Error, e.Payload = "expired", &expiredError, nil
+		}
+		if err := finishCommand(ctx, tx, e.ReplyTo, status, e.Error); err != nil {
+			return err
+		}
+		notify, err = m.upgradeResult(ctx, tx, nodeID, e)
+		return err
+	}); err != nil {
+		return err
+	}
+	if notify != nil {
+		notify()
+	}
+	return nil
+}
+
 func finishCommand(ctx context.Context, q store.Querier, cmdID, status string, e *protocol.Error) error {
 	if e == nil {
 		e = &protocol.Error{}
@@ -237,11 +273,17 @@ func (m *Module) closeCommand(ctx context.Context, nodeID, cmdID, status string,
 	r.Error = &e
 	handlerCtx, stop := m.handlerContext(ctx, nodeID, "synthetic_result")
 	defer stop()
-	if _, err := m.invoke(handlerCtx, nodeID, r); err != nil {
-		return err
-	}
-	if err := finishCommand(ctx, m.DB, cmdID, status, &e); err != nil {
-		return err
+	if t == protocol.TypeInstanceUpgrade && m.upgradeResult != nil {
+		if err := m.finishUpgrade(handlerCtx, nodeID, "", status, r); err != nil {
+			return err
+		}
+	} else {
+		if _, err := m.invoke(handlerCtx, nodeID, r); err != nil {
+			return err
+		}
+		if err := finishCommand(ctx, m.DB, cmdID, status, &e); err != nil {
+			return err
+		}
 	}
 	if c := m.current(nodeID); c != nil {
 		c.wakeSender() // 可能有 apply 在等待这条 upgrade 结束
