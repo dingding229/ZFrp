@@ -13,7 +13,15 @@ const app = createApp(App).use(pinia).use(router)
 const session = useSessionStore(pinia)
 const realtime = useRealtimeStore(pinia)
 
+let unauthorizedRedirectSuspended = false
+
+/** 暂停/恢复全局 401 自动登出与跳转（供备份恢复等高风险流程防止中途跳转）。 */
+export function setUnauthorizedRedirectSuspended(suspended: boolean): void {
+  unauthorizedRedirectSuspended = suspended
+}
+
 function handleUnauthorized() {
+  if (unauthorizedRedirectSuspended) return
   session.clearSession()
   const current = router.currentRoute.value
   if (current.name === 'login' || current.name === 'setup') return

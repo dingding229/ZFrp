@@ -1,6 +1,65 @@
-export const RESTORE_UPLOAD_TIMEOUT_MS = 20 * 60 * 1000 // 容纳 15 分钟上传窗口及后续校验与恢复前自动备份
+export const UPLOAD_TRANSFER_TIMEOUT_MS = 16 * 60 * 1000 // 上传传输阶段上限 16 分钟（容纳 15 分钟读取窗口）
+export const SERVER_PROCESSING_TIMEOUT_MS = 20 * 60 * 1000 // 上传结束后重新计时 20 分钟等待服务端校验与安全备份
 export const MAX_RESTORE_REQUEST_BYTES = 1024 * 1024 * 1024 // 1 GiB 请求体总上限
 export const MULTIPART_OVERHEAD_RESERVE_BYTES = 64 * 1024 // 为字段边界与凭证字段预留空间
+
+export interface TimerScheduler {
+  setTimeout: (fn: () => void, ms: number) => unknown
+  clearTimeout: (handle: unknown) => void
+}
+
+export interface TwoStageTimeoutController {
+  startTransfer: (onTimeout: () => void) => void
+  onUploadFinished: (onTimeout: () => void) => void
+  clear: () => void
+}
+
+/**
+ * 分两段独立计时：传输阶段 16 分钟；上传结束后清掉传输计时器并重新计时 20 分钟。
+ */
+export function createTwoStageTimeout(
+  scheduler: TimerScheduler,
+  transferMs = UPLOAD_TRANSFER_TIMEOUT_MS,
+  processingMs = SERVER_PROCESSING_TIMEOUT_MS,
+): TwoStageTimeoutController {
+  let transferHandle: unknown = null
+  let processingHandle: unknown = null
+
+  const clear = () => {
+    if (transferHandle !== null) {
+      scheduler.clearTimeout(transferHandle)
+      transferHandle = null
+    }
+    if (processingHandle !== null) {
+      scheduler.clearTimeout(processingHandle)
+      processingHandle = null
+    }
+  }
+
+  return {
+    startTransfer(onTimeout) {
+      clear()
+      transferHandle = scheduler.setTimeout(() => {
+        transferHandle = null
+        onTimeout()
+      }, transferMs)
+    },
+    onUploadFinished(onTimeout) {
+      if (transferHandle !== null) {
+        scheduler.clearTimeout(transferHandle)
+        transferHandle = null
+      }
+      if (processingHandle !== null) {
+        scheduler.clearTimeout(processingHandle)
+      }
+      processingHandle = scheduler.setTimeout(() => {
+        processingHandle = null
+        onTimeout()
+      }, processingMs)
+    },
+    clear,
+  }
+}
 
 export type UploadStage =
   | 'idle'
@@ -15,6 +74,86 @@ export interface RestoreSubmissionTracker {
   stage: UploadStage
   uploadFinished: boolean
   has202: boolean
+}
+
+export interface RestoreHttpResponse {
+  status: number
+  contentType: string
+  requestIdHeader: string | null
+  bodyText: string
+}
+
+export interface VerifiedZfrpError {
+  verified: true
+  code: string
+  message: string
+  requestId: string
+  fields: Array<{ field: string; code: string; message: string }>
+}
+
+export interface UnverifiedErrorResponse {
+  verified: false
+}
+
+export type ZfrpErrorVerification = VerifiedZfrpError | UnverifiedErrorResponse
+
+/**
+ * 核对响应是否确定来自 ZFrp：必须是 JSON、包含非空 error.code 与非空 error.request_id，
+ * 且 error.request_id 与 X-Request-Id 响应头完全一致。
+ */
+export function verifyZfrpErrorResponse(input: RestoreHttpResponse): ZfrpErrorVerification {
+  if (!isJsonContentType(input.contentType)) return { verified: false }
+  const headerReqId = (input.requestIdHeader ?? '').trim()
+  if (!headerReqId) return { verified: false }
+
+  const obj = tryParseJsonObject(input.bodyText)
+  if (!obj) return { verified: false }
+
+  const errRaw = obj.error
+  if (errRaw === null || typeof errRaw !== 'object' || Array.isArray(errRaw)) {
+    return { verified: false }
+  }
+  const errObj = errRaw as Record<string, unknown>
+
+  const code = typeof errObj.code === 'string' ? errObj.code.trim() : ''
+  const message = typeof errObj.message === 'string' ? errObj.message : ''
+  const bodyReqId = typeof errObj.request_id === 'string' ? errObj.request_id.trim() : ''
+
+  if (!code || !bodyReqId || bodyReqId !== headerReqId) {
+    return { verified: false }
+  }
+
+  const fields: Array<{ field: string; code: string; message: string }> = []
+  if (Array.isArray(errObj.fields)) {
+    for (const item of errObj.fields) {
+      if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+        const f = item as Record<string, unknown>
+        if (typeof f.field === 'string' && typeof f.message === 'string') {
+          fields.push({
+            field: f.field,
+            code: typeof f.code === 'string' ? f.code : '',
+            message: f.message,
+          })
+        }
+      }
+    }
+  }
+
+  return {
+    verified: true,
+    code,
+    message: message || `请求失败（HTTP ${input.status}）`,
+    requestId: bodyReqId,
+    fields,
+  }
+}
+
+/**
+ * 核对错误码是否可能发生在恢复已发布（publishRestoreWithSync 重命名）之后：
+ * 面板在发布点之后唯一可能经中间件吐出的错误为 panic 恢复的 500 internal_error。
+ */
+export function isPostPublishAmbiguousError(status: number, code: string): boolean {
+  return status === 500 && code === 'internal_error'
 }
 
 export function createUploadTracker(): RestoreSubmissionTracker {
@@ -49,26 +188,35 @@ export function markUploadNetworkFailure(tracker: RestoreSubmissionTracker): Upl
   return tracker.stage
 }
 
-export function markUploadHttpResponse(
+export function resolveUploadHttpOutcome(
   tracker: RestoreSubmissionTracker,
-  status: number,
-): UploadStage {
-  if (status === 202) {
+  res: RestoreHttpResponse,
+): { stage: UploadStage; verifiedError: VerifiedZfrpError | null } {
+  if (res.status === 202) {
     tracker.has202 = true
     tracker.stage = 'accepted'
-    return tracker.stage
+    return { stage: 'accepted', verifiedError: null }
   }
-  if (status === 502 || status === 504 || status === 0) {
+
+  const check = verifyZfrpErrorResponse(res)
+  if (!check.verified) {
     tracker.stage = 'outcome_uncertain'
-    return tracker.stage
+    return { stage: 'outcome_uncertain', verifiedError: null }
   }
+
+  if (tracker.uploadFinished && isPostPublishAmbiguousError(res.status, check.code)) {
+    tracker.stage = 'outcome_uncertain'
+    return { stage: 'outcome_uncertain', verifiedError: check }
+  }
+
   tracker.stage = 'failed_definitive'
-  return tracker.stage
+  return { stage: 'failed_definitive', verifiedError: check }
 }
 
 export interface ProbeHttpResponse {
   status: number
   contentType: string
+  requestIdHeader: string | null
   bodyText: string
 }
 
@@ -113,11 +261,9 @@ export function classifyReadyResponse(input: ProbeInput): ReadyProbeKind {
   }
 
   if (input.status === 503) {
-    const err = obj.error
-    if (err !== null && typeof err === 'object' && !Array.isArray(err)) {
-      if ((err as Record<string, unknown>).code === 'not_ready') {
-        return 'zfrp_not_ready'
-      }
+    const check = verifyZfrpErrorResponse(input)
+    if (check.verified && check.code === 'not_ready') {
+      return 'zfrp_not_ready'
     }
   }
 
@@ -138,11 +284,10 @@ export function classifyAuthMeResponse(input: ProbeInput): AuthProbeKind {
   }
 
   if (input.status === 401) {
-    const err = obj.error
-    if (err !== null && typeof err === 'object' && !Array.isArray(err)) {
-      if ((err as Record<string, unknown>).code === 'unauthorized') {
-        return 'zfrp_session_rejected'
-      }
+    // 与规则 B/E 一致：只有 JSON 错误体 request_id 非空且与 X-Request-Id 响应头一致才认作 ZFrp 401
+    const check = verifyZfrpErrorResponse(input)
+    if (check.verified && check.code === 'unauthorized') {
+      return 'zfrp_session_rejected'
     }
     return 'indeterminate'
   }
@@ -155,8 +300,8 @@ export type RecoveryOutcome =
   | 'recovered'
   | 'session_still_valid'
   | 'connected_unverified'
-  | 'restart_timeout'
-  | 'restart_auth_indeterminate'
+  | 'probe_timeout'
+  | 'probe_auth_indeterminate'
   | 'uncertain_timeout'
 
 export interface RecoveryEvaluation {
@@ -166,7 +311,11 @@ export interface RecoveryEvaluation {
 
 export interface RecoveryEvaluator {
   has202: boolean
-  sawDowntime: boolean
+  totalAttempts: number
+  sawUnreachable: boolean
+  sawZfrpReady: boolean
+  sawValidSession: boolean
+  sawProxyOrInvalidAuth: boolean
   lastReadyKind: ReadyProbeKind | null
   lastAuthKind: AuthProbeKind | null
 }
@@ -174,7 +323,11 @@ export interface RecoveryEvaluator {
 export function createRecoveryEvaluator(has202: boolean): RecoveryEvaluator {
   return {
     has202,
-    sawDowntime: false,
+    totalAttempts: 0,
+    sawUnreachable: false,
+    sawZfrpReady: false,
+    sawValidSession: false,
+    sawProxyOrInvalidAuth: false,
     lastReadyKind: null,
     lastAuthKind: null,
   }
@@ -185,35 +338,43 @@ export function evaluateRecoveryStep(
   readyKind: ReadyProbeKind,
   authKind: AuthProbeKind | null,
 ): RecoveryEvaluation {
+  state.totalAttempts += 1
   state.lastReadyKind = readyKind
   if (authKind !== null) {
     state.lastAuthKind = authKind
   }
 
   if (readyKind !== 'zfrp_ready') {
-    state.sawDowntime = true
+    state.sawUnreachable = true
     return { outcome: 'polling', shouldLogout: false }
   }
 
-  // 未收到 202：即使经历过断连重连，也绝不能宣告恢复成功或自动登出
+  state.sawZfrpReady = true
+
+  // 规则 F：没有 202 时，无论探测到什么都只显示“无法确认恢复是否执行”和核实办法，绝不自动登出
   if (!state.has202) {
+    if (authKind === 'indeterminate') {
+      state.sawProxyOrInvalidAuth = true
+    } else if (authKind === 'zfrp_session_valid') {
+      state.sawValidSession = true
+    }
     return { outcome: 'connected_unverified', shouldLogout: false }
   }
 
-  // 已收到 202，但尚未观察到服务重启窗口，继续等待旧进程退出
-  if (!state.sawDowntime) {
-    return { outcome: 'polling', shouldLogout: false }
-  }
-
+  // 规则 E：收到 202 后不再依赖“看到过停机”
   if (authKind === 'zfrp_session_rejected') {
-    return { outcome: 'recovered', shouldLogout: true }
+    // 不自动登出跳转，提示“面板已连通，旧登录已失效，请重新登录并核对数据”，由用户手动点击去登录
+    return { outcome: 'recovered', shouldLogout: false }
   }
 
   if (authKind === 'zfrp_session_valid') {
-    return { outcome: 'session_still_valid', shouldLogout: false }
+    // 旧会话仍有效：继续探测，不提前下结论
+    state.sawValidSession = true
+    return { outcome: 'polling', shouldLogout: false }
   }
 
-  // 代理返回 401/502 等非 ZFrp 响应时，不能作为恢复结果证据
+  // 代理 401、502、格式不符：只算暂时连不上/不可核实，继续探测
+  state.sawProxyOrInvalidAuth = true
   return { outcome: 'polling', shouldLogout: false }
 }
 
@@ -221,8 +382,11 @@ export function resolveRecoveryTimeout(state: RecoveryEvaluator): RecoveryEvalua
   if (!state.has202) {
     return { outcome: 'uncertain_timeout', shouldLogout: false }
   }
-  if (state.sawDowntime && state.lastReadyKind === 'zfrp_ready' && state.lastAuthKind === 'indeterminate') {
-    return { outcome: 'restart_auth_indeterminate', shouldLogout: false }
+  if (state.lastReadyKind === 'zfrp_ready' && state.lastAuthKind === 'zfrp_session_valid') {
+    return { outcome: 'session_still_valid', shouldLogout: false }
   }
-  return { outcome: 'restart_timeout', shouldLogout: false }
+  if (state.lastReadyKind === 'zfrp_ready' && state.lastAuthKind === 'indeterminate') {
+    return { outcome: 'probe_auth_indeterminate', shouldLogout: false }
+  }
+  return { outcome: 'probe_timeout', shouldLogout: false }
 }

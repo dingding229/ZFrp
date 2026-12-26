@@ -31,7 +31,6 @@ import {
   NSpin,
   NStep,
   NSteps,
-  useMessage,
   type FormInst,
   type FormRules,
 } from 'naive-ui'
@@ -41,6 +40,7 @@ import { ApiError } from '@/api/client'
 import { useRealtimeStore } from '@/api/realtime'
 import { ErrorAlert } from '@/components'
 import { useViewport } from '@/composables/useViewport'
+import { setUnauthorizedRedirectSuspended } from '@/main'
 import { useSessionStore } from '@/stores/session'
 import { formatBytes } from '@/utils/format'
 import {
@@ -51,9 +51,11 @@ import {
   RestoreSubmissionError,
   startRestoreUpload,
   type HealthProbeState,
+  type RecoveryEvaluator,
   type RestoreUploadTask,
   type UploadStage,
 } from './backupApi'
+import { createRecoveryEvaluator } from './restoreState'
 
 const emit = defineEmits<{
   switchToList: []
@@ -62,7 +64,6 @@ const emit = defineEmits<{
 const router = useRouter()
 const session = useSessionStore()
 const realtime = useRealtimeStore()
-const message = useMessage()
 const { isMobile } = useViewport()
 
 type RestorePhase =
@@ -72,9 +73,10 @@ type RestorePhase =
   | 'outcome_uncertain'
   | 'error'
   | 'probing'
+  | 'recovered'
   | 'connected_unverified'
   | 'session_still_valid'
-  | 'restart_timeout'
+  | 'probe_timeout'
   | 'uncertain_timeout'
 
 const phase = ref<RestorePhase>('wizard')
@@ -116,17 +118,21 @@ const uploadProgress = reactive({
 })
 let activeUploadTask: RestoreUploadTask | null = null
 
-// 健康核实 / 重启轮询状态
+// 健康核实 / 恢复轮询状态（保留手动继续探测时的历史观察结果）
 const has202 = ref(false)
 const restartMessage = ref('')
 const probeHadAuthIndeterminate = ref(false)
+let activeEvaluator: RecoveryEvaluator | null = null
 const probeState = reactive<HealthProbeState>({
   elapsedMs: 0,
-  attempts: 0,
-  sawDowntime: false,
+  totalAttempts: 0,
+  sawUnreachable: false,
+  sawZfrpReady: false,
+  sawValidSession: false,
+  sawProxyOrInvalidAuth: false,
   lastReadyKind: null,
   lastAuthKind: null,
-  phaseText: '正在等待面板重启…',
+  phaseText: '正在核实面板状态…',
 })
 let pollAbortController: AbortController | null = null
 
@@ -167,6 +173,15 @@ const stepStatus = computed<'process' | 'finish' | 'error' | 'wait'>(() => {
   return 'process'
 })
 
+const observationSummaryText = computed(() => {
+  const parts: string[] = [`已累计探测 ${probeState.totalAttempts} 次`]
+  if (probeState.sawZfrpReady) parts.push('曾收到 ZFrp 就绪响应')
+  if (probeState.sawUnreachable) parts.push('曾出现暂时无法连接')
+  if (probeState.sawValidSession) parts.push('曾观察到旧会话仍有效')
+  if (probeState.sawProxyOrInvalidAuth) parts.push('曾收到代理 401/502 或不可核实响应')
+  return parts.join('；')
+})
+
 const errorGuidance = computed(() => {
   const err = restoreError.value
   if (!(err instanceof ApiError)) {
@@ -175,6 +190,15 @@ const errorGuidance = computed(() => {
       title: '恢复未完成',
       summary: '发生未知错误，本次恢复请求未成功。',
       tips: ['请检查网络连接与面板日志后确认。'],
+    }
+  }
+
+  if (err.status === 401) {
+    return {
+      kind: 'expired_session' as const,
+      title: '登录已过期',
+      summary: '面板返回了可验证的 401 响应，当前管理会话已失效，本次恢复请求未执行。',
+      tips: ['为防止丢失页面信息，页面不会自动跳转。请点击下方按钮手动前往登录页。'],
     }
   }
 
@@ -242,6 +266,13 @@ const errorGuidance = computed(() => {
   }
 })
 
+function restoreRealtimeIfSessionValid() {
+  setUnauthorizedRedirectSuspended(false)
+  if (session.status === 'authenticated') {
+    realtime.connect()
+  }
+}
+
 /**
  * 清除未提交的表单密文输入（用于切换出恢复标签时，不影响已受理的后台恢复探测）。
  */
@@ -266,6 +297,7 @@ function clearAllAndAbort() {
   pollAbortController?.abort()
   pollAbortController = null
   clearUnsubmittedSecrets()
+  restoreRealtimeIfSessionValid()
 }
 
 function triggerFilePicker() {
@@ -375,48 +407,72 @@ function mapValidationFields(err: ApiError): boolean {
   return false
 }
 
-async function beginHealthPolling(options: { has202: boolean; timeoutMs?: number }) {
+function syncProbeStateFromTick(tick: HealthProbeState) {
+  probeState.elapsedMs = tick.elapsedMs
+  probeState.totalAttempts = tick.totalAttempts
+  probeState.sawUnreachable = tick.sawUnreachable
+  probeState.sawZfrpReady = tick.sawZfrpReady
+  probeState.sawValidSession = tick.sawValidSession
+  probeState.sawProxyOrInvalidAuth = tick.sawProxyOrInvalidAuth
+  probeState.lastReadyKind = tick.lastReadyKind
+  probeState.lastAuthKind = tick.lastAuthKind
+  probeState.phaseText = tick.phaseText
+}
+
+async function beginHealthPolling(options: {
+  has202: boolean
+  timeoutMs?: number
+  continueObservations?: boolean
+}) {
+  setUnauthorizedRedirectSuspended(true)
+  realtime.disconnect()
   pollAbortController?.abort()
   pollAbortController = new AbortController()
+
   has202.value = options.has202
   phase.value = 'probing'
   probeHadAuthIndeterminate.value = false
+
+  if (!options.continueObservations || !activeEvaluator || activeEvaluator.has202 !== options.has202) {
+    activeEvaluator = createRecoveryEvaluator(options.has202)
+  }
+
   probeState.elapsedMs = 0
-  probeState.attempts = 0
-  probeState.sawDowntime = false
-  probeState.lastReadyKind = null
-  probeState.lastAuthKind = null
+  probeState.totalAttempts = activeEvaluator.totalAttempts
+  probeState.sawUnreachable = activeEvaluator.sawUnreachable
+  probeState.sawZfrpReady = activeEvaluator.sawZfrpReady
+  probeState.sawValidSession = activeEvaluator.sawValidSession
+  probeState.sawProxyOrInvalidAuth = activeEvaluator.sawProxyOrInvalidAuth
+  probeState.lastReadyKind = activeEvaluator.lastReadyKind
+  probeState.lastAuthKind = activeEvaluator.lastAuthKind
   probeState.phaseText = options.has202
-    ? '已收到 202 受理响应，正在检测面板重启…'
+    ? '已收到 202 受理响应，正在向面板核对连通与会话状态…'
     : '正在核实面板连通状态…'
 
   const outcome = await pollPanelRecovery({
     has202: options.has202,
+    evaluator: activeEvaluator,
     timeoutMs: options.timeoutMs ?? 90_000,
     signal: pollAbortController.signal,
-    onTick: (tick) => {
-      probeState.elapsedMs = tick.elapsedMs
-      probeState.attempts = tick.attempts
-      probeState.sawDowntime = tick.sawDowntime
-      probeState.lastReadyKind = tick.lastReadyKind
-      probeState.lastAuthKind = tick.lastAuthKind
-      probeState.phaseText = tick.phaseText
-    },
+    onTick: syncProbeStateFromTick,
   })
 
   if (outcome === 'recovered') {
-    session.clearSession()
-    message.success('服务已恢复，请重新登录')
-    await router.replace({ name: 'login' })
+    // 规则 A/E：绝不自动登出或跳转，由用户手动点击去登录
+    phase.value = 'recovered'
   } else if (outcome === 'session_still_valid') {
+    restoreRealtimeIfSessionValid()
     phase.value = 'session_still_valid'
   } else if (outcome === 'connected_unverified') {
+    if (activeEvaluator.lastAuthKind === 'zfrp_session_valid') {
+      restoreRealtimeIfSessionValid()
+    }
     phase.value = 'connected_unverified'
-  } else if (outcome === 'restart_auth_indeterminate') {
+  } else if (outcome === 'probe_auth_indeterminate') {
     probeHadAuthIndeterminate.value = true
-    phase.value = 'restart_timeout'
-  } else if (outcome === 'restart_timeout') {
-    phase.value = 'restart_timeout'
+    phase.value = 'probe_timeout'
+  } else if (outcome === 'probe_timeout') {
+    phase.value = 'probe_timeout'
   } else if (outcome === 'uncertain_timeout') {
     phase.value = 'uncertain_timeout'
   }
@@ -428,6 +484,12 @@ async function startRestore() {
   fieldErrors.value = {}
   totpRetryHint.value = ''
   has202.value = false
+  activeEvaluator = null
+
+  // 规则 A：提交恢复前先断开全局实时连接，并暂停全流程中的任何自动登出或跳转
+  setUnauthorizedRedirectSuspended(true)
+  realtime.disconnect()
+
   phase.value = 'uploading'
   uploadStage.value = 'transferring'
   uploadProgress.loaded = 0
@@ -450,13 +512,6 @@ async function startRestore() {
       onStageChange: (stage) => {
         uploadStage.value = stage
       },
-      onUnauthorized: () => {
-        session.clearSession()
-        void router.replace({
-          name: 'login',
-          query: { redirect: router.currentRoute.value.fullPath },
-        })
-      },
     },
   )
   activeUploadTask = task
@@ -467,7 +522,6 @@ async function startRestore() {
     has202.value = true
     restartMessage.value = accepted.message
     clearUnsubmittedSecrets()
-    realtime.disconnect()
     await beginHealthPolling({ has202: true, timeoutMs: 90_000 })
   } catch (err) {
     activeUploadTask = null
@@ -486,14 +540,24 @@ async function startRestore() {
     }
 
     if (errStage === 'aborted_before_upload_end') {
+      restoreRealtimeIfSessionValid()
       phase.value = 'aborted_early'
       return
     }
 
     if (errStage === 'outcome_uncertain') {
+      // 待确认状态下不自动恢复全局未授权跳转，也不恢复实时连接
       phase.value = 'outcome_uncertain'
       return
     }
+
+    // 规则 A/C：可验证 401 只提示登录已过期并给手动登录按钮，不自动跳转也不重连 WS；其余明确拒绝恢复 WS
+    if (apiErr instanceof ApiError && apiErr.status === 401) {
+      phase.value = 'error'
+      return
+    }
+
+    restoreRealtimeIfSessionValid()
 
     if (apiErr instanceof ApiError && apiErr.status === 422 && apiErr.code === 'validation_failed') {
       if (mapValidationFields(apiErr)) {
@@ -520,7 +584,9 @@ function resetWizardToStart() {
   restoreError.value = null
   fieldErrors.value = {}
   has202.value = false
+  activeEvaluator = null
   acknowledgedImpact.value = false
+  restoreRealtimeIfSessionValid()
   phase.value = 'wizard'
   currentStep.value = 1
 }
@@ -530,7 +596,12 @@ function reloadPage() {
 }
 
 function goLoginManually() {
-  clearAllAndAbort()
+  pollAbortController?.abort()
+  pollAbortController = null
+  activeUploadTask?.abort()
+  activeUploadTask = null
+  clearUnsubmittedSecrets()
+  setUnauthorizedRedirectSuspended(false)
   session.clearSession()
   void router.replace({ name: 'login' })
 }
@@ -601,7 +672,7 @@ defineExpose({
               {{ selectedFile ? '已选择备份文件' : '拖拽备份文件到此区域，或点击下方按钮选取' }}
             </p>
             <p class="dropzone-hint">
-              支持由 ZFrp 导出的加密备份文件；整个上传请求（含文件与表单字段）上限为 1 GiB，服务端单次上传窗口为 15 分钟。
+              支持由 ZFrp 导出的加密备份文件；整个上传请求（含文件与表单字段）上限为 1 GiB，传输阶段客户端等待上限 16 分钟，传完后等待服务端处理 20 分钟。
             </p>
 
             <NSpace justify="center">
@@ -837,7 +908,7 @@ defineExpose({
           </NDescriptions>
 
           <NAlert type="error" title="最终操作确认">
-            点击“开始恢复”后将立即上传并校验备份包。校验通过后面板会立刻重启以切换到备份数据，当前页面输入的口令也将从内存中清空。
+            点击“开始恢复”后将先断开实时连接，并按顺序上传校验备份包。整个过程中页面不会自动登出或跳转。
           </NAlert>
 
           <NFormItem
@@ -892,14 +963,14 @@ defineExpose({
           <span>
             已发送 {{ formatBytes(uploadProgress.loaded) }} / {{ formatBytes(uploadProgress.total) }}
           </span>
-          <span>{{ uploadStage === 'awaiting_server' ? '100%（等待响应）' : `${uploadProgress.percent}%` }}</span>
+          <span>{{ uploadStage === 'awaiting_server' ? '100%（已传完，等待响应）' : `${uploadProgress.percent}%` }}</span>
         </div>
 
         <p class="status-hint">
           {{
             uploadStage === 'awaiting_server'
-              ? '文件已全部发送到网络，服务端可能正在核对身份、校验归档、创建恢复前安全备份或写入重启标记。此时点击“停止等待”无法撤销服务端已开始的提交，请耐心等待或先核实状态。'
-              : '表单字段已按安全顺序提交，传输尚未结束。此时取消可安全中止本次上传。'
+              ? '文件已全部发送到网络（等待服务端校验与安全备份上限 20 分钟）。此时点击“停止等待响应”无法撤销服务端已开始的处理。'
+              : '表单字段已按安全顺序提交，传输尚未结束（传输上限 16 分钟）。此时取消可安全中止本次上传。'
           }}
         </p>
 
@@ -930,20 +1001,20 @@ defineExpose({
       </div>
     </NCard>
 
-    <!-- 传完后取消 / 断网 / 代理超时 / 502 / 504：结果待确认，先引导核实，不直接给盲重试 -->
+    <!-- 传完后取消 / 断网 / 超时 / 代理响应 / 非 ZFrp 响应：结果待确认，先引导核实，不直接给重试 -->
     <NCard v-else-if="phase === 'outcome_uncertain'" size="small" class="status-card">
       <div class="status-panel">
-        <NAlert type="warning" title="结果待确认：尚未收到服务端明确答复">
+        <NAlert type="warning" title="结果待确认：无法确定服务端是否已受理或执行恢复">
           <template #icon>
             <NIcon :component="HelpCircle" />
           </template>
           <p class="error-summary">
-            备份数据已发送或连接在等待期间中断，但浏览器未收到明确的 202 受理或失败响应。
-            <strong>请勿假设数据未修改，也不要立即盲目重新上传恢复</strong>，以免与可能正在进行的重启或切换发生冲突。
+            本次恢复未能取得可验证来自 ZFrp 的 202 受理响应或明确拒绝响应。
+            <strong>请先核实面板与数据状态，不要在核实前直接重复上传恢复</strong>。
           </p>
           <ul class="error-tips">
-            <li>点击下方“核实面板状态”，检测面板当前是否正在重启或仍可连通；</li>
-            <li>如面板仍在线，建议前往“备份列表”查看是否新生成了“恢复前（pre_restore）”备份，并结合服务器日志与数据目录中的 <span class="mono">restore-pending</span> 状态核实。</li>
+            <li>点击下方“核实面板状态”，检测 ZFrp 面板当前是否可连通；</li>
+            <li>前往“备份列表”查看是否新生成了“恢复前（<span class="mono">pre_restore</span>）”自动备份，并结合服务器面板日志及数据目录中的 <span class="mono">restore-pending</span> 状态核实。</li>
           </ul>
         </NAlert>
 
@@ -961,7 +1032,7 @@ defineExpose({
       </div>
     </NCard>
 
-    <!-- 明确的服务端错误（422 invalid_backup、413、409、429、500/507 等） -->
+    <!-- 明确且可验证的 ZFrp 拒绝响应 -->
     <NCard v-else-if="phase === 'error'" size="small" class="status-card">
       <div class="status-panel">
         <NAlert type="error" :title="errorGuidance.title">
@@ -978,56 +1049,65 @@ defineExpose({
 
         <div class="status-actions">
           <NButton
-            v-if="errorGuidance.kind === 'invalid_backup'"
+            v-if="errorGuidance.kind === 'expired_session'"
             type="primary"
-            @click="retryFromError(3)"
+            @click="goLoginManually"
           >
-            修改备份口令
+            前往登录页
           </NButton>
-          <NButton
-            v-if="errorGuidance.kind === 'invalid_backup' || errorGuidance.kind === 'too_large'"
-            secondary
-            @click="retryFromError(1)"
-          >
-            重新选择文件
-          </NButton>
-          <NButton
-            v-if="errorGuidance.kind === 'busy'"
-            type="primary"
-            @click="emit('switchToList')"
-          >
-            返回备份列表
-          </NButton>
-          <NButton
-            v-if="errorGuidance.kind !== 'invalid_backup'"
-            secondary
-            @click="retryFromError(needsTotp ? 3 : 4)"
-          >
-            <template #icon>
-              <NIcon :component="RotateCcw" />
-            </template>
-            {{ needsTotp ? '返回核对验证码并重试' : '返回最终确认重试' }}
-          </NButton>
-          <NButton quaternary @click="retryFromError(3)">修改密码或口令</NButton>
+          <template v-else>
+            <NButton
+              v-if="errorGuidance.kind === 'invalid_backup'"
+              type="primary"
+              @click="retryFromError(3)"
+            >
+              修改备份口令
+            </NButton>
+            <NButton
+              v-if="errorGuidance.kind === 'invalid_backup' || errorGuidance.kind === 'too_large'"
+              secondary
+              @click="retryFromError(1)"
+            >
+              重新选择文件
+            </NButton>
+            <NButton
+              v-if="errorGuidance.kind === 'busy'"
+              type="primary"
+              @click="emit('switchToList')"
+            >
+              返回备份列表
+            </NButton>
+            <NButton
+              v-if="errorGuidance.kind !== 'invalid_backup'"
+              secondary
+              @click="retryFromError(needsTotp ? 3 : 4)"
+            >
+              <template #icon>
+                <NIcon :component="RotateCcw" />
+              </template>
+              {{ needsTotp ? '返回核对验证码并重试' : '返回最终确认重试' }}
+            </NButton>
+            <NButton quaternary @click="retryFromError(3)">修改密码或口令</NButton>
+          </template>
         </div>
       </div>
     </NCard>
 
-    <!-- 202 后正在重启 或 未收到 202 时的状态核实 -->
+    <!-- 探测中（收到 202 或未收到 202 核实状态） -->
     <NCard v-else-if="phase === 'probing'" size="small" class="status-card">
       <div class="status-panel" role="status" aria-live="polite">
         <div class="status-header">
           <NSpin size="small" />
           <h2 class="status-title">
-            {{ has202 ? '正在重启' : '正在核实面板状态' }}
+            {{ has202 ? '正在等待恢复生效并核对面板状态' : '正在核实面板状态' }}
           </h2>
         </div>
 
         <p class="status-hint">
           {{
             has202
-              ? '面板已返回 202 并开始重启切换。只有确认服务重新启动且旧会话被 ZFrp 拒绝后，才会提示您重新登录。'
-              : '正在向面板请求就绪检查以确认当前状态，不会改变您的登录态。'
+              ? '面板已返回 202 受理响应。只有观测到面板连通且旧会话被 ZFrp 自己的 401 拒绝时，才会提示重新登录；期间不会自动跳转。'
+              : '正在向面板核对当前连通状态，不会执行自动登出或跳转。'
           }}
         </p>
 
@@ -1038,26 +1118,46 @@ defineExpose({
         <div class="probe-status-box">
           <span>{{ probeState.phaseText }}</span>
           <span class="mono">
-            已检测 {{ probeState.attempts }} 次（{{ Math.floor(probeState.elapsedMs / 1000) }} 秒）
+            {{ observationSummaryText }}（本次已检测 {{ Math.floor(probeState.elapsedMs / 1000) }} 秒）
           </span>
         </div>
       </div>
     </NCard>
 
-    <!-- 未收到 202 但面板已连通：绝不宣告恢复成功，也不自动登出 -->
+    <!-- 规则 E：收到 202 且面板连通、ZFrp 401 拒绝旧会话 -> 提示并由用户点击去登录 -->
+    <NCard v-else-if="phase === 'recovered'" size="small" class="status-card">
+      <div class="status-panel">
+        <NAlert type="success" title="面板已连通，旧登录已失效，请重新登录并核对数据">
+          <template #icon>
+            <NIcon :component="CheckCircle2" />
+          </template>
+          <p class="error-summary">
+            面板服务已重新连通，且旧会话已被 ZFrp 验证拒绝（401）。请点击下方按钮前往登录页，使用备份时间点对应的管理员密码（及当时有效的两步验证或恢复码）登录后核对面板数据。
+          </p>
+          <p class="error-summary mono">{{ observationSummaryText }}</p>
+        </NAlert>
+
+        <div class="status-actions">
+          <NButton type="primary" @click="goLoginManually">前往登录页</NButton>
+        </div>
+      </div>
+    </NCard>
+
+    <!-- 规则 F：没有 202 时，无论探测到什么都只显示“无法确认恢复是否执行”和核实办法 -->
     <NCard v-else-if="phase === 'connected_unverified'" size="small" class="status-card">
       <div class="status-panel">
-        <NAlert type="warning" title="面板已连通，但无法确认恢复是否执行">
+        <NAlert type="warning" title="无法确认恢复是否执行">
           <template #icon>
             <NIcon :component="HelpCircle" />
           </template>
           <p class="error-summary">
-            当前 ZFrp 面板服务可以正常响应，但此前未收到过 202 受理确认，前端无法确认刚才提交的恢复是否已执行或被回退，已保留您当前的页面状态且不会自动登出。
+            面板当前可以连通，但由于此前未收到服务端返回的 202 受理确认，前端无法确认本次恢复是否已被执行或已回退，页面不会自动登出或跳转。
           </p>
+          <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
-            <li>前往“备份列表”核实是否生成了新的“恢复前（<span class="mono">pre_restore</span>）”自动备份或列表内容是否与备份前一致；</li>
-            <li>登录服务器查看面板日志及数据目录中是否遗留 <span class="mono">restore-pending</span> 或 <span class="mono">restore-previous-*</span> 目录；</li>
-            <li>点击“刷新页面”可重新核对登录会话是否仍有效。</li>
+            <li>前往“备份列表”核实是否生成了新的“恢复前（<span class="mono">pre_restore</span>）”自动备份，或列表数据是否已变为备份文件中的数据；</li>
+            <li>登录服务器查看面板日志及数据目录中是否存在 <span class="mono">restore-pending</span> 或 <span class="mono">restore-previous-*</span> 目录；</li>
+            <li>若怀疑会话状态已变化，可手动点击下方按钮刷新页面或前往登录页。</li>
           </ul>
         </NAlert>
 
@@ -1069,53 +1169,59 @@ defineExpose({
             </template>
             刷新页面
           </NButton>
-          <NButton quaternary @click="resetWizardToStart">确认未恢复，重新开始</NButton>
+          <NButton secondary @click="goLoginManually">手动前往登录页</NButton>
+          <NButton quaternary @click="resetWizardToStart">返回恢复向导</NButton>
         </div>
       </div>
     </NCard>
 
-    <!-- 收到 202 且观测到服务重启，但旧会话仍然有效 -->
+    <!-- 规则 E：收到 202 且到探测时限旧会话仍有效 -->
     <NCard v-else-if="phase === 'session_still_valid'" size="small" class="status-card">
       <div class="status-panel">
-        <NAlert type="error" title="服务已恢复重启，但旧会话仍有效（恢复可能未生效）">
+        <NAlert type="error" title="已到探测时限，旧会话仍有效（恢复可能未生效）">
           <template #icon>
             <NIcon :component="AlertTriangle" />
           </template>
           <p class="error-summary">
-            面板已经历重启并重新就绪，但当前登录会话仍被 ZFrp 接受。正常恢复会清空全部会话，因此本次恢复可能未生效或被回退。
+            在探测时限结束时，ZFrp 面板仍接受当前旧会话（正常恢复生效会清空全部会话），恢复可能未生效，请立即查看面板日志。
           </p>
+          <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
-            <li>请立即查看服务器面板启动日志，排查数据库替换与启动阶段是否有报错；</li>
-            <li>检查数据目录中的 <span class="mono">restore-pending</span> 与 <span class="mono">restore-previous-*</span> 状态，避免在未确认前继续修改数据。</li>
+            <li>查看服务器面板运行与启动日志，确认是否有重启或替换失败报错；</li>
+            <li>检查数据目录中的 <span class="mono">restore-pending</span> 与 <span class="mono">restore-previous-*</span> 目录状态。</li>
           </ul>
         </NAlert>
 
         <div class="status-actions">
           <NButton type="primary" @click="emit('switchToList')">查看备份列表</NButton>
-          <NButton secondary @click="beginHealthPolling({ has202: true, timeoutMs: 30_000 })">
+          <NButton
+            secondary
+            @click="beginHealthPolling({ has202: true, timeoutMs: 30_000, continueObservations: true })"
+          >
             <template #icon>
               <NIcon :component="RefreshCw" />
             </template>
-            重新核对状态
+            继续探测
           </NButton>
         </div>
       </div>
     </NCard>
 
-    <!-- 收到 202 后健康轮询超时 -->
-    <NCard v-else-if="phase === 'restart_timeout'" size="small" class="status-card">
+    <!-- 收到 202 后探测超时（暂时连不上或只收到代理 401/502） -->
+    <NCard v-else-if="phase === 'probe_timeout'" size="small" class="status-card">
       <div class="status-panel">
-        <NAlert type="warning" title="等待面板重启超时">
+        <NAlert type="warning" title="等待面板恢复探测超时">
           <template #icon>
             <NIcon :component="AlertTriangle" />
           </template>
           <p class="error-summary">
             {{
               probeHadAuthIndeterminate
-                ? '面板就绪接口已有响应，但会话核对请求收到了非 ZFrp 响应（例如前置反向代理返回 401/502），暂无法确认旧会话是否失效。'
-                : '服务端此前已受理恢复请求（202），但超过预期时间仍未完成重启或未通过就绪与会话核对。'
+                ? '面板就绪接口已有响应，但会话核对收到了非 ZFrp 响应（如代理 401/502 或格式不符），暂无法确认旧会话是否已失效。'
+                : '服务端此前已返回 202 受理恢复，但超过探测时限仍暂时连不上 ZFrp 面板。'
             }}
           </p>
+          <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
             <li>
               确认容器或系统服务已配置自动重启（如 Docker <span class="mono">restart: unless-stopped</span> 或 systemd）；若进程退出后未自动拉起，请手动启动面板服务。
@@ -1124,17 +1230,20 @@ defineExpose({
               查看面板启动日志，确认应用 <span class="mono">restore-pending</span> 与数据库迁移过程中无磁盘空间不足或文件权限异常。
             </li>
             <li v-if="probeHadAuthIndeterminate">
-              检查前置反向代理（Nginx / Caddy 等）是否返回了代理层的 401 或 502，确认代理后端已指向新的面板进程。
+              检查前置反向代理（Nginx / Caddy 等）是否返回了代理层的 401 或 502。
             </li>
           </ul>
         </NAlert>
 
         <div class="status-actions">
-          <NButton type="primary" @click="beginHealthPolling({ has202: true, timeoutMs: 60_000 })">
+          <NButton
+            type="primary"
+            @click="beginHealthPolling({ has202: true, timeoutMs: 60_000, continueObservations: true })"
+          >
             <template #icon>
               <NIcon :component="RefreshCw" />
             </template>
-            继续检测连接
+            继续探测
           </NButton>
           <NButton secondary @click="goLoginManually">
             <template #icon>
@@ -1149,13 +1258,14 @@ defineExpose({
     <!-- 未收到 202 的核实超时 -->
     <NCard v-else-if="phase === 'uncertain_timeout'" size="small" class="status-card">
       <div class="status-panel">
-        <NAlert type="warning" title="核实面板状态超时">
+        <NAlert type="warning" title="核实面板状态超时（无法确认恢复是否执行）">
           <template #icon>
             <NIcon :component="AlertTriangle" />
           </template>
           <p class="error-summary">
-            在超时时间内未能与 ZFrp 面板建立就绪连接，且此前未收到 202 受理确认，因此无法判断恢复是否发生。
+            在超时时间内未能与 ZFrp 面板建立可验证的连接，且此前未收到 202 受理确认，无法确认恢复是否执行。
           </p>
+          <p class="error-summary mono">{{ observationSummaryText }}</p>
           <ul class="error-tips">
             <li>检查面板容器或进程当前是否正在运行，并查看面板启动与运行日志；</li>
             <li>确认服务器磁盘空间与前置反向代理转发正常后再继续操作。</li>
@@ -1163,11 +1273,14 @@ defineExpose({
         </NAlert>
 
         <div class="status-actions">
-          <NButton type="primary" @click="beginHealthPolling({ has202: false, timeoutMs: 30_000 })">
+          <NButton
+            type="primary"
+            @click="beginHealthPolling({ has202: false, timeoutMs: 30_000, continueObservations: true })"
+          >
             <template #icon>
               <NIcon :component="RefreshCw" />
             </template>
-            继续核实面板状态
+            继续探测
           </NButton>
           <NButton secondary @click="reloadPage">刷新当前页面</NButton>
         </div>

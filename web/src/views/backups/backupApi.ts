@@ -3,18 +3,22 @@ import {
   classifyAuthMeResponse,
   classifyReadyResponse,
   createRecoveryEvaluator,
+  createTwoStageTimeout,
   createUploadTracker,
   evaluateRecoveryStep,
   markUploadAborted,
   markUploadFinished,
-  markUploadHttpResponse,
   markUploadNetworkFailure,
   resolveRecoveryTimeout,
-  RESTORE_UPLOAD_TIMEOUT_MS,
+  resolveUploadHttpOutcome,
+  SERVER_PROCESSING_TIMEOUT_MS,
+  UPLOAD_TRANSFER_TIMEOUT_MS,
   type AuthProbeKind,
   type ProbeInput,
   type ReadyProbeKind,
+  type RecoveryEvaluator,
   type RecoveryOutcome,
+  type TimerScheduler,
   type UploadStage,
 } from './restoreState'
 
@@ -26,7 +30,9 @@ export type BackupScheduleUpdate = Schemas['BackupScheduleUpdate']
 export {
   MAX_RESTORE_REQUEST_BYTES,
   MULTIPART_OVERHEAD_RESERVE_BYTES,
-  RESTORE_UPLOAD_TIMEOUT_MS,
+  SERVER_PROCESSING_TIMEOUT_MS,
+  UPLOAD_TRANSFER_TIMEOUT_MS,
+  type RecoveryEvaluator,
   type RecoveryOutcome,
   type UploadStage,
 } from './restoreState'
@@ -51,7 +57,7 @@ export function getUtf8ByteLength(text: string): number {
 
 /**
  * 将后端备份状态与 error 字段转为清晰说明，区分「能否下载」与「能否直接恢复」：
- * 除正在运行外均可尝试下载，同时向运维人员说明原口令、原主密钥、文件损坏或缺失的区别。
+ * 除正在运行外均可尝试下载，同时向运维人员说明可能需要原口令、原主密钥、文件可能已损坏或缺失的区别。
  */
 export function describeBackupError(row: BackupItem): {
   text: string
@@ -75,12 +81,12 @@ export function describeBackupError(row: BackupItem): {
       }
     case 'local_archive_unavailable':
       return {
-        text: '此本机归档使用了历史主密钥加密，当前密钥无法直接打开；仍可下载，配合生成时的原主密钥可离线恢复。',
-        downloadHint: '可下载，恢复需原主密钥',
+        text: '此本机归档可能使用了历史主密钥加密或当前密钥无法打开；仍可下载，配合生成时的原主密钥可离线恢复。',
+        downloadHint: '可下载，恢复可能需原主密钥',
       }
     case 'archive_damaged':
       return {
-        text: '归档文件头或校验和损坏，直接恢复可能失败；仍可下载用于离线排查。',
+        text: '归档文件头或校验和未通过，文件可能已损坏，直接恢复可能失败；仍可下载用于离线排查。',
         downloadHint: '可下载排查，文件可能已损坏',
       }
     case 'archive_missing':
@@ -135,45 +141,50 @@ export interface RestoreUploadTask {
   abort: () => void
 }
 
-function parseErrorBody(raw: string): Partial<Schemas['ErrorResponse']['error']> {
-  if (!raw) return {}
-  try {
-    const parsed = JSON.parse(raw) as Partial<Schemas['ErrorResponse']>
-    return parsed?.error ?? {}
-  } catch {
-    return {}
-  }
+export type { TimerScheduler } from './restoreState'
+
+const DEFAULT_SCHEDULER: TimerScheduler = {
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
 /**
- * 通过 XMLHttpRequest 提交恢复包，支持上传进度、真实传输完成事件、超时控制与取消。
- * 字段严格按 admin_password -> totp_code -> passphrase -> file 的顺序附加，确保 file 在最后。
+ * 通过 XMLHttpRequest 提交恢复包，分两段独立计时（传输阶段 16 分钟，传完等待服务器阶段重新计时 20 分钟），
+ * 不设置单一的 xhr.timeout，也不触发任何自动登出或跳转。
+ * 字段严格按 admin_password -> totp_code -> passphrase -> file 顺序附加，确保 file 在最后。
  */
 export function startRestoreUpload(
   payload: RestoreUploadPayload,
   options?: {
-    timeoutMs?: number
+    transferTimeoutMs?: number
+    processingTimeoutMs?: number
+    scheduler?: TimerScheduler
     onProgress?: (progress: RestoreUploadProgress) => void
     onStageChange?: (stage: UploadStage) => void
-    onUnauthorized?: () => void
   },
 ): RestoreUploadTask {
   const xhr = new XMLHttpRequest()
+  const scheduler = options?.scheduler ?? DEFAULT_SCHEDULER
+  const transferTimeoutMs = options?.transferTimeoutMs ?? UPLOAD_TRANSFER_TIMEOUT_MS
+  const processingTimeoutMs = options?.processingTimeoutMs ?? SERVER_PROCESSING_TIMEOUT_MS
+
   const tracker = createUploadTracker()
   let settled = false
+  let timeoutReason: 'upload_transfer_timeout' | 'server_processing_timeout' | null = null
+  const stageTimers = createTwoStageTimeout(scheduler, transferTimeoutMs, processingTimeoutMs)
 
   const promise = new Promise<RestoreAcceptedResult>((resolve, reject) => {
     const fail = (stage: UploadStage, err: ApiError) => {
       if (settled) return
       settled = true
+      stageTimers.clear()
       reject(new RestoreSubmissionError(stage, err))
     }
 
     xhr.open('POST', '/api/v1/backups/restore', true)
     xhr.withCredentials = true
-    xhr.timeout = options?.timeoutMs ?? RESTORE_UPLOAD_TIMEOUT_MS
 
-    xhr.upload.onprogress = (event: ProgressEvent<EventTarget>) => {
+    xhr.upload.onprogress = (event) => {
       if (!event.lengthComputable || event.total <= 0) return
       const percent = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)))
       options?.onProgress?.({
@@ -183,15 +194,29 @@ export function startRestoreUpload(
       })
     }
 
-    // 使用真实的上传结束事件作为「传输中」与「已发完等待服务器」边界
+    // 真实上传结束事件：停止上传阶段计时器，重新启动 20 分钟服务端处理阶段计时器
     xhr.upload.onload = () => {
+      if (settled) return
       markUploadFinished(tracker)
       options?.onStageChange?.(tracker.stage)
+
+      stageTimers.onUploadFinished(() => {
+        if (settled) return
+        timeoutReason = 'server_processing_timeout'
+        xhr.abort()
+      })
     }
 
     xhr.onload = () => {
       if (settled) return
-      const nextStage = markUploadHttpResponse(tracker, xhr.status)
+      stageTimers.clear()
+
+      const { stage: nextStage, verifiedError } = resolveUploadHttpOutcome(tracker, {
+        status: xhr.status,
+        contentType: xhr.getResponseHeader('content-type') ?? '',
+        requestIdHeader: xhr.getResponseHeader('x-request-id'),
+        bodyText: xhr.responseText ?? '',
+      })
       options?.onStageChange?.(nextStage)
 
       if (nextStage === 'accepted') {
@@ -208,22 +233,26 @@ export function startRestoreUpload(
       }
 
       if (nextStage === 'outcome_uncertain') {
+        const fallbackMsg = verifiedError
+          ? `${verifiedError.message}（错误发生在上传完成后，无法排除恢复已发布，结果待确认）`
+          : `收到非可验证的响应（HTTP ${xhr.status}），无法确认服务端是否已受理恢复，结果待确认`
         fail(
           'outcome_uncertain',
           new ApiError(xhr.status, {
-            code: 'proxy_uncertain',
-            message: `网关返回 HTTP ${xhr.status}，面板可能正在处理恢复或已重启，结果待确认`,
+            code: verifiedError?.code ?? 'unverified_response',
+            message: fallbackMsg,
+            request_id: verifiedError?.requestId ?? '',
           }),
         )
         return
       }
 
-      const detail = parseErrorBody(xhr.responseText)
-      const err = new ApiError(xhr.status, detail)
-      // 仅在明确为 ZFrp 自己的会话失效（401 unauthorized）时触发全局登出，避免把二次确认失败误判为会话过期。
-      if (err.status === 401 && err.code === 'unauthorized') {
-        options?.onUnauthorized?.()
-      }
+      const err = new ApiError(xhr.status, {
+        code: verifiedError?.code ?? 'unknown_error',
+        message: verifiedError?.message ?? `请求失败（HTTP ${xhr.status}）`,
+        request_id: verifiedError?.requestId ?? '',
+        fields: verifiedError?.fields ?? [],
+      })
       fail('failed_definitive', err)
     }
 
@@ -234,24 +263,38 @@ export function startRestoreUpload(
         stage,
         new ApiError(0, {
           code: 'network_error',
-          message: '上传或等待响应期间连接中断，无法确认服务端是否已受理恢复，请先核实面板状态',
-        }),
-      )
-    }
-
-    xhr.ontimeout = () => {
-      const stage = markUploadNetworkFailure(tracker)
-      options?.onStageChange?.(stage)
-      fail(
-        stage,
-        new ApiError(0, {
-          code: 'request_timeout',
-          message: '等待服务端响应超时（已超过客户端等待上限），服务端可能仍在校验或已触发重启，请先核实面板状态',
+          message: '上传或等待响应期间连接中断，无法确认服务端是否已受理恢复，结果待确认',
         }),
       )
     }
 
     xhr.onabort = () => {
+      if (timeoutReason === 'upload_transfer_timeout') {
+        const stage = markUploadNetworkFailure(tracker)
+        options?.onStageChange?.(stage)
+        fail(
+          stage,
+          new ApiError(0, {
+            code: 'upload_transfer_timeout',
+            message: '备份上传阶段已超过 16 分钟客户端等待上限，停止等待响应，结果待确认',
+          }),
+        )
+        return
+      }
+
+      if (timeoutReason === 'server_processing_timeout') {
+        const stage = markUploadNetworkFailure(tracker)
+        options?.onStageChange?.(stage)
+        fail(
+          stage,
+          new ApiError(0, {
+            code: 'server_processing_timeout',
+            message: '文件已传完，等待服务端校验与安全备份处理已超过 20 分钟上限，结果待确认',
+          }),
+        )
+        return
+      }
+
       const stage = markUploadAborted(tracker)
       options?.onStageChange?.(stage)
       if (stage === 'aborted_before_upload_end') {
@@ -259,7 +302,7 @@ export function startRestoreUpload(
           stage,
           new ApiError(0, {
             code: 'upload_aborted_early',
-            message: '已在数据发送完成前取消上传，当前面板数据未被修改',
+            message: '已在数据传输完成前取消上传，当前面板数据未被修改',
           }),
         )
       } else {
@@ -283,6 +326,12 @@ export function startRestoreUpload(
     formData.append('file', payload.file)
 
     options?.onStageChange?.(tracker.stage)
+    stageTimers.startTransfer(() => {
+      if (settled) return
+      timeoutReason = 'upload_transfer_timeout'
+      xhr.abort()
+    })
+
     xhr.send(formData)
   })
 
@@ -311,8 +360,11 @@ export function isDiskSpaceError(err: unknown): boolean {
 
 export interface HealthProbeState {
   elapsedMs: number
-  attempts: number
-  sawDowntime: boolean
+  totalAttempts: number
+  sawUnreachable: boolean
+  sawZfrpReady: boolean
+  sawValidSession: boolean
+  sawProxyOrInvalidAuth: boolean
   lastReadyKind: ReadyProbeKind | null
   lastAuthKind: AuthProbeKind | null
   phaseText: string
@@ -320,6 +372,7 @@ export interface HealthProbeState {
 
 export interface PollRecoveryOptions {
   has202: boolean
+  evaluator?: RecoveryEvaluator
   timeoutMs?: number
   intervalMs?: number
   initialDelayMs?: number
@@ -346,10 +399,12 @@ async function fetchProbeInput(
       signal: controller.signal,
     })
     const contentType = res.headers.get('content-type') ?? ''
+    const requestIdHeader = res.headers.get('x-request-id')
     const bodyText = await res.text()
     return {
       status: res.status,
       contentType,
+      requestIdHeader,
       bodyText,
     }
   } catch {
@@ -377,8 +432,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 }
 
 /**
- * 轮询 ZFrp 的 /readyz 与 /api/v1/auth/me（识别 JSON 结构以排除代理 401/502 干扰）。
- * 仅当确认收到 202、观察到重启停机且 ZFrp 自己返回 401 unauthorized 时才判定恢复生效。
+ * 轮询 ZFrp 的 /readyz 与 /api/v1/auth/me（按 JSON 结构与 X-Request-Id 头核对来源，排除代理 401/502 干扰）。
+ * 支持传入已有的 evaluator 以在手动「继续探测」时保留之前的观察记录。
  */
 export async function pollPanelRecovery(options: PollRecoveryOptions): Promise<PollRecoveryResult> {
   const timeoutMs = options.timeoutMs ?? 90_000
@@ -386,33 +441,37 @@ export async function pollPanelRecovery(options: PollRecoveryOptions): Promise<P
   const initialDelayMs = options.initialDelayMs ?? (options.has202 ? 250 : 0)
   const signal = options.signal
 
-  const evaluator = createRecoveryEvaluator(options.has202)
+  const evaluator = options.evaluator ?? createRecoveryEvaluator(options.has202)
   const startedAt = Date.now()
-  let attempts = 0
 
   const emitTick = (phaseText: string) => {
     options.onTick?.({
       elapsedMs: Date.now() - startedAt,
-      attempts,
-      sawDowntime: evaluator.sawDowntime,
+      totalAttempts: evaluator.totalAttempts,
+      sawUnreachable: evaluator.sawUnreachable,
+      sawZfrpReady: evaluator.sawZfrpReady,
+      sawValidSession: evaluator.sawValidSession,
+      sawProxyOrInvalidAuth: evaluator.sawProxyOrInvalidAuth,
       lastReadyKind: evaluator.lastReadyKind,
       lastAuthKind: evaluator.lastAuthKind,
       phaseText,
     })
   }
 
-  emitTick(options.has202 ? '已收到 202 受理响应，正在检测面板重启…' : '正在核实面板连通状态…')
+  emitTick(
+    options.has202
+      ? '已收到 202 受理响应，正在向面板核对连通与会话状态…'
+      : '正在核实面板连通状态…',
+  )
   if (!(await sleep(initialDelayMs, signal))) {
     return 'aborted'
   }
 
   while (!signal?.aborted) {
-    const elapsed = Date.now() - startedAt
-    if (elapsed >= timeoutMs) {
+    if (Date.now() - startedAt >= timeoutMs) {
       return resolveRecoveryTimeout(evaluator).outcome
     }
 
-    attempts += 1
     const readyRes = await fetchProbeInput('/readyz', 3000, signal)
     if (signal?.aborted) return 'aborted'
     const readyKind = classifyReadyResponse(readyRes)
@@ -427,24 +486,20 @@ export async function pollPanelRecovery(options: PollRecoveryOptions): Promise<P
     const evaluation = evaluateRecoveryStep(evaluator, readyKind, authKind)
 
     if (evaluation.outcome === 'recovered') {
-      emitTick('面板已完成重启且原会话已被 ZFrp 拒绝，请重新登录')
+      emitTick('面板已连通，旧登录已失效，请重新登录并核对数据')
       return 'recovered'
     }
-    if (evaluation.outcome === 'session_still_valid') {
-      emitTick('检测到面板已重启，但原会话仍然有效，恢复可能未生效')
-      return 'session_still_valid'
-    }
     if (evaluation.outcome === 'connected_unverified') {
-      emitTick('面板已连通，但此前未收到 202 受理确认，无法确认恢复是否执行')
+      emitTick('面板已连通，但未收到 202 受理确认，无法确认恢复是否执行')
       return 'connected_unverified'
     }
 
     if (readyKind !== 'zfrp_ready') {
-      emitTick('面板暂不可用或正在重启，等待 ZFrp /readyz 恢复就绪…')
-    } else if (!evaluator.sawDowntime) {
-      emitTick('旧服务仍在响应，等待面板关闭旧进程并重启…')
+      emitTick('暂时连不上 ZFrp 面板（可能正在切换或代理返回异常），继续探测…')
+    } else if (authKind === 'zfrp_session_valid') {
+      emitTick('面板有响应但旧会话仍有效，继续探测等待切换或时限到期…')
     } else {
-      emitTick('面板已就绪，正在向 ZFrp 核对原会话状态（忽略代理错误）…')
+      emitTick('面板就绪，但会话核对收到非 ZFrp 响应（视为暂时不可核实），继续探测…')
     }
 
     if (Date.now() - startedAt >= timeoutMs) {
