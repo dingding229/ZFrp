@@ -526,7 +526,9 @@ func (m *Module) download(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (m *Module) delete(w http.ResponseWriter, r *http.Request) error {
-	if !m.tryLock() {
+	// Allow an administrator to free space even when registration failed.
+	// Still serialize against registration, backup, and restore.
+	if !m.gate.TryLock() {
 		return busy()
 	}
 	defer m.gate.Unlock()
@@ -539,6 +541,9 @@ func (m *Module) delete(w http.ResponseWriter, r *http.Request) error {
 	}
 	if b.Status == "running" {
 		return busy()
+	}
+	if err := m.ensureDir(); err != nil {
+		return backupUnavailable(w, failureCode(err))
 	}
 	if err := m.remove(r.Context(), b, "admin"); err != nil {
 		return err

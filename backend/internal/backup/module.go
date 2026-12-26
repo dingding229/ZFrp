@@ -138,11 +138,11 @@ func (m *Module) available(next httpapi.HandlerFunc) httpapi.HandlerFunc {
 }
 
 func (m *Module) Routes(r httpapi.Router) {
-	r.Handle("GET /backups", httpapi.Admin, m.available(m.list))
+	r.Handle("GET /backups", httpapi.Admin, m.list)
 	r.Handle("POST /backups", httpapi.Admin, m.available(m.create))
-	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.available(m.delete))
+	r.Handle("DELETE /backups/{id}", httpapi.Admin, m.delete)
 	r.Handle("GET /backups/{id}/download", httpapi.Admin, m.available(m.download))
 	r.Handle("POST /backups/restore", httpapi.Admin, m.restore, httpapi.WithMaxBody(maxBackupLen))
-	r.Handle("GET /backup-schedule", httpapi.Admin, m.available(m.getSchedule))
+	r.Handle("GET /backup-schedule", httpapi.Admin, m.getSchedule)
 	r.Handle("PUT /backup-schedule", httpapi.Admin, m.available(m.putSchedule))
 }

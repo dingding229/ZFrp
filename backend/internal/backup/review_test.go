@@ -552,7 +552,7 @@ func TestUnavailableBackupRunnerRetriesWithoutStoppingPanel(t *testing.T) {
 		}
 	}
 	until(func() bool { return m.failure.Load() != nil })
-	off := apierr.From(m.available(m.list)(httptest.NewRecorder(), httptest.NewRequest("GET", "/backups", nil)))
+	off := apierr.From(m.available(m.download)(httptest.NewRecorder(), httptest.NewRequest("GET", "/backups/unused/download", nil)))
 	if off.Status != 503 || off.Code != "backup_unavailable" || !strings.Contains(off.Message, "backup_directory_permissions") {
 		t.Fatalf("wrong unavailable response: %+v", off)
 	}
@@ -569,7 +569,7 @@ func TestUnavailableBackupRunnerRetriesWithoutStoppingPanel(t *testing.T) {
 	must(t, os.Chmod(m.Dir, 0o700))
 	until(m.ready.Load)
 	w := httptest.NewRecorder()
-	must(t, m.available(m.list)(w, httptest.NewRequest("GET", "/backups", nil)))
+	must(t, m.list(w, httptest.NewRequest("GET", "/backups", nil)))
 	if w.Code != 200 {
 		t.Fatalf("backup API remained disabled: %d", w.Code)
 	}
@@ -606,4 +606,59 @@ func TestLatestOutcomeIgnoresRegistrationAndSurvivesDeletion(t *testing.T) {
 	if last == nil || last.ID != two.ID || last.Status != "failed" || !last.FinishedAt.Equal(earlier) || last.Sequence <= first.Sequence {
 		t.Fatalf("incorrect persisted outcome after deletion/clock rollback: %+v", last)
 	}
+}
+
+type inventoryAdmin struct{}
+
+func (inventoryAdmin) AuthenticateAdmin(*http.Request) (httpapi.Principal, error) {
+	return httpapi.Principal{SessionID: "inventory-admin"}, nil
+}
+
+func TestInventoryReadableAndRemovableAfterPartialRegistrationFailure(t *testing.T) {
+	m := fixture(t)
+	b, err := m.start(t.Context(), "manual", false)
+	must(t, err)
+	must(t, m.finish(t.Context(), &b, []byte(testPhrase), nil))
+	m.ready.Store(false)
+	server, err := httpapi.New(httpapi.Options{Log: slog.New(slog.DiscardHandler), AdminAuth: inventoryAdmin{}, AgentAuth: noAgentAuth{}, Ready: m.DB.PingContext, Modules: []httpapi.Module{m}})
+	must(t, err)
+	request := func(method, path string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, httptest.NewRequest(method, httpapi.Prefix+path, nil))
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d (%s)", method, path, w.Code, want, w.Body)
+		}
+	}
+	m.gate.Lock() // first reconciliation is currently in progress
+	request("GET", "/backups", 200)
+	request("GET", "/backup-schedule", 200)
+	request("DELETE", "/backups/"+b.ID, 409)
+	m.gate.Unlock()
+
+	const blockedID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	blocked := filepath.Join(m.Dir, backupName(blockedID))
+	must(t, os.WriteFile(blocked, []byte("unregistered"), 0o600))
+	sqlExec(t, m.DB, `CREATE TRIGGER refuse_archive BEFORE INSERT ON backups WHEN NEW.id='`+blockedID+`' BEGIN SELECT RAISE(FAIL,'simulated archive registration failure'); END`)
+	ctx, cancel := context.WithCancel(t.Context())
+	finished := make(chan error, 1)
+	go func() { finished <- m.Run(ctx) }()
+	defer func() { cancel(); must(t, <-finished) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for m.failure.Load() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if m.failure.Load() == nil || m.ready.Load() {
+		t.Fatal("reconciliation did not enter degraded mode")
+	}
+	m.gate.Lock() // wait for the failed reconciliation to release its gate
+	m.gate.Unlock()
+	request("GET", "/backups", 200)
+	request("GET", "/backup-schedule", 200)
+	request("DELETE", "/backups/"+b.ID, 204)
+	if _, err := os.Stat(filepath.Join(m.Dir, b.FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("delete did not remove registered archive: %v", err)
+	}
+	_, err = os.Stat(blocked)
+	must(t, err)
 }
