@@ -255,12 +255,12 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
-  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then A+=(-f traffic.compose.yml); fi
-  if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then A+=(-f restore.compose.yml); fi
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then A+=(-f restore.compose.yml); fi
   if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
@@ -271,6 +271,51 @@ if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secret
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
+  if [[ $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized ]]; then
+    run_bounded 90s "${A[@]}" up -d target
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py seed
+    run_bounded 60s "${A[@]}" stop panel
+    run_bounded 90s "${A[@]}" up -d panel2
+    run_bounded 120s "${A[@]}" run --rm probe python -u /tests/pr35_probe.py unavailable
+    if [[ $E2E_SUITE == pr35-uninitialized ]]; then
+      # Let every real agent see the empty panel before offline restore.
+      deadline=$((SECONDS + 120))
+      for service in frps1 frps2 frpc1 frpc2 frpc3; do
+        agent=$(timeout 10s "${A[@]}" ps -q "$service")
+        [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+        until timeout 10s docker logs "$agent" 2>&1 | grep -q '503'; do
+          ((SECONDS < deadline)) || { echo 'Agent did not observe uninitialized 503' >&2; exit 1; }
+          sleep 2
+        done
+      done
+      run_bounded 60s "${A[@]}" stop panel2
+      printf '%s\n' 'T2-portable-restore-passphrase' | run_bounded 120s "${A[@]}" run -T --rm --no-deps panel2 restore-offline /work/portable.zfrpbak
+      run_bounded 90s "${A[@]}" start panel2
+      run_bounded 480s "${A[@]}" run --rm probe python -u /tests/pr35_probe.py verify
+    else
+      id=$(run_bounded 120s "${A[@]}" run -d --no-deps probe python -u /tests/pr35_probe.py initialized)
+      deadline=$((SECONDS + 600)); acknowledged=0
+      while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
+        ((SECONDS < deadline)) || { echo 'Initialized restore probe timed out' >&2; exit 124; }
+        if [[ -f $E2E_WORK/invalid-observed.request && $acknowledged == 0 ]]; then
+          for service in frps1 frps2 frpc1 frpc2 frpc3; do
+            agent=$(timeout 10s "${A[@]}" ps -q "$service")
+            [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+            until timeout 10s docker logs "$agent" 2>&1 | grep -q '节点凭证无效'; do
+              ((SECONDS < deadline)) || { echo 'Agent did not observe initialized 401' >&2; exit 1; }
+              sleep 2
+            done
+          done
+          echo ok > "$E2E_WORK/invalid-observed.ack"; acknowledged=1
+        fi
+        sleep 2
+      done
+      result=$(run_bounded 30s docker wait "$id")
+      timeout 30s docker logs "$id" || true
+      [[ $result == 0 ]] || { echo "Initialized restore probe exited $result" >&2; exit 1; }
+    fi
+    exit 0
+  fi
   if [[ $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait ]]; then
     run_bounded 90s "${A[@]}" up -d target
     run_bounded 600s "${A[@]}" run --rm probe python -u /tests/restore_probe.py seed

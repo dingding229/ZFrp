@@ -13,7 +13,7 @@ suite=${2:-auth}
 commit=$(git rev-parse "$ref^{commit}")
 old_commit=$(git rev-parse d3f1553^{commit})
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets || $suite == overview || $suite == browser-phase2 || $suite == build-check || $suite == migration || $suite == browser-import || $suite == backend-known || $suite == browser-monitor || $suite == backend-install || $suite == portable-restore || $suite == portable-isolated || $suite == portable-wait || $suite == upgrade-only || $suite == browser-upgrade-ui ]] || { echo 'unknown test suite'  >&2; exit 2; }
+[[ $suite == auth || $suite == enrollment || $suite == agents || $suite == lifecycle || $suite == lifecycle-real || $suite == traffic || $suite == traffic-real || $suite == xtcp || $suite == combo || $suite == api-success || $suite == api-surface || $suite == backend-all || $suite == typecheck || $suite == web-tests || $suite == cross || $suite == security || $suite == browser || $suite == browser-full || $suite == browser-ops || $suite == browser-offline || $suite == browser-controls || $suite == browser-deletes || $suite == browser-matrix || $suite == browser-status-real || $suite == secrets || $suite == overview || $suite == browser-phase2 || $suite == build-check || $suite == migration || $suite == browser-import || $suite == backend-known || $suite == browser-monitor || $suite == backend-install || $suite == portable-restore || $suite == portable-isolated || $suite == portable-wait || $suite == upgrade-only || $suite == browser-upgrade-ui || $suite == pr35-uninitialized || $suite == pr35-initialized ]] || { echo 'unknown test suite'  >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive "$commit" | COPYFILE_DISABLE=1 tar -xf - -C "$tmp"
@@ -21,7 +21,7 @@ mkdir -p "$tmp/tests/e2e/phase1"
 cp -R tests/e2e/phase1/. "$tmp/tests/e2e/phase1/"
 mkdir -p "$tmp/tests/e2e/phase2"
 cp tests/e2e/phase2/server-run.sh tests/e2e/phase2/binary-upgrade.sh "$tmp/tests/e2e/phase2/"
-cp tests/e2e/phase2/overview_probe.py tests/e2e/phase2/migration_probe.py tests/e2e/phase2/restore_probe.py tests/e2e/phase2/restore.compose.yml "$tmp/tests/e2e/phase1/"
+cp tests/e2e/phase2/overview_probe.py tests/e2e/phase2/migration_probe.py tests/e2e/phase2/restore_probe.py tests/e2e/phase2/pr35_probe.py tests/e2e/phase2/restore.compose.yml "$tmp/tests/e2e/phase1/"
 if [[ $suite == backend-known ]]; then cp tests/e2e/phase2/binary-suite.sh "$tmp/tests/e2e/phase1/binary-suite.sh"; fi
 if [[ $suite == browser-phase2 ]]; then cp tests/e2e/phase2/browser-pages.spec.mjs "$tmp/tests/e2e/phase1/browser/bootstrap.spec.mjs"; fi
 if [[ $suite == browser-upgrade-ui ]]; then cp tests/e2e/phase2/browser-upgrade-ui.spec.mjs "$tmp/tests/e2e/phase1/browser/bootstrap.spec.mjs"; fi
