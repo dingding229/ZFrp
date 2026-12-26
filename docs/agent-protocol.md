@@ -10,6 +10,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 - 注册码只能用一次。相同注册码加相同哈希的重试返回相同结果；哈希不同则返回 401。
 - 收到 401 时停止并提示更换注册码；网络错误按重连规则重试。
 - 注册成功后，agent 忽略 `ZFRP_ENROLL_CODE`，除非本地没有凭证。
+- Compose 部署用环境变量传入注册码，它会留在容器配置中；注册码短时有效、接入后即失效，
+  而且能查看容器配置的人本来就能管理那台机器，因此可以接受。更严格的方式是用安装脚本的 `--code-file` 从文件读取，接入后自动从本机配置中清除。安装脚本不接受以命令行参数传入注册码。
 
 ## 连接
 
@@ -45,6 +47,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   "type": "instance.apply",
   "reply_to": "",
   "sent_at": "2026-01-01T00:00:00Z",
+  "ttl_ms": 600000,
   "payload": {},
   "error": null
 }
@@ -52,6 +55,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 
 - `id` 由发送方生成，全局唯一，重发时不变。
 - `reply_to` 用于 `result`、`progress`、`ack`，指向原消息。
+- `ttl_ms` 仅用于持久命令，见“发送”。
 - `result` 有 `error` 即为失败。
 - 未知字段忽略。未知命令回复 `unsupported`；未知的其他消息忽略并记录日志。
 
@@ -92,16 +96,26 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   **只有 `apply` 会被取代**，且只被 `apply` 取代。`control`、`remove`、`upgrade` 必须得到自己的结果。
 - 未结束的 `control`、`remove`、`upgrade` 是该实例的**合并屏障**：只有两条 `apply` 之间没有屏障时，前一条才能被取代。
   例如 `apply(A)`、`restart`、`apply(B)` 三条都要依次发送，否则重启的就不是排队时的配置。
-- 有效期 30 天，到期由面板生成错误码为 `expired` 的结果；`restart` 为 10 分钟，避免很久以后才意外重启。
-  过期只表示没有收到结果，不代表没有执行过，界面文字应如实说明。
+- 有效期 30 天，到期由面板生成错误码为 `expired` 的结果；`restart` 为 10 分钟，避免很久以后才意外重启；`upgrade` 为 1 小时。
+- 面板每次发送持久命令时附带 `ttl_ms`，即此刻的剩余有效期（毫秒）；不带表示不过期。用时长而非绝对时间，避免受两端时钟偏差影响。
+  剩余时间不大于 0 时不发送，直接记为 `expired`；**不得发送 0**，它与不带该字段相同。
+- agent 从收到时起按单调时钟计时，在交给处理函数之前检查：已有结果的仍返回原结果；到期且没有结果的不再执行，返回 `expired`。
+  这个 `expired` 与其他结果一样先写盘再发送，之后重发同一命令仍返回它，不因重新计算的 `ttl_ms` 而执行。已经开始执行的命令不受影响。
+- `expired` 只表示到期且没有结果：可能从未执行，也可能执行到一半时 agent 重启，甚至已经生效而来不及保存结果。
+  界面文字应如实说明；面板不得据此认为该 `seq` 已生效或没有生效，应以上报的实际状态为准。
 - `instance.upgrade` 未结束时，面板暂缓该实例的 `apply`；某条命令被暂缓时，同一实例其后的命令一并暂缓，
   保证 agent 按 `seq` 的顺序收到。其他实例不受影响。
+- 升级成功的结果写入时，面板在同一事务中更新该实例的 `desired_version`；失败、回退或过期时不更新。
 
 ### 结果
 
 - 持久命令只凭 `result`（来自 agent，或由面板在上述情况下生成）结束，不根据对账推断：
   `restart` 前后摘要、期望状态和版本完全相同，无法推断是否执行过。
 - 面板只接受属于该节点、尚未结束的命令的 `result`，且必须来自该节点当前有效的连接，其他忽略。
+- 持久消息至少送达一次。每个处理函数必须幂等，在同一事务中使用收到的 ctx，使其业务写入完整生效或不生效。
+  业务写入提交与命令结束是两次提交；如果在两者之间断开，命令保持未结束，设备重发结果后，面板再次调用幂等处理函数并结束命令。
+- 吊销、重新接入、删除节点、启用新凭证时，面板最多等待在途处理函数 5 秒，并在作废凭证的写事务中取消使用该凭证的当前连接。
+  旧连接的业务事务只能在凭证作废前提交；尚未结束的命令不接受旧连接的结果。
 - `result` 失败时也可以带 `payload`，类型与成功时相同。
 
 ### 只执行一次
@@ -147,10 +161,16 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 3. 阶段改为 `done`，然后保存并发送结果。
 
 - **墓碑优先于实例目录**：`state.json` 的 `seq` 不大于墓碑时，目录只是残留，无论期望状态是什么都不得拉起。
-- agent 启动时，先把所有 `removing` 的删除做完并改为 `done`，再拉起其他实例。删除失败则保持 `removing`，
-  不拉起该实例，收到同一 `id` 时再继续。
-- 收到墓碑中的同一 `id`：`removing` 则继续删除，`done` 则直接成功。两种情况返回相同的结果，由墓碑生成：
-  状态为 `stopped`，带最大 `seq` 与修订号。结果记录丢失也不影响。
+- agent 启动时，先处理墓碑，再拉起其他实例。实例目录不存在，或水位已知且不大于墓碑时，完成 `removing` 并改为 `done`；
+  较新的实例不受旧墓碑影响。删除失败则保留 `removing`，不拉起该实例，收到同一 `id` 时再继续。
+- 目录还在而 `state.json` 缺失、损坏或没有有效的 `highest_seq` 时，无论墓碑处于哪个阶段，都不启动、不删除、不推进墓碑，
+  并上报 `failed` 和原因；无墓碑的未知目录也保留。此时不大于墓碑水位的命令均返回 `stale_revision`；更大的 `apply` 或 `remove` 可以接管，
+  但先将未知目录整体移到隔离位置 `instances/.quarantine-<实例 ID>`，写日志说明位置。隔离目录不会被启动扫描加载，
+  每个实例最多保留最近一份；成功移除时清理该隔离目录，清理失败时记警告。启停和重启不接管，返回 `internal`。
+  上报的序号只反映可确认的墓碑水位。
+- 写入墓碑出错时重读文件确认是否已写入；确认之前不执行该实例的任何命令，返回 `internal`。
+- 除了上述水位未知的情况，收到墓碑中的同一 `id`：`removing` 则继续删除，`done` 则直接成功。两种情况返回相同的结果，
+  由墓碑生成：状态为 `stopped`，带最大 `seq` 与修订号。结果记录丢失也不影响。
 - 其他 `id` 且 `seq` 不大于墓碑的，返回 `stale_revision`，迟到的 `apply` 不会让实例复活。
 - `seq` 更大的命令须等删除完成后再执行：`apply` 重新建立实例，`remove` 更新墓碑并返回成功。
 - 实例不存在也没有墓碑时，`remove` 同样写墓碑并返回成功。
@@ -178,7 +198,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   把与当前流不同的旧流标为退役，并以 `last_sequence = 0` 建立新流。只处理属于该节点的 frps，未上报的不变。
 - 样本只接受来自当前有效连接、且 `stream_id` 等于当前流的，在更新累计的同一事务中核对。
   唯一例外是该 frps 还没有任何流（连接期间新建），此时由第一个样本建立。
-- 其他流的样本不计入，并记录警告。来自当前有效连接的仍回复 `ack`，让 agent 清除它；来自旧连接的直接忽略。
+- 其他流的样本不计入，并记录警告。来自当前有效连接的已退役流样本回复 `ack` 并丢弃；未知流不确认。来自旧连接的直接忽略。
 - 已退役的流不能再成为当前流。`hello` 上报了已退役的流，说明设备被还原到旧快照：保持当前流不变，产生警告事件，
   提示删除该设备的 `streams.json` 并重启 agent。
 - agent 换流时丢弃旧流未确认的样本。样本是当日累计值，同一日期和 `epoch` 的量由下一个样本补上。
@@ -209,10 +229,10 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 /var/lib/zfrp-agent/
 ├── identity.json                 节点 ID、当前密钥、待启用密钥
 ├── commands.json                 持久命令的最终结果
-├── outbox/                       待确认的事件与样本
-├── streams.json                  各 frps 实例的 stream_id 与最后序号
+├── outbox/                       待确认的事件
+├── streams.json                  各 frps 实例的 stream_id、最后序号与待确认的样本，由流量采集模块维护
 ├── tombstones.json               正在移除和已移除实例的墓碑
-├── versions/<版本>/{frps,frpc}
+├── versions/<版本>-<安装包 SHA256>/{frps,frpc}
 └── instances/<实例 ID>/
     ├── state.json                期望状态、当前修订与版本、最大修订号与序号、执行中的命令、切换标记、最近结果
     ├── current/{source.json,config.json,token}
@@ -250,7 +270,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 恢复后在同一次写入中清除标记，并把该命令的最近结果记为 `interrupted`。每一步都可重复执行，恢复过程中再次中断也一样。
 第 7 步之后、第 8 步之前中断时，最近结果已在 `state.json` 中，重发后返回同一结果。
 
-切换失败（非中断）时恢复 `previous` 并返回 `rolled_back`；恢复也失败则返回 `rollback_failed`，保留两份文件供人工处理。
+切换失败（非中断）时恢复 `previous`：还没有通知或停止原进程的，只恢复文件；`reload` 没有得到答复的，先确认原进程已退出，
+再用旧配置启动，因为 frpc 可能稍后才应用已读入的新配置。完成后返回 `rolled_back`；恢复也失败则返回 `rollback_failed`，保留两份文件供人工处理。
 
 ## 凭证更换
 
@@ -260,7 +281,8 @@ agent 可同时持有当前密钥与待启用密钥（`identity.json` 的 `next`
 1. 面板创建 `credential.rotate`。已有未结束的更换时不创建第二个。
 2. agent 把新密钥、命令 ID 和 `confirmed=false` 一次写盘，**之后**才返回哈希。
 3. 面板在事务中确认来源凭证仍为 `active`、命令未结束且未过期，保存 `pending` 和命令 ID（`rotation_id`），再对该 `result` 回复 `ack`。命令**保持未结束**。
-4. agent 收到 `ack`，把 `confirmed` 置为真并写盘，然后断开重连。
+   同一命令再次返回不同的哈希时，本次更换失败，不替换已保存的 `pending`。
+4. agent 收到 `ack`，把 `confirmed` 置为真并写盘，然后断开重连；写盘失败也断开重连，由面板重发命令再次确认。
 5. agent 用新密钥连接，面板在 `hello` 的同一事务中依次执行，任何一步失败则全部回滚，不回复 `welcome`：
    1. 确认本连接的凭证仍为 `pending`，且 `rotation_id` 对应的命令未结束、未过期；
    2. 旧的 `active` 改为 `revoked`（必须先撤旧，唯一索引不允许同时有两个 `active`）；
