@@ -41,14 +41,14 @@ type trafficAck struct {
 }
 
 type trafficComponent struct {
-	collector   *collector.Collector
-	log         *slog.Logger
-	link        *link.Link
-	acks        chan trafficAck
-	supervisor  *supervisor.Supervisor
-	disabled    chan struct{}
-	warnMu      sync.Mutex
-	lastWarn    time.Time
+	collector  *collector.Collector
+	log        *slog.Logger
+	link       *link.Link
+	acks       chan trafficAck
+	supervisor *supervisor.Supervisor
+	disabled   chan struct{}
+	warnMu     sync.Mutex
+	lastWarn   time.Time
 }
 
 func newTrafficComponent(dir state.Dir, s *supervisor.Supervisor, log *slog.Logger) *trafficComponent {
