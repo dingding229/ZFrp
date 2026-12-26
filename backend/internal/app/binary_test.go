@@ -221,7 +221,7 @@ type runningSite struct {
 	trafficURL                                 string
 }
 
-func (s *binarySite) provision(token string) runningSite {
+func (s *binarySite) provision(token string, imported bool) runningSite {
 	t := s.t
 	v := runningSite{frpsDir: t.TempDir(), frpcDir: t.TempDir()}
 	a := frptest.Asset(t)
@@ -240,17 +240,34 @@ func (s *binarySite) provision(token string) runningSite {
 	})
 	s.online(v.side.NodeID, true)
 	s.online(v.client.NodeID, true)
-	v.frpsID = s.call("POST", "/frps", obj{"node_id": v.side.NodeID, "name": "w3-frps", "public_host": "127.0.0.1", "bind_addr": "127.0.0.1", "bind_port": frptest.Port(t), "auth_token": token, "options": obj{"proxy_bind_addr": "127.0.0.1"}}, 201)["id"].(string)
-	v.frpcID = s.call("POST", "/frpc", obj{"node_id": v.client.NodeID, "frps_id": v.frpsID}, 201)["id"].(string)
-	s.synced(v.frpsID, 0)
-	s.synced(v.frpcID, 0)
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "w3-real-tunnel") }))
 	t.Cleanup(echo.Close)
 	var port int
 	_, err := fmt.Sscanf(echo.Listener.Addr().String(), "127.0.0.1:%d", &port)
 	mustW3(t, err)
 	remote := frptest.Port(t)
-	v.tunnelID = s.call("POST", "/tunnels", obj{"frpc_id": v.frpcID, "type": "tcp", "name": "w3-tcp", "local_ip": "127.0.0.1", "local_port": port, "remote_port": remote}, 201)["id"].(string)
+	if imported {
+		bind := frptest.Port(t)
+		server := fmt.Sprintf(`{"bindAddr":"127.0.0.1","proxyBindAddr":"127.0.0.1","bindPort":%d,"auth":{"token":%q}}`, bind, token)
+		v.frpsID = s.call("POST", "/config-import/confirm", obj{"node_id": v.side.NodeID, "name": "w3-frps", "public_host": "127.0.0.1", "content": server}, 201)["instance_id"].(string)
+		client := fmt.Sprintf(`{"serverAddr":"127.0.0.1","serverPort":%d,"auth":{"token":%q},"proxies":[{"name":"w3-tcp","localIP":"127.0.0.1","localPort":%d,"remotePort":%d}]}`, bind, token, port, remote)
+		created := s.call("POST", "/config-import/confirm", obj{"node_id": v.client.NodeID, "name": "w3-frpc", "content": client, "tunnels": []obj{{"index": 0}}}, 201)
+		v.frpcID = created["instance_id"].(string)
+		v.tunnelID = created["tunnel_ids"].([]any)[0].(string)
+		for _, id := range []string{v.frpsID, v.frpcID} {
+			if got := s.call("GET", "/instances/"+id, nil, 200)["desired_state"]; got != "stopped" {
+				t.Fatalf("imported instance did not start stopped: %v", got)
+			}
+			s.call("POST", "/instances/"+id+"/control", obj{"action": "start"}, 202)
+			s.synced(id, 0)
+		}
+	} else {
+		v.frpsID = s.call("POST", "/frps", obj{"node_id": v.side.NodeID, "name": "w3-frps", "public_host": "127.0.0.1", "bind_addr": "127.0.0.1", "bind_port": frptest.Port(t), "auth_token": token, "options": obj{"proxy_bind_addr": "127.0.0.1"}}, 201)["id"].(string)
+		v.frpcID = s.call("POST", "/frpc", obj{"node_id": v.client.NodeID, "frps_id": v.frpsID}, 201)["id"].(string)
+		s.synced(v.frpsID, 0)
+		s.synced(v.frpcID, 0)
+		v.tunnelID = s.call("POST", "/tunnels", obj{"frpc_id": v.frpcID, "type": "tcp", "name": "w3-tcp", "local_ip": "127.0.0.1", "local_port": port, "remote_port": remote}, 201)["id"].(string)
+	}
 	v.trafficURL = fmt.Sprintf("http://127.0.0.1:%d", remote)
 	s.traffic(v.trafficURL)
 	return v
@@ -405,7 +422,7 @@ func TestE2EStage3Restore(t *testing.T) {
 	if version, ok := system["schema_version"].(float64); !ok || version <= 0 {
 		t.Fatalf("系统信息缺少实际迁移版本：%v", system)
 	}
-	v := s.provision(rand.Text())
+	v := s.provision(rand.Text(), true)
 	frptest.Eventually(t, "总览与真实设备、实例和隧道状态一致", func() bool {
 		stat, raw := s.api("GET", "/overview", nil)
 		var o struct {
@@ -423,6 +440,11 @@ func TestE2EStage3Restore(t *testing.T) {
 	// Wait through one real collector interval and verify the monthly rule
 	// fires from the bytes sent through the provisioned tunnel.
 	waitAlertW3(s, "traffic_threshold", 48*time.Second, func() { transferW3(v.trafficURL) })
+	trafficQuery := url.Values{"frps_id": {v.frpsID}, "tunnel_id": {v.tunnelID}, "from": {time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)}, "to": {time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}}
+	amount := s.call("GET", "/stats/traffic?"+trafficQuery.Encode(), nil, 200)["total"].(map[string]any)
+	if amount["bytes_in"].(float64) <= 0 || amount["bytes_out"].(float64) <= 0 {
+		t.Fatalf("no traffic attributed to imported instances: %v", amount)
+	}
 	s.call("POST", "/alert-rules", obj{"name": "w3-auth", "type": "login_failed", "channel_ids": []string{}, "params": obj{"failure_count": 1}}, 201)
 	s.call("POST", "/auth/login", obj{"username": "w3-test", "password": rand.Text()}, 401)
 	waitAlertW3(s, "login_failed", 10*time.Second, nil)
@@ -470,6 +492,7 @@ func TestE2EStage3Restore(t *testing.T) {
 	mustW3(t, os.WriteFile(path, archive, 0600))
 	nodePath := "/nodes/" + v.client.NodeID
 	s.call("PATCH", nodePath, obj{"name": "w3-changed"}, 200)
+	s.call("PATCH", "/frpc/"+v.frpcID, obj{"name": "w3-changed-client"}, 200)
 	s.call("POST", nodePath+"/credential/revoke", nil, 204)
 	var payload bytes.Buffer
 	form := multipart.NewWriter(&payload)
@@ -498,6 +521,11 @@ func TestE2EStage3Restore(t *testing.T) {
 		t.Fatal("面板没有执行进程内重启")
 	}
 	checkRestored := func() {
+		for path, name := range map[string]string{"/frps/" + v.frpsID: "w3-frps", "/frpc/" + v.frpcID: "w3-frpc", "/tunnels/" + v.tunnelID: "w3-tcp"} {
+			if got := s.call("GET", path, nil, 200)["name"]; got != name {
+				t.Fatalf("imported object not restored: %s: %v", path, got)
+			}
+		}
 		if got := s.call("GET", nodePath, nil, 200)["name"]; got != "w3-frpc" {
 			t.Fatalf("快照未恢复：%v", got)
 		}
@@ -521,6 +549,7 @@ func TestE2EStage3Restore(t *testing.T) {
 	device.stop(t)
 	s.online(v.client.NodeID, false)
 	s.call("PATCH", nodePath, obj{"name": "w3-offline-changed"}, 200)
+	s.call("PATCH", "/frps/"+v.frpsID, obj{"name": "w3-offline-changed-server"}, 200)
 	panel.stop(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -545,7 +574,7 @@ func TestE2EStage3Logs(t *testing.T) {
 	panel := s.panel()
 	s.setupAccount()
 	oldToken, newToken := rand.Text(), rand.Text()
-	v := s.provision(oldToken)
+	v := s.provision(oldToken, false)
 	frpsLogs := filepath.Join(v.frpsDir, "instances", v.frpsID, "logs", "frp.log")
 	frpcLogs := filepath.Join(v.frpcDir, "instances", v.frpcID, "logs", "frp.log")
 	adminBytes, err := os.ReadFile(filepath.Join(v.frpsDir, "instances", v.frpsID, "admin-password"))
