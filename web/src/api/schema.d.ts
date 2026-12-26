@@ -949,7 +949,11 @@ export interface paths {
         delete: operations["deleteAlertChannel"];
         options?: never;
         head?: never;
-        /** 修改通知渠道 */
+        /**
+         * 修改通知渠道
+         * @description 没有提交的密钥沿用原值，但改变发送目标时必须重新提交，以免原密钥被发往别处：改动邮件的 `host`、`port`、`security`、`username`
+         *     须重新提交 `password`，改动 Webhook 的 `url` 须重新提交 `signing_secret`，否则返回 422 `validation_failed`。
+         */
         patch: operations["updateAlertChannel"];
         trace?: never;
     };
@@ -1088,6 +1092,9 @@ export interface paths {
          * 从备份恢复
          * @description 先完整校验，再自动备份当前数据，最后重启面板使其生效。恢复成功后所有会话失效，需要重新登录。
          *     最大 1 GiB。
+         *
+         *     表单字段必须按 `admin_password`、`totp_code`、`passphrase`、`file` 的顺序提交，以便在接收大文件之前核对身份；
+         *     没有启用两步验证时省略 `totp_code`。顺序不对返回 422 `validation_failed`。
          */
         post: operations["restoreBackup"];
         delete?: never;
@@ -1207,7 +1214,8 @@ export interface paths {
          *       - 节点离线或设备报错时发送 `error`，同样带回 `topic` 与 `request_id`；此时订阅没有建立，需重新订阅。
          *       - 设备断线后不再有日志。设备重新连接且重新订阅成功后，再次发送 `subscribed`，沿用原来的 `request_id`，
          *         收到后须重新读取历史补齐；重新订阅失败则发送 `error`，订阅随之结束。
-         *       - `request_id` 与当前订阅不同的确认、失败消息来自已放弃的订阅，应忽略。
+         *       - 确认与失败按 (`topic`, `request_id`) 与订阅配对；一条 `subscribe` 可含多个主题，各自得到结果。
+         *         与当前订阅不匹配的来自已放弃的订阅，应忽略。
          *       - 超时未收到确认时提示可重试，不能显示为没有日志。
          *     - 普通主题不发送确认。
          *     - 事件不保证送达。收到 `resync` 或重连后，应重新请求页面上的数据。
@@ -1747,7 +1755,7 @@ export interface components {
             /** @default 127.0.0.1 */
             local_ip: string;
             local_port?: number | null;
-            /** @description 仅 tcp、udp */
+            /** @description 仅 tcp、udp；null 表示自动分配，修改时表示清除显式端口并请求自动分配 */
             remote_port?: number | null;
             /** @description http、https、tcpmux；与 subdomain 至少填一个 */
             custom_domains?: string[];
@@ -1807,7 +1815,8 @@ export interface components {
         };
         /**
          * @description 编辑时须带 `exclude_tunnel_id`：没有传的字段沿用原隧道的值；`remote_port`、`subdomain` 传 null 表示清空，
-         *     `custom_domains`、`lb_group` 用空数组、空字符串清空。`options` 存在时整体替换原值，与保存时相同。
+         *     其余用空值清空：`custom_domains`、`locations` 为 `[]`，`lb_group`、`route_by_http_user` 为 `""`。
+         *     `options` 存在时整体替换原值，与保存时相同。
          *
          *     `locations`、`route_by_http_user` 是兼容的平铺写法，只替换对应的一项；不能与 `options` 同时传，否则返回 422 `validation_failed`。
          *     口令、头的值与组密钥不在请求中，因此无法预检，由保存时检查。
@@ -1818,7 +1827,7 @@ export interface components {
             /** @description 正在编辑的隧道，须属于同一 frpc 且类型相同；检查时排除它自身，并以它的值补全没有传的字段 */
             exclude_tunnel_id?: string;
             name?: string;
-            /** @description null 表示自动分配 */
+            /** @description null 表示清除显式端口并请求自动分配 */
             remote_port?: number | null;
             custom_domains?: string[];
             subdomain?: string | null;
@@ -2040,6 +2049,13 @@ export interface components {
         AlertRule: components["schemas"]["AlertRuleFields"] & {
             id: string;
             type: components["schemas"]["AlertRuleType"];
+            /**
+             * @description 规则依赖的数据来源是否可用
+             * @enum {string}
+             */
+            readonly source_status: "ok" | "partial" | "unavailable";
+            /** @description 数据来源不可用或部分可用的原因 */
+            readonly source_message: string | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -2167,7 +2183,8 @@ export interface components {
             topics: string[];
             /**
              * @description 仅 subscribe，由客户端生成，在 `subscribed` 与订阅失败的 `error` 中原样带回。`topics` 含日志主题时必填，
-             *     缺少时每个日志主题都返回 `error`，错误码为 `validation_failed`。一条消息含多个日志主题时，各主题分别确认，`request_id` 相同
+             *     缺少时每个日志主题都返回 `error`，错误码为 `validation_failed`。一条消息可含多个主题，它们的 `request_id` 相同，
+             *     各日志主题分别确认或失败，因此应按 (`topic`, `request_id`) 配对
              */
             request_id?: string;
         };
@@ -2317,6 +2334,17 @@ export interface operations {
             /** @description 尝试过多（`rate_limited`） */
             429: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 登录服务繁忙（`auth_busy`），在 `Retry-After` 指定的秒数后重试。 */
+            503: {
+                headers: {
+                    /** @description 建议等待的秒数 */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4340,13 +4368,16 @@ export interface operations {
         requestBody: {
             content: {
                 "multipart/form-data": {
-                    /** @description 备份口令 */
-                    passphrase: string;
                     /** @description 当前管理员密码 */
                     admin_password: string;
                     /** @description 6 位验证码或一次性恢复码；当前管理员已启用两步验证时必填 */
                     totp_code?: string;
-                    /** Format: binary */
+                    /** @description 备份口令 */
+                    passphrase: string;
+                    /**
+                     * Format: binary
+                     * @description 必须是最后一个字段
+                     */
                     file: string;
                 };
             };
