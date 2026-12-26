@@ -842,6 +842,59 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         default: {$ref: '#/components/responses/Error'}
+  /config-import/preview:
+    post:
+      tags: [instances]
+      operationId: previewConfigImport
+      summary: 预览已有 frp 配置，不保存改动
+      description: 无法解析也返回 200，诊断见 issues；敏感值仅返回字段已填写的标记。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ConfigImportRequest"}
+      responses:
+        "200":
+          description: 预览结果；未勾选导入的条目不参与冲突判断（省略 tunnels 时暂按可导入条目全部选中）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConfigImportPreview"}
+        "413": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /config-import/confirm:
+    post:
+      tags: [instances]
+      operationId: confirmConfigImport
+      summary: 重新校验并原子导入配置，实例初始为停止
+      description: 须重交原配置与选择。frps 须填写 public_host；frpc 须提交 tunnels（可为空），选择面板 frps 或使用唯一匹配项。未勾选导入的条目不参与冲突判断。先停止旧 frp，再手动启动新实例。
+      x-access: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: "#/components/schemas/ConfigImportRequest"}
+                - {type: object, required: [node_id]}
+      responses:
+        "201":
+          description: 已保存，未启动
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConfigImportCreated"}
+        "409":
+          description: 业务冲突，沿用相应业务错误码，未保存任何条目
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConfigImportRejected"}
+        "413": {$ref: "#/components/responses/Error"}
+        "422":
+          description: validation_failed，未保存任何条目
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConfigImportRejected"}
+        default: {$ref: "#/components/responses/Error"}
   /frps:
     get:
       tags: [frps]
@@ -1801,6 +1854,105 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
   schemas:
+    ConfigImportRequest:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content: {type: string, writeOnly: true, description: UTF-8 配置文本，最多 1 MiB；上传文件前读取为文本}
+        format: {type: string, enum: [auto, toml, yaml, json, ini], default: auto}
+        kind: {type: string, enum: [auto, frps, frpc], default: auto}
+        node_id: {type: string}
+        frps_id: {type: string, description: 要接入的面板 frps，仅导入 frpc 时使用}
+        public_host: {type: string, description: 导入 frps 时必填，配置原文不提供此信息}
+        name: {type: string, description: 新实例名称}
+        bind_port: {type: integer, minimum: 1, maximum: 65535, description: 导入 frps 时可改监听端口}
+        tunnels:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [index]
+            properties:
+              index: {type: integer, minimum: 0, maximum: 255, description: 先按原文顺序编号代理，再按原文顺序编号访问端}
+              name: {type: string}
+              remote_port: {type: integer, minimum: 0, maximum: 65535, description: 仅 TCP 或 UDP 代理；0 表示自动分配}
+              bind_port: {type: integer, minimum: 1, maximum: 65535, description: 仅访问端}
+    ConfigImportIssue:
+      type: object
+      required: [severity, code, message]
+      properties:
+        severity: {type: string, enum: [error, conflict, unsupported, ignored, warning]}
+        code: {type: string}
+        message: {type: string}
+        field: {type: string}
+        index: {type: integer, minimum: 0}
+        line: {type: integer, minimum: 1}
+    ConfigImportPreview:
+      type: object
+      required: [tunnels, issues, can_confirm]
+      properties:
+        kind: {type: string, enum: [frps, frpc]}
+        format: {type: string, enum: [toml, yaml, json, ini]}
+        instance:
+          type: object
+          required: [fields]
+          properties:
+            fields: {type: object, additionalProperties: true, description: 字段名与现有 frps 或 frpc 创建接口一致，只返回可导入的非敏感字段}
+            source_server:
+              type: object
+              description: frpc 原配置中的上游端点，仅用于核对匹配，不直接导入
+              properties:
+                host: {type: string}
+                port: {type: integer, minimum: 1, maximum: 65535}
+        secrets_set: {type: array, items: {type: string}, description: 已填写的敏感字段名，不含值}
+        tunnels:
+          type: array
+          items:
+            type: object
+            required: [index, kind, fields, importable]
+            properties:
+              index: {type: integer, minimum: 0}
+              kind: {type: string, enum: [proxy, visitor]}
+              fields: {type: object, additionalProperties: true, description: 字段名与现有隧道或访问端创建接口一致，只返回可导入的非敏感字段}
+              target_name: {type: string, description: 仅访问端；原配置引用的目标隧道名}
+              target_type: {type: string, enum: [stcp, sudp, xtcp], description: 仅访问端；目标隧道类型}
+              importable: {type: boolean}
+              secrets_set: {type: array, items: {type: string}}
+        frps_candidates:
+          type: array
+          items:
+            type: object
+            required: [id, name, public_host, port]
+            properties:
+              id: {type: string}
+              name: {type: string}
+              public_host: {type: string}
+              port: {type: integer}
+        suggested_frps_id: {type: string}
+        issues: {type: array, items: {$ref: "#/components/schemas/ConfigImportIssue"}}
+        can_confirm: {type: boolean}
+    ConfigImportRejected:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, issues]
+          properties:
+            code: {type: string}
+            message: {type: string}
+            request_id: {type: string}
+            issues: {type: array, items: {$ref: "#/components/schemas/ConfigImportIssue"}}
+    ConfigImportCreated:
+      type: object
+      required: [instance_id, tunnel_ids, visitor_ids, desired_state]
+      properties:
+        instance_id: {type: string}
+        tunnel_ids: {type: array, items: {type: string}}
+        visitor_ids: {type: array, items: {type: string}}
+        desired_state: {type: string, enum: [stopped]}
     # ---------- 通用 ----------
     ErrorResponse:
       type: object
