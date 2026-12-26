@@ -550,7 +550,9 @@ func TestE2EStage3Logs(t *testing.T) {
 	frpcLogs := filepath.Join(v.frpcDir, "instances", v.frpcID, "logs", "frp.log")
 	adminBytes, err := os.ReadFile(filepath.Join(v.frpsDir, "instances", v.frpsID, "admin-password"))
 	mustW3(t, err)
-	if len(adminBytes) == 0 { t.Fatal("没有持久化管理口令") }
+	if len(adminBytes) == 0 {
+		t.Fatal("没有持久化管理口令")
+	}
 
 	getLogs := func(id, marker string) []byte {
 		t.Helper()
