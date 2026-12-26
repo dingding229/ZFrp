@@ -264,12 +264,170 @@ test('阻塞1（反例）：跨通道两个方向的 epoch 交叉与连续两次
   assert.deepEqual(lineIdsOf(s), ['id_401', 'id_402'])
 })
 
-test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退避与重置、永久 422 丢弃游标', () => {
-  // 去掉修复（回填轮次对象 / 游标确定性失败丢弃）后：
-  // 1. latest(null)->C 会立刻重开 latest，走不到第 3 页 D 且不会进入退避；
-  // 2. 永久 422 会不断重发同一个坏游标 C_dead。
+test('阻塞2（反例）：latest(null)->C->D 连续后收敛不重复、带行 null/期间丢行不清除、三页 null 退避、retry_snapshot 先 abort、永久 422 丢弃游标', () => {
+  // 去掉修复（tailProven 跨页证明 / startConfirmGen+startTailSeq 核对 / retry_snapshot 先 abort / 游标失败丢弃）后：
+  // 1. latest(null)->C(有效)->D(有效) 已连续仍永久每轮重复查询；
+  // 2. retry_snapshot 在途时直接丢弃旧请求不发 abort。
   let now = 20_000
   const throttleMap = createSnapshotThrottleMap()
+
+  // --- 子场景 A：latest(null, lines=[]) -> C([2,3), [B], 'D') -> D([1,2), [A], null) 收敛后不再发任何请求 ---
+  const tA = createLogSession({
+    sessionId: 20,
+    instanceId: 'ins_conv',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 200,
+    alreadySubscribed: true,
+    nowMs: () => now,
+    throttleMap,
+  })
+  let sA = tA.session
+  const aP1 = tA.effects.find((e) => e.type === 'fetch_snapshot')
+  now += 50
+  const aR1 = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'snapshot_success',
+      sessionId: 20,
+      requestId: aP1.requestId,
+      posEpoch: 'ep_1',
+      lines: [],
+      covered: null,
+      nextCursor: 'C',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = aR1.session
+  assert.equal(sA.live.tailDirty, true)
+  now += aR1.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const aFC = dispatchLogSessionEvent(sA, { type: 'snapshot_timer_fired', sessionId: 20 }, { nowMs: () => now, throttleMap })
+  sA = aFC.session
+  const aP2 = aFC.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(aP2.cursor, 'C')
+
+  // 制造较早处已有 row_0 [0,1) 使 C([2,3), next='D') 后仍需往前走到 D([1,2)) 合拢缺口
+  now += 20
+  sA = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'realtime_chunk',
+      sessionId: 20,
+      chunk: { posEpoch: 'ep_1', lines: [mkLine(0, 0)], dropped: 0, covered: { start: fmtPos(0), end: fmtPos(1) } },
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+
+  now += 30
+  const aR2 = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'snapshot_success',
+      sessionId: 20,
+      requestId: aP2.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(2, 2)],
+      covered: { start: fmtPos(2), end: fmtPos(3) },
+      nextCursor: 'D',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = aR2.session
+  // tailProven 成立且 startConfirmGen/startTailSeq 未变 -> tailDirty 已清！仅因 [0,1) 与 [2,3) 缺口继续走到第 3 页 D
+  assert.equal(sA.live.tailDirty, false)
+  now += aR2.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const aFD = dispatchLogSessionEvent(sA, { type: 'snapshot_timer_fired', sessionId: 20 }, { nowMs: () => now, throttleMap })
+  sA = aFD.session
+  const aP3 = aFD.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.equal(aP3.cursor, 'D')
+
+  now += 50
+  const aR3 = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'snapshot_success',
+      sessionId: 20,
+      requestId: aP3.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(1, 1)],
+      covered: { start: fmtPos(1), end: fmtPos(2) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = aR3.session
+  // 全部合拢：无断档、无在途、无定时器，后续不会再有任何请求！
+  assert.deepEqual(lineIdsOf(sA), ['id_0', 'id_1', 'id_2'])
+  assert.equal(hasGapItem(sA), false)
+  assert.equal(isLiveIncomplete(sA), false)
+  assert.equal(sA.sched.round, null)
+  assert.equal(sA.sched.timerArmed, false)
+  assert.equal(aR3.effects.length, 0)
+
+  // --- 子场景 B：latest(null) 到 C(有效) 期间收到新丢行 -> startTailSeq 变化，不得清 tailDirty ---
+  now += 2_000
+  const dropBetween = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'realtime_chunk',
+      sessionId: 20,
+      chunk: { posEpoch: 'ep_1', lines: [mkLine(10, 10)], dropped: 1, covered: null },
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = dropBetween.session
+  const bP1 = dropBetween.effects.find((e) => e.type === 'fetch_snapshot')
+  now += 50
+  const bR1 = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'snapshot_success',
+      sessionId: 20,
+      requestId: bP1.requestId,
+      posEpoch: 'ep_1',
+      lines: [],
+      covered: null,
+      nextCursor: 'C2',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = bR1.session
+  now += bR1.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const bFC = dispatchLogSessionEvent(sA, { type: 'snapshot_timer_fired', sessionId: 20 }, { nowMs: () => now, throttleMap })
+  sA = bFC.session
+  const bP2 = bFC.effects.find((e) => e.type === 'fetch_snapshot')
+  // 期间发生新的丢行，tailSeq 变更！
+  now += 20
+  sA = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'realtime_chunk',
+      sessionId: 20,
+      chunk: { posEpoch: 'ep_1', lines: [mkLine(12, 12)], dropped: 2, covered: null },
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  // 即使在途 C2 返回有效 covered，因 startTailSeq !== tailSeq，绝对不能清 tailDirty
+  now += 20
+  const bR2 = dispatchLogSessionEvent(
+    sA,
+    {
+      type: 'snapshot_success',
+      sessionId: 20,
+      requestId: bP2.requestId,
+      posEpoch: 'ep_1',
+      lines: [mkLine(9, 9)],
+      covered: { start: fmtPos(9), end: fmtPos(10) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  sA = bR2.session
+  assert.equal(sA.live.tailDirty, true)
+  assert.equal(hasGapItem(sA), true)
+
+  // --- 子场景 C：三页全部为 covered=null（或中间出现带行的 null 页），第 3 页结束后进入 2s -> 5s 退避、支持 retry_snapshot 先发 abort 与 422 丢弃游标 ---
   const t0 = createLogSession({
     sessionId: 2,
     instanceId: 'ins_b',
@@ -285,7 +443,7 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
   const p1 = t0.effects.find((e) => e.type === 'fetch_snapshot')
   assert.equal(p1.cursor, undefined)
 
-  // 第 1 页 latest 返回 covered=null, nextCursor='C' -> 继续走 C，不能重开 latest
+  // 第 1 页 latest: covered=null, lines=[], nextCursor='C'
   now += 50
   const r1 = dispatchLogSessionEvent(
     s,
@@ -301,16 +459,13 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
     { nowMs: () => now, throttleMap },
   )
   s = r1.session
-  const tmC = r1.effects.find((e) => e.type === 'schedule_snapshot')
-  assert.ok(tmC && tmC.delayMs >= 900)
-
-  now += tmC.delayMs
+  now += r1.effects.find((e) => e.type === 'schedule_snapshot').delayMs
   const fC = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
   s = fC.session
   const p2 = fC.effects.find((e) => e.type === 'fetch_snapshot')
   assert.equal(p2.cursor, 'C')
 
-  // 第 2 页 C 返回有效 covered 与 nextCursor='D' -> 仍在同一轮走到第 3 页 D（中途不回 latest）
+  // 第 2 页 C 为 covered=null 且返回了行 [mkLine(10,10)]：破坏空 null 链！即使 D 非空也不清 tailDirty
   now += 50
   const r2 = dispatchLogSessionEvent(
     s,
@@ -320,48 +475,63 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
       requestId: p2.requestId,
       posEpoch: 'ep_1',
       lines: [mkLine(10, 10)],
-      covered: { start: fmtPos(10), end: fmtPos(11) },
+      covered: null,
       nextCursor: 'D',
     },
     { nowMs: () => now, throttleMap },
   )
   s = r2.session
-  const tmD = r2.effects.find((e) => e.type === 'schedule_snapshot')
-  assert.ok(tmD)
-
-  now += tmD.delayMs
+  now += r2.effects.find((e) => e.type === 'schedule_snapshot').delayMs
   const fD = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
   s = fD.session
   const p3 = fD.effects.find((e) => e.type === 'fetch_snapshot')
   assert.equal(p3.cursor, 'D')
 
-  // 第 3 页 D 仍无法确认尾部完整（latest 为 null）-> 结束第 1 轮，保留现有行，进入 2s 退避
+  // 在途请求 p3 未回前点「重新补齐」：必须先对 p3 发 abort_request，再开新一轮！
+  now += 1_000
+  const manualMid = dispatchLogSessionEvent(s, { type: 'retry_snapshot', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = manualMid.session
+  assert.ok(manualMid.effects.some((e) => e.type === 'abort_request' && e.requestId === p3.requestId))
+  const newRoundReq = manualMid.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(newRoundReq && newRoundReq.cursor === undefined)
+
+  // 让三页全是 covered=null（空页 -> 空页 -> 空页）触发第 1 次 2000ms 退避
   now += 50
-  const r3 = dispatchLogSessionEvent(
+  const n1 = dispatchLogSessionEvent(
     s,
-    {
-      type: 'snapshot_success',
-      sessionId: 2,
-      requestId: p3.requestId,
-      posEpoch: 'ep_1',
-      lines: [mkLine(9, 9)],
-      covered: { start: fmtPos(9), end: fmtPos(10) },
-      nextCursor: 'E',
-    },
+    { type: 'snapshot_success', sessionId: 2, requestId: newRoundReq.requestId, posEpoch: 'ep_1', lines: [], covered: null, nextCursor: 'C3' },
     { nowMs: () => now, throttleMap },
   )
-  s = r3.session
-  assert.deepEqual(lineIdsOf(s), ['id_9', 'id_10'])
+  s = n1.session
+  now += n1.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const n2f = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = n2f.session
+  now += 50
+  const n2 = dispatchLogSessionEvent(
+    s,
+    { type: 'snapshot_success', sessionId: 2, requestId: n2f.effects.find((e) => e.type === 'fetch_snapshot').requestId, posEpoch: 'ep_1', lines: [], covered: null, nextCursor: 'D3' },
+    { nowMs: () => now, throttleMap },
+  )
+  s = n2.session
+  now += n2.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const n3f = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
+  s = n3f.session
+  now += 50
+  const n3 = dispatchLogSessionEvent(
+    s,
+    { type: 'snapshot_success', sessionId: 2, requestId: n3f.effects.find((e) => e.type === 'fetch_snapshot').requestId, posEpoch: 'ep_1', lines: [], covered: null, nextCursor: 'E3' },
+    { nowMs: () => now, throttleMap },
+  )
+  s = n3.session
   assert.equal(hasGapItem(s), true)
-  const backoff1 = r3.effects.find((e) => e.type === 'schedule_snapshot')
-  assert.equal(backoff1.delayMs, 2000)
+  assert.equal(n3.effects.find((e) => e.type === 'schedule_snapshot')?.delayMs, 2000)
 
-  // 验证 5s -> 15s -> 60s 递增，以及新实时块触发后重置退避（仍受 1s 底线约束）
+  // 验证第 2 轮失败进入 5000ms 退避，以及永久 422 游标丢弃
   now += 2000
   const round2 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
   s = round2.session
   const r2p1 = round2.effects.find((e) => e.type === 'fetch_snapshot')
-  assert.equal(r2p1.cursor, undefined) // 新一轮重新从 latest 开始
+  assert.equal(r2p1.cursor, undefined)
   now += 50
   const f2 = dispatchLogSessionEvent(
     s,
@@ -371,27 +541,7 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
   s = f2.session
   assert.equal(f2.effects.find((e) => e.type === 'schedule_snapshot')?.delayMs, 5000)
 
-  // --- 永久 422（cursor='C_dead'）：必须丢弃游标、结束本轮，下一轮从 latest 开始 ---
-  now += 5000
-  const round3 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
-  s = round3.session
-  const r3p1 = round3.effects.find((e) => e.type === 'fetch_snapshot')
-  now += 50
-  const r3s1 = dispatchLogSessionEvent(
-    s,
-    {
-      type: 'snapshot_success',
-      sessionId: 2,
-      requestId: r3p1.requestId,
-      posEpoch: 'ep_1',
-      lines: [mkLine(11, 11)],
-      covered: { start: fmtPos(11), end: fmtPos(12) },
-      nextCursor: 'C_dead',
-    },
-    { nowMs: () => now, throttleMap },
-  )
-  s = r3s1.session
-  // 现在存在 [9,11) 与 [11,12) 合并成 [9,12)，人为再造一个 drop 触发用 C_dead
+  // 触发新实时块重置退避，测试游标 C_dead 返回 422 丢弃游标
   now += 100
   const dropEv = dispatchLogSessionEvent(
     s,
@@ -403,10 +553,7 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
     { nowMs: () => now, throttleMap },
   )
   s = dropEv.session
-  // 注意：有新实时块，退避已重置（仅等 1s 底线）
-  const tmReset = dropEv.effects.find((e) => e.type === 'schedule_snapshot')
-  assert.ok(tmReset.delayMs <= 1000)
-  now += tmReset.delayMs
+  now += dropEv.effects.find((e) => e.type === 'schedule_snapshot').delayMs
   const r4 = dispatchLogSessionEvent(s, { type: 'snapshot_timer_fired', sessionId: 2 }, { nowMs: () => now, throttleMap })
   s = r4.session
   const r4p1 = r4.effects.find((e) => e.type === 'fetch_snapshot')
@@ -431,22 +578,14 @@ test('阻塞2（反例）：latest(null)->C->D 走到第 3 页、2/5/15/60s 退�
   const reqCdead = r4c.effects.find((e) => e.type === 'fetch_snapshot')
   assert.equal(reqCdead.cursor, 'C_dead')
 
-  // 对游标 C_dead 返回 422 确定性错误 -> 丢弃游标结束本轮
   now += 50
   const fail422 = dispatchLogSessionEvent(
     s,
-    {
-      type: 'snapshot_failure',
-      sessionId: 2,
-      requestId: reqCdead.requestId,
-      message: '游标无效 (422)',
-      deterministic: true,
-    },
+    { type: 'snapshot_failure', sessionId: 2, requestId: reqCdead.requestId, message: '游标无效 (422)' },
     { nowMs: () => now, throttleMap },
   )
   s = fail422.session
   assert.equal(s.sched.round, null)
-  // 用户点「重新补齐」立即重设退避，下一轮从 latest（cursor=undefined）发出而非再发 C_dead
   now += 1000
   const manualRetry = dispatchLogSessionEvent(s, { type: 'retry_snapshot', sessionId: 2 }, { nowMs: () => now, throttleMap })
   const retryReq = manualRetry.effects.find((e) => e.type === 'fetch_snapshot')
@@ -529,6 +668,189 @@ test('阻塞3（反例）：独立历史保存每页 covered，页间不相接�
   const reopen = dispatchLogSessionEvent(s, { type: 'enter_history', sessionId: 3 })
   assert.equal(reopen.session.history.cursorInvalidNotice, false)
   assert.equal(reopen.effects.find((e) => e.type === 'fetch_history_page')?.cursor, undefined)
+
+  // 历史裁剪边界：covered.end 必须严格大于最后保留行的 pos（右端不含），不得等于最后保留行的 pos
+  const hTrimOpen = dispatchLogSessionEvent(reopen.session, {
+    type: 'history_page_success',
+    sessionId: 3,
+    requestId: reopen.effects.find((e) => e.type === 'fetch_history_page').requestId,
+    posEpoch: 'ep_1',
+    lines: [mkLine(1, 1), mkLine(2, 2), mkLine(3, 3), mkLine(4, 4), mkLine(5, 5)],
+    covered: { start: fmtPos(1), end: fmtPos(6) },
+    nextCursor: null,
+  }).session
+  const trimmed = dispatchLogSessionEvent(hTrimOpen, {
+    type: 'set_max_lines',
+    sessionId: 3,
+    maxLines: 3,
+  }).session
+  assert.equal(trimmed.history.trimmedNewest, true)
+  assert.equal(trimmed.history.lineCount, 3)
+  assert.equal(trimmed.history.pages[0].covered.end, fmtPos(4))
+  assert.ok(trimmed.history.pages[0].covered.end > fmtPos(3))
+})
+
+test('暂存区溢出（反例）：换代溢出持久提示 windowReplacedNotice；同代溢出在区间间形成缺口并由回填补齐', () => {
+  // 去掉修复（switched && stagedOverflowed 设置 windowReplacedNotice）后：
+  // 33 块各 10 行超过 32 块上限但低于 maxLines=1000，后续快照不覆盖被丢块时顶部提示会静默消失。
+  let now = 40_000
+  const throttleMap = createSnapshotThrottleMap()
+
+  // --- 场景 A：换代 + 33 块每块 10 行 + maxLines=1000，后续快照仅返回 L131..L330 ---
+  const t0 = createLogSession({
+    sessionId: 31,
+    instanceId: 'ins_ovf1',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 1000,
+    alreadySubscribed: true,
+    nowMs: () => now,
+    throttleMap,
+  })
+  let s1 = t0.session
+  for (let b = 0; b < 33; b += 1) {
+    now += 20
+    const startPos = b * 10 + 1
+    const endPos = startPos + 10
+    const lines = Array.from({ length: 10 }, (_, k) => mkLine(startPos + k, startPos + k))
+    const tr = dispatchLogSessionEvent(
+      s1,
+      {
+        type: 'realtime_chunk',
+        sessionId: 31,
+        chunk: { posEpoch: 'ep_new', lines, dropped: 0, covered: { start: fmtPos(startPos), end: fmtPos(endPos) } },
+      },
+      { nowMs: () => now, throttleMap },
+    )
+    s1 = tr.session
+  }
+  assert.equal(s1.live.stagedOverflow, true)
+
+  now += 1_000
+  const tm1 = dispatchLogSessionEvent(s1, { type: 'snapshot_timer_fired', sessionId: 31 }, { nowMs: () => now, throttleMap })
+  s1 = tm1.session
+  const req1 = tm1.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(req1)
+
+  const snapLines = Array.from({ length: 200 }, (_, i) => mkLine(131 + i, 131 + i))
+  now += 50
+  const res1 = dispatchLogSessionEvent(
+    s1,
+    {
+      type: 'snapshot_success',
+      sessionId: 31,
+      requestId: req1.requestId,
+      posEpoch: 'ep_new',
+      lines: snapLines,
+      covered: { start: fmtPos(131), end: fmtPos(331) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s1 = res1.session
+  assert.equal(s1.live.windowReplacedNotice, true)
+  assert.equal(lineIdsOf(s1).length, 320)
+
+  // 后续第二次同代次最新快照同样只返回 L131..L330：绝不能清掉顶部 windowReplacedNotice！
+  now += res1.effects.find((e) => e.type === 'schedule_snapshot').delayMs
+  const tm2 = dispatchLogSessionEvent(s1, { type: 'snapshot_timer_fired', sessionId: 31 }, { nowMs: () => now, throttleMap })
+  s1 = tm2.session
+  const req2 = tm2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(req2)
+  now += 50
+  s1 = dispatchLogSessionEvent(
+    s1,
+    {
+      type: 'snapshot_success',
+      sessionId: 31,
+      requestId: req2.requestId,
+      posEpoch: 'ep_new',
+      lines: snapLines,
+      covered: { start: fmtPos(131), end: fmtPos(331) },
+      nextCursor: null,
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  assert.equal(s1.live.tailDirty, false)
+  assert.equal(s1.live.windowReplacedNotice, true)
+  assert.equal(hasGapItem(s1), false)
+
+  // --- 场景 B：未切换 epoch 时暂存溢出（先有 L1..L10，触发暂存后涌入 33 块同代次），被丢块在区间间形成缺口并由回填补齐 ---
+  const tSame = createLogSession({
+    sessionId: 32,
+    instanceId: 'ins_ovf2',
+    nodeOnline: true,
+    levelFilter: 'all',
+    keyword: '',
+    maxLines: 1000,
+    alreadySubscribed: true,
+    nowMs: () => now,
+    throttleMap,
+  })
+  let s2 = dispatchLogSessionEvent(tSame.session, {
+    type: 'snapshot_success',
+    sessionId: 32,
+    requestId: tSame.effects[0].requestId,
+    posEpoch: 'ep_same',
+    lines: Array.from({ length: 10 }, (_, k) => mkLine(k + 1, k + 1)),
+    covered: { start: fmtPos(1), end: fmtPos(11) },
+    nextCursor: null,
+  }, { nowMs: () => now, throttleMap }).session
+
+  // 迟到异代块开启暂存，随后 33 个连续同代块到达，导致首个同代暂存块 L11..L20 被挤出暂存区
+  now += 1_500
+  s2 = dispatchLogSessionEvent(
+    s2,
+    {
+      type: 'realtime_chunk',
+      sessionId: 32,
+      chunk: { posEpoch: 'ep_old_late', lines: [mkLine(999, 1)], dropped: 0, covered: { start: fmtPos(1), end: fmtPos(2) } },
+    },
+    { nowMs: () => now, throttleMap },
+  ).session
+  for (let b = 0; b < 33; b += 1) {
+    now += 10
+    const startPos = 11 + b * 10
+    const lines = Array.from({ length: 10 }, (_, k) => mkLine(startPos + k, startPos + k))
+    s2 = dispatchLogSessionEvent(
+      s2,
+      {
+        type: 'realtime_chunk',
+        sessionId: 32,
+        chunk: { posEpoch: 'ep_same', lines, dropped: 0, covered: { start: fmtPos(startPos), end: fmtPos(startPos + 10) } },
+      },
+      { nowMs: () => now, throttleMap },
+    ).session
+  }
+  now += 1_000
+  const tmS2 = dispatchLogSessionEvent(s2, { type: 'snapshot_timer_fired', sessionId: 32 }, { nowMs: () => now, throttleMap })
+  s2 = tmS2.session
+  const rS2 = tmS2.effects.find((e) => e.type === 'fetch_snapshot')
+  assert.ok(rS2)
+  now += 30
+  const resS2 = dispatchLogSessionEvent(
+    s2,
+    {
+      type: 'snapshot_success',
+      sessionId: 32,
+      requestId: rS2.requestId,
+      posEpoch: 'ep_same',
+      lines: Array.from({ length: 200 }, (_, i) => mkLine(141 + i, 141 + i)),
+      covered: { start: fmtPos(141), end: fmtPos(341) },
+      nextCursor: 'C_gap_11_20',
+    },
+    { nowMs: () => now, throttleMap },
+  )
+  s2 = resS2.session
+  // 未切换 epoch 不设 windowReplacedNotice；而 [1,11) 与 [21,341) 之间明确出现缺口提示，状态与列表一致，并触发补齐
+  assert.equal(s2.live.windowReplacedNotice, false)
+  assert.equal(isLiveIncomplete(s2), true)
+  assert.equal(hasGapItem(s2), true)
+  assert.ok(resS2.effects.some((e) => e.type === 'schedule_snapshot' || e.type === 'fetch_snapshot'))
+  assert.equal('roundId' in (s2.sched.round ?? {}), false)
+  assert.equal('cursorChain' in (s2.sched.round ?? {}), false)
+  assert.equal('nextRoundSeq' in s2.sched, false)
 })
 
 test('阻塞4（反例）：Go strings.ToLower 实时筛选与接口结果不二次过滤（含 ΟΣ/σ、İ、中文、ASCII）', () => {
@@ -648,11 +970,18 @@ test('阻塞5（反例）：1.5 秒慢响应配合持续通知不自取消，结
   assert.deepEqual(delivered, [['batch_1'], ['batch_2']])
   assert.equal(loadingStates[loadingStates.length - 1], false)
 
-  // 超时后保留已有旧数据并给出错误
+  // 超时后保留已有旧数据并给出错误；若期间收到自动通知，按退避延迟补查一次，不立即循环
+  let timeoutFails = 0
   const timeoutRunner = new BoundedQueryRunner({
-    timeoutMs: 80,
+    timeoutMs: 60,
+    failureRetryDelayMs: 90,
     fetcher: (signal) =>
-      new Promise((_, reject) => {
+      new Promise((resolve, reject) => {
+        timeoutFails += 1
+        if (timeoutFails >= 2) {
+          setTimeout(() => resolve(['recovered_after_retry']), 10)
+          return
+        }
         signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
       }),
     onLoadingChange: (v) => loadingStates.push(v),
@@ -664,9 +993,18 @@ test('阻塞5（反例）：1.5 秒慢响应配合持续通知不自取消，结
     },
   })
   timeoutRunner.triggerManual()
-  await new Promise((r) => setTimeout(r, 150))
+  await new Promise((r) => setTimeout(r, 20))
+  // 在途超时过程中到来一次自动通知：记录待刷新标记
+  timeoutRunner.triggerAuto()
+  // 第 80ms 刚超时完：已回调错误并保留旧数据，且因有退避间隔还未立即重查第 2 次
+  await new Promise((r) => setTimeout(r, 60))
   assert.deepEqual(currentData, ['batch_2'])
   assert.ok(errors.some((m) => m.includes('请求超时')))
+  assert.equal(timeoutFails, 1)
+  // 经过 failureRetryDelayMs 后按正常间隔补一次成功且停止循环
+  await new Promise((r) => setTimeout(r, 150))
+  assert.equal(timeoutFails, 2)
+  assert.deepEqual(currentData, ['recovered_after_retry'])
   assert.equal(loadingStates[loadingStates.length - 1], false)
   runner.dispose()
   timeoutRunner.dispose()

@@ -150,11 +150,18 @@ export function trimHistoryToMaxLines(h: HistoryListState, maxLines: number): vo
       page.lines = []
       if (i > 0) h.pages.splice(i, 1)
     } else {
-      page.lines.splice(page.lines.length - excess, excess)
+      page.lines.sort((a, b) => comparePos(a.pos, b.pos) || comparePos(a.lineId, b.lineId))
+      const keepCount = page.lines.length - excess
+      const firstDropped = page.lines[keepCount]!
+      const lastKept = page.lines[keepCount - 1]!
+      page.lines.splice(keepCount, excess)
       if (page.covered && page.lines.length > 0) {
-        const lastKeptPos = page.lines[page.lines.length - 1]!.pos
-        if (comparePos(page.covered.end, lastKeptPos) > 0) {
-          page.covered = { start: page.covered.start, end: lastKeptPos }
+        // 半开区间右端不含，必须严格大于最后保留行的 pos；若无法拿到严格更大的边界则保留原页 end
+        if (
+          comparePos(firstDropped.pos, lastKept.pos) > 0 &&
+          comparePos(firstDropped.pos, page.covered.end) < 0
+        ) {
+          page.covered = { start: page.covered.start, end: firstDropped.pos }
         }
       }
       excess = 0

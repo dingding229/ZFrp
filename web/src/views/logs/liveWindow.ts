@@ -148,6 +148,15 @@ export function hasLiveTrailingUncoveredRow(w: LiveWindowState): boolean {
   return !isPosCovered(w.rows[w.rows.length - 1]!.pos, w.coveredIntervals)
 }
 
+export function hasLiveWindowGap(w: LiveWindowState): boolean {
+  return (
+    w.stagedChunks.length > 0 ||
+    w.tailDirty ||
+    hasLiveTrailingUncoveredRow(w) ||
+    hasLiveInternalGap(w)
+  )
+}
+
 export function buildLiveDisplayItems(
   w: LiveWindowState,
   errorDetail: string | null = null,
@@ -171,12 +180,7 @@ export function buildLiveDisplayItems(
     out.push(row)
   }
 
-  const needTailHint =
-    w.tailDirty ||
-    intervals.length > 1 ||
-    (rows.length > 0 && !isPosCovered(rows[rows.length - 1]!.pos, intervals))
-
-  if (needTailHint) {
+  if (hasLiveWindowGap(w)) {
     const last = out[out.length - 1]
     if (last?.kind !== 'gap') {
       const detail = errorDetail
@@ -326,6 +330,10 @@ export function resolveEpochWithLatestSnapshot(
   w.lastStagedEpoch = null
   w.stagedOverflow = false
   if (stagedOverflowed) {
+    if (switched) {
+      // 切换 epoch 且暂存区发生过溢出：部分更早块已被丢弃且快照可能不覆盖它们，保持顶部提示直到重置或下次换代
+      w.windowReplacedNotice = true
+    }
     markLiveTailDirty(w, '代次确认期间暂存区已溢出，待补齐最新日志')
   }
   return { switched, stagedAdded, stagedOverflowed }

@@ -28,24 +28,23 @@ export interface InFlightRoundRequest {
   pageNo: number
   cursor?: string
   issuedConfirmGen: number
-  issuedTailSeq: number
   issuedEpochObserveSeq: number
 }
 
 export interface BackfillRound {
-  roundId: number
   pagesCompleted: number
-  cursorChain: string[]
   nextCursor: string | null
   startConfirmGen: number
   startTailSeq: number
-  latestHadValidCoverage: boolean
+  /** 从第 1 页起，先前各页均为空且 covered=null 后首次获得非空 covered（含第 1 页非空） */
+  tailProven: boolean
+  /** 若在 tailProven 确立前出现 covered=null 且返回了行，本轮不再信任后续页可证伪断档 */
+  nullChainBrokenByLines: boolean
   inFlight: InFlightRoundRequest | null
 }
 
 export interface BackfillSchedulerState {
   round: BackfillRound | null
-  nextRoundSeq: number
   timerArmed: boolean
   timerTargetAtMs: number
   backoffStage: number
@@ -58,7 +57,6 @@ export interface BackfillSchedulerState {
 export function createBackfillScheduler(initialLastSentAtMs: number): BackfillSchedulerState {
   return {
     round: null,
-    nextRoundSeq: 1,
     timerArmed: false,
     timerTargetAtMs: 0,
     backoffStage: 0,
@@ -75,7 +73,6 @@ export function cloneBackfillScheduler(prev: BackfillSchedulerState): BackfillSc
     round: prev.round
       ? {
           ...prev.round,
-          cursorChain: [...prev.round.cursorChain],
           inFlight: prev.round.inFlight ? { ...prev.round.inFlight } : null,
         }
       : null,
@@ -116,16 +113,13 @@ export function startOrAdvanceRoundRequest(
   throttleMap?: SnapshotThrottleMap,
 ): { cursor?: string } {
   if (!sched.round) {
-    const roundId = sched.nextRoundSeq
-    sched.nextRoundSeq += 1
     sched.round = {
-      roundId,
       pagesCompleted: 0,
-      cursorChain: [],
       nextCursor: null,
       startConfirmGen: confirmGen,
       startTailSeq: tailSeq,
-      latestHadValidCoverage: false,
+      tailProven: false,
+      nullChainBrokenByLines: false,
       inFlight: null,
     }
   }
@@ -137,7 +131,6 @@ export function startOrAdvanceRoundRequest(
     pageNo,
     cursor,
     issuedConfirmGen: confirmGen,
-    issuedTailSeq: tailSeq,
     issuedEpochObserveSeq: epochObserveSeq,
   }
   sched.lastSentAtMs = now

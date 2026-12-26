@@ -26,6 +26,7 @@ import {
   discardOldSegmentBeforeLatest,
   hasLiveInternalGap,
   hasLiveTrailingUncoveredRow,
+  hasLiveWindowGap,
   markLiveTailDirty,
   mergeLiveWindowContent,
   resetLiveWindowDisplay,
@@ -125,7 +126,6 @@ export type LogSessionEvent =
       requestId: number
       message: string
       isNodeOffline?: boolean
-      deterministic?: boolean
     }
   | { type: 'pause'; sessionId: number }
   | { type: 'resume'; sessionId: number }
@@ -182,22 +182,13 @@ function invalidateRoundRequest(s: LogSessionState, effects: LogSessionEffect[])
   s.sched.round = null
 }
 
-function needsSnapshot(s: LogSessionState): boolean {
-  return (
-    s.live.stagedChunks.length > 0 ||
-    s.live.tailDirty ||
-    hasLiveTrailingUncoveredRow(s.live) ||
-    hasLiveInternalGap(s.live)
-  )
-}
-
 function scheduleOrIssueSnapshot(
   s: LogSessionState,
   effects: LogSessionEffect[],
   nowMs: () => number,
   throttleMap?: SnapshotThrottleMap,
 ): void {
-  if (!needsSnapshot(s) || !canIssueSnapshot(s)) return
+  if (!hasLiveWindowGap(s.live) || !canIssueSnapshot(s)) return
   if (s.sched.round?.inFlight) return
 
   const now = nowMs()
@@ -287,7 +278,7 @@ function cloneSession(prev: LogSessionState): LogSessionState {
 }
 
 export function isLiveIncomplete(s: LogSessionState): boolean {
-  return s.live.tailDirty || s.live.coveredIntervals.length > 1 || hasLiveInternalGap(s.live)
+  return hasLiveWindowGap(s.live)
 }
 
 export function getLiveDisplayItems(s: LogSessionState): LogDisplayItem[] {
@@ -449,7 +440,7 @@ export function dispatchLogSessionEvent(
       if (!s.live.paused) {
         s.live.displayItems = buildLiveDisplayItems(s.live, s.sched.lastError)
       }
-      if (needsSnapshot(s)) {
+      if (hasLiveWindowGap(s.live)) {
         scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
       }
       break
@@ -467,8 +458,8 @@ export function dispatchLogSessionEvent(
       s.sched.lastError = null
       s.sched.lastErrorOffline = false
       resetRoundBackoff(s.sched)
-      s.sched.round = null
-      if (!needsSnapshot(s)) {
+      invalidateRoundRequest(s, effects)
+      if (!hasLiveWindowGap(s.live)) {
         markLiveTailDirty(s.live, '手动触发同步最新日志')
       }
       scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
@@ -516,16 +507,10 @@ export function dispatchLogSessionEvent(
           s.live.coveredIntervals.length === 0 &&
           !epochRes.stagedOverflowed
 
-        round.latestHadValidCoverage = event.covered !== null || emptyBrandNewLog
-        if (
-          round.latestHadValidCoverage &&
-          req.issuedConfirmGen === s.confirmGen &&
-          req.issuedTailSeq === s.live.tailSeq &&
-          canIssueSnapshot(s) &&
-          !hasLiveTrailingUncoveredRow(s.live)
-        ) {
-          s.live.tailDirty = false
-          s.live.tailDirtyReason = null
+        if (emptyBrandNewLog || event.covered !== null) {
+          round.tailProven = true
+        } else if (event.lines.length > 0) {
+          round.nullChainBrokenByLines = true
         }
       } else {
         if (event.posEpoch !== s.live.posEpoch) {
@@ -538,13 +523,30 @@ export function dispatchLogSessionEvent(
           break
         }
         mergeLiveWindowContent(s.live, event.lines, event.covered, s.maxLines)
+        if (!round.tailProven) {
+          if (event.covered !== null && !round.nullChainBrokenByLines) {
+            round.tailProven = true
+          } else if (event.covered === null && event.lines.length > 0) {
+            round.nullChainBrokenByLines = true
+          }
+        }
+      }
+
+      if (
+        round.tailProven &&
+        round.startConfirmGen === s.confirmGen &&
+        round.startTailSeq === s.live.tailSeq &&
+        canIssueSnapshot(s) &&
+        !hasLiveTrailingUncoveredRow(s.live)
+      ) {
+        s.live.tailDirty = false
+        s.live.tailDirtyReason = null
       }
 
       round.pagesCompleted = req.pageNo
       round.nextCursor = event.nextCursor
-      if (event.nextCursor) round.cursorChain.push(event.nextCursor)
 
-      if (!needsSnapshot(s)) {
+      if (!hasLiveWindowGap(s.live)) {
         completeRoundClean(s.sched)
       } else if (round.pagesCompleted < 3 && round.nextCursor !== null && s.live.stagedChunks.length === 0) {
         scheduleOrIssueSnapshot(s, effects, nowMs, throttleMap)
@@ -552,7 +554,7 @@ export function dispatchLogSessionEvent(
         !s.live.tailDirty &&
         !hasLiveTrailingUncoveredRow(s.live) &&
         hasLiveInternalGap(s.live) &&
-        round.latestHadValidCoverage
+        round.tailProven
       ) {
         discardOldSegmentBeforeLatest(s.live)
         completeRoundClean(s.sched)

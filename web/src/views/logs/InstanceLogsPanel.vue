@@ -490,7 +490,6 @@ async function executeLogsGet(
         requestId,
         message,
         isNodeOffline: isOffline,
-        deterministic,
       })
     } else {
       historyRawError.value = errObj
