@@ -126,7 +126,7 @@ func TestPublishedRestoreReturnsAcceptedOnDirectorySyncFailure(t *testing.T) {
 func TestOnlineRestorePanicClearsAvailabilityGate(t *testing.T) {
 	src, dst := fixture(t), fixture(t)
 	archive := portable(t, src)
-	dst.SensitiveOperationConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string, string, string, string) error { return nil })
+	dst.SensitiveOperationConfirmer = confirmFunc(func(http.ResponseWriter, *http.Request, string, string, string, string, string) error { return nil })
 	restarted := false
 	dst.Restart = func() { restarted = true }
 	const injected = "panic before publication"
