@@ -160,7 +160,7 @@ type CreateInput = createRequest
 
 // CreateInTx creates the instance using the caller’s transaction.
 func (m *Module) CreateInTx(ctx context.Context, tx store.Querier, in CreateInput, initial protocol.DesiredState) (string, error) {
-	n, err := instance.NodeFor(ctx, m.Nodes, in.NodeID, kind)
+	n, err := instance.NodeFor(ctx, m.Nodes, tx, in.NodeID, kind)
 	if err != nil {
 		return "", err
 	}

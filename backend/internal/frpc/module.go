@@ -51,7 +51,7 @@ type Deps struct {
 	Log       *slog.Logger
 	DB        *store.DB
 	Audit     auth.Auditor
-	Nodes     node.Service
+	Nodes     node.TransactionalLookup
 	Instances instance.Service
 	Servers   frps.Service
 }

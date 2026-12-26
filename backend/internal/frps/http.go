@@ -279,7 +279,7 @@ type CreateInput = createRequest
 
 // CreateInTx creates the instance using the caller’s transaction.
 func (m *Module) CreateInTx(ctx context.Context, tx store.Querier, in CreateInput, initial protocol.DesiredState) (string, error) {
-	n, err := instance.NodeFor(ctx, m.Nodes, in.NodeID, kind)
+	n, err := instance.NodeFor(ctx, m.Nodes, tx, in.NodeID, kind)
 	if err != nil {
 		return "", err
 	}
@@ -317,6 +317,7 @@ func (m *Module) CreateInTx(ctx context.Context, tx store.Querier, in CreateInpu
 	return s.ID, m.changed(ctx, tx, s.ID, "frps.create", false)
 }
 
+// changed 登记下发并写审计；withClients 时相关 frpc 也重新下发，内容没变的会被自动跳过。
 func (m *Module) changed(ctx context.Context, tx store.Querier, id, action string, withClients bool) error {
 	if err := m.Instances.RequestDeploy(ctx, tx, id, action); err != nil {
 		return err

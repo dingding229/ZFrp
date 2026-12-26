@@ -33,6 +33,11 @@ type Service interface {
 	List(ctx context.Context) ([]Node, error)
 }
 
+// TransactionalLookup reads nodes on the caller’s connection.
+type TransactionalLookup interface {
+	GetInTx(ctx context.Context, q store.Querier, id string) (Node, error)
+}
+
 type (
 	// MessageHandler 处理 agent 主动上报的消息；返回 nil 后网关才会对需要确认的消息回 ack。
 	//

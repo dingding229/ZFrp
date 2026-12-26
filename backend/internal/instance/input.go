@@ -14,6 +14,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/node"
+	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
 // 以下为 frps、frpc 共用的输入处理。
@@ -85,8 +86,8 @@ func ValidIP(s string) bool {
 func ValidHost(s string) bool { return ValidIP(s) || ValidDomain(s) }
 
 // NodeFor 取得可以运行 kind 的节点。
-func NodeFor(ctx context.Context, nodes node.Service, id string, kind protocol.Kind) (node.Node, error) {
-	n, err := nodes.Get(ctx, id)
+func NodeFor(ctx context.Context, nodes node.TransactionalLookup, q store.Querier, id string, kind protocol.Kind) (node.Node, error) {
+	n, err := nodes.GetInTx(ctx, q, id)
 	if err != nil {
 		if apierr.From(err).Status == http.StatusNotFound {
 			return n, apierr.Validation(apierr.FieldError{Field: "node_id", Code: "not_found", Message: "节点不存在"})
