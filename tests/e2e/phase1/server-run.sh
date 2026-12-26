@@ -95,6 +95,12 @@ setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t1.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
+if [[ $E2E_SUITE == web-tests ]]; then
+  run_bounded 300s docker run --rm --network none --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src/web:/source:ro" -w /source \
+    node:24-alpine sh -euc 'find src -type f -name "*.test.mjs" -exec node --test {} +'
+  exit 0
+fi
 if [[ $E2E_SUITE == typecheck ]]; then
   run_bounded 900s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
     --cpus 1.5 --memory 2g --memory-swap 2g -v "$src/web:/source:ro" node:24-alpine sh -euc '
