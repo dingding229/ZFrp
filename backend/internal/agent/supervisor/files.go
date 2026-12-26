@@ -40,6 +40,8 @@ type switching struct {
 	CommandID   string `json:"command_id"`
 	Revision    int64  `json:"revision"`
 	HadPrevious bool   `json:"had_previous"`
+	Upgrade     bool   `json:"upgrade,omitempty"`
+	Login       bool   `json:"login,omitempty"`
 }
 
 // lastResult 保存最近一次下发的结果，命令重复到达时直接返回。

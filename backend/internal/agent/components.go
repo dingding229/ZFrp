@@ -50,7 +50,12 @@ func (c *frpComponent) Register(l *link.Link) {
 	c.link = l
 	l.Capability(string(protocol.KindFRPS), string(protocol.KindFRPC))
 	l.Reports(c.supervisor.Reports)
-	for _, typ := range []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove} {
+	types := []protocol.Type{protocol.TypeInstanceApply, protocol.TypeInstanceControl, protocol.TypeInstanceRemove}
+	if c.supervisor.SupportsUpgrade() {
+		l.Capability(protocol.CapUpgrade)
+		types = append(types, protocol.TypeInstanceUpgrade)
+	}
+	for _, typ := range types {
 		l.Handle(typ, func(ctx context.Context, cmd protocol.Envelope, progress func(string)) (any, error) {
 			select {
 			case <-ctx.Done():
