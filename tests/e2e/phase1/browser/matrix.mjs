@@ -25,7 +25,13 @@ export async function matrix(page, context, get, width) {
     if (width === 360) await page.getByRole('button', { name: '打开导航菜单' }).click()
     const nav = page.getByRole('navigation', { name: width === 360 ? '移动端主导航' : '主导航' })
     const link = nav.getByRole('link', { name: text, exact: true })
-    await link.focus(); await page.keyboard.press('Enter')
+    let focused = false
+    for (let i = 0; i < 120; i++) {
+      if (await link.evaluate(el => document.activeElement === el)) { focused = true; break }
+      await page.keyboard.press('Tab')
+    }
+    expect(focused, `keyboard could not focus navigation link ${text}`).toBe(true)
+    await page.keyboard.press('Enter')
     await expect.poll(() => new URL(page.url()).pathname).toBe(path)
     if (width === 360) await expect(nav).not.toBeVisible()
     await fits()
@@ -34,8 +40,10 @@ export async function matrix(page, context, get, width) {
     const button = page.getByRole('button', { name: target === 'dark' ? '切换到深色模式' : '切换到浅色模式' })
     if (await button.count()) await button.click()
     await expect.poll(() => page.evaluate(() => localStorage.getItem('zfrp:theme'))).toBe(target)
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe(target)
     await page.reload()
     await expect.poll(() => page.evaluate(() => localStorage.getItem('zfrp:theme'))).toBe(target)
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe(target)
     await fits()
   }
   if (width === 360) {
@@ -48,14 +56,14 @@ export async function matrix(page, context, get, width) {
   await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
   const typeItem = page.locator('.n-form-item').filter({ hasText: '隧道类型（type）' })
   const types = [
-    ['TCP', true, false, false, true, true, false, false], ['UDP', true, false, false, false, false, false, false], ['HTTP', false, true, false, true, true, true, true],
-    ['HTTPS', false, true, false, true, true, false, false], ['TCPMux', false, true, false, true, true, false, true], ['STCP', false, false, true, true, false, false, false],
-    ['SUDP', false, false, true, false, false, false, false], ['XTCP', false, false, true, true, false, false, false],
+    ['TCP', true, false, false, true, true, false, false, false], ['UDP', true, false, false, false, false, false, false, false], ['HTTP', false, true, false, true, true, true, true, true],
+    ['HTTPS', false, true, false, true, true, false, false, false], ['TCPMux', false, true, false, true, true, false, true, false], ['STCP', false, false, true, true, false, false, false, false],
+    ['SUDP', false, false, true, false, false, false, false, false], ['XTCP', false, false, true, true, false, false, false, false],
   ]
-  for (const [type, port, domain, secret, plugin, group, locations, auth] of types) {
+  for (const [type, port, domain, secret, plugin, group, locations, auth, rewrite] of types) {
     await typeItem.locator('.n-base-selection').click()
     await page.locator('.n-base-select-option').filter({ hasText: new RegExp(`^${type} —`) }).first().click()
-    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret], ['本地服务映射方式', plugin], ['负载均衡组（lb_group）', group], ['URL 路径前缀（locations）', locations], ['HTTP 基本认证用户', auth]]) {
+    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret], ['本地服务映射方式', plugin], ['负载均衡组（lb_group）', group], ['URL 路径前缀（locations）', locations], ['HTTP 基本认证用户', auth], ['Host 重写（host_header_rewrite）', rewrite]]) {
       const item = page.locator('.n-form-item').filter({ hasText: label })
       if (present) await expect(item).toBeVisible(); else await expect(item).toHaveCount(0)
     }
