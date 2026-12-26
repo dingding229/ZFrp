@@ -49,6 +49,7 @@ services:
       - .:/tests:ro
       - ${E2E_WORK:?}:/work
       - frpc1-data:/agent-frpc1:ro
+      - frps1-data:/agent-frps1:ro
       - panel-data:/data:ro
     networks: [isolated]
     cpus: 0.15

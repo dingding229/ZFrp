@@ -17,6 +17,7 @@ server = expect(c, 'POST', '/frps', 201, {
     'frp_version': '0.72.1',
 })
 assert secret not in str(server), 'frps create response leaked write-only token'
+Path('/work/known-frps-id').write_text(server['id'])
 deadline = time.monotonic() + 240
 while True:
     state = expect(c, 'GET', '/instances/' + server['id'], 200)
