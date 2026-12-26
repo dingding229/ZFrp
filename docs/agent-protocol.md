@@ -96,7 +96,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   **只有 `apply` 会被取代**，且只被 `apply` 取代。`control`、`remove`、`upgrade` 必须得到自己的结果。
 - 未结束的 `control`、`remove`、`upgrade` 是该实例的**合并屏障**：只有两条 `apply` 之间没有屏障时，前一条才能被取代。
   例如 `apply(A)`、`restart`、`apply(B)` 三条都要依次发送，否则重启的就不是排队时的配置。
-- 有效期 30 天，到期由面板生成错误码为 `expired` 的结果；`restart` 为 10 分钟，避免很久以后才意外重启。
+- 有效期 30 天，到期由面板生成错误码为 `expired` 的结果；`restart` 为 10 分钟，避免很久以后才意外重启；`upgrade` 为 1 小时。
 - 面板每次发送持久命令时附带 `ttl_ms`，即此刻的剩余有效期（毫秒）；不带表示不过期。用时长而非绝对时间，避免受两端时钟偏差影响。
   剩余时间不大于 0 时不发送，直接记为 `expired`；**不得发送 0**，它与不带该字段相同。
 - agent 从收到时起按单调时钟计时，在交给处理函数之前检查：已有结果的仍返回原结果；到期且没有结果的不再执行，返回 `expired`。
@@ -105,6 +105,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
   界面文字应如实说明；面板不得据此认为该 `seq` 已生效或没有生效，应以上报的实际状态为准。
 - `instance.upgrade` 未结束时，面板暂缓该实例的 `apply`；某条命令被暂缓时，同一实例其后的命令一并暂缓，
   保证 agent 按 `seq` 的顺序收到。其他实例不受影响。
+- 升级成功的结果写入时，面板在同一事务中更新该实例的 `desired_version`；失败、回退或过期时不更新。
 
 ### 结果
 
@@ -160,10 +161,16 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 3. 阶段改为 `done`，然后保存并发送结果。
 
 - **墓碑优先于实例目录**：`state.json` 的 `seq` 不大于墓碑时，目录只是残留，无论期望状态是什么都不得拉起。
-- agent 启动时，先把所有 `removing` 的删除做完并改为 `done`，再拉起其他实例。删除失败则保持 `removing`，
-  不拉起该实例，收到同一 `id` 时再继续。
-- 收到墓碑中的同一 `id`：`removing` 则继续删除，`done` 则直接成功。两种情况返回相同的结果，由墓碑生成：
-  状态为 `stopped`，带最大 `seq` 与修订号。结果记录丢失也不影响。
+- agent 启动时，先处理墓碑，再拉起其他实例。实例目录不存在，或水位已知且不大于墓碑时，完成 `removing` 并改为 `done`；
+  较新的实例不受旧墓碑影响。删除失败则保留 `removing`，不拉起该实例，收到同一 `id` 时再继续。
+- 目录还在而 `state.json` 缺失、损坏或没有有效的 `highest_seq` 时，无论墓碑处于哪个阶段，都不启动、不删除、不推进墓碑，
+  并上报 `failed` 和原因；无墓碑的未知目录也保留。此时不大于墓碑水位的命令均返回 `stale_revision`；更大的 `apply` 或 `remove` 可以接管，
+  但先将未知目录整体移到隔离位置 `instances/.quarantine-<实例 ID>`，写日志说明位置。隔离目录不会被启动扫描加载，
+  每个实例最多保留最近一份；成功移除时清理该隔离目录，清理失败时记警告。启停和重启不接管，返回 `internal`。
+  上报的序号只反映可确认的墓碑水位。
+- 写入墓碑出错时重读文件确认是否已写入；确认之前不执行该实例的任何命令，返回 `internal`。
+- 除了上述水位未知的情况，收到墓碑中的同一 `id`：`removing` 则继续删除，`done` 则直接成功。两种情况返回相同的结果，
+  由墓碑生成：状态为 `stopped`，带最大 `seq` 与修订号。结果记录丢失也不影响。
 - 其他 `id` 且 `seq` 不大于墓碑的，返回 `stale_revision`，迟到的 `apply` 不会让实例复活。
 - `seq` 更大的命令须等删除完成后再执行：`apply` 重新建立实例，`remove` 更新墓碑并返回成功。
 - 实例不存在也没有墓碑时，`remove` 同样写墓碑并返回成功。
@@ -225,7 +232,7 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 ├── outbox/                       待确认的事件
 ├── streams.json                  各 frps 实例的 stream_id、最后序号与待确认的样本，由流量采集模块维护
 ├── tombstones.json               正在移除和已移除实例的墓碑
-├── versions/<版本>/{frps,frpc}
+├── versions/<版本>-<安装包 SHA256>/{frps,frpc}
 └── instances/<实例 ID>/
     ├── state.json                期望状态、当前修订与版本、最大修订号与序号、执行中的命令、切换标记、最近结果
     ├── current/{source.json,config.json,token}
@@ -263,7 +270,8 @@ Go 类型在 [`backend/internal/agent/protocol`](../backend/internal/agent/proto
 恢复后在同一次写入中清除标记，并把该命令的最近结果记为 `interrupted`。每一步都可重复执行，恢复过程中再次中断也一样。
 第 7 步之后、第 8 步之前中断时，最近结果已在 `state.json` 中，重发后返回同一结果。
 
-切换失败（非中断）时恢复 `previous` 并返回 `rolled_back`；恢复也失败则返回 `rollback_failed`，保留两份文件供人工处理。
+切换失败（非中断）时恢复 `previous`：还没有通知或停止原进程的，只恢复文件；`reload` 没有得到答复的，先确认原进程已退出，
+再用旧配置启动，因为 frpc 可能稍后才应用已读入的新配置。完成后返回 `rolled_back`；恢复也失败则返回 `rollback_failed`，保留两份文件供人工处理。
 
 ## 凭证更换
 

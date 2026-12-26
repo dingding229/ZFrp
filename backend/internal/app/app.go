@@ -127,6 +127,13 @@ func loadSecrets(cfg config.Server) (*secret.Box, error) {
 	return secret.NewBox(key)
 }
 
+// 实例的消息、命令、解除管理和事件必须使用同一个真实节点模块。
+var (
+	_ node.Gateway           = (*node.Module)(nil)
+	_ instance.NodeRevoker   = (*node.Module)(nil)
+	_ instance.EventRecorder = (*node.Module)(nil)
+)
+
 // build 按依赖顺序创建模块。依赖方向见 docs/architecture.md。
 func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, restart func()) (httpapi.AdminAuthenticator, httpapi.AgentAuthenticator, []httpapi.Module) {
 	bus := events.NewBus()
