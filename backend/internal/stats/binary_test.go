@@ -25,15 +25,16 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/store"
 )
 
 // Run with the production ./cmd/zfrp binary and a checkout containing S2:
-// ZFRP_S3_E2E_BINARY=/absolute/path/to/zfrp go test -count=1 -run '^TestS3Binaries$' ./internal/stats
-func TestS3Binaries(t *testing.T) {
-	bin := os.Getenv("ZFRP_S3_E2E_BINARY")
+// ZFRP_E2E_BINARY=/absolute/path/to/zfrp go test -count=1 -run '^TestE2ES3Traffic$' ./internal/stats
+func TestE2ES3Traffic(t *testing.T) {
+	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
 		t.Skip("需要包含 S2 隧道模块的正式面板和 agent 二进制")
 	}
@@ -43,7 +44,27 @@ func TestS3Binaries(t *testing.T) {
 	b.client = &http.Client{Jar: jar, Timeout: 4 * time.Second}
 	panel := b.panel()
 	b.call("POST", "/auth/setup", trafficJSON{"setup_token": b.setup, "username": "s3-test", "password": rand.Text()}, 201)
-	b.call("GET", "/tunnels", nil, 200) // fail explicitly if S2 wasn't included
+	tunnels, err := b.client.Get(b.base + "/api/v1/tunnels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnels.Body.Close()
+	if tunnels.StatusCode == http.StatusNotImplemented {
+		t.Skip("PR #6 尚未合入；没有可用于真实统计的隧道元数据")
+	}
+	if tunnels.StatusCode != http.StatusOK {
+		t.Fatalf("隧道 API 返回了 %d", tunnels.StatusCode)
+	}
+	// Seed the production agent version store with the verified official
+	// archive from the shared test cache; the real agent still verifies it.
+	asset := frptest.Asset(t)
+	versions, err := frpbin.New(filepath.Join(b.agentDir, "versions"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := versions.Ensure(t.Context(), asset, nil); err != nil {
+		t.Fatalf("安装已校验的官方 frp: %+v", err)
+	}
 	b.call("GET", "/stats/top?by=frps", nil, 200)
 	relay := newTrafficRelay(t, b.base)
 	code := b.call("POST", "/enrollments", trafficJSON{"node_name": "s3-test", "role": "hybrid"}, 201)["code"].(string)
@@ -63,8 +84,7 @@ func TestS3Binaries(t *testing.T) {
 	p1 := frptest.Port(t)
 	s1, tcp1 := b.tunnel(nodeID, "tcp", port(tcp), p1)
 	want1 := trafficTCPExchange(t, p1)
-	b.awaitTotal(s1, "", want1)
-	t.Log("首台 frps 在设备已连接后创建，TCP 双向字节精确一致")
+	closedTCP := time.Now()
 
 	httpSink := listener(t)
 	wire := make(chan Traffic, 1)
@@ -72,11 +92,14 @@ func TestS3Binaries(t *testing.T) {
 	p2 := frptest.Port(t)
 	s2, http2 := b.tunnel(nodeID, "http", port(httpSink), p2)
 	want2 := trafficHTTPExchange(t, p2, wire)
+	closedHTTP := time.Now()
+	b.awaitTotal(s1, "", want1)
+	t.Logf("设备已连接后新建 frps，TCP 双向字节精确一致，关闭后约 %s 观察到入账", time.Since(closedTCP).Round(time.Second))
 	b.awaitTotal(s2, "", want2)
 	b.awaitTotal(s2, tcp1, Traffic{})
 	b.awaitTotal(s1, http2, Traffic{})
 	b.awaitTotal(s1, "", want1)
-	t.Log("第二台 frps 新建后入账，HTTP 本地传输字节精确一致，两台 frps 不串数据")
+	t.Logf("第二台 frps 新建后入账，HTTP 本地传输字节精确一致，两台 frps 不串数据，关闭后约 %s 入账", time.Since(closedHTTP).Round(time.Second))
 
 	relay.offline(true)
 	awaitTraffic(t, "面板观察到设备断线", func() bool { return !b.online(nodeID) })
