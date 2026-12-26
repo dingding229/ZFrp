@@ -48,14 +48,14 @@ export async function matrix(page, context, get, width) {
   await page.getByRole('button', { name: '新建隧道', exact: true }).first().click()
   const typeItem = page.locator('.n-form-item').filter({ hasText: '隧道类型（type）' })
   const types = [
-    ['TCP', true, false, false], ['UDP', true, false, false], ['HTTP', false, true, false],
-    ['HTTPS', false, true, false], ['TCPMux', false, true, false], ['STCP', false, false, true],
-    ['SUDP', false, false, true], ['XTCP', false, false, true],
+    ['TCP', true, false, false, true, true, false, false], ['UDP', true, false, false, false, false, false, false], ['HTTP', false, true, false, true, true, true, true],
+    ['HTTPS', false, true, false, true, true, false, false], ['TCPMux', false, true, false, true, true, false, true], ['STCP', false, false, true, true, false, false, false],
+    ['SUDP', false, false, true, false, false, false, false], ['XTCP', false, false, true, true, false, false, false],
   ]
-  for (const [type, port, domain, secret] of types) {
+  for (const [type, port, domain, secret, plugin, group, locations, auth] of types) {
     await typeItem.locator('.n-base-selection').click()
     await page.locator('.n-base-select-option').filter({ hasText: new RegExp(`^${type} —`) }).first().click()
-    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret]]) {
+    for (const [label, present] of [['远程端口（remote_port）', port], ['自定义域名（custom_domains）', domain], ['访问密钥（secrets.secret_key）', secret], ['本地服务映射方式', plugin], ['负载均衡组（lb_group）', group], ['URL 路径前缀（locations）', locations], ['HTTP 基本认证用户', auth]]) {
       const item = page.locator('.n-form-item').filter({ hasText: label })
       if (present) await expect(item).toBeVisible(); else await expect(item).toHaveCount(0)
     }
@@ -92,7 +92,7 @@ export async function matrix(page, context, get, width) {
   for (const [sync, status, label] of [['pending', 'waiting', '已保存'], ['applying', 'waiting', '下发中'], ['synced', 'running', '已生效'], ['failed', 'waiting', '下发失败'], ['synced', 'error', '隧道错误']]) {
     injected = { sync, status }
     await page.goto(url('/tunnels'))
-    await expect(row().getByText(label, { exact: true })).toBeVisible()
+    await expect(row().getByText(label, { exact: true }).first()).toBeVisible()
   }
   await page.unroute('**/api/v1/tunnels?*')
   console.log('matrix: five statuses rendered with intercepted responses')
