@@ -90,6 +90,12 @@ test('fresh setup, two-factor login and session return without secret leakage', 
       expect(storage.includes(secretValue), 'secret in URL or browser storage').toBe(false)
       expect(visible.some(v => v.includes(secretValue)), 'secret in console or navigation URL').toBe(false)
     }
+  } catch (error) {
+    const sanitize = value => secrets.reduce((text, secret) => text.split(secret).join('[redacted]'), value)
+    console.log('browser diagnostic URL:', sanitize(page.url()))
+    console.log('browser diagnostic body:', sanitize((await page.locator('body').innerText().catch(() => '')).slice(0, 3000)))
+    console.log('browser diagnostic errors:', sanitize(visible.slice(-10).join(' | ')))
+    throw error
   } finally {
     await context.close()
   }
