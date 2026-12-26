@@ -149,7 +149,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, r
 	lo := logs.New(logs.Deps{Log: l("logs"), Instances: in, Gateway: no})
 	st := stats.New(stats.Deps{Log: l("stats"), DB: db, Bus: bus, Settings: se, Tunnels: tu, Gateway: no})
 	re := release.New(release.Deps{Log: l("release"), DB: db, Bus: bus, Audit: au, Settings: se, Instances: in, Gateway: no})
-	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st})
+	al := alert.New(alert.Deps{Log: l("alert"), DB: db, Secrets: box, Bus: bus, Audit: au, Nodes: no, Instances: in, Tunnels: tu, Stats: st, Settings: se})
 	ba := backup.New(backup.Deps{Log: l("backup"), DB: db, Secrets: box, Bus: bus, Audit: au, Settings: se,
 		DataDir: cfg.DataDir, KeyPath: cfg.KeyPath(), Dir: cfg.BackupDir(), Restart: restart})
 	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, PublicURL: cfg.PublicURL})

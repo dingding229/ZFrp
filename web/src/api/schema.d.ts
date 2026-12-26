@@ -2061,6 +2061,13 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+            /** @description 最近一次未清除的渠道错误（脱敏原因） */
+            readonly last_error: string | null;
+            /**
+             * Format: date-time
+             * @description 渠道错误记录时间
+             */
+            readonly last_error_at: string | null;
         };
         AlertChannelCreate: components["schemas"]["AlertChannelFields"] & {
             type: components["schemas"]["AlertChannelType"];
