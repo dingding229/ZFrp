@@ -127,9 +127,10 @@ func (o *outbox) remove(it *outboxItem) {
 	}
 }
 
-func (o *outbox) ack(msgID string) {
+func (o *outbox) ack(msgID string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	before := len(o.items)
 	o.items = slices.DeleteFunc(o.items, func(it *outboxItem) bool {
 		if it.Envelope.ID != msgID {
 			return false
@@ -138,6 +139,7 @@ func (o *outbox) ack(msgID string) {
 		o.notify() // 腾出了名额
 		return true
 	})
+	return len(o.items) != before
 }
 
 // reconnected 让全部未确认的消息重新发送，并补一条丢弃说明。

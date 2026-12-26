@@ -189,9 +189,16 @@ func (m *Module) handleEnroll(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	// 重新接入会作废现有凭证，须先等旧连接的消息处理完。注册码对应的节点创建后不变，因此可以在事务之外读取。
 	var target string
-	err = m.DB.QueryRowContext(ctx, `SELECT COALESCE(node_id, '') FROM enrollments WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`,
-		hashCode(in.Code), store.Millis(time.Now())).Scan(&target)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	err = m.DB.QueryRowContext(ctx, `SELECT CASE WHEN used_at IS NULL THEN COALESCE(node_id, '') ELSE '' END
+		FROM enrollments WHERE code_hash = ? AND expires_at > ? AND (
+			used_at IS NULL OR
+			(used_at IS NOT NULL AND used_secret_hash IS ? AND EXISTS (
+				SELECT 1 FROM node_credentials WHERE node_id = used_node_id AND secret_hash = ? AND status = 'active'))
+		)`, hashCode(in.Code), store.Millis(time.Now()), hash, hash).Scan(&target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errEnrollment
+	}
+	if err != nil {
 		return err
 	}
 	if target != "" {
