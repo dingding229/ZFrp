@@ -111,7 +111,7 @@ if [[ $E2E_SUITE == logs-probe2 ]]; then
 fi
 if [[ $E2E_SUITE == logs-limited ]]; then
   for i in $(seq 1 20); do
-    echo "=== unmodified main cpu=0.35 run=$i ==="
+    echo "=== logs test cpu=0.35 run=$i ==="
     run_bounded 180s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
       --cpus 0.35 --memory 2g --memory-swap 2g -v "$artifact:/artifacts:ro" \
       -e ZFRP_E2E_BINARY=/artifacts/zfrp golang:1.27-alpine \
@@ -225,12 +225,12 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-upgrade-ui ]]; then
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-upgrade-ui ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
   export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0 E2E_STATUS_REAL=0
-  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor ]]; then
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final ]]; then
     E2E_FULL=1
     if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
     if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
@@ -239,13 +239,15 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
     if [[ $E2E_SUITE == browser-matrix ]]; then E2E_MATRIX=1; fi
     if [[ $E2E_SUITE == browser-status-real ]]; then E2E_STATUS_REAL=1; fi
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
+    if [[ $E2E_SUITE == browser-final ]]; then B+=(-f browser-final.compose.yml); fi
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
   fi
   widths=(1440 360)
   [[ $E2E_SUITE != browser-phase2 && $E2E_SUITE != browser-upgrade-ui ]] || widths=(1440 768 360)
   [[ $E2E_SUITE != browser-import ]] || widths=(1440)
-  [[ $E2E_SUITE != browser-monitor ]] || widths=(1440 768 360)
+  [[ $E2E_SUITE != browser-monitor && $E2E_SUITE != browser-final ]] || widths=(1440 768 360)
+  browser_width_failures=0
   for E2E_WIDTH in "${widths[@]}"; do
     export E2E_WIDTH
     rm -f "$E2E_WORK/"*.request "$E2E_WORK/"*.ack "$E2E_WORK/ui-codes.env"
@@ -301,10 +303,14 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
       fi
       result=$(run_bounded 900s docker wait "$id")
       timeout 30s docker logs "$id" || true
-      [[ $result == 0 ]] || { echo "Browser exited $result" >&2; exit 1; }
+      if [[ $result != 0 ]]; then
+        echo "Browser width=$E2E_WIDTH exited $result" >&2
+        if [[ $E2E_SUITE == browser-final ]]; then browser_width_failures=$((browser_width_failures+1)); else exit 1; fi
+      fi
     fi
     run_bounded 60s "${B[@]}" down --volumes --remove-orphans
   done
+  ((browser_width_failures == 0)) || exit 1
   exit 0
 fi
 if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success || $E2E_SUITE == overview || $E2E_SUITE == portable-restore || $E2E_SUITE == portable-isolated || $E2E_SUITE == portable-wait || $E2E_SUITE == pr35-uninitialized || $E2E_SUITE == pr35-initialized || $E2E_SUITE == installed-agent ]]; then
