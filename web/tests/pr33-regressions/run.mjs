@@ -137,6 +137,7 @@ function startHarnessServer() {
     releaseSlowOrphan: null,
     slowOrphanFinished: false,
     // Auth
+    authMe503: false,
     logoutCalls: 0,
     // Tunnels
     visitorsList: [],
@@ -172,6 +173,9 @@ function startHarnessServer() {
 
     if (p === '/api/v1/auth/setup') return json(res, 200, { initialized: true })
     if (p === '/api/v1/auth/me') {
+      if (state.authMe503) {
+        return json(res, 503, { error: { code: 'not_ready', message: 'auth probe unavailable' } })
+      }
       return json(res, 200, { username: 'admin', totp_enabled: false, session_expires_at: now })
     }
     if (p === '/api/v1/auth/logout' && req.method === 'POST') {
@@ -941,6 +945,38 @@ try {
     assert.equal(confirmCount, 2, 'confirming logout must prompt once before logout and never again in guard')
     await ctx.close()
     console.log('✓ Case 5e: Active logout warned once before logout and never prompted twice')
+  }
+
+  // 5f) /auth/me 返回 503（session.status === 'unavailable'）且其他接口正常时，普通离开仍应弹确认保护草稿
+  {
+    state.authMe503 = true
+    state.mode = 'default'
+    try {
+      for (const viewPath of ['/frps', '/devices']) {
+        const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+        const page = await ctx.newPage()
+        await page.goto(`${baseUrl}${viewPath}`, { waitUntil: 'networkidle' })
+        await page.getByRole('button', { name: '导入现有配置' }).click()
+        const textarea = page.locator('textarea').first()
+        await textarea.waitFor({ state: 'visible', timeout: 8000 })
+        await textarea.fill('bindPort = 7000\nauth.token = "keep-when-auth-503"')
+
+        let confirmCount = 0
+        page.on('dialog', (d) => {
+          confirmCount += 1
+          void d.dismiss()
+        })
+        await page.getByRole('link', { name: '隧道', exact: true }).dispatchEvent('click')
+        await new Promise((r) => setTimeout(r, 150))
+        assert.equal(confirmCount, 1, `${viewPath} must still warn before leaving when /auth/me is 503 unavailable`)
+        assert.equal(new URL(page.url()).pathname, viewPath)
+        assert.equal(await textarea.inputValue(), 'bindPort = 7000\nauth.token = "keep-when-auth-503"')
+        await ctx.close()
+      }
+    } finally {
+      state.authMe503 = false
+    }
+    console.log('✓ Case 5f: /auth/me 503 unavailable still protected import draft with leave confirm on FrpsView and DevicesView')
   }
 
   // 6) 1440 / 768 / 360 响应式布局与零页面错误巡检

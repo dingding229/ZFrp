@@ -93,7 +93,7 @@ const importDrawerLoaded = ref(false)
 const importDrawerRef = ref<InstanceType<typeof ImportConfigDrawerType> | null>(null)
 
 onBeforeRouteLeave(() => {
-  if (session.status !== 'authenticated') return true
+  if (session.status === 'anonymous') return true
   const guardMsg = importDrawerRef.value?.getLeaveGuardMessage()
   if (guardMsg && !window.confirm(guardMsg)) {
     return false
