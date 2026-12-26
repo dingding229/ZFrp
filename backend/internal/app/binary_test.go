@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -405,6 +406,100 @@ func (s *binarySite) holdSlowRequest() *bufio.Reader {
 		s.t.Fatalf("未观测到慢请求开始读入请求体: HTTP %d", response.StatusCode)
 	}
 	return reader
+}
+
+func TestE2ERestoreReconnectAfterNewPanelSetup(t *testing.T) {
+	src := binaryW3(t)
+	panel := src.panel()
+	src.setupAccount()
+	upstream, err := url.Parse(src.base())
+	mustW3(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	status := make(chan int, 64)
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.Request.URL.Path == "/api/v1/agent/ws" {
+			select {
+			case status <- r.StatusCode:
+			default:
+			}
+		}
+		return nil
+	}
+	observer := httptest.NewServer(proxy)
+	t.Cleanup(observer.Close)
+	waitStatus := func(want int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		for {
+			select {
+			case n := <-status:
+				if n == want {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatalf("agent did not receive HTTP %d", want)
+			}
+		}
+	}
+	stateDir := t.TempDir()
+	src.spawn("agent", "ZFRP_AGENT_DIR="+stateDir, "ZFRP_PANEL_URL="+observer.URL, "ZFRP_ALLOW_INSECURE=true", "ZFRP_ENROLL_CODE="+src.enroll(obj{"node_name": "restore-reconnect", "role": "frpc"}))
+	waitStatus(http.StatusSwitchingProtocols)
+	ident := readIdentity(stateDir)
+	if ident.NodeID == "" {
+		t.Fatal("agent did not persist its enrolled identity")
+	}
+	src.online(ident.NodeID, true)
+	phrase := rand.Text()
+	var backupID string
+	frptest.Eventually(t, "面板接受备份任务", func() bool {
+		code, raw := src.api("POST", "/backups", obj{"passphrase": phrase})
+		if code == 503 || code == 409 {
+			return false
+		}
+		if code != 202 {
+			t.Fatalf("backup HTTP %d: %s", code, raw)
+		}
+		var res struct{ ID string }
+		mustW3(t, json.Unmarshal(raw, &res))
+		backupID = res.ID
+		return true
+	})
+	var archive []byte
+	frptest.Eventually(t, "备份可下载", func() bool {
+		code, raw := src.api("GET", "/backups/"+backupID+"/download", nil)
+		if code == 200 {
+			archive = raw
+		}
+		return len(archive) > 0
+	})
+	panel.stop(t)
+	fresh := binaryW3(t)
+	fresh.addr = src.addr
+	fresh.panel()
+	waitStatus(http.StatusServiceUnavailable)
+	fresh.setupAccount()
+	waitStatus(http.StatusUnauthorized)
+	var payload bytes.Buffer
+	form := multipart.NewWriter(&payload)
+	mustW3(t, form.WriteField("admin_password", fresh.password))
+	mustW3(t, form.WriteField("passphrase", phrase))
+	file, err := form.CreateFormFile("file", "restore.zfrpbak")
+	mustW3(t, err)
+	_, err = file.Write(archive)
+	mustW3(t, err)
+	mustW3(t, form.Close())
+	if got, raw := fresh.request("POST", "/api/v1/backups/restore", form.FormDataContentType(), &payload); got != 202 {
+		t.Fatalf("restore HTTP %d: %s", got, raw)
+	}
+	waitStatus(http.StatusSwitchingProtocols)
+	frptest.Eventually(t, "备份管理员生效且恢复使当前会话失效", func() bool { return fresh.status("/auth/me") == 401 })
+	fresh.password = src.password
+	fresh.login()
+	fresh.online(ident.NodeID, true)
+	if readIdentity(stateDir) != ident {
+		t.Fatal("reconnect replaced the restored credential")
+	}
 }
 
 func TestE2EStage3Restore(t *testing.T) {

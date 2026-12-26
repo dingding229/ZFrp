@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image up smoke logs down clean selftest"
+steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest"
 
 usage() {
   cat >&2 <<EOF
@@ -21,10 +21,12 @@ usage() {
   api      校验 openapi.yaml，并检查接口类型是否最新
   check    api、backend、web 全部执行，后两者并行
   image    构建镜像
+  image-platforms 构建并检查 amd64/arm64 OCI 镜像，不运行异构架构
+  install-smoke 验证面板和 agent 安装；设 ZFRP_TEST_BASELINE=<旧提交> 可验证升级
   up       启动面板，端口自动分配，只绑定服务器的 127.0.0.1
   smoke    冒烟测试：健康检查、首页、501、重启后重复迁移
   logs     查看面板日志
-  down     停止面板并删除测试数据
+  down     停止面板与测试设备并删除测试数据
   clean    删除本任务在服务器上的全部内容
   selftest 检查清理的边界：不会影响名称相近的其他任务
 EOF
@@ -103,6 +105,13 @@ acquire() {
   exit 1
 }
 
+baseline=
+if [ -n "${ZFRP_TEST_BASELINE:-}" ]; then
+  case " $* " in
+    *" install-smoke "*) baseline=$(git rev-parse --verify --end-of-options "${ZFRP_TEST_BASELINE}^{commit}") ;;
+  esac
+fi
+
 sync_up() {
   # macOS 自带的 tar 会附加扩展属性，需要关闭。
   local tar_flags=()
@@ -113,6 +122,10 @@ sync_up() {
     while IFS= read -r -d '' f; do if [ -f "$f" ]; then printf '%s\0' "$f"; fi; done |
     tar ${tar_flags[@]+"${tar_flags[@]}"} --null -T - -czf - |
     remote "tar --no-same-owner -xzf - -C '$dir/stage.$run'"
+  if [ -n "$baseline" ]; then
+    # 只传已提交的源码，旧版本同样不含本机配置；不切换当前分支。
+    git archive "$baseline" | remote "cat >'$dir/stage.$run/deploy/test/o5-baseline.tar'"
+  fi
   on_server sync-commit
 }
 

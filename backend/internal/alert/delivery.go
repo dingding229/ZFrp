@@ -58,6 +58,21 @@ func failure(class deliveryClass, message string) *deliveryError {
 // provider responses, request URLs, SMTP replies or wrapped network errors.
 var errWebhookIP = errors.New("Webhook 目标不是允许的公网地址，请检查域名解析及地址")
 var errWebhookDNS = errors.New("Webhook 域名解析失败，请检查 DNS")
+var errSMTPIP = errors.New("SMTP 目标地址不允许，请检查主机设置及域名解析")
+var errSMTPDNS = errors.New("SMTP 域名解析失败，请检查 DNS")
+
+type resolveIP func(context.Context, string, string) ([]netip.Addr, error)
+type dialContext func(context.Context, string, string) (net.Conn, error)
+
+var smtpInfrastructure = map[netip.Addr]bool{
+	netip.MustParseAddr("fd00:ec2::254"):   true,
+	netip.MustParseAddr("100.100.100.200"): true,
+	netip.MustParseAddr("168.63.129.16"):   true,
+}
+
+func smtpIP(ip netip.Addr) bool {
+	return ip.Zone() == "" && ip.Unmap().IsGlobalUnicast() && !smtpInfrastructure[ip.Unmap()]
+}
 
 var blockedNetworks = func() []netip.Prefix {
 	raw := []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "168.63.129.16/32", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"}
@@ -87,11 +102,15 @@ func publicIP(ip netip.Addr) bool {
 
 // Resolve once, reject the whole answer if any address is forbidden, and pass
 // only validated numeric addresses to the dialer. TLS still verifies the URL host.
-func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), local func() ([]net.Addr, error)) func(context.Context, string, string) (net.Conn, error) {
+func guardedDial(resolve resolveIP, dial dialContext, local func() ([]net.Addr, error)) dialContext {
+	return filteredDial(resolve, dial, local, publicIP, errWebhookIP, errWebhookDNS)
+}
+
+func filteredDial(resolve resolveIP, dial dialContext, local func() ([]net.Addr, error), allowed func(netip.Addr) bool, blocked, dnsFailed error) dialContext {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
-			return nil, errWebhookDNS
+			return nil, dnsFailed
 		}
 		var ips []netip.Addr
 		if ip, err := netip.ParseAddr(host); err == nil {
@@ -99,19 +118,19 @@ func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, er
 		} else {
 			ips, err = resolve(ctx, "ip", host)
 			if err != nil || len(ips) == 0 {
-				return nil, errWebhookDNS
+				return nil, dnsFailed
 			}
 		}
 		var addresses []net.Addr
 		if local != nil {
 			addresses, err = local()
 			if err != nil {
-				return nil, errWebhookDNS
+				return nil, dnsFailed
 			}
 		}
 		for _, ip := range ips {
-			if !publicIP(ip) || localAddress(ip, addresses) {
-				return nil, errWebhookIP
+			if !allowed(ip) || localAddress(ip, addresses) {
+				return nil, blocked
 			}
 		}
 		for _, ip := range ips {
@@ -123,7 +142,7 @@ func guardedDial(resolve func(context.Context, string, string) ([]netip.Addr, er
 				break
 			}
 		}
-		return nil, errors.New("Webhook 无法连接，请检查目标端口或网络")
+		return nil, errors.New("无法连接，请检查目标端口或网络")
 	}
 }
 
@@ -165,6 +184,7 @@ type notification struct {
 type deliverySender struct {
 	webhook, telegram *http.Client
 	telegramBase      string
+	smtpDial          dialContext
 	smtpTLS           *tls.Config // tests can trust a private fixture CA; production uses system roots
 }
 
@@ -175,6 +195,7 @@ func newSender() deliverySender {
 		webhook:      &http.Client{Transport: &http.Transport{DialContext: guardedDial(net.DefaultResolver.LookupNetIP, d.DialContext, net.InterfaceAddrs), DisableKeepAlives: true}, CheckRedirect: noRedirect, Timeout: sendTimeout},
 		telegram:     &http.Client{Transport: &http.Transport{DialContext: d.DialContext, IdleConnTimeout: 30 * time.Second}, CheckRedirect: noRedirect, Timeout: sendTimeout},
 		telegramBase: "https://api.telegram.org",
+		smtpDial:     filteredDial(net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext, net.InterfaceAddrs, smtpIP, errSMTPIP, errSMTPDNS),
 	}
 }
 
@@ -331,7 +352,13 @@ func smtpFailure(err error, message string) *deliveryError {
 	return failure(class, message)
 }
 func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notification) *deliveryError {
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	conn, err := s.smtpDial(ctx, "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if errors.Is(err, errSMTPIP) {
+		return failure(deliveryConfig, errSMTPIP.Error())
+	}
+	if errors.Is(err, errSMTPDNS) {
+		return failure(deliveryRetry, errSMTPDNS.Error())
+	}
 	if err != nil {
 		return failure(deliveryRetry, "无法连接 SMTP，请检查主机、端口和网络")
 	}

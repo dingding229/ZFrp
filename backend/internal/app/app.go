@@ -16,6 +16,7 @@ import (
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin"
 	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/alert"
+	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/backup"
 	"github.com/dingding229/ZFrp/backend/internal/config"
@@ -88,8 +89,11 @@ func Run(ctx context.Context, cfg config.Server, log *slog.Logger) (err error) {
 	}
 	log.Info("数据库已就绪", "migrations_applied", applied, "schema_version", schema)
 
-	if cfg.PublicURL == nil {
+	switch {
+	case cfg.PublicURL == nil:
 		log.Warn("未设置 ZFRP_PUBLIC_URL。直接访问面板时可忽略；面板在 HTTPS 反向代理后面时必须设置，否则登录 Cookie 不带 Secure")
+	case len(cfg.TrustedProxies) == 0:
+		log.Warn("已设置 ZFRP_PUBLIC_URL，但未配置 ZFRP_TRUSTED_PROXIES；若经反向代理访问，登录限速将把用户视为同一来源，请只信任面板看到的实际代理地址或专用网段")
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -185,6 +189,7 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, s
 		Deployments: mapSource(in.LatestDeployments, deploymentAlert), Backups: backupAlertSource(ba.LatestOutcome),
 		Upgrades: mapSource(re.UpgradeOutcomes, upgradeAlert)})
 	rt := realtime.New(realtime.Deps{Log: l("realtime"), Bus: bus, Logs: lo, Sessions: au, PublicURL: cfg.PublicURL})
+	au.SessionsRevoked = rt.RevokeSessions
 	ov := overview.New(overview.Deps{Log: l("overview"), Nodes: no, Instances: in, Tunnels: tu, Stats: st, Alerts: al,
 		Location: se, Schema: db, StartedAt: startedAt, Events: overviewEvents(no.RecentEvents)})
 
@@ -199,7 +204,34 @@ func build(cfg config.Server, log *slog.Logger, db *store.DB, box *secret.Box, s
 		return nil, nil, nil, err
 	}
 
-	return au, no, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov, configimport.New(db, fs, fc, tu, au)}, nil
+	return au, agentAvailability{no, au.Initialized, ba.Restoring}, []httpapi.Module{au, se, no, in, fs, fc, tu, lo, st, re, al, ba, rt, ov, configimport.New(db, fs, fc, tu, au)}, nil
+}
+
+// Only the agent WebSocket uses this authenticator. Enrollment and other routes
+// retain their own policies.
+type agentAvailability struct {
+	httpapi.AgentAuthenticator
+	initialized func(context.Context) (bool, error)
+	restoring   func() bool
+}
+
+func (a agentAvailability) AuthenticateAgent(r *http.Request) (httpapi.Principal, error) {
+	unavailable := apierr.New(http.StatusServiceUnavailable, "agent_unavailable", "面板正在初始化或恢复，请稍后重连")
+	if a.restoring() {
+		return httpapi.Principal{}, unavailable
+	}
+	ready, err := a.initialized(r.Context())
+	if err != nil {
+		return httpapi.Principal{}, err
+	}
+	if !ready {
+		return httpapi.Principal{}, unavailable
+	}
+	p, err := a.AgentAuthenticator.AuthenticateAgent(r)
+	if a.restoring() {
+		return httpapi.Principal{}, unavailable
+	}
+	return p, err
 }
 
 func serve(ctx context.Context, cancel context.CancelCauseFunc, addr string, h http.Handler, modules []httpapi.Module, log *slog.Logger) error {

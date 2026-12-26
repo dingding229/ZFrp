@@ -1,6 +1,8 @@
 # 测试时叠加在 compose.yaml 上，给资源加归属标签，清理脚本据此判断能否删除。
 services:
   panel:
+    cpus: 0.75
+    mem_limit: 1g
     labels:
       zfrp.owner: ${ZFRP_TEST_OWNER:?}
 

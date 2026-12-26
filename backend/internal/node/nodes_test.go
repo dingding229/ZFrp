@@ -2,6 +2,7 @@ package node_test
 
 import (
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -191,14 +192,17 @@ func TestInstallCommand(t *testing.T) {
 func TestInstallCommandRefusesDowngrade(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("没有 curl")
+		t.Fatal("缺少 curl：测试环境必须安装此依赖")
 	}
 	p := newPanel(t, nil)
-	var downgrade atomic.Bool
+	var mode atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if downgrade.Load() {
+		switch mode.Load() {
+		case 1:
 			http.Redirect(w, r, p.URL+r.URL.Path, http.StatusFound)
 			return
+		case 2:
+			w.Header().Set("Content-Length", "1000")
 		}
 		io.WriteString(w, "script")
 	}))
@@ -212,7 +216,8 @@ func TestInstallCommandRefusesDowngrade(t *testing.T) {
 		InstallCommand string `json:"install_command"`
 	}
 	p.Do("POST", "/enrollments", map[string]any{"node_name": "a", "role": "frpc"}, &out)
-	download, _, _ := strings.Cut(out.InstallCommand, " | ")
+	assignment, _, _ := strings.Cut(out.InstallCommand, " && ")
+	download := strings.TrimSuffix(strings.TrimPrefix(assignment, "script=$("), ")")
 	run := func() (string, error) {
 		cmd := exec.Command("sh", "-c", download)
 		cmd.Env = append(os.Environ(), "CURL_CA_BUNDLE="+ca)
@@ -222,9 +227,26 @@ func TestInstallCommandRefusesDowngrade(t *testing.T) {
 	if got, err := run(); err != nil || got != "script" {
 		t.Fatalf("对照：直接下载应成功: %q %v", got, err)
 	}
-	downgrade.Store(true)
+	mode.Store(1)
 	if got, err := run(); err == nil || got != "" {
 		t.Fatalf("跟随了降级跳转: %q", got)
+	}
+	tools := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tools, "sudo"), []byte("#!/bin/sh\necho executed\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	full := func() ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", out.InstallCommand)
+		cmd.Env = append(os.Environ(), "CURL_CA_BUNDLE="+ca, "PATH="+tools+":"+os.Getenv("PATH"))
+		return cmd.Output()
+	}
+	mode.Store(0)
+	if got, err := full(); err != nil || string(got) != "executed\n" {
+		t.Fatalf("对照：应调用安装命令: %q %v", got, err)
+	}
+	mode.Store(2)
+	if got, err := full(); err == nil || len(got) != 0 {
+		t.Fatalf("执行了中断的安装脚本: %q %v", got, err)
 	}
 }
 
@@ -241,7 +263,8 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 		t.Skip("安装脚本只支持 Linux")
 	}
 	marker := filepath.Join(t.TempDir(), "executed")
-	program := "#!/bin/sh\ntouch " + marker + "\n"
+	program := "#!/bin/sh\ntouch " + marker + "\necho zfrp 1.0.0\n"
+	old := "#!/bin/sh\necho zfrp 1.0.0\n"
 	sum := sha256.Sum256([]byte(program))
 	good := hex.EncodeToString(sum[:])
 	var mode atomic.Value
@@ -257,6 +280,11 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 			w.Header().Set("X-Checksum-Sha256", good) // 只靠校验值拦不住
 			w.Header().Set("Location", "/other"+r.URL.Path)
 			w.WriteHeader(http.StatusFound)
+		case m == "interrupted":
+			w.Header().Set("Content-Length", "10000")
+			w.Header().Set("X-Checksum-Sha256", good)
+			io.WriteString(w, program[:5])
+			return
 		case m == "missing":
 		case m == "wrong":
 			w.Header().Set("X-Checksum-Sha256", strings.Repeat("0", 64))
@@ -283,8 +311,7 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 	for _, client := range []string{"curl", "wget"} {
 		path, err := exec.LookPath(client)
 		if err != nil {
-			t.Logf("没有 %s，跳过", client)
-			continue
+			t.Fatalf("测试环境缺少 %s", client)
 		}
 		link := filepath.Join(tools, client)
 		if err := os.Symlink(path, link); err != nil {
@@ -303,13 +330,13 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 				continue
 			}
 		}
-		for _, tc := range []struct{ mode, want string }{{"redirect", "跳转"}, {"missing", "没有返回校验值"}, {"wrong", "校验值不符"}, {"error", "下载失败"}, {"good", ""}} {
+		for _, tc := range []struct{ mode, want string }{{"redirect", "跳转"}, {"missing", "没有返回校验值"}, {"wrong", "校验值不符"}, {"error", "下载失败"}, {"interrupted", "下载失败"}, {"good", ""}} {
 			root := t.TempDir()
 			bin := filepath.Join(root, "usr/local/bin/zfrp")
 			if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(bin, []byte("old"), 0o755); err != nil {
+			if err := os.WriteFile(bin, []byte(old), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			os.Remove(marker)
@@ -325,7 +352,7 @@ func TestInstallScriptRejectsDownload(t *testing.T) {
 				}
 				continue
 			}
-			if err == nil || !strings.Contains(string(out), tc.want) || string(got) != "old" || executed == nil {
+			if err == nil || !strings.Contains(string(out), tc.want) || string(got) != old || executed == nil {
 				t.Errorf("%s/%s: err=%v 旧程序=%q 已执行=%v\n%s", client, tc.mode, err, got, executed == nil, out)
 			}
 		}
@@ -353,9 +380,11 @@ func TestInstallScript(t *testing.T) {
 	resp.Body.Close()
 	root := t.TempDir()
 	code := "ZFRP_ENROLL_CODE=abc"
+	downloaded := "dev"
+	toolPath := os.Getenv("PATH")
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command("sh", append([]string{"-s", "--"}, args...)...)
-		cmd.Env = append(os.Environ(), "DESTDIR="+root, "ZFRP_TEST_AS_VERSION=1", code)
+		cmd.Env = append(os.Environ(), "DESTDIR="+root, "ZFRP_TEST_AS_VERSION="+downloaded, "PATH="+toolPath, code)
 		cmd.Stdin = strings.NewReader(string(script))
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -382,8 +411,17 @@ func TestInstallScript(t *testing.T) {
 		}
 	}
 	if _, err := exec.LookPath("curl"); err != nil && !noRedirectWget("wget") {
-		t.Skip("没有 curl 或 GNU wget，只检查了会被拒绝的参数")
+		t.Fatal("测试环境缺少 curl 或 GNU wget")
 	}
+	tools := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tools, "uname"), []byte("#!/bin/sh\ncase $1 in -s) echo Linux;; -m) echo riscv64;; esac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	toolPath = tools + ":" + os.Getenv("PATH")
+	if out, err := run("--panel", p.URL, "--allow-insecure"); err == nil || !strings.Contains(out, "不支持的处理器架构 riscv64") {
+		t.Fatalf("不支持的架构: %v\n%s", err, out)
+	}
+	toolPath = os.Getenv("PATH")
 	code = "ZFRP_ENROLL_CODE="
 	file := filepath.Join(t.TempDir(), "code")
 	if err := os.WriteFile(file, []byte("abc\n"), 0o600); err != nil {
@@ -403,17 +441,195 @@ func TestInstallScript(t *testing.T) {
 	if st, _ := os.Stat(filepath.Join(root, "etc/zfrp-agent/agent.env")); st.Mode().Perm() != 0o600 {
 		t.Fatal(st.Mode())
 	}
+	state := filepath.Join(root, "var/lib/zfrp-agent")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identity := filepath.Join(state, "identity.json")
+	credential := []byte(`{"node_id":"saved-test-node"}`)
+	if err := os.WriteFile(identity, credential, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--panel", p.URL, "--allow-insecure"}
+	bin := filepath.Join(root, "usr/local/bin/zfrp")
+	for _, tc := range []struct{ old, downloaded, reason string }{
+		{"dev", "v1.9.0", ""}, {"v1.9.0", "1.10.0-rc.2", ""}, {"1.10.0-rc.2", "1.10.0-rc.10", ""},
+		{"1.10.0-rc.10", "v1.10.0", ""}, {"1.10.0", "1.10.0+other", ""},
+		{"1.10.0", "1.9.0", "拒绝降级"}, {"1.10.0", "1.10.0-rc.99", "拒绝降级"},
+		{"1.10.0", "dev", "拒绝降级"}, {"1.10.0", "latest", "无法比较"},
+	} {
+		old := "#!/bin/sh\necho zfrp " + tc.old + "\n"
+		if err := os.WriteFile(bin, []byte(old), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		downloaded = tc.downloaded
+		out, err := run(args...)
+		if tc.reason != "" {
+			if got, _ := os.ReadFile(bin); err == nil || !strings.Contains(out, tc.reason) || string(got) != old {
+				t.Fatalf("%+v: %v\n%s", tc, err, out)
+			}
+		} else if err != nil || !strings.Contains(out, "ZFrp 版本："+tc.downloaded) {
+			t.Fatalf("%+v: %v\n%s", tc, err, out)
+		}
+		if got, _ := os.ReadFile(identity); string(got) != string(credential) {
+			t.Fatal("重复安装或升级改动了节点凭证")
+		}
+	}
+	if env, _ := os.ReadFile(filepath.Join(root, "etc/zfrp-agent/agent.env")); strings.Contains(string(env), "ZFRP_ENROLL_CODE") {
+		t.Fatal("升级留下了旧注册码")
+	}
 	if out, err := run("--uninstall"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if _, err := os.Stat(filepath.Join(root, "usr/local/bin/zfrp")); err == nil {
-		t.Fatal("卸载后仍有程序")
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatal("卸载后仍有程序", err)
 	}
+	if got, _ := os.ReadFile(identity); string(got) != string(credential) {
+		t.Fatal("卸载未保留凭证")
+	}
+	if out, err := run("--uninstall", "--purge"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("--purge 未删除数据", err)
+	}
+
+	// 只强制测试副本进入 systemd 分支；真实脚本的 DESTDIR 不允许调用 systemctl。
+	original := "systemd=false\nif [ -z \"$root\" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then systemd=true; fi"
+	if !strings.Contains(string(script), original) {
+		t.Fatal("找不到需替换的 systemd 探测代码")
+	}
+	script = []byte(strings.Replace(string(script), original, "systemd=true", 1))
+	// 测试根目录的所有者就是运行测试的人，不要求在其他 Linux 测试环境使用 root。
+	script = []byte(strings.Replace(string(script), "= 0:0:700 ]", fmt.Sprintf("= %d:%d:700 ]", os.Geteuid(), os.Getegid()), 1))
+	const mock = `#!/bin/sh
+if [ "$1" = --version ]; then
+  if [ -s "$DESTDIR/systemd.version" ]; then version=$(cat "$DESTDIR/systemd.version"); else version=252; fi
+  printf 'systemd %s\n' "$version"
+  exit 0
+fi
+printf '%s\n' "$*" >> "$DESTDIR/systemctl.log"
+if [ "$1" = restart ]; then
+  state=$DESTDIR/var/lib/zfrp-agent
+  mkdir -p "$state"
+  code=$(sed -n 's/^ZFRP_ENROLL_CODE=//p' "$DESTDIR/etc/zfrp-agent/agent.env")
+  if [ -n "$code" ]; then
+    hash=$(printf %s "$code" | sha256sum | awk '{ print $1 }')
+    printf '{"code_sha256":"%s"}\n' "$hash" > "$state/identity.json"
+  fi
+fi
+`
+	if err := os.WriteFile(filepath.Join(tools, "systemctl"), []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(tools, "uname")); err != nil {
+		t.Fatal(err)
+	}
+	toolPath = tools + ":" + os.Getenv("PATH")
+	downloaded = "dev"
+	if out, err := run("--panel", p.URL, "--code-file", file, "--allow-insecure"); err != nil || !strings.Contains(out, "已接入面板") {
+		t.Fatalf("模拟 systemd 注册: %v\n%s", err, out)
+	}
+	if env, _ := os.ReadFile(filepath.Join(root, "etc/zfrp-agent/agent.env")); strings.Contains(string(env), "ZFRP_ENROLL_CODE") {
+		t.Fatal("模拟注册后未清空配置内的注册码")
+	}
+	if out, err := run("--uninstall", "--purge"); err != nil {
+		t.Fatalf("模拟 systemd 卸载: %v\n%s", err, out)
+	}
+	wantCalls := "daemon-reload\nenable zfrp-agent.service\nrestart zfrp-agent.service\ndisable --now zfrp-agent.service\ndaemon-reload\n"
+	if got, _ := os.ReadFile(filepath.Join(root, "systemctl.log")); string(got) != wantCalls {
+		t.Fatalf("systemctl 调用不符: %q", got)
+	}
+
+	put := func(path, value string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertFile := func(path, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s: %q %v", path, got, err)
+		}
+	}
+	unit := filepath.Join(root, "etc/systemd/system/zfrp-agent.service")
+	privateState := filepath.Join(root, "var/lib/private/zfrp-agent")
+	logFile := filepath.Join(root, "systemctl.log")
+	versionFile := filepath.Join(root, "systemd.version")
+	mkdir(state)
+	mkdir(privateState)
+	put(identity, "old-credential", 0o600)
+	put(filepath.Join(privateState, "identity.json"), "keep-private", 0o600)
+	put(unit, "old-unit", 0o644)
+	put(logFile, "", 0o600)
+	put(versionFile, "235", 0o600)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "状态目录同时存在") {
+		t.Fatalf("应在停服前拒绝冲突: %v\n%s", err, out)
+	}
+	assertFile(logFile, "")
+	assertFile(unit, "old-unit")
+	assertFile(identity, "old-credential")
+	assertFile(filepath.Join(privateState, "identity.json"), "keep-private")
+	if err := os.RemoveAll(privateState); err != nil {
+		t.Fatal(err)
+	}
+	put(filepath.Join(tools, "ln"), "#!/bin/sh\nexit 1\n", 0o700)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "无法建立状态目录链接") {
+		t.Fatalf("应报告链接失败: %v\n%s", err, out)
+	}
+	const stopped = "is-active --quiet zfrp-agent.service\nstop zfrp-agent.service\n"
+	assertFile(logFile, stopped+"start zfrp-agent.service\n")
+	assertFile(unit, "old-unit")
+	assertFile(identity, "old-credential")
+	if _, err := os.Stat(privateState); !os.IsNotExist(err) {
+		t.Fatal("迁移失败后应移回目录", err)
+	}
+	if err := os.Remove(filepath.Join(tools, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	put(logFile, "", 0o600)
+	put(versionFile, "234", 0o600)
+	if out, err := run(args...); err == nil || !strings.Contains(out, "要求 systemd 235") {
+		t.Fatalf("应拒绝不支持的 systemd: %v\n%s", err, out)
+	}
+	assertFile(logFile, "")
+	put(versionFile, "235", 0o600)
+	if out, err := run(args...); err != nil {
+		t.Fatalf("v235 兼容迁移失败: %v\n%s", err, out)
+	}
+	const restarted = "daemon-reload\nenable zfrp-agent.service\nrestart zfrp-agent.service\n"
+	assertFile(logFile, stopped+restarted)
+	if target, err := os.Readlink(state); err != nil || target != "private/zfrp-agent" {
+		t.Fatalf("迁移后链接不正确: %q %v", target, err)
+	}
+	assertFile(filepath.Join(privateState, "identity.json"), "old-credential")
+	assertFile(identity, "old-credential")
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(privateState, state); err != nil {
+		t.Fatal(err)
+	}
+	put(logFile, "", 0o600)
+	put(versionFile, "236", 0o600)
+	if out, err := run(args...); err != nil {
+		t.Fatalf("v236 应交由 systemd 自己迁移: %v\n%s", err, out)
+	}
+	assertFile(logFile, restarted)
+	assertFile(identity, "old-credential")
 }
 
 // 安装脚本会执行下载到的程序的 version 子命令；下载到的正是本测试程序。
 func TestMain(m *testing.M) {
-	if os.Getenv("ZFRP_TEST_AS_VERSION") != "" && len(os.Args) == 2 && os.Args[1] == "version" {
+	if version := os.Getenv("ZFRP_TEST_AS_VERSION"); version != "" && len(os.Args) == 2 && os.Args[1] == "version" {
+		fmt.Println("zfrp", version)
 		os.Exit(0)
 	}
 	os.Exit(m.Run())

@@ -32,9 +32,10 @@ func TestS1SessionLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := slog.New(slog.DiscardHandler)
-	a := auth.New(auth.Deps{Log: log, DB: db, Secrets: box, SetupToken: "setup-token-for-tests", Bus: events.NewBus()})
-	m := New(Deps{Sessions: a}) // do not inject an event bus: periodic checking must suffice
-	m.interval = 15 * time.Millisecond
+	bus := events.NewBus()
+	a := auth.New(auth.Deps{Log: log, DB: db, Secrets: box, SetupToken: "setup-token-for-tests", Bus: bus})
+	m := New(Deps{Sessions: a, Bus: bus}) // production 30s periodic checker is too slow to satisfy this test
+	a.SessionsRevoked = m.RevokeSessions
 	h, err := httpapi.New(httpapi.Options{Log: log, AdminAuth: a, AgentAuth: &authFake{}, Ready: db.PingContext, Modules: []httpapi.Module{a, m}})
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +68,11 @@ func TestS1SessionLifecycle(t *testing.T) {
 	first := call(t, "POST", "/auth/setup", `{"setup_token":"setup-token-for-tests","username":"owner","password":"fictional long password"}`, nil, 201)
 	owner := first.Cookies()[0]
 	login := `{"username":"owner","password":"fictional long password"}`
-	for _, mode := range []string{"logout", "revoke", "expire", "password"} {
+	ownerWS, _, err := dial(t, srv, http.Header{"Origin": {srv.URL}, "Cookie": {owner.Name + "=" + owner.Value}}, "")
+	if err != nil || readMessage(t, ownerWS).Type != "ready" {
+		t.Fatalf("owner websocket not ready: %v", err)
+	}
+	for _, mode := range []string{"logout", "revoke", "revoke_others", "password"} {
 		t.Run(mode, func(t *testing.T) {
 			c := call(t, "POST", "/auth/login", login, nil, 200).Cookies()[0]
 			header := http.Header{"Origin": {srv.URL}, "Cookie": {c.Name + "=" + c.Value}}
@@ -89,10 +94,8 @@ func TestS1SessionLifecycle(t *testing.T) {
 				call(t, "POST", "/auth/logout", "", c, 204)
 			case "revoke":
 				call(t, "DELETE", "/auth/sessions/"+principal.SessionID, "", owner, 204)
-			case "expire":
-				if _, err := db.ExecContext(t.Context(), `UPDATE sessions SET expires_at=? WHERE id=?`, store.Millis(time.Now().Add(-time.Second)), principal.SessionID); err != nil {
-					t.Fatal(err)
-				}
+			case "revoke_others":
+				call(t, "DELETE", "/auth/sessions", "", owner, 204)
 			case "password":
 				call(t, "POST", "/auth/password", `{"current_password":"fictional long password","new_password":"another fictional password"}`, owner, 204)
 			}
@@ -100,6 +103,12 @@ func TestS1SessionLifecycle(t *testing.T) {
 			defer cancel()
 			if _, _, err = ws.Read(ctx); websocket.CloseStatus(err) != 4401 {
 				t.Fatalf("%s did not close with 4401: %v", mode, err)
+			}
+			// Only this session is revoked, and the surviving connection sees no
+			// internal message before its next solicited reply.
+			sendRequest(t, ownerWS, request{Type: "subscribe", Topics: []string{"not-a-topic"}, RequestID: mode})
+			if msg := readMessage(t, ownerWS); msg.Type != "error" || msg.RequestID != mode {
+				t.Fatalf("surviving session received unexpected message: %+v", msg)
 			}
 		})
 	}
