@@ -1,0 +1,14 @@
+services:
+  frps1:
+    networks: [isolated, egress]
+  frpc1:
+    networks: [isolated, egress]
+  target:
+    image: python:3.13-alpine
+    command: [python, -u, /tests/target.py]
+    volumes: [.:/tests:ro]
+    networks: [isolated]
+    cpus: 0.1
+    mem_limit: 128m
+networks:
+  egress: {}

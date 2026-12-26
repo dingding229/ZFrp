@@ -117,10 +117,11 @@ if [[ $E2E_SUITE == browser ]]; then
   done
   exit 0
 fi
-if [[ $E2E_SUITE == agents ]]; then
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real ]]; then
   export E2E_WORK="$src/agent-work"
   mkdir -m 700 "$E2E_WORK"
   A=(docker compose -f agents.compose.yml)
+  if [[ $E2E_SUITE == traffic-real ]]; then A+=(-f traffic.compose.yml); fi
   run_bounded 90s "${A[@]}" up -d panel
   run_bounded 120s "${A[@]}" run --rm probe
   # Generated exclusively by the probe and restricted to alphanumeric codes.
@@ -130,6 +131,11 @@ if [[ $E2E_SUITE == agents ]]; then
   run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
   probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
   probe wait
+  if [[ $E2E_SUITE == traffic-real ]]; then
+    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/provision_traffic.py
+    exit 0
+  fi
   # Derive and verify IDs before touching either object.
   container=$(timeout 10s "${A[@]}" ps -q frpc1)
   network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
