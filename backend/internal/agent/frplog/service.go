@@ -41,9 +41,7 @@ type Source struct {
 	// ReadSecrets runs after pinning file sizes, so concurrent credential
 	// changes cannot put a newer credential in the scanned bytes.
 	ReadSecrets func(context.Context) ([]string, error)
-	// Suppress may hide lines conclusively attributable to the local collector.
-	// It does not change offsets, context parsing, or coverage.
-	Suppress func([]byte) bool
+
 }
 
 func (s Source) scrubber(ctx context.Context) (scrubber, error) {

@@ -409,8 +409,7 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 				decoded[i].Pos = logPos(row.rank, row.pos.off)
 			}
 			for i, line := range decoded {
-				if src.Suppress != nil && !rows[i].long && src.Suppress(rows[i].raw) ||
-					q.Level != "" && severity[line.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(line.Text), filter) {
+				if q.Level != "" && severity[line.Level] < severity[q.Level] || filter != "" && !strings.Contains(strings.ToLower(line.Text), filter) {
 					lower = line.Pos
 					continue
 				}
