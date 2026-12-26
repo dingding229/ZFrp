@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 	"github.com/dingding229/ZFrp/backend/internal/apierr"
 	"github.com/dingding229/ZFrp/backend/internal/auth"
 	"github.com/dingding229/ZFrp/backend/internal/httpapi"
@@ -259,13 +260,31 @@ func (m *Module) handleCreate(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.ReadJSON(r, &in); err != nil {
 		return err
 	}
-	ctx := r.Context()
-	n, err := instance.NodeFor(ctx, m.Nodes, in.NodeID, kind)
+	ctx, committed := instance.WithTransactionEffects(r.Context(), false)
+	var id string
+	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = m.CreateInTx(ctx, tx, in, "")
+		return err
+	})
 	if err != nil {
 		return err
 	}
+	committed()
+	return m.respond(w, r, http.StatusCreated, id)
+}
+
+// CreateInput is the same request accepted by the normal create endpoint.
+type CreateInput = createRequest
+
+// CreateInTx creates the instance using the caller’s transaction.
+func (m *Module) CreateInTx(ctx context.Context, tx store.Querier, in CreateInput, initial protocol.DesiredState) (string, error) {
+	n, err := instance.NodeFor(ctx, m.Nodes, in.NodeID, kind)
+	if err != nil {
+		return "", err
+	}
 	s := server{Server: Server{NodeID: n.ID, BindAddr: "0.0.0.0"}}
-	token := newToken()
+	token := ""
 	var c instance.Checker
 	in.set(&s, &c)
 	s.validate(&c)
@@ -274,34 +293,30 @@ func (m *Module) handleCreate(w http.ResponseWriter, r *http.Request) error {
 		checkToken(&c, token)
 	}
 	if err := c.Err(); err != nil {
-		return err
+		return "", err
 	}
-	err = m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := m.checkPorts(ctx, tx, s); err != nil {
-			return err
+	if err := m.checkPorts(ctx, tx, s); err != nil {
+		return "", err
+	}
+	if m.tunnels != nil { // 同一节点上可能已有访问端占用了这些端口
+		if err := m.tunnels.CheckServerChange(ctx, tx, s.Server); err != nil {
+			return "", err
 		}
-		if m.tunnels != nil { // 同一节点上可能已有访问端占用了这些端口
-			if err := m.tunnels.CheckServerChange(ctx, tx, s.Server); err != nil {
-				return err
-			}
-		}
-		i, err := m.Instances.Create(ctx, tx, instance.NewInstance{NodeID: n.ID, Kind: kind, Name: s.Name, Version: in.FRPVersion})
-		if err != nil {
-			return err
-		}
-		s.ID = i.ID
-		if err := m.save(ctx, tx, s, m.Secrets.Seal(tokenContext(s.ID), []byte(token))); err != nil {
-			return err
-		}
-		return m.changed(ctx, tx, s.ID, "frps.create", false)
-	})
+	}
+	if token == "" && !instance.IsPreview(ctx) {
+		token = newToken()
+	}
+	i, err := m.Instances.Create(ctx, tx, instance.NewInstance{NodeID: n.ID, Kind: kind, Name: s.Name, Version: in.FRPVersion, InitialState: initial})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return m.respond(w, r, http.StatusCreated, s.ID)
+	s.ID = i.ID
+	if err := m.save(ctx, tx, s, m.Secrets.Seal(tokenContext(s.ID), []byte(token))); err != nil {
+		return "", err
+	}
+	return s.ID, m.changed(ctx, tx, s.ID, "frps.create", false)
 }
 
-// changed 登记下发并写审计；withClients 时相关 frpc 也重新下发，内容没变的会被自动跳过。
 func (m *Module) changed(ctx context.Context, tx store.Querier, id, action string, withClients bool) error {
 	if err := m.Instances.RequestDeploy(ctx, tx, id, action); err != nil {
 		return err
@@ -327,6 +342,9 @@ func (m *Module) changed(ctx context.Context, tx store.Querier, id, action strin
 }
 
 func (m *Module) audit(ctx context.Context, tx store.Querier, action, id string) error {
+	if instance.IsPreview(ctx) {
+		return nil
+	}
 	return m.Audit.Record(ctx, tx, auth.AuditEntry{Actor: "admin", Action: action, TargetType: "frps", TargetID: id})
 }
 
