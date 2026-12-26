@@ -373,7 +373,8 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 		return err
 	}
 	api := newClient()
-	if err = api.do(ctx, "POST", "/auth/setup", 201, obj{"setup_token": token, "username": "load-admin", "password": protocol.NewSecret()}, nil); err != nil {
+	password := protocol.NewSecret()
+	if err = api.do(ctx, "POST", "/auth/setup", 201, obj{"setup_token": token, "username": "load-admin", "password": password}, nil); err != nil {
 		return err
 	}
 	if err = api.do(ctx, "PATCH", "/settings", 200, obj{"hourly_stats_days": 90, "event_retention_days": 30, "audit_retention_days": 90}, nil); err != nil {
@@ -411,8 +412,18 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 	if err != nil {
 		return err
 	}
+	// The panel caps each session at four WebSockets. Use five genuine sessions
+	// rather than disabling the limit in the instrumented panel.
+	browserClients := []*client{api}
+	for len(browserClients) < 5 {
+		c := newClient()
+		if err = c.do(ctx, "POST", "/auth/login", 200, obj{"username": "load-admin", "password": password}, nil); err != nil {
+			return err
+		}
+		browserClients = append(browserClients, c)
+	}
 	if mode == "scale" {
-		return scale(ctx, api, f, out, func() error {
+		return scale(ctx, api, browserClients, f, out, func() error {
 			panel.stop()
 			p, e := start()
 			if e == nil {
@@ -421,7 +432,7 @@ func run(ctx context.Context, mode string, duration time.Duration) error {
 			return e
 		})
 	}
-	return soak(ctx, api, f, duration, out, trafficCheck)
+	return soak(ctx, api, browserClients, f, duration, out, trafficCheck)
 }
 
 func main() {

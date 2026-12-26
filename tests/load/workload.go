@@ -26,6 +26,7 @@ import (
 type browsers struct {
 	active                    atomic.Int32
 	confirmed, chunks, events atomic.Uint64
+	lastError                 atomic.Pointer[string]
 }
 
 func (b *browsers) connect(ctx context.Context, a *client, id string) error {
@@ -35,13 +36,19 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 	}
 	dial, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	c, _, err := websocket.Dial(dial, base+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: headers})
+	c, res, err := websocket.Dial(dial, base+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: headers})
 	if err != nil {
+		if res != nil {
+			return fmt.Errorf("browser handshake HTTP %d", res.StatusCode)
+		}
 		return err
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(4 << 20)
-	var m struct{ Type, Topic string }
+	var m struct {
+		Type, Topic string
+		Error       struct{ Code string }
+	}
 	if err = wsRead(ctx, c, &m); err != nil {
 		return err
 	}
@@ -78,21 +85,30 @@ func (b *browsers) connect(ctx context.Context, a *client, id string) error {
 			b.events.Add(1)
 		}
 		if m.Type == "error" && m.Topic == logTopic {
-			return fmt.Errorf("browser logs subscription failed")
+			return fmt.Errorf("browser logs subscription failed: %s", m.Error.Code)
 		}
 	}
 }
-func initBrowsers(ctx context.Context, a *client, id string) (*browsers, error) {
+func initBrowsers(ctx context.Context, clients []*client, id string) (*browsers, error) {
 	b := &browsers{}
-	for range 5 {
+	for _, a := range clients {
 		go func() {
 			for ctx.Err() == nil {
-				_ = b.connect(ctx, a, id)
+				if err := b.connect(ctx, a, id); err != nil {
+					msg := err.Error()
+					b.lastError.Store(&msg)
+				}
 				pause(ctx, 500*time.Millisecond)
 			}
 		}()
 	}
-	return b, wait(ctx, 15*time.Second, "five active browser log subscriptions", func(context.Context) bool { return b.active.Load() == 5 })
+	err := wait(ctx, 15*time.Second, "five active browser log subscriptions", func(context.Context) bool { return b.active.Load() == 5 })
+	if err != nil {
+		if latest := b.lastError.Load(); latest != nil {
+			return b, fmt.Errorf("%w (active: %d, last browser error: %s)", err, b.active.Load(), *latest)
+		}
+	}
+	return b, err
 }
 
 type testCase struct{ name, path string }
@@ -167,10 +183,10 @@ func percentile(sorted []float64, p int) float64 {
 }
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-func scale(ctx context.Context, a *client, f fixture, out *panelOut, restart func() error) error {
+func scale(ctx context.Context, a *client, browserClients []*client, f fixture, out *panelOut, restart func() error) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	b, err := initBrowsers(ctx, a, f.logInstance)
+	b, err := initBrowsers(ctx, browserClients, f.logInstance)
 	if err != nil {
 		return err
 	}
@@ -454,13 +470,13 @@ func retention(ctx context.Context, db *sql.DB) (r retained, err error) {
 	return
 }
 
-func soak(ctx context.Context, a *client, f fixture, duration time.Duration, out *panelOut, traffic func(context.Context) error) error {
+func soak(ctx context.Context, a *client, browserClients []*client, f fixture, duration time.Duration, out *panelOut, traffic func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if err := wait(ctx, 30*time.Second, "real TCP tunnels", func(ctx context.Context) bool { return traffic(ctx) == nil }); err != nil {
 		return err
 	}
-	b, err := initBrowsers(ctx, a, f.logInstance)
+	b, err := initBrowsers(ctx, browserClients, f.logInstance)
 	if err != nil {
 		return err
 	}
