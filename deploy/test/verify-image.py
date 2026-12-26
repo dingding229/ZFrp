@@ -20,9 +20,17 @@ with tarfile.open(sys.argv[1]) as archive:
         with blob(descriptor) as stream:
             return json.load(stream)
 
+    def linux_manifests(index):
+        for item in index["manifests"]:
+            if item.get("mediaType") == "application/vnd.oci.image.index.v1+json":
+                yield from linux_manifests(read_json(item))
+            elif item.get("platform", {}).get("os") == "linux":
+                yield item["platform"]["architecture"], item
+
     index = json.load(archive.extractfile("index.json"))
-    manifests = {m["platform"]["architecture"]: m for m in index["manifests"]
-                 if m.get("platform", {}).get("os") == "linux"}
+    entries = list(linux_manifests(index))
+    manifests = dict(entries)
+    check(len(entries) == len(manifests), "duplicate Linux platforms in OCI manifest")
     check(manifests.keys() == {"amd64", "arm64"}, "expected linux/amd64 and linux/arm64")
     for arch, descriptor in sorted(manifests.items()):
         manifest = read_json(descriptor)
