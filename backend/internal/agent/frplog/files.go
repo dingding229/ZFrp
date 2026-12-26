@@ -44,9 +44,10 @@ type file struct {
 	size    int64
 }
 type snapshot struct {
-	epoch    string
-	posEpoch string
-	files    []*file
+	epoch      string
+	posEpoch   string
+	activeOnly bool // the fast poll snapshot omits archived context
+	files      []*file
 }
 
 func (s snapshot) close() {

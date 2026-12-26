@@ -362,3 +362,180 @@ func TestPositionSubscriptionReconnectBackfillsOnlyThroughHistory(t *testing.T) 
 		t.Fatal("disconnected line not recovered only by history", a, b, page)
 	}
 }
+
+func TestPositionRebaseFastPollPreservesCrossFilePEM(t *testing.T) {
+	s, path, _ := fixture(t)
+	src := Source{Path: path}
+	put(t, path, "2026-01-03 01:00:00 [E] failed to load key\n-----BEGIN PRIVATE KEY-----\n")
+	snap, err := s.snapshot(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &live{ctx: t.Context(), epoch: snap.epoch, posEpoch: snap.posEpoch}
+	if err = l.seekEnd(t.Context(), snap); err != nil {
+		snap.close()
+		t.Fatal(err)
+	}
+	snap.close()
+	defer func() {
+		if l.keep != nil {
+			l.keep.Close()
+		}
+	}()
+	archive := filepath.Join(filepath.Dir(path), "frp.20260103-000000.log")
+	if err = os.Rename(path, archive); err != nil {
+		t.Fatal(err)
+	}
+	put(t, path, "")
+	if err = s.pollLive(t.Context(), src, l); err != nil {
+		t.Fatal(err)
+	}
+	if l.keep == nil || !l.state.pem || l.state.level != "error" {
+		t.Fatal("fixture did not establish cross-file context")
+	}
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "older archive\n")
+	const continuation = "short-PEM+abc"
+	appendTo(t, path, continuation+"\n")
+	expected := query(t, s, 1, "", "", "")
+	if expected.PosEpoch == l.posEpoch || len(expected.Lines) != 1 || expected.Lines[0].Level != "error" || expected.Lines[0].Text != redacted {
+		t.Fatal("fixture did not rebase a redacted continuation", expected)
+	}
+	// Verify the exact trigger: the active-only snapshot would have no BEGIN
+	// (and the short fixture does not match the standalone armor heuristic).
+	snap, err = s.snapshot(t.Context(), src, l.keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.close()
+	if !snap.activeOnly || snap.posEpoch == l.posEpoch {
+		t.Fatal("fixture did not exercise the fast path")
+	}
+	if err = s.pollLive(t.Context(), src, l); err != nil {
+		t.Fatal(err)
+	}
+	var seen protocol.LogChunk
+	if err = l.flush("key", func(_ context.Context, _ protocol.Type, p any) error { seen = p.(protocol.LogChunk); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if seen.PosEpoch != expected.PosEpoch || !reflect.DeepEqual(seen.Lines, expected.Lines) {
+		t.Fatal("fast poll lost cross-file redaction or severity")
+	}
+}
+
+func TestHistoryCoverageJoinsAtFileStart(t *testing.T) {
+	s, path, _ := fixture(t)
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "a\nb\n")
+	put(t, path, "c\nd\n")
+	fresh := query(t, s, 2, "", "", "")
+	if fresh.NextCursor == "" || fresh.Covered == nil || fresh.Covered.Start != logPos(2, 0) || fresh.Covered.End != logPos(2, 4) {
+		t.Fatal(fresh)
+	}
+	older := query(t, s, 2, fresh.NextCursor, "", "")
+	if older.Covered == nil || older.Covered.End != fresh.Covered.Start || older.Covered.Start != logPos(1, 0) || len(older.Lines) != 2 || older.Lines[0].Text != "a" || older.Lines[1].Text != "b" {
+		t.Fatal(older)
+	}
+}
+
+func TestHistoryCoverageThroughEmptyCurrentMatchesSubscriptionStart(t *testing.T) {
+	for _, current := range []string{"", "incomplete without newline"} {
+		t.Run(fmt.Sprintf("bytes-%d", len(current)), func(t *testing.T) {
+			s, path, _ := fixture(t)
+			s.poll = 5 * time.Millisecond
+			put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "archive one\narchive two\narchive three\n")
+			put(t, path, current)
+			out := testLogTail(t, s, "current-start")
+			page := query(t, s, 2, "", "", "")
+			if page.Covered == nil || page.Covered.End != logPos(2, 0) || page.NextCursor == "" {
+				t.Fatal(page)
+			}
+			older := query(t, s, 2, page.NextCursor, "", "")
+			if older.Covered == nil || older.Covered.End != page.Covered.Start || len(older.Lines) != 1 {
+				t.Fatal(older, page)
+			}
+			appendTo(t, path, "\n")
+			select {
+			case c := <-out:
+				if len(c.Lines) != 1 || c.PosEpoch != page.PosEpoch || c.Covered == nil || c.Covered.Start != page.Covered.End {
+					t.Fatal(c, page)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("no live row")
+			}
+		})
+	}
+}
+
+func TestLiveIndexRebuildSendsEmptyMarkerAndDoesNotReplay(t *testing.T) {
+	s, path, _ := fixture(t)
+	src := Source{Path: path}
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "old archive\n")
+	put(t, path, "existing active\n")
+	snap, err := s.snapshot(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := snap.posEpoch
+	l := &live{ctx: t.Context(), epoch: snap.epoch, posEpoch: le}
+	if err = l.seekEnd(t.Context(), snap); err != nil {
+		snap.close()
+		t.Fatal(err)
+	}
+	snap.close()
+	defer func() {
+		if l.keep != nil {
+			l.keep.Close()
+		}
+	}()
+	put(t, filepath.Join(filepath.Dir(path), indexName), "corrupt index while subscribed")
+	if err = s.pollLive(t.Context(), src, l); err != nil {
+		t.Fatal(err)
+	}
+	if l.posEpoch == le || len(l.queued) != 0 {
+		t.Fatal("index rebuild replayed retained log rows")
+	}
+	// Keep both the marker and the new row buffered as if the subscribe result
+	// had not yet been written. The marker must still be a separate empty block.
+	appendTo(t, path, "new after rebuild\n")
+	if err = s.pollLive(t.Context(), src, l); err != nil {
+		t.Fatal(err)
+	}
+	var blocks []protocol.LogChunk
+	if err = l.flush("rebuilt", func(_ context.Context, _ protocol.Type, p any) error {
+		blocks = append(blocks, p.(protocol.LogChunk))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 2 || blocks[0].PosEpoch != l.posEpoch || blocks[0].Covered != nil || len(blocks[0].Lines) != 0 {
+		t.Fatal(blocks)
+	}
+	if len(blocks[1].Lines) != 1 || blocks[1].Lines[0].Text != "new after rebuild" || blocks[1].PosEpoch != l.posEpoch || blocks[1].Covered == nil || blocks[1].Covered.Start != logPos(2, int64(len("existing active\n"))) {
+		t.Fatal(blocks)
+	}
+}
+
+func TestHistoryCoverageJoinsAcrossArchiveIncompleteSuffix(t *testing.T) {
+	s, path, _ := fixture(t)
+	s.scanBytes = contextBytes + 16000
+	put(t, filepath.Join(filepath.Dir(path), "frp.20260102-000000.log"), "complete\n"+strings.Repeat("x", 48000))
+	put(t, path, "")
+	cursor := ""
+	end := logPos(2, 0)
+	for step := 0; step < 12; step++ {
+		p := query(t, s, 10, cursor, "", "")
+		if p.Covered == nil || p.Covered.End != end {
+			t.Fatal("coverage gap", p.Covered, end)
+		}
+		if p.NextCursor == "" {
+			if step < 2 || len(p.Lines) != 1 || p.Lines[0].Text != "complete" {
+				t.Fatal(p)
+			}
+			return
+		}
+		if p.NextCursor == cursor || len(p.Lines) != 0 {
+			t.Fatal(p)
+		}
+		cursor, end = p.NextCursor, p.Covered.Start
+	}
+	t.Fatal("did not reach the complete row")
+}

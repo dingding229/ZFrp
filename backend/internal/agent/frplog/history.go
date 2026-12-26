@@ -48,22 +48,31 @@ func (b *scanBudget) check() error {
 	return nil
 }
 
+const (
+	incompleteSuffix        = -1
+	coveredIncompleteSuffix = -2 // the previous page had a proven upper end
+)
+
 // reverseReader returns complete physical lines, in reverse order. A budget
-// cursor may be inside a line: tail is the original newline offset, or -1
+// cursor may be inside a line: tail is the original newline offset, or negative
 // while discarding an incomplete suffix. A zero tail requests a fresh seek.
 type reverseReader struct {
-	files     []*file
-	i         int
-	off, tail int64
-	resume    bool
-	buf       [reverseBlock]byte
-	lo, hi    int64
-	read      *scanBudget
-	upper     string
+	files            []*file
+	i                int
+	off, tail        int64
+	resume           bool
+	buf              [reverseBlock]byte
+	lo, hi           int64
+	read             *scanBudget
+	upper            string
+	emptyCurrentRank uint64
 }
 
 func backwards(files []*file, before position, tail int64, b *scanBudget) *reverseReader {
 	r := &reverseReader{files: files, i: len(files) - 1, read: b, tail: tail, resume: tail != 0}
+	if tail == coveredIncompleteSuffix {
+		r.tail = incompleteSuffix
+	}
 	if before.gen != ^uint64(0) {
 		// Generation numbers identify inodes, not timestamps. Discovered old
 		// archives can have IDs greater than an already indexed active file.
@@ -87,9 +96,19 @@ func backwards(files []*file, before position, tail int64, b *scanBudget) *rever
 		r.off = f.size
 		if f.Number == before.gen {
 			r.off = min(f.size, before.off)
-			if tail > 0 && tail <= f.size {
+			if before.off == 0 && tail == 0 {
+				// No bytes precede this cursor in its own file. The previous
+				// file may end earlier in the position space, but there are
+				// no complete rows between that end and this boundary.
+				r.upper = logPos(f.rank, 0)
+			} else if tail > 0 && tail <= f.size || tail == coveredIncompleteSuffix && before.off < f.size {
+				// A scanning cursor excludes the as-yet-unread row at off.
+				// The covered suffix variant preserves the verified boundary
+				// across pages even when an archive ends in a giant half row.
 				r.upper = logPos(f.rank, r.off+1)
 			}
+			// For ordinary nonzero offsets next() verifies the preceding
+			// newline before treating the cursor as a complete-row boundary.
 		} else {
 			r.tail, r.resume = 0, false
 		}
@@ -155,6 +174,11 @@ func (r *reverseReader) next() (rawLine, error) {
 				r.priorFile()
 				return row, nil
 			}
+			if r.upper == "" && r.emptyCurrentRank != 0 && r.files[r.i].rank == r.emptyCurrentRank {
+				// Reaching byte zero without finding a newline proves that
+				// the current file contributes no complete row to this page.
+				r.upper = logPos(r.emptyCurrentRank, 0)
+			}
 			r.priorFile()
 			raw = nil
 			continue
@@ -163,7 +187,7 @@ func (r *reverseReader) next() (rawLine, error) {
 			return rawLine{}, err
 		}
 		if r.tail == 0 {
-			r.tail = -1
+			r.tail = incompleteSuffix
 			if r.buf[r.off-r.lo-1] == '\n' {
 				r.tail = r.off
 				if r.upper == "" {
@@ -209,7 +233,11 @@ func (r *reverseReader) cursor(epoch string) string {
 	}
 	c := cursor(epoch, r.files[r.i].Number, r.off)
 	if r.tail != 0 {
-		c += "." + strconv.FormatInt(r.tail, 16)
+		tail := r.tail
+		if tail == incompleteSuffix && r.upper != "" {
+			tail = coveredIncompleteSuffix
+		}
+		c += "." + strconv.FormatInt(tail, 16)
 	}
 	return c
 }
@@ -303,7 +331,7 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 		a := strings.Split(q.Cursor, ".")
 		if len(a) == 4 {
 			tail, err = strconv.ParseInt(a[3], 16, 64)
-			if err != nil || tail < -1 || tail == 0 {
+			if err != nil || tail < coveredIncompleteSuffix || tail == 0 {
 				return out, invalid()
 			}
 			a = a[:3]
@@ -317,6 +345,9 @@ func (s *Service) Query(ctx context.Context, q protocol.LogsQuery) (protocol.Log
 	started := time.Now()
 	budget := &scanBudget{ctx: ctx, left: s.scanBytes, deadline: started.Add(historyScanTime)}
 	r := backwards(snap.files, before, tail, budget)
+	if q.Cursor == "" && r.i >= 0 && snap.files[r.i].current {
+		r.emptyCurrentRank = snap.files[r.i].rank
+	}
 	filter := strings.ToLower(q.Contains)
 	scrub := newScrubber(src.Secrets)
 	used := 0

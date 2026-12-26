@@ -822,7 +822,7 @@ paths:
         日志保存在设备上，需要节点在线。
 
         与实时推送衔接：先订阅 `logs:<实例 ID>` 并缓存收到的实时行，等收到 `subscribed` 后再取最新一页，按 `LogLine.id` 去重合并；
-        在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连），或 `LogChunk.dropped` 大于 0 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
+        在确认之前读取历史可能漏行。再次收到 `subscribed`（设备重连）、`LogChunk.dropped` 大于 0，或 `LogChunk.covered` 为 null 时，重新读取历史补齐；补不齐的位置应提示有日志未显示。实时推送不带筛选，由前端按与这里相同的规则过滤。
         只在 `pos_epoch` 相同时按 `LogLine.pos` 排序、合并覆盖范围。收到新的 epoch 时实时窗口应清空并重新补齐；历史列表应停止追加并提示重新打开历史。
         `covered: null` 的页不推进覆盖范围，若有 `next_cursor` 仍可继续。即使没有匹配行，扫描范围已知时仍返回 `covered`。
       x-access: admin

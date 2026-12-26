@@ -19,6 +19,7 @@ type live struct {
 	posEpoch     string
 	boundary     string
 	epochChanged bool
+	resetNotice  bool
 	gen          uint64
 	rank         uint64
 	scan         scanner
@@ -65,46 +66,16 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 	if err != nil {
 		return nil, err
 	}
-	l := &live{ack: make(chan bool, 1), done: make(chan struct{}), epoch: snap.epoch, posEpoch: snap.posEpoch, boundary: logPos(0, 0)}
+	defer snap.close()
+	l := &live{ack: make(chan bool, 1), done: make(chan struct{}), epoch: snap.epoch, posEpoch: snap.posEpoch}
+	if err = l.seekEnd(init, snap); err != nil {
+		return nil, err
+	}
 	defer func() {
-		if !run {
-			snap.close()
+		if !run && l.keep != nil {
+			l.keep.Close()
 		}
 	}()
-	if len(snap.files) > 0 {
-		f := snap.files[len(snap.files)-1]
-		l.gen, l.rank = f.Number, f.rank
-		size := min(f.size, int64(contextBytes))
-		data := make([]byte, size)
-		if _, err = f.ReadAt(data, f.size-size); err != nil && !(size == 0 && err == io.EOF) {
-			return nil, err
-		}
-		end := bytes.LastIndexByte(data, '\n') + 1
-		start := f.size - size + int64(end)
-		l.scan = scanner{off: f.size, start: start, long: len(data)-end > maxLine, raw: append([]byte(nil), data[end:min(len(data), end+maxLine)]...)}
-		l.skipPartial = end == 0 && f.size > size
-		l.boundary = logPos(f.rank, start)
-		if l.skipPartial {
-			start = 0
-			l.boundary = ""
-		}
-		deadline, _ := init.Deadline()
-		l.state, err = seedContext(init, snap.files, position{f.Number, start}, deadline, nil)
-		if err != nil {
-			return nil, err
-		}
-		if err = checkHistory(init, snap); err != nil {
-			return nil, err
-		}
-		if f.current {
-			l.keep = f
-		}
-	}
-	for _, f := range snap.files {
-		if f != l.keep {
-			f.Close()
-		}
-	}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	s.mu.Lock()
 	if s.subs[q.SubscriptionID] != nil {
@@ -122,6 +93,57 @@ func (s *Service) Prepare(ctx context.Context, q protocol.LogsSubscribe, send Se
 		default:
 		}
 	}, nil
+}
+
+// seekEnd establishes the same tail boundary for a new subscription and for
+// a live subscription whose persistent generation index was rebuilt. The
+// snapshot keeps ownership of all handles except the transferred active file.
+func (l *live) seekEnd(ctx context.Context, snap snapshot) error {
+	var gen, rank uint64
+	var scan scanner
+	var state lineState
+	var skipPartial bool
+	boundary := logPos(0, 0)
+	var keep *file
+	if last := len(snap.files) - 1; last >= 0 {
+		f := snap.files[last]
+		gen, rank = f.Number, f.rank
+		size := min(f.size, int64(contextBytes))
+		data := make([]byte, size)
+		if _, err := f.ReadAt(data, f.size-size); err != nil && !(size == 0 && err == io.EOF) {
+			return err
+		}
+		end := bytes.LastIndexByte(data, '\n') + 1
+		start := f.size - size + int64(end)
+		scan = scanner{off: f.size, start: start, long: len(data)-end > maxLine, raw: append([]byte(nil), data[end:min(len(data), end+maxLine)]...)}
+		skipPartial = end == 0 && f.size > size
+		boundary = logPos(f.rank, start)
+		if skipPartial {
+			start = 0
+			boundary = ""
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(historyScanTime)
+		}
+		var err error
+		state, err = seedContext(ctx, snap.files, position{f.Number, start}, deadline, nil)
+		if err != nil {
+			return err
+		}
+		if err = checkHistory(ctx, snap); err != nil {
+			return err
+		}
+		if f.current {
+			keep = f
+			snap.files[last] = nil
+		}
+	}
+	if l.keep != nil {
+		l.keep.Close()
+	}
+	l.gen, l.rank, l.scan, l.state, l.skipPartial, l.boundary, l.keep = gen, rank, scan, state, skipPartial, boundary, keep
+	return nil
 }
 
 func (s *Service) HandleSubscribe(ctx context.Context, e protocol.Envelope, send Sender) (func(bool), error) {
@@ -186,15 +208,7 @@ func (s *Service) tail(l *live, q protocol.LogsSubscribe, send Sender) {
 			rctx, stop := context.WithTimeout(l.ctx, 500*time.Millisecond)
 			src, err := s.source(rctx, q.InstanceID)
 			if err == nil {
-				var snap snapshot
-				var active *file
-				if l.keep != nil && l.gen == l.keep.Number {
-					active = l.keep
-				}
-				snap, err = s.snapshot(rctx, src, active)
-				if err == nil {
-					err = l.read(rctx, snap, src)
-				}
+				err = s.pollLive(rctx, src, l)
 			}
 			stop()
 			if err != nil {
@@ -232,12 +246,44 @@ func (l *live) end(id string, send Sender, tick <-chan time.Time) {
 	}
 }
 
+func (s *Service) pollLive(ctx context.Context, src Source, l *live) error {
+	var active *file
+	if l.keep != nil && l.gen == l.keep.Number {
+		active = l.keep
+	}
+	snap, err := s.snapshot(ctx, src, active)
+	if err != nil {
+		return err
+	}
+	if snap.activeOnly && l.posEpoch != snap.posEpoch {
+		// Rebuilding level and PEM state requires the preceding archives,
+		// even if the active inode itself has not changed.
+		snap.close()
+		snap, err = s.snapshot(ctx, src)
+		if err != nil {
+			return err
+		}
+	}
+	return l.read(ctx, snap, src)
+}
+
 func (l *live) read(ctx context.Context, snap snapshot, src Source) error {
 	defer func() { snap.close() }()
 	if snap.epoch == "" {
 		if l.epoch != "" {
 			return errors.New("log directory disappeared")
 		}
+		return nil
+	}
+	if l.epoch != "" && l.epoch != snap.epoch {
+		if err := l.seekEnd(ctx, snap); err != nil {
+			return err
+		}
+		l.drop(len(l.queued))
+		clear(l.queued)
+		l.queued = nil
+		l.epoch, l.posEpoch = snap.epoch, snap.posEpoch
+		l.epochChanged, l.resetNotice = false, true
 		return nil
 	}
 	if l.posEpoch != snap.posEpoch {
@@ -387,6 +433,15 @@ func (l *live) allow(now time.Time) bool {
 	return true
 }
 func (l *live) flush(id string, send Sender) error {
+	if l.resetNotice {
+		ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
+		err := send(ctx, protocol.TypeLogChunk, protocol.LogChunk{SubscriptionID: id, PosEpoch: l.posEpoch, Lines: []protocol.LogLine{}})
+		cancel()
+		if err != nil {
+			return err
+		}
+		l.resetNotice = false
+	}
 	// Reserve the rolling budget per emitted frame. The next frame is considered
 	// only after the previous write, so a blocked write cannot accumulate sends.
 	uncertain := l.dropped > 0 || l.epochChanged

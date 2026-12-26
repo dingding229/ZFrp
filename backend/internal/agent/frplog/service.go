@@ -212,7 +212,7 @@ func (s *Service) snapshot(ctx context.Context, src Source, liveFile ...*file) (
 				}
 				state.idx = idx
 				active.rank = state.positions.ranks[active.Number]
-				return snapshot{epoch: idx.Epoch, posEpoch: state.positions.epoch, files: []*file{active}}, nil
+				return snapshot{epoch: idx.Epoch, posEpoch: state.positions.epoch, activeOnly: true, files: []*file{active}}, nil
 			}
 		}
 		out, changed, err := scanFiles(ctx, src, &idx)
