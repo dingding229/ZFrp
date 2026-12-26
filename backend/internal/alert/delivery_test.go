@@ -221,7 +221,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	sendDue := func(at time.Time, n int) {
 		t.Helper()
 		for range n {
-			j, err := m.claim(ctx, at)
+			j, err := m.claimAt(ctx, at)
 			if err != nil || j.key == "" {
 				t.Fatalf("claim failed: %v", err)
 			}
@@ -243,7 +243,7 @@ func TestRealTransportsAndPersistentRetry(t *testing.T) {
 	sendDue(now, 4)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending' AND attempts=1 AND last_error<>''`, 3)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='sent' AND attempts=1`, 1)
-	if j, err := m.claim(ctx, now.Add(4*time.Second)); j.key != "" || err != nil {
+	if j, err := m.claimAt(ctx, now.Add(4*time.Second)); j.key != "" || err != nil {
 		t.Fatalf("early retry: %v", err)
 	}
 	sender := m.sender
@@ -310,7 +310,7 @@ func TestChannelPauseBatchRetryAndMergedRecovery(t *testing.T) {
 	m.sender.telegramBase = mock.URL
 	next := func(at time.Time) job {
 		t.Helper()
-		j, err := m.claim(ctx, at)
+		j, err := m.claimAt(ctx, at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -388,7 +388,7 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	}))
 	defer mock.Close()
 	m.sender.telegramBase = mock.URL
-	j, err := m.claim(ctx, now)
+	j, err := m.claimAt(ctx, now)
 	if err != nil || j.key == "" {
 		t.Fatal("claim", err)
 	}
@@ -404,12 +404,12 @@ func TestOnInterfacePublicAddressAndConfigProbe(t *testing.T) {
 	if err := enqueue(ctx, m.DB, r, "two", "firing", now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if j, err := m.claim(ctx, now.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
+	if j, err := m.claimAt(ctx, now.Add(channelProbeInterval-time.Second)); err != nil || j.key != "" {
 		t.Fatalf("probe gate failed: %+v %v", j, err)
 	}
 	for range 2 {
 		at := now.Add(channelProbeInterval)
-		j, err := m.claim(ctx, at)
+		j, err := m.claimAt(ctx, at)
 		if err != nil || j.key == "" {
 			t.Fatal("probe/backlog", err)
 		}
@@ -444,7 +444,7 @@ func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
 	add("outage")
 	at := now
 	for at.Sub(now) < 10*time.Minute {
-		j, err := m.claim(ctx, at)
+		j, err := m.claimAt(ctx, at)
 		if err != nil || j.key == "" {
 			t.Fatalf("outage claim %v %v", at.Sub(now), err)
 		}
@@ -453,7 +453,7 @@ func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
 		}
 		at = at.Add(retryAfter(j.attempts + 1))
 	}
-	j, err := m.claim(ctx, at)
+	j, err := m.claimAt(ctx, at)
 	if err != nil || j.attempts < 5 {
 		t.Fatalf("retry was stopped early: %+v %v", j, err)
 	}
@@ -468,7 +468,7 @@ func TestTenMinuteOutageThenRetryAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE status='pending'`, 23)
-	j, err = m.claim(ctx, expiredAt)
+	j, err = m.claimAt(ctx, expiredAt)
 	if err != nil || j.payload.Kind != "digest" || len(j.payload.Targets) != 23 || !strings.Contains(j.payload.Message, "总计 23 条") || !strings.Contains(j.payload.Message, "省略 3 条") {
 		t.Fatalf("invalid expiry digest: %+v %v", j.payload, err)
 	}
@@ -502,7 +502,7 @@ func TestTemporarySMTPRecipientIsRetriedWithoutRedelivery(t *testing.T) {
 	if err := enqueue(ctx, m.DB, r, "grey", "firing", now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	j, err := m.claim(ctx, now)
+	j, err := m.claimAt(ctx, now)
 	if err != nil || j.key == "" {
 		t.Fatal("claim", err)
 	}
@@ -518,7 +518,7 @@ func TestTemporarySMTPRecipientIsRetriedWithoutRedelivery(t *testing.T) {
 	m = New(m.Deps)
 	m.sender = sender
 	at := now.Add(5 * time.Second)
-	j, err = m.claim(ctx, at)
+	j, err = m.claimAt(ctx, at)
 	if err != nil || len(j.payload.recipients) != 1 {
 		t.Fatal("resume SMTP subset", err)
 	}
@@ -558,7 +558,7 @@ func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *test
 	defer mock.Close()
 	m.sender.telegramBase = mock.URL
 	for i := range 2 {
-		j, err := m.claim(ctx, now)
+		j, err := m.claimAt(ctx, now)
 		if err != nil || j.key == "" {
 			t.Fatal("pending message blocked", err)
 		}
@@ -579,4 +579,8 @@ func TestMessageRejectionDoesNotDegradeChannelAndConfigChangeClearsPause(t *test
 	exec(t, m, `UPDATE alert_channels SET pause_until=?,pause_started_at=?,probe_until=?,probe_started_at=?,config_blocked=1,last_error='paused' WHERE id=?`, now.Add(time.Hour).UnixMilli(), now.UnixMilli(), now.Add(time.Minute).UnixMilli(), now.UnixMilli(), c)
 	call(t, m.updateChannel, c, `{"telegram":{"bot_token":"replacement"}}`, 200)
 	count(t, m, `SELECT count(*) FROM alert_channels WHERE pause_until IS NULL AND probe_until IS NULL AND config_blocked=0 AND last_error=''`, 1)
+}
+
+func (m *Module) claimAt(ctx context.Context, at time.Time) (job, error) {
+	return m.claimWithClock(ctx, func() time.Time { return at })
 }

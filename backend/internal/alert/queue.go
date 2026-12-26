@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ const (
 	maxBatch             = 20
 	maxDigest            = 200
 	channelProbeInterval = 15 * time.Minute
+	deliveryRefusalLimit = 2
 )
 
 func enqueue(ctx context.Context, q store.Querier, ruleID, eventID, kind string, at int64) error {
@@ -37,7 +39,15 @@ func enqueue(ctx context.Context, q store.Querier, ruleID, eventID, kind string,
 		_, err := q.ExecContext(ctx, `INSERT INTO alert_deliveries(id,event_id,channel_id,channel_name,kind,status,next_attempt_at,created_at) SELECT 'dlv_'||lower(hex(randomblob(16))),?,c.id,c.name,'firing','pending',?,? FROM alert_rule_channels rc JOIN alert_channels c ON c.id=rc.channel_id WHERE rc.rule_id=? AND c.enabled=1 ON CONFLICT DO NOTHING`, eventID, due, at, ruleID)
 		return err
 	}
-	_, err := q.ExecContext(ctx, `INSERT INTO alert_deliveries(id,event_id,channel_id,channel_name,kind,status,next_attempt_at,created_at) SELECT 'dlv_'||lower(hex(randomblob(16))),?,c.id,c.name,'resolved','pending',?,? FROM alert_deliveries d JOIN alert_channels c ON c.id=d.channel_id JOIN alert_events e ON e.id=d.event_id WHERE d.event_id=? AND d.kind='firing' AND c.enabled=1 AND (d.status='sent' OR (d.status='pending' AND d.lease_until>? AND d.lease_until<=?)) ON CONFLICT DO NOTHING`, eventID, due+batchWindow.Milliseconds(), at, eventID, at, at+deliveryLease.Milliseconds())
+	// Keep a recovery placeholder even before SMTP finishes. A normal firing
+	// result can assign its exact accepted recipients; a later combined
+	// firing may cancel only a placeholder with no confirmed receipts.
+	_, err := q.ExecContext(ctx, `INSERT INTO alert_deliveries(id,event_id,channel_id,channel_name,kind,status,next_attempt_at,created_at,smtp_remaining,smtp_revision)
+ SELECT 'dlv_'||lower(hex(randomblob(16))),?,c.id,c.name,'resolved','pending',?,?,
+ CASE WHEN d.smtp_revision=c.config_revision THEN d.smtp_delivered END,
+ CASE WHEN d.smtp_delivered IS NOT NULL AND d.smtp_revision=c.config_revision THEN d.smtp_revision END
+ FROM alert_deliveries d JOIN alert_channels c ON c.id=d.channel_id WHERE d.event_id=? AND d.kind='firing' AND c.enabled=1
+ AND (d.status IN ('sent','pending') OR (d.smtp_delivered IS NOT NULL AND d.smtp_revision=c.config_revision)) ON CONFLICT DO NOTHING`, eventID, due+batchWindow.Milliseconds(), at, eventID)
 	return err
 }
 func cancelUnsent(ctx context.Context, q store.Querier, key, reason string) error {
@@ -55,7 +65,9 @@ type deliveryRow struct {
 	combined              bool
 	targetName            string
 	firedAt               int64
-	remaining             sql.NullString
+	remaining, delivered  sql.NullString
+	refusalBaseline       sql.NullInt64
+	refusals              int
 	smtpRevision          sql.NullInt64
 	configRevision        int64
 }
@@ -73,9 +85,9 @@ const dueFilter = `d.status='pending' AND (d.next_attempt_at<=:now OR d.next_att
  AND (c.pause_until IS NULL OR c.pause_until<=:now OR c.pause_until>:maxpause OR c.pause_started_at>:now)
  AND (c.probe_until IS NULL OR c.probe_until<=:now OR c.probe_until>:maxretry OR c.probe_started_at>:now)
  AND NOT EXISTS(SELECT 1 FROM alert_deliveries b WHERE b.channel_id=d.channel_id AND b.status='pending' AND b.lease_until>:now AND b.lease_until<=:maxlease)
- AND (d.kind='firing' OR NOT EXISTS(SELECT 1 FROM alert_deliveries f WHERE f.event_id=d.event_id AND f.channel_id=d.channel_id AND f.kind='firing' AND f.status='pending'))`
+ AND (d.kind='firing' OR d.smtp_remaining IS NOT NULL OR NOT EXISTS(SELECT 1 FROM alert_deliveries f WHERE f.event_id=d.event_id AND f.channel_id=d.channel_id AND f.kind='firing' AND f.status='pending'))`
 const dueJoin = ` FROM alert_deliveries d JOIN alert_channels c ON d.channel_id=c.id JOIN alert_events e ON e.id=d.event_id WHERE `
-const dueCols = `d.id,d.event_id,d.channel_id,d.batch_id,d.kind,d.attempts,d.created_at,e.rule_type,e.target_type,e.target_id,e.message,e.rule_name,e.fired_at,e.resolved_at,c.updated_at,e.target_name,d.is_digest,d.smtp_remaining,d.smtp_revision,c.config_revision,
+const dueCols = `d.id,d.event_id,d.channel_id,d.batch_id,d.kind,d.attempts,d.created_at,e.rule_type,e.target_type,e.target_id,e.message,e.rule_name,e.fired_at,e.resolved_at,c.updated_at,e.target_name,d.is_digest,d.smtp_remaining,d.smtp_revision,c.config_revision,d.smtp_delivered,d.refusal_success_count,d.refusal_count,
  (SELECT f.status FROM alert_deliveries f WHERE f.event_id=d.event_id AND f.channel_id=d.channel_id AND f.kind='firing')`
 
 func readDue(scan func(...any) error) (deliveryRow, int64, error) {
@@ -84,7 +96,7 @@ func readDue(scan func(...any) error) (deliveryRow, int64, error) {
 	var resolved sql.NullInt64
 	var firing sql.NullString
 	var name string
-	err := scan(&d.key, &d.eventID, &d.channel, &d.batch, &d.payload.Kind, &d.attempts, &d.created, &d.payload.RuleType, &d.payload.TargetType, &d.payload.TargetID, &d.payload.Message, &name, &fired, &resolved, &updated, &d.targetName, &d.digest, &d.remaining, &d.smtpRevision, &d.configRevision, &firing)
+	err := scan(&d.key, &d.eventID, &d.channel, &d.batch, &d.payload.Kind, &d.attempts, &d.created, &d.payload.RuleType, &d.payload.TargetType, &d.payload.TargetID, &d.payload.Message, &name, &fired, &resolved, &updated, &d.targetName, &d.digest, &d.remaining, &d.smtpRevision, &d.configRevision, &d.delivered, &d.refusalBaseline, &d.refusals, &firing)
 	if err != nil {
 		return d, 0, err
 	}
@@ -96,9 +108,9 @@ func readDue(scan func(...any) error) (deliveryRow, int64, error) {
 		d.payload.Message += "\n恢复时间：" + store.FromMillis(resolved.Int64).Format(time.RFC3339)
 	}
 	if d.payload.Kind == "resolved" {
-		if d.payload.TargetType == "orphan_instance" && firing.String == "sent" {
+		if d.payload.TargetType == "orphan_instance" && (firing.String == "sent" || d.remaining.Valid) {
 			d.payload.Message = "未记录实例已移除或不再上报：" + d.payload.Message
-		} else if firing.String == "sent" {
+		} else if firing.String == "sent" || d.remaining.Valid {
 			d.payload.Message = "已恢复：" + d.payload.Message
 		} else {
 			d.payload.Message = "此前发生且未送达的告警现已恢复：" + d.payload.Message
@@ -115,18 +127,26 @@ func readDue(scan func(...any) error) (deliveryRow, int64, error) {
 	}
 	return d, updated, nil
 }
-func (m *Module) claim(ctx context.Context, now time.Time) (job, error) {
+func (m *Module) claim(ctx context.Context) (job, error) { return m.claimWithClock(ctx, time.Now) }
+
+func deliveryClockArgs(at int64) []any {
+	return []any{sql.Named("now", at), sql.Named("maxlease", at+deliveryLease.Milliseconds()), sql.Named("maxpause", at+deliveryHorizon.Milliseconds()), sql.Named("maxretry", at+channelProbeInterval.Milliseconds()), sql.Named("expired", at-deliveryHorizon.Milliseconds())}
+}
+func (m *Module) claimWithClock(ctx context.Context, clock func() time.Time) (job, error) {
 	var j job
-	at := store.Millis(now)
-	args := []any{sql.Named("now", at), sql.Named("maxlease", at+deliveryLease.Milliseconds()), sql.Named("maxpause", at+deliveryHorizon.Milliseconds()), sql.Named("maxretry", at+(15*time.Minute).Milliseconds()), sql.Named("expired", at-deliveryHorizon.Milliseconds())}
+	optimistic := deliveryClockArgs(store.Millis(clock()))
 	// Empty workers don't take the reserved writer lock; the transaction below
 	// rechecks eligibility before acquiring any lease.
 	var ready bool
-	if err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+dueJoin+dueFilter+`)`, args...).Scan(&ready); err != nil || !ready {
+	if err := m.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+dueJoin+dueFilter+`)`, optimistic...).Scan(&ready); err != nil || !ready {
 		return j, err
 	}
 	err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		d, updated, err := readDue(tx.QueryRowContext(ctx, `SELECT `+dueCols+dueJoin+dueFilter+` ORDER BY (c.last_error='') DESC,(d.created_at<=:expired) DESC,(d.attempts=0) DESC,d.next_attempt_at,d.created_at,d.id LIMIT 1`, args...).Scan)
+		// Sample under the writer lock. A newer claim or pause can commit
+		// between the read-only hint and acquisition of this transaction.
+		at := store.Millis(clock())
+		args := deliveryClockArgs(at)
+		d, updated, err := readDue(tx.QueryRowContext(ctx, `SELECT `+dueCols+dueJoin+dueFilter+` ORDER BY c.config_blocked, d.attempts,d.next_attempt_at,d.created_at,d.id LIMIT 1`, args...).Scan)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -281,7 +301,7 @@ func retryAfter(attempt int) time.Duration {
 	return min(15*time.Minute, time.Duration(1<<min(10, max(0, attempt-1)))*5*time.Second)
 }
 
-func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key string, version int64, result *deliveryError, now time.Time) error {
+func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key string, version int64, result *deliveryError, now time.Time, manual bool) error {
 	if result != nil && (result.class == deliveryCanceled || result.class == deliveryBlocked) {
 		return nil
 	}
@@ -294,16 +314,16 @@ func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key str
 			text = result.message
 			errorAt = at
 		}
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,config_blocked=0,probe_until=NULL,probe_started_at=NULL WHERE id=? AND updated_at=?`, text, errorAt, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=CASE WHEN error_sticky=1 AND NOT ? THEN last_error ELSE ? END,last_error_at=CASE WHEN error_sticky=1 AND NOT ? THEN last_error_at ELSE ? END,error_sticky=CASE WHEN ? THEN 0 ELSE error_sticky END,success_count=success_count+?,config_blocked=0,probe_until=NULL,probe_started_at=NULL WHERE id=? AND updated_at=?`, manual, text, manual, errorAt, manual, !manual, key, version)
 		return err
 	}
 	if result.class == deliveryRate {
 		pause := store.Millis(now.Add(result.delay))
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,pause_until=max(CASE WHEN pause_started_at>? THEN 0 ELSE COALESCE(pause_until,0) END,?),pause_started_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, at, pause, at, probe, at, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=0,pause_until=max(CASE WHEN pause_started_at>? THEN 0 ELSE COALESCE(pause_until,0) END,?),pause_started_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, at, pause, at, probe, at, key, version)
 		return err
 	}
 	if result.class == deliveryConfig {
-		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,config_blocked=1,probe_until=?,probe_started_at=? WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
+		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=0,config_blocked=1,probe_until=?,probe_started_at=? WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
 		return err
 	}
 	// A message-specific rejection never affects a healthy channel. If already
@@ -312,7 +332,7 @@ func (m *Module) saveChannelResult(ctx context.Context, q store.Querier, key str
 		_, err := q.ExecContext(ctx, `UPDATE alert_channels SET probe_until=?,probe_started_at=? WHERE id=? AND updated_at=? AND config_blocked=1`, probe, at, key, version)
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
+	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=0,probe_until=CASE WHEN config_blocked=1 THEN ? ELSE probe_until END,probe_started_at=CASE WHEN config_blocked=1 THEN ? ELSE probe_started_at END WHERE id=? AND updated_at=?`, result.message, at, probe, at, key, version)
 	return err
 }
 func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliveryError) error {
@@ -321,7 +341,11 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 	}
 	at := store.Millis(now)
 	return m.DB.Tx(ctx, func(tx *sql.Tx) error {
-		fenced := false
+		fenced, probeFailure, rejected := false, false, false
+		var successes int64
+		if err := tx.QueryRowContext(ctx, `SELECT success_count FROM alert_channels WHERE id=?`, j.channel).Scan(&successes); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		for _, r := range j.rows {
 			status, reason := "sent", ""
 			attempt := r.attempts + 1
@@ -357,7 +381,30 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 
 				}
 			}
-			var remaining, revision any = r.remaining, r.smtpRevision
+			baseline, refusals := r.refusalBaseline, r.refusals
+			if baseline.Valid && result != nil && result.class == deliveryPartialRetry {
+				// This outgoing message's own subset success is not evidence
+				// that another notification got through.
+				baseline.Int64++
+			}
+			rejectedThis := false
+			if result != nil && result.class == deliveryConfig {
+				if !baseline.Valid {
+					baseline = sql.NullInt64{Int64: successes, Valid: true}
+				}
+				refusals++
+				// Evidence of successful delivery in between distinguishes a
+				// poisoned payload from a consistently broken channel.
+				rejectedThis = refusals >= deliveryRefusalLimit && successes > baseline.Int64
+				if rejectedThis {
+					status, next = "failed", nil
+					reason = "同一渠道可送达其他通知，此通知多次被拒：" + result.message
+				}
+			}
+			var remaining, delivered, revision any = r.remaining, r.delivered, r.smtpRevision
+			if r.smtpRevision.Valid && r.smtpRevision.Int64 != r.configRevision {
+				remaining, delivered, revision = nil, nil, nil
+			}
 			if result != nil && len(result.remaining) > 0 {
 				raw, err := json.Marshal(result.remaining)
 				if err != nil {
@@ -365,7 +412,36 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 				}
 				remaining, revision = string(raw), r.configRevision
 			}
-			res, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET status=?,attempts=?,next_attempt_at=?,sent_at=?,last_error=?,lease_until=NULL,lease_id=NULL,smtp_remaining=?,smtp_revision=? WHERE id=? AND status='pending' AND lease_id=?`, status, attempt, next, sent, reason, remaining, revision, r.key, j.lease)
+			var plainReceipts any
+			if r.payload.Kind == "firing" && !r.combined {
+				var accepted []int
+				if result != nil {
+					accepted = result.accepted
+				} else if r.remaining.Valid && r.smtpRevision.Valid && r.smtpRevision.Int64 == r.configRevision {
+					if err := json.Unmarshal([]byte(r.remaining.String), &accepted); err != nil {
+						return err
+					}
+				}
+				if len(accepted) > 0 {
+					if previous, ok := delivered.(sql.NullString); ok && previous.Valid {
+						var older []int
+						if err := json.Unmarshal([]byte(previous.String), &older); err != nil {
+							return err
+						}
+						accepted = append(append([]int(nil), accepted...), older...)
+					}
+					accepted = slices.Clone(accepted)
+					slices.Sort(accepted)
+					accepted = slices.Compact(accepted)
+					raw, err := json.Marshal(accepted)
+					if err != nil {
+						return err
+					}
+					delivered, revision = string(raw), r.configRevision
+					plainReceipts = delivered
+				}
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET status=?,attempts=?,next_attempt_at=?,sent_at=?,last_error=?,lease_until=NULL,lease_id=NULL,smtp_remaining=?,smtp_delivered=?,smtp_revision=?,refusal_success_count=?,refusal_count=? WHERE id=? AND status='pending' AND lease_id=?`, status, attempt, next, sent, reason, remaining, delivered, revision, baseline, refusals, r.key, j.lease)
 			if err != nil {
 				return err
 			}
@@ -374,15 +450,37 @@ func (m *Module) finish(ctx context.Context, j job, now time.Time, result *deliv
 				return err
 			}
 			fenced = fenced || n > 0
+			if n > 0 && result != nil && result.class == deliveryConfig {
+				rejected = rejected || rejectedThis
+				probeFailure = probeFailure || !rejectedThis
+			}
+			if n > 0 && plainReceipts != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET smtp_remaining=?,smtp_revision=? WHERE event_id=? AND channel_id=? AND kind='resolved' AND status='pending' AND lease_id IS NULL`, plainReceipts, r.configRevision, r.eventID, j.channel); err != nil {
+					return err
+				}
+			}
 			if n > 0 && r.combined && status == "sent" {
-				if _, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET status='failed',next_attempt_at=NULL,last_error='恢复已包含在延迟送达的告警中' WHERE event_id=? AND channel_id=? AND kind='resolved' AND status='pending'`, r.eventID, j.channel); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE alert_deliveries SET status='failed',next_attempt_at=NULL,last_error='恢复已包含在延迟送达的告警中' WHERE event_id=? AND channel_id=? AND kind='resolved' AND status='pending' AND smtp_remaining IS NULL`, r.eventID, j.channel); err != nil {
 					return err
 				}
 			}
 
 		}
 		if fenced {
-			return m.saveChannelResult(ctx, tx, j.channel, j.updated, result, now)
+			if rejected {
+				if probeFailure {
+					if err := m.saveChannelResult(ctx, tx, j.channel, j.updated, result, now, false); err != nil {
+						return err
+					}
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=1,
+                    config_blocked=CASE WHEN ? THEN config_blocked ELSE 0 END,
+                    probe_until=CASE WHEN ? THEN probe_until ELSE NULL END,
+                    probe_started_at=CASE WHEN ? THEN probe_started_at ELSE NULL END WHERE id=? AND updated_at=?`,
+					"同一渠道可送达其他通知，此通知多次被拒："+result.message, at, probeFailure, probeFailure, probeFailure, j.channel, j.updated)
+				return err
+			}
+			return m.saveChannelResult(ctx, tx, j.channel, j.updated, result, now, false)
 		}
 		return nil
 	})
@@ -401,13 +499,17 @@ func (m *Module) deliver(ctx context.Context, j job) *deliveryError {
 	if !c.Enabled {
 		return failure(deliveryBlocked, "通知渠道已停用")
 	}
+	r := j.rows[0]
+	if r.payload.Kind == "resolved" && r.remaining.Valid && r.smtpRevision.Valid && r.smtpRevision.Int64 != c.ConfigRevision {
+		return failure(deliveryBlocked, "渠道收件人配置已变更，旧收件人的恢复通知无法发送")
+	}
 	return m.sender.send(ctx, c, j.payload)
 }
 func (m *Module) sendLoop(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
-		j, err := m.claim(ctx, time.Now())
+		j, err := m.claim(ctx)
 		if err != nil && ctx.Err() == nil {
 			m.warn("无法领取告警发送任务", "")
 		}

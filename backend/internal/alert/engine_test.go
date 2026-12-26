@@ -117,7 +117,7 @@ func TestDebounceRecoveryRestart(t *testing.T) {
 	evaluate(17, false)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE status='firing'`, 1)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='firing'`, 1)
-	j, err := m.claim(t.Context(), base.Add(21*time.Second))
+	j, err := m.claimAt(t.Context(), base.Add(21*time.Second))
 	if err != nil || j.key == "" {
 		t.Fatal("claim firing", err)
 	}
@@ -365,7 +365,7 @@ func TestRollbackRetentionAndRestore(t *testing.T) {
 	}
 	count(t, m, `SELECT count(*) FROM alert_events WHERE id='old'`, 0)
 	count(t, m, `SELECT count(*) FROM alert_events WHERE id='pending'`, 1)
-	j, err := m.claim(t.Context(), now)
+	j, err := m.claimAt(t.Context(), now)
 	if err != nil || j.key != "waiting" {
 		t.Fatalf("rollback stopped send queue: %s %v", j.key, err)
 	}
@@ -397,7 +397,7 @@ func TestRecoveryDisabledStillDeliversOriginalAfterRatePause(t *testing.T) {
 	if err := m.reconcile(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	j, err := m.claim(ctx, now.Add(batchWindow))
+	j, err := m.claimAt(ctx, now.Add(batchWindow))
 	if err != nil || j.key == "" {
 		t.Fatal("claim", err)
 	}
@@ -411,7 +411,7 @@ func TestRecoveryDisabledStillDeliversOriginalAfterRatePause(t *testing.T) {
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='resolved'`, 0)
 	count(t, m, `SELECT count(*) FROM alert_deliveries WHERE kind='firing' AND status='pending'`, 1)
 	at := now.Add(batchWindow + time.Minute)
-	j, err = m.claim(ctx, at)
+	j, err = m.claimAt(ctx, at)
 	if err != nil || j.payload.Kind != "firing" || !strings.Contains(j.payload.Message, "现已恢复") || !strings.Contains(j.payload.Message, now.UTC().Format(time.RFC3339)) {
 		t.Fatalf("missing original alert or its timeline: %+v %v", j.payload, err)
 	}

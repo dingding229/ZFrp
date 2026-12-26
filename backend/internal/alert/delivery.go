@@ -46,6 +46,7 @@ type deliveryError struct {
 	message   string
 	delay     time.Duration
 	remaining []int
+	accepted  []int
 }
 
 func (e *deliveryError) Error() string { return e.message }
@@ -382,6 +383,7 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 		}
 	}
 	accepted := make([]string, 0, len(indexes))
+	acceptedIndexes := make([]int, 0, len(indexes))
 	temporary := []int{}
 	rejected := 0
 	for _, i := range indexes {
@@ -398,6 +400,7 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 			continue
 		}
 		accepted = append(accepted, to)
+		acceptedIndexes = append(acceptedIndexes, i)
 	}
 	if len(accepted) == 0 {
 		if len(temporary) > 0 {
@@ -421,10 +424,10 @@ func (s deliverySender) sendMail(ctx context.Context, c emailConfig, n notificat
 		return smtpMessageFailure(err, "SMTP 未接受此邮件，请检查服务器策略和网络")
 	}
 	if len(temporary) > 0 {
-		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(temporary)), remaining: temporary}
+		return &deliveryError{class: deliveryPartialRetry, message: fmt.Sprintf("SMTP 已投递给部分收件人，%d 位收件人稍后单独重试", len(temporary)), remaining: temporary, accepted: acceptedIndexes}
 	}
 	if rejected > 0 {
-		return failure(deliveryPartial, fmt.Sprintf("SMTP 已投递，但拒绝了 %d 位收件人；请检查地址及权限", rejected))
+		return &deliveryError{class: deliveryPartial, message: fmt.Sprintf("SMTP 已投递，但拒绝了 %d 位收件人；请检查地址及权限", rejected), accepted: acceptedIndexes}
 	}
 	return nil
 }

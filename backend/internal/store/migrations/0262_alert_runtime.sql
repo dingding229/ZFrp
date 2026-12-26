@@ -7,15 +7,6 @@ CREATE TABLE alert_conditions (
     PRIMARY KEY (rule_id, target_type, target_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE alert_signals (
-    rule_type TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    bad INTEGER NOT NULL CHECK (bad IN (0, 1)),
-    changed_at INTEGER NOT NULL,
-    observed_at INTEGER NOT NULL,
-    PRIMARY KEY (rule_type, target_id)
-) STRICT, WITHOUT ROWID;
-
 -- One row per millisecond, not one row per failed request.
 CREATE TABLE alert_login_buckets (
     at_ms INTEGER PRIMARY KEY,

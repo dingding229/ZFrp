@@ -325,6 +325,12 @@ func (m *Module) updateChannel(w http.ResponseWriter, r *http.Request) error {
 			c.Blocked = false
 			c.ConfigRevision++
 			c.PauseUntil, c.PauseStarted = sql.NullInt64{}, sql.NullInt64{}
+			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_deliveries SET refusal_success_count=NULL,refusal_count=0 WHERE channel_id=? AND status='pending'`, c.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(r.Context(), `UPDATE alert_channels SET error_sticky=0 WHERE id=?`, c.ID); err != nil {
+				return err
+			}
 		}
 		if err := m.saveChannel(r.Context(), tx, c, false); err != nil {
 			return err
@@ -404,7 +410,7 @@ func (m *Module) testChannel(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(502, "delivery_failed", "此通知渠道仍处于限流暂停期间")
 	}
 	result := m.sender.send(r.Context(), c, notification{ID: id.New(id.Delivery), Kind: "test", Message: "ZFrp 通知渠道测试"})
-	if err := m.saveChannelResult(r.Context(), m.DB, c.ID, c.UpdatedAt, result, time.Now()); err != nil {
+	if err := m.saveChannelResult(r.Context(), m.DB, c.ID, c.UpdatedAt, result, time.Now(), true); err != nil {
 		return err
 	}
 	if result != nil && result.class != deliveryPartial && result.class != deliveryPartialRetry {

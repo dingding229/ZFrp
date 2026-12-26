@@ -2,6 +2,8 @@ package alert
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/dingding229/ZFrp/backend/internal/store"
@@ -32,8 +34,57 @@ func (m *Module) prune(ctx context.Context, now time.Time) error {
 			return err
 		}
 		n, err := res.RowsAffected()
-		if err != nil || n < 200 {
+		if err != nil {
 			return err
+		}
+		if n < 200 {
+			break
+		}
+	}
+	return m.expirePending(ctx, at, cutoff)
+}
+
+func (m *Module) expirePending(ctx context.Context, at, cutoff int64) error {
+	const reason = "待发通知已超过事件保留期限"
+	for range 20 {
+		n := 0
+		err := m.DB.Tx(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `UPDATE alert_deliveries SET status='failed',last_error=?,next_attempt_at=NULL,lease_id=NULL,lease_until=NULL
+       WHERE id IN (SELECT id FROM alert_deliveries WHERE status='pending' AND created_at<? AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at,id LIMIT 200)
+       RETURNING channel_id`, reason, cutoff, at)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			counts := map[string]int{}
+			for rows.Next() {
+				var key sql.NullString
+				if err := rows.Scan(&key); err != nil {
+					return err
+				}
+				if key.Valid {
+					counts[key.String]++
+				}
+				n++
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			for key, count := range counts {
+				if _, err := tx.ExecContext(ctx, `UPDATE alert_channels SET last_error=?,last_error_at=?,error_sticky=1 WHERE id=?`, fmt.Sprintf("%s，本批次作废 %d 条", reason, count), at, key); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if n < 200 {
+			break
 		}
 	}
 	return nil
@@ -51,6 +102,6 @@ func ResetAfterRestore(ctx context.Context, q store.Querier) error {
 	if _, err := q.ExecContext(ctx, `DELETE FROM alert_login_buckets`); err != nil {
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error='',last_error_at=NULL`)
+	_, err := q.ExecContext(ctx, `UPDATE alert_channels SET pause_until=NULL,pause_started_at=NULL,probe_until=NULL,probe_started_at=NULL,config_blocked=0,last_error='',last_error_at=NULL,error_sticky=0`)
 	return err
 }
