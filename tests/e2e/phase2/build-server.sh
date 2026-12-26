@@ -38,13 +38,19 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
-# Do not overlap a T2 image build with this task's running suites.
+# Do not block T2 suites while queued for a shared build lock. Once both
+# build locks are acquired, claim the suite lock nonblocking; if it is busy,
+# release shared locks before waiting for a chance to rejoin the queue.
 [[ ! -L $root/.zfrp-t2-suite.lock ]] || exit 1
-exec 7>>"$root/.zfrp-t2-suite.lock"
-while ! flock -w 10800 7; do echo 'T2 suite lock wait expired; rejoining queue'; done
-exec 9>>"$root/.build.lock" 8>>/run/lock/zfrp-test/build.lock
-while ! flock -w 10800 9; do echo 'Root build lock wait expired; rejoining queue'; done
-while ! flock -w 10800 8; do echo 'Host build lock wait expired; rejoining queue'; done
+exec 7>>"$root/.zfrp-t2-suite.lock" 9>>"$root/.build.lock" 8>>/run/lock/zfrp-test/build.lock
+while :; do
+  while ! flock -w 10800 9; do echo 'Root build lock wait expired; rejoining queue'; done
+  while ! flock -w 10800 8; do echo 'Host build lock wait expired; rejoining queue'; done
+  if flock -n 7; then break; fi
+  flock -u 8; flock -u 9
+  while ! flock -w 10800 7; do echo 'T2 suite lock wait expired; rejoining queue'; done
+  flock -u 7
+done
 # Outer timeout bounds the entire locked build. Its EXIT trap removes named
 # containers/builder even if Docker continues after its client is terminated.
 export root src commit short artifact builder compiler extractor image
