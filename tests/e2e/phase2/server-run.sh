@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+root=$1
+src=$2
+export E2E_SUITE=${3:-auth}
+cd "$src/tests/e2e/phase1"
+export COMPOSE_PROJECT_NAME="zfrp-t2-$(basename "$src" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | tail -c 16)"
+commit=$4
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || exit 2
+export E2E_IMAGE="zfrp-t2:$commit"
+artifact="$root/zfrp-t2-artifacts-$commit"
+export E2E_SETUP_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+D=(docker compose -f compose.yml)
+child=''
+watchdog=''
+run_bounded() {
+  setsid timeout --signal=TERM --kill-after=10s "$@" &
+  child=$!
+  local rc=0
+  wait "$child" || rc=$?
+  child=''
+  return "$rc"
+}
+interrupted() {
+  trap '' HUP INT TERM
+  if [[ -n $child ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    for _ in {1..10}; do kill -0 "$child" 2>/dev/null || break; sleep 1; done
+    kill -KILL -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    child=''
+  fi
+  exit 130
+}
+trap interrupted HUP INT TERM
+cleanup() {
+  local rc=$? failed=0
+  trap - EXIT HUP INT TERM
+  if [[ -n $watchdog ]]; then kill -TERM -- "-$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true; fi
+  # Enumerate only this invocation's projects and recheck each object's label
+  # immediately before removing by ID. Never invoke a global prune.
+  local project kind id label
+  for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy" "${COMPOSE_PROJECT_NAME}-badhttps"; do
+    for kind in container network volume; do
+      if [[ $kind == container ]]; then
+        ids=$(timeout 10s docker ps -aq --filter "label=com.docker.compose.project=$project") || { failed=1; continue; }
+      else
+        ids=$(timeout 10s docker "$kind" ls -q --filter "label=com.docker.compose.project=$project") || { failed=1; continue; }
+      fi
+      for id in $ids; do
+        if [[ $kind == container ]]; then
+          label=$(timeout 10s docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || { failed=1; continue; }
+        else
+          label=$(timeout 10s docker "$kind" inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || { failed=1; continue; }
+        fi
+        [[ $label == "$project" ]] || { echo "FAIL: refusing unowned $kind $id" >&2; failed=1; continue; }
+        if [[ $kind == container ]]; then
+          paused=$(timeout 10s docker inspect -f '{{.State.Paused}}' "$id") || { failed=1; continue; }
+          if [[ $paused == true ]]; then timeout 20s docker unpause "$id" >/dev/null || failed=1; fi
+          timeout 30s docker rm -f "$id" >/dev/null || failed=1
+        else
+          timeout 30s docker "$kind" rm "$id" >/dev/null || failed=1
+        fi
+      done
+    done
+  done
+  local stable=0 deadline=$((SECONDS + 90)) pass
+  while ((SECONDS < deadline && stable < 5)); do
+    pass=1
+    for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}-proxy" "${COMPOSE_PROJECT_NAME}-badhttps"; do
+      for kind in container network volume; do
+        if [[ $kind == container ]]; then
+          found=$(timeout 5s docker ps -aq --filter "label=com.docker.compose.project=$project") || pass=0
+        else
+          found=$(timeout 5s docker "$kind" ls -q --filter "label=com.docker.compose.project=$project") || pass=0
+        fi
+        [[ -z ${found:-} ]] || pass=0
+      done
+    done
+    if ((pass)); then stable=$((stable + 1)); else stable=0; fi
+    ((stable >= 5)) || sleep 2
+  done
+  if ((stable < 5)); then echo 'FAIL: project resource cleanup not confirmed' >&2; failed=1; fi
+  if ((failed == 0)); then touch "$src/.cleanup-ok"; else rc=1; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+# Serialize all T2 suites without holding either shared build lock.
+[[ ! -L $root/.zfrp-t2-suite.lock ]] || exit 1
+exec 7>>"$root/.zfrp-t2-suite.lock"
+flock -w 10800 7 || { echo 'T2 suite lock timed out' >&2; exit 124; }
+until (( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) >= 2621440 )); do
+  echo 'Waiting for 2.5 GiB available memory...'
+  sleep 30 & child=$!; wait "$child" || true; child=''
+done
+setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
+watchdog=$!
+[[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
+[[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t2.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
+if [[ $E2E_SUITE == web-tests ]]; then
+  run_bounded 300s docker run --rm --network none --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src/web:/source:ro" -w /source \
+    node:24-alpine sh -euc 'find src -type f -name "*.test.mjs" -exec node --test {} +'
+  exit 0
+fi
+if [[ $E2E_SUITE == typecheck ]]; then
+  run_bounded 900s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g -v "$src/web:/source:ro" node:24-alpine sh -euc '
+      mkdir /tmp/web; cp -R /source/. /tmp/web/; cd /tmp/web
+      npx -y pnpm@12.30.1 install --frozen-lockfile
+      npm run type-check
+    '
+  exit 0
+fi
+if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross || $E2E_SUITE == security || $E2E_SUITE == backend-all ]]; then
+  # The test process runs inside one named, label-checked, resource-limited
+  # container; a timeout cannot leave children running on the host.
+  run_bounded 1500s docker run --rm --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --cpus 1.5 --memory 2g --memory-swap 2g \
+    -v "$src:/src:ro" -v "$artifact:/artifacts:ro" -v zfrp-gocache:/cache \
+    -e GOCACHE=/cache/build -e ZFRP_E2E_BINARY=/artifacts/zfrp \
+    -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
+  exit 0
+fi
+if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real ]]; then
+  export E2E_WORK="$src/browser-work"
+  mkdir -m 700 "$E2E_WORK"
+  export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
+  export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0 E2E_STATUS_REAL=0
+  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real ]]; then
+    E2E_FULL=1
+    if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
+    if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
+    if [[ $E2E_SUITE == browser-controls ]]; then E2E_CONTROLS=1; fi
+    if [[ $E2E_SUITE == browser-deletes ]]; then E2E_DELETES=1; fi
+    if [[ $E2E_SUITE == browser-matrix ]]; then E2E_MATRIX=1; fi
+    if [[ $E2E_SUITE == browser-status-real ]]; then E2E_STATUS_REAL=1; fi
+    B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
+  else
+    B=(docker compose -f compose.yml -f browser/compose.yml)
+  fi
+  for E2E_WIDTH in 1440 360; do
+    export E2E_WIDTH
+    rm -f "$E2E_WORK/"*.request "$E2E_WORK/"*.ack "$E2E_WORK/ui-codes.env"
+    run_bounded 90s "${B[@]}" up -d panel
+    if [[ $E2E_FULL == 0 ]]; then
+      run_bounded 900s "${B[@]}" run --rm browser
+    else
+      id=$(run_bounded 120s "${B[@]}" run -d --no-deps browser)
+      deadline=$((SECONDS + 600))
+      until [[ -s $E2E_WORK/ui-codes.env ]]; do
+        if [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") != true || $SECONDS -ge $deadline ]]; then
+          timeout 30s docker logs "$id" || true
+          echo 'Browser did not generate device codes' >&2; exit 1
+        fi
+        sleep 3
+      done
+      [[ $(wc -l < "$E2E_WORK/ui-codes.env") == 2 ]] &&
+        grep -Eq '^E2E_CODE_FRPS1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" &&
+        grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
+      set -a; . "$E2E_WORK/ui-codes.env"; set +a
+      run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
+      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 ]]; then
+        agent=$(timeout 10s "${B[@]}" ps -q frpc1)
+        server=$(timeout 10s "${B[@]}" ps -q frps1)
+        [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
+        network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
+        [[ -n $agent && -n $network && $network != *$'\n'* ]]
+        [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
+        [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+        deadline=$((SECONDS + 900))
+        while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
+          ((SECONDS < deadline)) || { echo 'Browser offline suite timed out' >&2; exit 124; }
+          for name in offline1 online1 offline2 process-check process-check2 status-pause status-resume status-busy-server status-busy-tunnel; do
+            if [[ -f $E2E_WORK/$name.request && ! -f $E2E_WORK/$name.ack ]]; then
+              case "$name" in
+                offline*) run_bounded 30s docker network disconnect "$network" "$agent" ;;
+                online*) run_bounded 30s docker network connect "$network" "$agent" ;;
+                process-check*) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
+                status-pause) run_bounded 20s docker pause "$agent" ;;
+                status-resume) run_bounded 20s docker unpause "$agent" ;;
+                status-busy-*)
+                  if [[ $name == status-busy-server ]]; then port=17001; else port=12008; fi
+                  run_bounded 20s docker exec -d "$server" sh -c "exec nc -lk -p $port >/dev/null 2>&1"
+                  hex=$(printf '%04X' "$port"); sleep 1
+                  timeout 10s docker exec "$server" sh -c "grep -iq ':$hex ' /proc/net/tcp /proc/net/tcp6" ;;
+
+              esac
+              echo ok > "$E2E_WORK/$name.ack"
+            fi
+          done
+          sleep 2
+        done
+      fi
+      result=$(run_bounded 900s docker wait "$id")
+      timeout 30s docker logs "$id" || true
+      [[ $result == 0 ]] || { echo "Browser exited $result" >&2; exit 1; }
+    fi
+    run_bounded 60s "${B[@]}" down --volumes --remove-orphans
+  done
+  exit 0
+fi
+if [[ $E2E_SUITE == agents || $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == api-surface || $E2E_SUITE == combo || $E2E_SUITE == api-success ]]; then
+  export E2E_WORK="$src/agent-work"
+  mkdir -m 700 "$E2E_WORK"
+  A=(docker compose -f agents.compose.yml)
+  if [[ $E2E_SUITE == traffic-real || $E2E_SUITE == secrets || $E2E_SUITE == lifecycle-real || $E2E_SUITE == xtcp || $E2E_SUITE == combo || $E2E_SUITE == api-success ]]; then A+=(-f traffic.compose.yml); fi
+  if [[ $E2E_SUITE == combo ]]; then A+=(-f combo.compose.yml); fi
+  run_bounded 90s "${A[@]}" up -d panel
+  run_bounded 120s "${A[@]}" run --rm probe
+  # Generated exclusively by the probe and restricted to alphanumeric codes.
+  set -a
+  . "$E2E_WORK/codes.env"
+  set +a
+  run_bounded 90s "${A[@]}" up -d frps1 frps2 frpc1 frpc2 frpc3
+  probe() { run_bounded 120s "${A[@]}" run --rm probe python -u /tests/agents.py "$@"; }
+  probe wait
+  if [[ $E2E_SUITE == combo ]]; then
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/combo.py setup
+    id=$(timeout 10s "${A[@]}" ps -q frpc1)
+    [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id") == "$COMPOSE_PROJECT_NAME" ]]
+    before=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $before =~ ^[0-9]+$ ]]
+    sleep 3
+    run_bounded 210s "${A[@]}" run --rm probe python -u /tests/combo.py trigger
+    after=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $after =~ ^[0-9]+$ && $after != "$before" ]] || { echo 'Control did not restart exactly one process' >&2; exit 1; }
+    run_bounded 30s "${A[@]}" stop panel
+    run_bounded 60s "${A[@]}" start panel
+    rm -f "$E2E_WORK/offline"
+    probe wait
+    run_bounded 210s "${A[@]}" run --rm probe python -u /tests/combo.py finish
+    final=$(timeout 10s docker exec "$id" pidof frpc)
+    [[ $final == "$after" ]] || { echo 'Command ran again after replay' >&2; exit 1; }
+    echo 'PASS: single execution and final result across link loss and panel restart'
+    exit 0
+  fi
+  if [[ $E2E_SUITE == lifecycle-real ]]; then
+    run_bounded 600s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py setup
+    for pair in frps1:frps frpc1:frpc; do
+      service=${pair%%:*}; process=${pair##*:}
+      id=$(timeout 10s "${A[@]}" ps -q "$service")
+      [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id") == "$COMPOSE_PROJECT_NAME" ]]
+      before=$(timeout 10s docker exec "$id" pidof "$process")
+      [[ $before =~ ^[0-9]+$ ]] || { echo 'Expected exactly one frp process' >&2; exit 1; }
+      run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py restart "$process"
+      deadline=$((SECONDS + 120))
+      while :; do
+        after=$(timeout 10s docker exec "$id" pidof "$process" 2>/dev/null || true)
+        [[ $after =~ ^[0-9]+$ && $after != "$before" ]] && break
+        (( SECONDS < deadline )) || { echo 'Restart did not replace process' >&2; exit 1; }
+        sleep 2
+      done
+      before=$after
+      run_bounded 15s docker exec "$id" kill -KILL "$before"
+      deadline=$((SECONDS + 120))
+      while :; do
+        after=$(timeout 10s docker exec "$id" pidof "$process" 2>/dev/null || true)
+        [[ $after =~ ^[0-9]+$ && $after != "$before" ]] && break
+        (( SECONDS < deadline )) || { echo 'Killed process did not recover' >&2; exit 1; }
+        sleep 2
+      done
+      echo "PASS: $process restart and killed-process recovery replaced its PID"
+    done
+    id=$(timeout 10s "${A[@]}" ps -q frpc1)
+    network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter 'label=com.docker.compose.network=isolated')
+    [[ -n $id && -n $network && $network != *$'\n'* ]]
+    [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+    run_bounded 30s docker network disconnect "$network" "$id"
+    probe wait frpc1
+    run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py offline
+    run_bounded 30s docker network connect "$network" "$id"
+    probe wait
+    server=$(timeout 10s "${A[@]}" ps -q frps1)
+    [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
+    run_bounded 30s docker network disconnect "$network" "$server"
+    probe wait frps1
+    run_bounded 60s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py server-offline
+    run_bounded 30s docker network connect "$network" "$server"
+    probe wait
+    run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py server-finish
+    run_bounded 180s "${A[@]}" run --rm probe python -u /tests/lifecycle_real.py finish
+    exit 0
+  fi
+  if [[ $E2E_SUITE == api-success ]]; then
+    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/api_success.py
+    exit 0
+  fi
+  if [[ $E2E_SUITE == api-surface ]]; then
+    run_bounded 120s "${A[@]}" run --rm probe python -u /tests/api_surface.py
+    exit 0
+  fi
+  if [[ $E2E_SUITE == xtcp ]]; then
+    run_bounded 60s "${A[@]}" up -d target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/provision_xtcp.py
+    exit 0
+  fi
+  if [[ $E2E_SUITE == secrets ]]; then
+    run_bounded 360s "${A[@]}" run --rm probe python -u /tests/provision_secret.py
+    run_bounded 30s "${A[@]}" logs --no-color panel frps1 frpc1 > "$E2E_WORK/container.log"
+    run_bounded 120s "${A[@]}" run --rm probe python -u /tests/secrets_scan.py
+    exit 0
+  fi
+  if [[ $E2E_SUITE == traffic-real ]]; then
+    run_bounded 60s "${A[@]}" up -d target https-target
+    run_bounded 900s "${A[@]}" run --rm probe python -u /tests/provision_traffic.py
+    exit 0
+  fi
+  # Derive and verify IDs before touching either object.
+  container=$(timeout 10s "${A[@]}" ps -q frpc1)
+  network=$(timeout 10s docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+  [[ -n $container && -n $network && $network != *$'\n'* ]] || { echo 'ambiguous fixture IDs' >&2; exit 1; }
+  [[ $(timeout 10s docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container") == "$COMPOSE_PROJECT_NAME" ]]
+  [[ $(timeout 10s docker network inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
+  run_bounded 30s docker network disconnect "$network" "$container"
+  probe wait frpc1
+  run_bounded 30s docker network connect "$network" "$container"
+  probe wait
+  run_bounded 30s "${A[@]}" stop panel
+  run_bounded 60s "${A[@]}" start panel
+  probe wait
+  run_bounded 30s docker kill --signal KILL "$container"
+  probe wait frpc1
+  run_bounded 30s docker start "$container"
+  probe wait
+  probe rotate frpc1
+  probe wait
+  echo 'PASS: agent enrollment, disconnect/reconnect, panel restart and agent kill/restart; credential rotation verified by the probe'
+  exit 0
+fi
+run_bounded 90s "${D[@]}" up -d panel
+run_bounded 480s "${D[@]}" run --rm probe
+if [[ $E2E_SUITE == auth ]]; then
+# Recreate the volume before the negative run, so setup is repeatable.
+run_bounded 60s "${D[@]}" down --volumes --remove-orphans
+run_bounded 90s "${D[@]}" up -d panel
+negative_log="$src/negative.log"
+if E2E_INVERT=1 run_bounded 180s "${D[@]}" run --rm probe >"$negative_log" 2>&1; then
+  echo 'FAIL: inverted assertion unexpectedly passed' >&2
+  exit 1
+else
+  if ! grep -q INVERTED_SETUP_ASSERTION "$negative_log"; then cat "$negative_log"; rm -f "$negative_log"; echo 'FAIL: negative run failed for another reason' >&2; exit 1; fi
+  rm -f "$negative_log"
+  echo 'PASS: inverted setup assertion failed as expected'
+fi
+
+# Release the base panel before starting the proxy fixtures so their CPU
+# and memory budgets do not overlap.
+run_bounded 60s "${D[@]}" down --volumes --remove-orphans
+run_bounded 180s bash proxy/bad-https.sh
+run_bounded 600s bash proxy/run.sh
+fi
