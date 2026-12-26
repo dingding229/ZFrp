@@ -203,6 +203,7 @@ type synchronization struct {
 	AppliedRevision int64  `json:"applied_revision"`
 	Error           string `json:"error,omitempty"`
 }
+
 // TrafficAmount is the optional daily traffic shown on the tunnel list.
 type TrafficAmount struct {
 	In  int64 `json:"bytes_in"`

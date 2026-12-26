@@ -243,6 +243,7 @@ func (q *Queue) Streams() map[string]Stream {
 	defer q.mu.Unlock()
 	return maps.Clone(q.state.Streams)
 }
+
 // Blocked reports a failed durability barrier. The process cannot safely
 // reuse the queue until it has been reopened from disk.
 func (q *Queue) Blocked() bool {
