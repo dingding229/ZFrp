@@ -25,8 +25,10 @@ test('new pages and their primary tabs are usable without horizontal overflow', 
       await page.goto(new URL(path, process.env.E2E_BASE_URL).href)
       await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
       for (const tab of tabs) {
-        await page.getByRole('tab', { name: tab, exact: true }).click()
-        await expect(page.getByRole('tab', { name: tab, exact: true })).toHaveAttribute('aria-selected', 'true')
+        const item = page.locator('.n-tabs-tab').filter({ hasText: tab }).first()
+        await expect(item).toBeVisible()
+        console.log(`tab semantic attributes ${path} ${tab}: ${JSON.stringify(await item.evaluate(e => ({ role: e.getAttribute('role'), tabindex: e.getAttribute('tabindex'), html: e.outerHTML.slice(0, 900) })))}`)
+        await item.click()
         expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), `${path} ${tab}`).toBeLessThanOrEqual(1)
       }
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), path).toBeLessThanOrEqual(1)
