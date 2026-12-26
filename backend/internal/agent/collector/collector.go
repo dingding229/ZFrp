@@ -16,6 +16,17 @@ import (
 
 const DefaultInterval = 30 * time.Second
 
+// Empty in production. The remote test runner sets it only when linking the
+// dedicated E2E executable; this is not a runtime setting.
+var e2eSampleInterval string
+
+func configuredInterval(value string) time.Duration {
+	if v, err := time.ParseDuration(value); err == nil && v > 0 {
+		return v
+	}
+	return DefaultInterval
+}
+
 // Target is an endpoint for one running frps process. Epoch must uniquely
 // identify the process lifetime (not the configuration revision or wall time).
 // Location must be the timezone inherited by that process; nil means time.Local.
@@ -44,7 +55,7 @@ type Collector struct {
 func (c *Collector) Run(ctx context.Context) error {
 	interval := c.Interval
 	if interval <= 0 {
-		interval = DefaultInterval
+		interval = configuredInterval(e2eSampleInterval)
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
