@@ -5,7 +5,7 @@
 | 范围 | 状态 | 实际证据和剩余 |
 |---|---|---|
 | 原始完整 check | 未验证 | `ceff320` 的 OpenAPI 验证成功，但原始 check 在锁内同时跑测试且容器限额合计 2 核/3 GiB，不符合本任务；已中止，Go 格式、模块一致性、vet、build 随后单独完成。后端全量预编译测试和前端单测分别锁外运行；旧版测试入口运行中被编辑导致收尾报 shell 语法错误，需重新确认退出及清理。`422fcb3` 待回归。 |
-| 阶段一从零登录、设备、隧道与真实流量 | 通过（旧基线） | `browser-full` 在 `ceff320` 的 1440、360 两种尺寸通过，退出码 0；新基线待回归。 |
+| 阶段一从零登录、设备、隧道与真实流量 | 通过 | `browser-full` 在 `ceff320` 的 1440、360 两种尺寸通过；`browser-import` 在 `422fcb3` 从零执行同一流程及真实流量，1440px 通过，退出码 0。 |
 | O3 翻页、轮转、泄密、吞吐与会话失效 | 通过（旧基线，模块及真实程序） | `backend-all` 中 `TestE2EStage3Logs`、`TestPositionOracleRandomAppendRotationRestartAndPagedFilters`、`TestCredentialIntervalsHistoryLiveAndSearch`、`TestPanelHeapUnderSustainedIngress`、`TestS1SessionLifecycle` 均输出 PASS；高吞吐为模块模拟 2400 行/秒而非真实 frp 压测。新基线待回归。 |
 | O4 升级校验、失败回滚、中断、批量 | 部分通过（旧基线） | `TestE2EO4Upgrade` 与 `TestE2EO4PanelUpgrade`、`TestUpgradeRecoversAfterSIGKILL` 等实测 PASS；协调者告知当前 main 上 `TestE2EO4Upgrade` 已知失败，正由 Sol 排查，本任务不排查，待修复回归。 |
 | S3 流量与跨日 | 通过（旧基线，真实程序及模块） | `TestE2ES3Traffic` 实际 TCP/HTTP 字节比对、跨日、断线补报、面板重启及 agent 强杀输出 PASS；累计与乱序等另由 stats 模块测试覆盖。新基线待回归。 |
