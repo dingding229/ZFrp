@@ -404,6 +404,11 @@ check_backend() {
     cat "$e2e_dir/tests.log"
     count=$(grep -cE "^--- (PASS|FAIL): TestE2E" "$e2e_dir/tests.log" || true)
     echo "实际运行的 Go 二进制联调用例：$count"
+    skipped=$(sed -nE "s/^[[:blank:]]*--- SKIP: (TestE2E[^[:space:]]*).*/\1/p" "$e2e_dir/tests.log")
+    if [ -n "$skipped" ]; then
+      printf "%s\n%s\n" "失败：以下 Go 二进制联调用例被跳过：" "$skipped"
+      exit 1
+    fi
     test "$rc" -eq 0 && test "$count" -gt 0'
 }
 
