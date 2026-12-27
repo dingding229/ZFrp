@@ -2215,7 +2215,7 @@ components:
         enrollment: {$ref: '#/components/schemas/Enrollment'}
         code: {type: string}
         install_command: {type: string, description: '单文件安装命令，不含注册码，运行时提示输入。面板地址为 http:// 且未允许明文时，只是一行以 # 开头的说明'}
-        compose: {type: string, description: Docker Compose 示例，注册码从环境变量 ZFRP_ENROLL_CODE 读取}
+        compose: {type: string, description: 可直接保存的 Docker Compose 示例，含面板地址和一次性注册码；请私密保存，接入后移除注册码}
     AgentEnrollRequest:
       type: object
       required: [code, secret_sha256, hostname, os, arch, agent_version]

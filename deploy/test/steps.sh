@@ -320,8 +320,8 @@ remove_builder() {
 # ---------- 面板 ----------
 
 compose() {
-  ZFRP_IMAGE=$image ZFRP_BIND=127.0.0.1:$(cat "$dir/port") ZFRP_TEST_OWNER=$ident \
-    docker compose -p "$prefix" -f "$dir/panel/compose.yaml" -f "$dir/panel/compose.test.yaml" "$@"
+  ZFRP_TEST_IMAGE=$image ZFRP_TEST_PORT=$(cat "$dir/port") ZFRP_TEST_OWNER=$ident \
+    docker compose -p "$prefix" -f "$dir/panel/docker-compose.yml" -f "$dir/panel/compose.test.yaml" "$@"
 }
 
 assign_port() { # 保留已分配的；否则选一个没有被监听、也没有分给其他任务的
@@ -828,7 +828,7 @@ main() {
       assign_port
       remove_tree panel # 与源码分开存放，之后的同步不影响运行中的面板
       mkdir "$dir/panel"
-      cp "$src/deploy/compose.yaml" "$src/deploy/test/compose.test.yaml" "$dir/panel/"
+      cp "$src/deploy/docker-compose.yml" "$src/deploy/test/compose.test.yaml" "$dir/panel/"
       compose up -d --no-build
       wait_healthy
       echo "面板地址（仅服务器本机）：$(docker port "$(panel_id)" 8080/tcp)"

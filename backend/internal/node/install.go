@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -75,17 +76,26 @@ func yamlQuote(s string) string {
 	return strings.ReplaceAll(string(b), "$", "$$")
 }
 
-func composeExample(panel string, allowInsecure bool) string {
+var stableComposeVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+func composeImage(v string) string {
+	if stableComposeVersion.MatchString(v) {
+		return "dingding229/zfrp:" + v
+	}
+	return "zfrp:local"
+}
+
+func composeExample(panel, code string, allowInsecure bool) string {
 	insecure := ""
 	if isPlain(panel) && allowInsecure {
 		insecure = "\n      ZFRP_ALLOW_INSECURE: \"true\""
 	}
-	return `# 首次启动前，在同目录的 .env 中写入 ZFRP_ENROLL_CODE=<注册码>；接入成功后即可删除该行。
-# 注册码会留在容器配置中，但只能使用一次、短时有效，接入后即失效。需要更严格时，改用安装脚本的 --code-file。
+	return `# 保存为 docker-compose.agent.yml，并设为 600，不要提交包含注册码的文件。
+# 接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，以移除容器配置中的一次性注册码。
 name: zfrp-agent
 services:
   agent:
-    image: ${ZFRP_IMAGE:-zfrp:local}
+    image: ` + yamlQuote(composeImage(version.Version)) + `
     command: [agent]
     restart: unless-stopped
     stop_grace_period: 45s
@@ -104,7 +114,7 @@ services:
       retries: 3
     environment:
       ZFRP_PANEL_URL: ` + yamlQuote(panel) + `
-      ZFRP_ENROLL_CODE: "${ZFRP_ENROLL_CODE:-}"` + insecure + `
+      ZFRP_ENROLL_CODE: ` + yamlQuote(code) + insecure + `
     volumes:
       - agent:/var/lib/zfrp-agent
 volumes:

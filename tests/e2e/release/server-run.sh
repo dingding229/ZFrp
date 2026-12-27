@@ -7,7 +7,7 @@ owner=t3-release-acceptance
 project=zfrp-t3-doc
 builder=zfrp-t3-doc-builder
 check_dir() { [[ -d $dir && ! -L $dir && -f $dir/.owner && $(cat "$dir/.owner") == "$owner" ]] || { echo 'Directory ownership mismatch' >&2; exit 1; }; }
-compose() { timeout 180 docker compose -p "$project" -f compose.yaml -f "$dir/limits.yaml" "$@"; }
+compose() { timeout 180 docker compose --env-file /dev/null -p "$project" -f docker-compose.yml -f "$dir/limits.yaml" "$@"; }
 case $action in
 install)
   [[ ! -e $dir ]] || { echo 'Install directory already exists' >&2; exit 1; }
@@ -17,15 +17,14 @@ install)
   timeout 120 git clone https://github.com/dingding229/ZFrp.git "$dir/source"
   git -C "$dir/source" checkout --detach "$commit"
   cd "$dir/source/deploy"
-  cp .env.example .env
   port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-  printf '\nZFRP_BIND=127.0.0.1:%s\nZFRP_IMAGE=zfrp-t3-doc:local\n' "$port" >> .env
+  printf '%s\n' "$port" > "$dir/port"
   cat > "$dir/limits.yaml" <<YAML
 services:
   panel:
-    build:
-      labels:
-        zfrp.t3.owner: $owner
+    image: zfrp-t3-doc:local
+    ports: !override
+      - "127.0.0.1:$port:8080"
     cpus: 0.5
     mem_limit: 512m
     labels:
@@ -44,11 +43,12 @@ YAML
   flock -w 1800 9; flock -w 1800 8
   timeout 60 docker buildx create --name "$builder" --driver docker-container --driver-opt memory=3g --driver-opt memory-swap=3g --driver-opt cpu-period=100000 --driver-opt cpu-quota=200000 >/dev/null
   trap 'timeout 60 docker buildx rm "$builder" >/dev/null 2>&1 || true' EXIT
-  export BUILDX_BUILDER=$builder
-  timeout 1800 docker compose -p "$project" -f compose.yaml -f "$dir/limits.yaml" up -d --build
+  timeout 1800 docker buildx build --builder "$builder" --load --label "zfrp.t3.owner=$owner" \
+    -t zfrp-t3-doc:local -f "$dir/source/deploy/Dockerfile" "$dir/source"
   timeout 60 docker buildx rm "$builder" >/dev/null
   trap - EXIT
   flock -u 8; flock -u 9
+  compose up -d --no-build --pull never
   compose ps
   # Setup token and credentials stay exclusively on the remote host.
   for _ in $(seq 1 60); do
@@ -62,7 +62,7 @@ YAML
   ;;
 setup)
   check_dir; cd "$dir/source/deploy"
-  port=$(sed -n 's/^ZFRP_BIND=127.0.0.1://p' .env | tail -1)
+  port=$(cat "$dir/port")
   code=$(sed -n 's/.*请使用此一次性初始化码创建管理员： *//p' "$dir/panel.log" | tail -1)
   [[ -n $code ]] || { echo 'FAIL: initialization code not found in panel log'; exit 1; }
   password=$(openssl rand -hex 24)
@@ -74,7 +74,7 @@ setup)
   ;;
 security|security-selftest)
   check_dir; cd "$dir/source/deploy"
-  port=$(sed -n 's/^ZFRP_BIND=127.0.0.1://p' .env | tail -1)
+  port=$(cat "$dir/port")
   [[ -f $dir/cookies ]] || { echo 'Run setup first'; exit 1; }
   password=$(cat "$dir/password")
   body=$(python3 -c 'import json,sys; print(json.dumps(dict(username="release-admin",password=sys.argv[1])))' "$password")

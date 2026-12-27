@@ -166,8 +166,8 @@ func TestInstallCommand(t *testing.T) {
 		if s := p.Do("POST", "/enrollments", map[string]any{"node_name": name, "role": "frpc", "allow_insecure": insecure}, &out); s != 201 {
 			t.Fatal(s)
 		}
-		if strings.Contains(out.InstallCommand+out.Compose, out.Code) {
-			t.Fatal("命令中含有注册码")
+		if out.Code == "" || strings.Contains(out.InstallCommand, out.Code) || !strings.Contains(out.Compose, `ZFRP_ENROLL_CODE: "`+out.Code+`"`) {
+			t.Fatal("注册码只应出现在 Compose 示例，不应出现在 shell 命令")
 		}
 	}
 	create("a", false)
@@ -183,7 +183,7 @@ func TestInstallCommand(t *testing.T) {
 	if !strings.HasSuffix(out.InstallCommand, `--enroll --panel 'https://x.example/a'\''$b'`) || strings.Contains(out.InstallCommand+out.Compose, "nsecure") || strings.Contains(out.Compose, "INSECURE") {
 		t.Fatal(out.InstallCommand)
 	}
-	if !strings.Contains(out.Compose, `ZFRP_PANEL_URL: "https://x.example/a'$$b"`) || !strings.Contains(out.Compose, `"${ZFRP_ENROLL_CODE:-}"`) {
+	if !strings.Contains(out.Compose, `ZFRP_PANEL_URL: "https://x.example/a'$$b"`) || strings.Contains(out.Compose, "${") {
 		t.Fatal(out.Compose)
 	}
 }

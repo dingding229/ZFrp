@@ -1,0 +1,40 @@
+# 面板：直接编辑本文件，然后执行 docker compose up -d。无需 .env。
+name: zfrp
+
+services:
+  panel:
+    # 推荐固定正式版本，升级时先改镜像标签。
+    image: dingding229/zfrp:1.0.0
+    ports:
+      # 可改中间的宿主机端口，但请保留 127.0.0.1，不要绑定公网；远程访问使用 HTTPS 代理。
+      - "127.0.0.1:8080:8080"
+    environment:
+      ZFRP_LOG_LEVEL: "info"
+      # 使用 HTTPS 代理时，填写浏览器实际访问的地址，例如 https://panel.example.com；本机直连可留空。
+      ZFRP_PUBLIC_URL: ""
+      # 与 HTTPS 公开地址一起填写：仅信任面板实际看到的代理地址，IPv4 用 /32、IPv6 用 /128。
+      # 宿主机代理通常填写 zfrp_default 网络的网关而非 127.0.0.1；容器代理填写其地址或专用网段。
+      # 不要填写 0.0.0.0/0 或 ::/0；网络重建后重新核对，详见 docs/install.md。
+      ZFRP_TRUSTED_PROXIES: ""
+      # 首次使用：留空会生成随机初始化码并写入日志；自填时用至少 16 个随机字符。
+      ZFRP_SETUP_TOKEN: ""
+    command: [server]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 1s
+      retries: 3
+
+volumes:
+  # 含数据库与主密钥 secret.key，两者缺一不可。
+  data:

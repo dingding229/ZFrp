@@ -10,6 +10,7 @@ on:
       - '.github/workflows/docker-publish.yml'
       - '.dockerignore'
       - 'deploy/Dockerfile'
+      - 'deploy/docker-compose*.yml'
       - 'backend/**'
       - 'web/**'
 

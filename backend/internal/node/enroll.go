@@ -151,7 +151,7 @@ func (m *Module) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusCreated, map[string]any{
-		"enrollment": e, "code": code, "install_command": installCommand(panel, in.AllowInsecure), "compose": composeExample(panel, in.AllowInsecure)})
+		"enrollment": e, "code": code, "install_command": installCommand(panel, in.AllowInsecure), "compose": composeExample(panel, code, in.AllowInsecure)})
 }
 
 // handleDeleteEnrollment 作废注册码。已完成的接入不受影响，要断开节点请吊销凭证。
