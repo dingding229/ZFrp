@@ -3,7 +3,8 @@ import { Edit3, Plus, RefreshCw } from 'lucide-vue-next'
 import { NAlert, NButton, NCard, NDrawer, NDrawerContent, NIcon, NSpace, NTag, useMessage } from 'naive-ui'
 import { computed, ref } from 'vue'
 import { api, unwrap, type Schemas } from '@/api/client'
-import { CopyButton, ErrorAlert, StatusBadge } from '@/components'
+import { CopyButton, ErrorAlert, StatusBadge, SyncApplyNotice } from '@/components'
+import { useLiveNow } from '@/composables/useLiveNow'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
 import {
@@ -15,11 +16,18 @@ import {
 
 type Visitor = Schemas['Visitor']
 
-const props = defineProps<{
-  show: boolean
-  tunnel: Tunnel | null
-  visitors: Visitor[]
-}>()
+const props = withDefaults(
+  defineProps<{
+    show: boolean
+    tunnel: Tunnel | null
+    visitors: Visitor[]
+    nodeOnline?: boolean | null
+    getNodeOnline: (id: string) => boolean | null
+  }>(),
+  {
+    nodeOnline: null,
+  },
+)
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
@@ -34,12 +42,33 @@ const { isMobile } = useViewport()
 const redeploying = ref(false)
 const actionError = ref<unknown>(null)
 
+const nowTick = useLiveNow(() => {
+  if (!props.show || !props.tunnel) return null
+  const sync = props.tunnel.sync
+  if (
+    props.nodeOnline === true &&
+    sync.status === 'applying' &&
+    sync.stage === 'downloading' &&
+    sync.stage_at
+  ) {
+    return 1000
+  }
+  return null
+})
+
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 540))
 const typeMeta = computed(() => (props.tunnel ? getTunnelTypeMeta(props.tunnel.type) : null))
 const linkedVisitors = computed(() =>
   props.tunnel ? props.visitors.filter((v) => v.tunnel_id === props.tunnel?.id) : [],
 )
-const statusAdvice = computed(() => (props.tunnel ? getTunnelStatusAdvice(props.tunnel) : ''))
+const statusAdvice = computed(() =>
+  props.tunnel
+    ? getTunnelStatusAdvice(props.tunnel, {
+        nodeOnline: props.nodeOnline,
+        nowMs: nowTick.value,
+      })
+    : '',
+)
 const showErrorBox = computed(() => {
   const t = props.tunnel
   if (!t) return false
@@ -86,11 +115,24 @@ async function handleRedeploy() {
             <NTag size="small" :bordered="false">{{ tunnel.type.toUpperCase() }}</NTag>
             <StatusBadge kind="enabled" :value="tunnel.enabled" />
             <StatusBadge kind="tunnel" :value="tunnel.status" />
-            <StatusBadge kind="sync" :value="tunnel.sync.status" />
+            <StatusBadge
+              kind="sync"
+              :sync="tunnel.sync"
+              :node-online="nodeOnline"
+            />
             <span class="mono muted">
               修订 #{{ tunnel.sync.applied_revision }} / 最新 #{{ tunnel.sync.latest_revision }}
             </span>
           </div>
+
+          <SyncApplyNotice
+            v-if="tunnel.sync.status === 'applying'"
+            :sync="tunnel.sync"
+            :node-online="nodeOnline"
+            :now-ms="nowTick"
+            :redeploying="redeploying"
+            @redeploy="handleRedeploy"
+          />
 
           <NAlert
             v-if="tunnel.sync.status === 'pending' && tunnel.sync.error"
@@ -229,7 +271,11 @@ async function handleRedeploy() {
             <div v-for="v in linkedVisitors" :key="v.id" class="visitor-item">
               <div class="visitor-top">
                 <strong>{{ v.name }}</strong>
-                <StatusBadge kind="sync" :value="v.sync.status" />
+                <StatusBadge
+                  kind="sync"
+                  :sync="v.sync"
+                  :node-online="getNodeOnline(v.node_id)"
+                />
               </div>
               <div class="visitor-bottom">
                 <span class="mono muted">{{ v.node_name }} · {{ v.bind_addr }}:{{ v.bind_port }}</span>

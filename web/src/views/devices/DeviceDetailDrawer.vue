@@ -533,7 +533,11 @@ async function handleRevokeCredential() {
                 </div>
                 <div class="frpc-mini-badges">
                   <StatusBadge kind="instance" :value="c.instance.state" />
-                  <StatusBadge kind="sync" :value="c.instance.sync.status" />
+                  <StatusBadge
+                    kind="sync"
+                    :sync="c.instance.sync"
+                    :node-online="node.online"
+                  />
                   <NTag v-if="c.instance.deleting" size="small" type="warning" :bordered="false">
                     等待节点移除
                   </NTag>
@@ -593,7 +597,11 @@ async function handleRevokeCredential() {
                 </div>
                 <div class="frpc-mini-badges">
                   <StatusBadge kind="instance" :value="s.instance.state" />
-                  <StatusBadge kind="sync" :value="s.instance.sync.status" />
+                  <StatusBadge
+                    kind="sync"
+                    :sync="s.instance.sync"
+                    :node-online="node.online"
+                  />
                   <NTag v-if="s.instance.deleting" size="small" type="warning" :bordered="false">
                     等待节点移除
                   </NTag>

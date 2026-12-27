@@ -24,6 +24,7 @@ import {
 } from 'lucide-vue-next'
 import { NIcon, NTag } from 'naive-ui'
 import { computed, type Component } from 'vue'
+import { getSyncBadgeMeta, type SyncBadgeIconKey, type SyncBadgeInput } from '@/utils/syncStatus'
 
 export type StatusKind =
   | 'online'
@@ -48,7 +49,7 @@ interface PresetMeta {
   spin?: boolean
 }
 
-const PRESETS: Record<StatusKind, Record<string, PresetMeta>> = {
+const PRESETS: Record<Exclude<StatusKind, 'sync'>, Record<string, PresetMeta>> = {
   online: {
     true: { type: 'success', label: '在线', icon: CheckCircle2 },
     false: { type: 'default', label: '离线', icon: WifiOff },
@@ -66,12 +67,6 @@ const PRESETS: Record<StatusKind, Record<string, PresetMeta>> = {
     error: { type: 'error', label: '隧道错误', icon: XCircle },
     offline: { type: 'default', label: '离线', icon: WifiOff },
     unknown: { type: 'warning', label: '未知', icon: HelpCircle },
-  },
-  sync: {
-    synced: { type: 'success', label: '已生效', icon: CheckCheck },
-    pending: { type: 'info', label: '已保存', icon: Clock },
-    applying: { type: 'warning', label: '下发中', icon: RefreshCw, spin: true },
-    failed: { type: 'error', label: '下发失败', icon: AlertTriangle },
   },
   enabled: {
     true: { type: 'success', label: '已启用', icon: CheckCircle2 },
@@ -130,10 +125,21 @@ const DEFAULT_ICONS: Record<TagType, Component> = {
   error: XCircle,
 }
 
+const SYNC_ICON_MAP: Record<SyncBadgeIconKey, Component> = {
+  synced: CheckCheck,
+  pending: Clock,
+  applying: RefreshCw,
+  unknown: HelpCircle,
+  offline: WifiOff,
+  failed: AlertTriangle,
+}
+
 const props = withDefaults(
   defineProps<{
     kind?: StatusKind
     value?: string | boolean | null
+    sync?: SyncBadgeInput | null
+    nodeOnline?: boolean | null
     type?: TagType
     label?: string
     icon?: Component
@@ -143,11 +149,22 @@ const props = withDefaults(
   {
     size: 'small',
     bordered: true,
+    nodeOnline: null,
   },
 )
 
 const resolved = computed<PresetMeta>(() => {
   const key = props.value === null || props.value === undefined ? '' : String(props.value)
+  if (props.kind === 'sync') {
+    const syncInput = props.sync ?? { status: key }
+    const meta = getSyncBadgeMeta(syncInput, props.nodeOnline)
+    return {
+      type: props.type ?? meta.type,
+      label: props.label ?? meta.label,
+      icon: props.icon ?? SYNC_ICON_MAP[meta.iconKey],
+      spin: meta.spin,
+    }
+  }
   const preset = props.kind ? PRESETS[props.kind]?.[key] : undefined
   const type = props.type ?? preset?.type ?? 'default'
   return {

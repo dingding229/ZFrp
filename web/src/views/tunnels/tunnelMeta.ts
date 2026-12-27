@@ -1,5 +1,6 @@
 import type { Schemas } from '@/api/client'
 import { formatBytes } from '@/utils/format'
+import { getSyncDetailInfo } from '@/utils/syncStatus'
 
 export type Tunnel = Schemas['Tunnel']
 export type TunnelType = Schemas['TunnelType']
@@ -279,12 +280,15 @@ export function formatTrafficCompact(traffic: TrafficAmount | null | undefined):
   return formatBytes(traffic.bytes_in + traffic.bytes_out)
 }
 
-export function getSyncHelpText(sync: Schemas['Sync']): string {
+export function getSyncHelpText(
+  sync: Schemas['Sync'],
+  options: { nodeOnline?: boolean | null; nowMs?: number } = {},
+): string {
   switch (sync.status) {
     case 'pending':
       return `已保存至面板（修订 #${sync.latest_revision}），正在等待下发到设备；若设备离线将在重连后自动下发。`
     case 'applying':
-      return `正在下发并校验修订 #${sync.latest_revision}，请稍候。`
+      return getSyncDetailInfo(sync, options).summaryText
     case 'failed':
       if (sync.applied_revision === 0) {
         return '首次配置下发失败，当前尚无已生效修订。请检查失败原因后修改隧道参数或点击「重新下发」。'
@@ -297,18 +301,18 @@ export function getSyncHelpText(sync: Schemas['Sync']): string {
   }
 }
 
-export function getTunnelStatusAdvice(tunnel: Tunnel): string {
+export function getTunnelStatusAdvice(
+  tunnel: Tunnel,
+  options: { nodeOnline?: boolean | null; nowMs?: number } = {},
+): string {
   if (!tunnel.enabled) {
     if (tunnel.sync.status === 'synced') {
       return '隧道已停用，配置不会在设备上激活（固定端口仍保留占用）。'
     }
-    if (tunnel.sync.status === 'failed') {
-      return `停用尚未在设备生效，隧道可能仍可访问。${getSyncHelpText(tunnel.sync)}`
-    }
-    return `停用尚未在设备生效，隧道可能仍可访问。${getSyncHelpText(tunnel.sync)}`
+    return `停用尚未在设备生效，隧道可能仍可访问。${getSyncHelpText(tunnel.sync, options)}`
   }
   if (tunnel.sync.status !== 'synced') {
-    return getSyncHelpText(tunnel.sync)
+    return getSyncHelpText(tunnel.sync, options)
   }
   if (tunnel.status === 'error') {
     return '隧道启动或运行异常，常见原因包括：frps 远程端口被占用、域名/路径冲突、本地服务未启动或超出允许端口范围。请核对错误信息并编辑隧道或检查本地服务。'

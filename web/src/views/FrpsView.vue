@@ -5,6 +5,7 @@ import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
+import { useMissingSyncNodeOnline } from '@/composables/useMissingSyncNodeOnline'
 import {
   ConfirmDialog,
   CopyButton,
@@ -99,6 +100,12 @@ const nodeMap = computed(() => {
   }
   return map
 })
+const nodeOnlineMap = computed(() => new Map(nodes.value.map((node) => [node.id, node.online])))
+const getSyncNodeOnline = useMissingSyncNodeOnline(
+  () => nodeOnlineMap.value,
+  () => items.value.map((item) => ({ nodeId: item.node_id, sync: item.instance.sync })),
+)
+
 
 const selectedFrps = computed(
   () => items.value.find((item) => item.id === selectedFrpsId.value) ?? null,
@@ -317,7 +324,11 @@ const columns = computed<DataTableColumns<Frps>>(() => [
       return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
-          h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+          h(StatusBadge, {
+            kind: 'sync',
+            sync: row.instance.sync,
+            nodeOnline: getSyncNodeOnline(row.node_id),
+          }),
           row.instance.deleting
             ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
             : null,
@@ -533,7 +544,11 @@ onUnmounted(() => {
             </div>
             <div class="cell-badges">
               <StatusBadge kind="instance" :value="item.instance.state" />
-              <StatusBadge kind="sync" :value="item.instance.sync.status" />
+              <StatusBadge
+                kind="sync"
+                :sync="item.instance.sync"
+                :node-online="getSyncNodeOnline(item.node_id)"
+              />
               <NTag v-if="item.instance.deleting" size="small" type="warning" :bordered="false">
                 等待节点移除
               </NTag>
@@ -641,7 +656,7 @@ onUnmounted(() => {
       v-model:show="detailOpen"
       :frps="selectedFrps"
       :node-name="selectedFrps ? getNodeInfo(selectedFrps).name : ''"
-      :node-online="selectedFrps ? getNodeInfo(selectedFrps).online : null"
+      :node-online="selectedFrps ? getSyncNodeOnline(selectedFrps.node_id) : null"
       @refresh="loadAll"
     />
 
