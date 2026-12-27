@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/dingding229/ZFrp/backend/internal/instance"
 )
 
 type healthCheck struct {
@@ -197,12 +199,9 @@ type tunnelRow struct {
 	Status, StatusError  string
 	CreatedAt, UpdatedAt int64
 }
-type synchronization struct {
-	Status          string `json:"status"`
-	LatestRevision  int64  `json:"latest_revision"`
-	AppliedRevision int64  `json:"applied_revision"`
-	Error           string `json:"error,omitempty"`
-}
+
+// Keep the wire model identical to the OpenAPI Sync used by instances.
+type synchronization = instance.Sync
 
 // TrafficAmount is the optional daily traffic shown on the tunnel list.
 type TrafficAmount struct {
