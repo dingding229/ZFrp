@@ -2,11 +2,11 @@
 
 ZFrp 有两部分：**面板**管理配置；**设备程序（agent）**运行 frps 或 frpc。面板建议在一台长期运行的 Linux 主机上安装。面板镜像支持 Linux amd64/arm64，安装脚本可下载 Linux amd64、arm64、ARMv6/v7 的 agent。ARMv6/v7 只提供单文件 agent，不提供 ARM 32 位面板镜像。
 
-不要把面板直接以 HTTP 暴露到公网。远程访问请配置 HTTPS，也建议限制面板的访问范围。
+HTTP 会明文传输密码和设备凭证；长期公网使用请配置 HTTPS。
 
 ## 安装面板
 
-在装有 Docker 和 Docker Compose v2 的 Linux 主机上，建目录并下载文件，本机安装不用填写任何配置：
+在装有 Docker 和 Docker Compose v2 的 Linux 主机上，建目录并下载文件，默认不用填写任何配置：
 
 ```sh
 mkdir -p zfrp && cd zfrp
@@ -19,7 +19,9 @@ docker compose logs --tail 50 panel
 
 ### 初始化管理员
 
-运行 `docker compose ps` 检查状态，执行 `docker compose logs --tail 50 panel` 查看初始化码。面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开；如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填初始化码，创建管理员账号并妥善保存密码。创建或修改管理员密码时，长度须为 8–128 个字符（按 Unicode 码点计，不按字节计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并将 `docker-compose.yml` 的权限设为 `600`；初始化后可删掉该行。
+打开 `http://服务器IP:8080`，尽快用 `docker compose logs --tail 50 panel` 输出的初始化码创建管理员。密码须为 8–128 个字符（按 Unicode 码点计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，配置文件权限设为 `600`，初始化后可移除该项。
+
+默认发布 TCP 8080。云服务器请在安全组放行该端口，并尽量限制为管理员或设备的来源 IP；Docker 发布的端口可能绕过 ufw 等主机防火墙。只需本机访问时，将 `ports` 改成 `127.0.0.1:8080:8080`。
 
 面板以 `10001:10001` 运行。首次启动时，一次性初始化服务只调整空目录 `./data` 本身的属主与 `0700` 权限；如果目录非空且属主不符，它会报错并退出，不会改动数据。`./data` 包含数据库 `zfrp.db`、主密钥 `secret.key` 及备份；不要把目录权限放宽，也不要手工改数据库。
 
@@ -29,7 +31,7 @@ docker compose logs --tail 50 panel
 
 以下以**反向代理装在同一宿主机、面板在 Compose 内**为例。请用实际域名和证书替换 `panel.example.com` 等示例；用独立的面板域名，不要与 frp 隧道共用主机名。
 
-保持 `ports` 中的 `127.0.0.1:8080:8080`。启动面板后，用下面的命令取得面板可见的代理来源地址：
+将 `ports` 改回 `127.0.0.1:8080:8080`，避免绕过 HTTPS 代理。设置 `ZFRP_PUBLIC_URL` 后，浏览器直接用 IP 登录会因 Origin 与公开地址不符而被拒绝。启动面板后，用下面的命令取得面板可见的代理来源地址：
 
 ```sh
 docker network inspect zfrp_default --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}'
@@ -130,6 +132,8 @@ docker compose -f docker-compose.agent.yml up -d
 
 面板显示在线后，编辑文件删除 `ZFRP_ENROLL_CODE`，再执行 `docker compose -f docker-compose.agent.yml up -d --force-recreate`，清除容器配置中的注册码。不要删除 `./agent-data` 目录；它与面板的 `./data` 相互独立。容器健康检查只检查本地身份文件；**设备是否在线以面板为准**。
 
+设备通过 `http://服务器IP:8080` 接入时，在生成注册码的页面勾选「允许通过 HTTP 传输注册码和凭证」；手工填写 Compose 时，将 `ZFRP_ALLOW_INSECURE` 设为 `"true"`，脚本方式使用 `--allow-insecure`。只在可信网络内启用。
+
 agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。Compose 默认去掉全部 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先备份并停机，核对 `./agent-data` 的权限与数据，不要让新容器误用空目录。
 
 ## 升级和回退
@@ -182,7 +186,7 @@ docker run --rm --network none --read-only --user 0:0 --entrypoint /bin/sh \
 
 ## 常见问题
 
-- **面板只在本机可见？** 这是默认行为。请用上面的 HTTPS 代理，或从可信网络用 SSH 本地转发；不要将面板端口改绑到公网。
+- **服务器 IP 打不开？** 检查面板健康、`ports` 绑定和安全组。配置了 HTTPS 代理时，请使用公开的 HTTPS 域名。
 - **页面可打开但设备不在线？** 检查设备是否能访问面板的 HTTPS 地址、证书是否可信、代理是否放行 `/api/v1/agent/ws`，以及注册码是否已过期。不要为了绕过证书错误而关闭校验。
 - **安装提示下载失败、跳转或校验不符？** 使用面板最终的 HTTPS 地址（不要经过登录跳转），再检查代理和下载完整性；不要跳过 SHA-256 校验。
 - **安装提示端口占用或权限不足？** 核对宿主机已有监听、容器是否使用 host 网络，以及 frps 是否试图使用低位端口。更换端口或使用 systemd 安装。
