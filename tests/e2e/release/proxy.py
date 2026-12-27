@@ -43,6 +43,9 @@ def prepare():
 ''')
     compose=['docker','compose','--env-file','/dev/null','-p','zfrp-t3-doc',
              '-f',str(flow.source/'docker-compose.yml'),'-f',str(root/'limits.yaml'),'-f',str(settings)]
+    restore=root/'restore.yaml'
+    if restore.exists():
+        compose.extend(['-f',str(restore)])
     cmd(*compose,'up','-d','--no-build',timeout=90)
     cmd('docker','network','connect','--ip',str(subnet.network_address+10),'--alias','panel',net,'zfrp-t3-doc-panel-1')
     cmd('docker','network','connect','--ip',str(subnet.network_address+4),net,'zfrp-t3-script')
