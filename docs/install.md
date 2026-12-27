@@ -21,7 +21,7 @@ docker compose up -d
 
 ### 初始化管理员
 
-运行 `docker compose ps` 检查状态，执行 `docker compose logs --tail 50 panel` 查看初始化码。面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开；如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填初始化码，创建管理员账号并妥善保存密码。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并将 `docker-compose.yml` 的权限设为 `600`；初始化后可删掉该行。
+运行 `docker compose ps` 检查状态，执行 `docker compose logs --tail 50 panel` 查看初始化码。面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开；如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填初始化码，创建管理员账号并妥善保存密码。创建或修改管理员密码时，长度须为 8–128 个字符（按 Unicode 码点计，不按字节计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并将 `docker-compose.yml` 的权限设为 `600`；初始化后可删掉该行。
 
 不要使用 `sudo` 直接修改数据库。面板默认以 UID/GID `10001:10001` 运行，Docker 会从镜像为新命名卷初始化权限。数据卷中的 `zfrp.db`（数据库）、`secret.key`（主密钥）和 `backups/` 都很重要。使用空绑定目录代替命名卷时，请先将目录设为 `10001:10001` 所有、权限 `0700`，不要用 `chmod 777`。
 

@@ -20,6 +20,7 @@ import { computed, reactive, ref } from 'vue'
 import { api, getFieldErrors, isApiError, unwrap, type Schemas } from '@/api/client'
 import { CopyButton, ErrorAlert, StatusBadge } from '@/components'
 import { useSessionStore } from '@/stores/session'
+import { adminPasswordLengthMessage, adminPasswordPlaceholder, isAdminPasswordLengthValid } from '@/utils/adminPassword'
 
 const emit = defineEmits<{
   sessionsInvalidated: []
@@ -44,7 +45,11 @@ const pwdRules: FormRules = {
   current_password: [{ required: true, message: '请输入当前密码', trigger: ['blur', 'input'] }],
   new_password: [
     { required: true, message: '请输入新密码', trigger: ['blur', 'input'] },
-    { min: 10, max: 128, message: '密码长度需在 10 到 128 个字符之间', trigger: ['blur', 'input'] },
+    {
+      validator: (_rule, value: string) => isAdminPasswordLengthValid(value),
+      message: adminPasswordLengthMessage,
+      trigger: ['blur', 'input'],
+    },
   ],
   confirm_password: [
     { required: true, message: '请再次输入新密码', trigger: ['blur', 'input'] },
@@ -264,7 +269,7 @@ async function handleDisableTotp() {
               v-model:value="pwdForm.new_password"
               type="password"
               show-password-on="click"
-              placeholder="至少 10 位字符"
+              :placeholder="adminPasswordPlaceholder"
               :input-props="{ id: 'pwd-new', autocomplete: 'new-password' }"
               :disabled="pwdSaving"
             />

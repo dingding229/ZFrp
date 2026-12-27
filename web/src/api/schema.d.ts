@@ -1451,6 +1451,7 @@ export interface components {
         SetupRequest: {
             setup_token: string;
             username: string;
+            /** @description 8–128 个 Unicode 码点 */
             password: string;
         };
         LoginRequest: {
@@ -1467,6 +1468,7 @@ export interface components {
         };
         ChangePasswordRequest: {
             current_password: string;
+            /** @description 8–128 个 Unicode 码点 */
             new_password: string;
         };
         PasswordConfirm: {

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -395,9 +396,35 @@ func TestPasswordLengthBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		length int
 		valid  bool
-	}{{9, false}, {10, true}, {128, true}, {129, false}} {
+	}{{7, false}, {8, true}, {128, true}, {129, false}} {
 		if got := validPassword("password", strings.Repeat("界", tc.length)) == nil; got != tc.valid {
 			t.Fatalf("length %d: %v", tc.length, got)
 		}
+	}
+}
+
+func TestSetupAndChangePasswordMinimumLength(t *testing.T) {
+	for _, tc := range []struct{ name, initial, replacement string }{
+		{"ascii", "a", "b"}, {"multibyte", "🧪", "界"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture(t)
+			setup := func(n int) *httptest.ResponseRecorder {
+				body := fmt.Sprintf(`{"setup_token":"fixture-initialization","username":"owner","password":%q}`, strings.Repeat(tc.initial, n))
+				return f.request("POST", "/auth/setup", body, nil, nil)
+			}
+			requireField(t, setup(7), "password", "invalid")
+			w := setup(8)
+			expectStatus(t, w, http.StatusCreated)
+			current := findCookie(t, w)
+			change := func(n int) *httptest.ResponseRecorder {
+				body := fmt.Sprintf(`{"current_password":%q,"new_password":%q}`, strings.Repeat(tc.initial, 8), strings.Repeat(tc.replacement, n))
+				return f.request("POST", "/auth/password", body, current, nil)
+			}
+			requireField(t, change(7), "new_password", "invalid")
+			expectStatus(t, change(8), http.StatusNoContent)
+			login := fmt.Sprintf(`{"username":"owner","password":%q}`, strings.Repeat(tc.replacement, 8))
+			expectStatus(t, f.request("POST", "/auth/login", login, nil, nil), http.StatusOK)
+		})
 	}
 }
