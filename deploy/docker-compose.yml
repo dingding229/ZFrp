@@ -1,52 +1,9 @@
-# 执行 docker compose up -d，无需填写配置。
-name: zfrp
-
 services:
-  panel:
-    image: &zfrp-image dingding229/zfrp:latest
-    depends_on:
-      panel-init:
-        condition: service_completed_successfully
-    # 默认可用服务器 IP 访问；只用本机或已配置 HTTPS 代理时，改为 "127.0.0.1:8080:8080"。
-    ports: ["8080:8080"]
-    # 配置 HTTPS 代理时取消下面三行的注释。
-    # environment:
-    #   ZFRP_PUBLIC_URL: "https://panel.example.com"  # 浏览器访问的公开地址。
-    #   ZFRP_TRUSTED_PROXIES: ""  # 填面板实际看到的可信代理 CIDR，见安装指南。
-    command: [server]
+  zfrp:
+    image: dingding229/zfrp:latest
+    container_name: zfrp
     restart: unless-stopped
-    stop_grace_period: 30s
-    volumes: ["./data:/data"]
-    read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    healthcheck:
-      test: [CMD, wget, -qO, /dev/null, "http://127.0.0.1:8080/readyz"]
-      interval: 30s
-      timeout: 5s
-      start_period: 20s
-      start_interval: 1s
-      retries: 3
-
-  panel-init:
-    image: *zfrp-image
-    user: "0:0"
-    network_mode: none
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN]
-    security_opt: ["no-new-privileges:true"]
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        fail() { echo "数据目录初始化失败：$$*" >&2; exit 1; }
-        metadata=$$(stat -c '%u:%g:%a' /data)
-        case "$$metadata" in
-          10001:10001:700) exit 0 ;;
-          10001:10001:*) fail "请将目录权限设为 0700；未修改数据。" ;;
-        esac
-        entries=$$(find /data -mindepth 1 -maxdepth 1 -print -quit) || fail "无法读取目录；未修改数据。"
-        [ -z "$$entries" ] || fail "目录非空且属主不是 10001:10001；未修改数据。"
-        chown 0:0 /data && chmod 0700 /data && chown 10001:10001 /data
-    volumes: ["./data:/data"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data

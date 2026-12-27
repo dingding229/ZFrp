@@ -102,13 +102,6 @@ def create_agents():
     mem_limit: 192m
     labels:
       zfrp.t3.owner: {owner}{ports}
-  agent-init:
-    image: {image}
-    volumes: !override ["{agent_data(role)}:/data"]
-    cpus: 0.15
-    mem_limit: 96m
-    labels:
-      zfrp.t3.owner: {owner}
 networks:
   default:
     external: true
@@ -222,15 +215,12 @@ def backup_and_restore():
     restored=root/'restored-data'
     assert not restored.exists()
     override.write_text(f'''services:
-  panel:
-    volumes: !override ["{restored}:/data"]
-  panel-init:
+  zfrp:
     volumes: !override ["{restored}:/data"]
 ''')
     compose=['docker','compose','--env-file','/dev/null','-p','zfrp-t3-doc','-f',str(source/'docker-compose.yml'),'-f',str(root/'limits.yaml'),'-f',str(override)]
-    cmd(*compose,'stop','panel',timeout=90)
-    cmd(*compose,'run','--rm','--no-deps','-T','panel-init',timeout=90)
-    args=compose+['run','--rm','--no-deps','-T','-v',str(inp)+':/restore:ro','panel','restore-offline','/restore/backup.zfrpbak']
+    cmd(*compose,'stop','zfrp',timeout=90)
+    args=compose+['run','--rm','--no-deps','-T','-v',str(inp)+':/restore:ro','zfrp','restore-offline','/restore/backup.zfrpbak']
     result=subprocess.run(args,input=phrase+'\n',text=True,cwd=source,capture_output=True,timeout=180)
     if result.returncode: raise RuntimeError(f'offline restore failed: {result.stderr[-1000:]}')
     print('PASS: offline restore into a fresh bind directory',flush=True)
