@@ -6,20 +6,22 @@ ZFrp 是 frp 内网穿透的可视化管理面板，适合用一个管理员账�
 - 在面板中查看运行状态、日志和流量，配置告警并管理 frp 版本。
 - 支持管理员两步验证、操作审计和加密备份。
 
-> 项目仍在开发，尚未发布官方镜像。请从源码构建；正式版本发布前，不要把面板直接以 HTTP 暴露到公网。
+> 不要把面板直接以 HTTP 暴露到公网；远程访问请配置 HTTPS。
 
 ## 快速开始
 
-克隆本仓库，在装有 Docker 和 Docker Compose v2 的 Linux 主机上运行：
+克隆本仓库，在装有 Docker 和 Docker Compose v2 的 Linux 主机上拉取 Docker Hub 镜像。推荐固定为 `dingding229/zfrp:1.0.0`；`dingding229/zfrp:latest` 会随正式版本更新。
 
 ```sh
 cd deploy
 cp .env.example .env
-docker compose up -d --build
+# 编辑 .env，把 ZFRP_IMAGE 改为 dingding229/zfrp:1.0.0
+docker compose pull panel
+docker compose up -d --no-build
 docker compose logs --tail 50 panel
 ```
 
-面板默认只监听本机 `127.0.0.1:8080`。从同机浏览器打开，使用日志中的初始化码设置管理员账号。需要远程访问或接入其他机器时，先按[安装指南](docs/install.md#通过-https-远程访问)配置 HTTPS，然后在面板中创建设备注册码。
+面板默认只监听本机 `127.0.0.1:8080`。从同机浏览器打开，使用日志中的初始化码设置管理员账号。如需从源码构建，见[安装指南](docs/install.md#方式二从源码构建)。需要远程访问或接入其他机器时，先按[安装指南](docs/install.md#通过-https-远程访问)配置 HTTPS，然后在面板中创建设备注册码。
 
 ## 文档
 

@@ -1,0 +1,197 @@
+name: Docker image
+
+on:
+  push:
+    # 不在分支推送时发布；任何标签都进入校验，非法标签明确失败。
+    tags: ['**']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/docker-publish.yml'
+      - '.dockerignore'
+      - 'deploy/Dockerfile'
+      - 'backend/**'
+      - 'web/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ startsWith(github.ref, 'refs/tags/') && format('release-{0}', github.run_id) || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.credentials.outputs.image }}
+      version: ${{ steps.version.outputs.version }}
+      digest: ${{ steps.image.outputs.digest }}
+      promote: ${{ steps.smoke.outputs.promote }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release ref and version
+        id: version
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            version=0.0.0-pr
+          else
+            pattern='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            if [[ ! $GITHUB_REF =~ $pattern ]]; then
+              echo '::error::仅支持严格符合 vX.Y.Z 的正式标签；手动运行也必须选择已有的正式标签。'
+              exit 1
+            fi
+            version=${GITHUB_REF#refs/tags/v}
+            if (( ${#version} > 64 )); then
+              echo '::error::版本号超过 agent 支持的 64 字符。'
+              exit 1
+            fi
+            git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+            if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+              echo '::error::标签指向的提交必须已在 main 中。'
+              exit 1
+            fi
+          fi
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+      - name: Check Docker Hub settings
+        if: github.event_name != 'pull_request'
+        id: credentials
+        shell: bash
+        env:
+          HUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=0
+          if [[ -z $HUB_USERNAME ]]; then
+            echo '::error::缺少仓库变量 DOCKERHUB_USERNAME。'
+            missing=1
+          fi
+          if [[ -z $HUB_TOKEN ]]; then
+            echo '::error::缺少仓库密钥 DOCKERHUB_TOKEN。'
+            missing=1
+          fi
+          (( missing == 0 )) || exit 1
+          if [[ ! $HUB_USERNAME =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+            echo '::error::仓库变量 DOCKERHUB_USERNAME 不是有效的 Docker Hub 用户名。'
+            exit 1
+          fi
+          printf 'image=docker.io/%s/zfrp\n' "$HUB_USERNAME" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        if: github.event_name != 'pull_request'
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        id: image
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || '' }}
+          tags: ${{ github.event_name != 'pull_request' && format('{0}:{1}', steps.credentials.outputs.image, steps.version.outputs.version) || '' }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            COMMIT=${{ steps.version.outputs.commit }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.version.outputs.commit }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=zfrp-multiarch
+          cache-to: type=gha,mode=max,scope=zfrp-multiarch
+      - name: Smoke test Docker Hub image by digest
+        if: github.event_name != 'pull_request'
+        id: smoke
+        shell: bash
+        env:
+          IMAGE: ${{ steps.credentials.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$ref" | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture]
+            | sort == ["amd64", "arm64"]'
+          docker pull --platform linux/amd64 "$ref"
+          actual=$(docker run --rm --platform linux/amd64 "$ref" version)
+          if [[ $actual != "zfrp $VERSION ($COMMIT)"* ]]; then
+            echo '::error::镜像内的 zfrp version 与标签或提交不一致。'
+            exit 1
+          fi
+
+          volume=$(docker volume create)
+          container=''
+          trap 'if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi; docker volume rm "$volume" >/dev/null' EXIT
+          container=$(docker run -d --platform linux/amd64 --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp \
+            --mount "type=volume,source=$volume,target=/data" \
+            -e ZFRP_SETUP_TOKEN=local-only-smoke-placeholder \
+            --health-cmd 'wget -qO /dev/null http://127.0.0.1:8080/healthz && wget -qO /dev/null http://127.0.0.1:8080/readyz' \
+            --health-interval 2s --health-timeout 2s --health-retries 20 "$ref" server)
+          healthy=false
+          for ((i=0; i<30; i++)); do
+            state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$container")
+            if [[ $state == 'running healthy' ]]; then healthy=true; break; fi
+            [[ $state == running* && $state != 'running unhealthy' ]] || break
+            sleep 2
+          done
+          if [[ $healthy != true ]]; then
+            docker logs --tail 50 "$container"
+            echo '::error::镜像启动后健康检查未通过。'
+            exit 1
+          fi
+          # 先预筛，防止重跑历史标签占用 latest 的队列。
+          highest=$(git ls-remote --refs --tags origin 'refs/tags/v*' \
+            | awk '$2 ~ /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ { print substr($2, 12) }' \
+            | LC_ALL=C sort -V | tail -n 1)
+          if [[ $VERSION == "$highest" ]]; then
+            echo 'promote=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '此版本不是仓库最高的正式标签，保留现有 latest。'
+          fi
+
+  latest:
+    name: Promote latest
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.promote == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # 仅串行化 latest 写入。任意正式版本的构建与版本标签不受此队列影响。
+    concurrency:
+      group: docker-hub-zfrp-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Point latest at the smoke-tested digest
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # 在取得 latest 写入队列后重新查询，以免等待期间出现更高标签。
+          highest=$(git ls-remote --refs --tags origin 'refs/tags/v*' \
+            | awk '$2 ~ /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ { print substr($2, 12) }' \
+            | LC_ALL=C sort -V | tail -n 1)
+          if [[ $VERSION != "$highest" ]]; then
+            echo '此版本已不是仓库最高的正式标签，保留现有 latest。'
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
