@@ -196,8 +196,10 @@ def devices():
         commands[role] = cmd
 
     docker('run', '-d', '--name', prefix+'-target', '--label', 'zfrp.owner='+owner,
-           '--network', network, '--network-alias', 'target', '--cpus', '0.1', '--memory', '96m',
-           '--entrypoint', '/bin/sh', image, '-ec', 'mkdir /tmp/web; echo image-init-tunnel >/tmp/web/index.html; exec httpd -f -p 9001 -h /tmp/web')
+           '--network', network, '--network-alias', 'target', '--cpus', '0.1', '--memory', '128m',
+           '--user', '10001:10001', '--entrypoint', 'node', 'node:24-alpine', '-e',
+           'require("node:http").createServer((_, res) => res.end("image-init-tunnel")).listen(9001,"0.0.0.0")')
+    wait('isolated target', lambda: docker('exec', prefix+'-target', 'wget', '-qO-', '-T', '3', 'http://127.0.0.1:9001/') == 'image-init-tunnel')
     server = api('POST', '/frps', {'node_id': online('frps')['id'], 'name': 'image-frps', 'public_host': 'frps',
                                    'bind_addr': '0.0.0.0', 'bind_port': 17000, 'frp_version': '0.72.1'}, 201)
     client_ = api('POST', '/frpc', {'node_id': online('frpc')['id'], 'frps_id': server['id'],
