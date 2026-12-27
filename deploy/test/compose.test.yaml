@@ -1,6 +1,9 @@
-# 测试时叠加在 compose.yaml 上，给资源加归属标签，清理脚本据此判断能否删除。
+# 测试时叠加在 docker-compose.yml 上，给资源加归属标签，清理脚本据此判断能否删除。
 services:
   panel:
+    image: ${ZFRP_TEST_IMAGE:?}
+    ports: !override
+      - "127.0.0.1:${ZFRP_TEST_PORT:?}:8080"
     cpus: 0.75
     mem_limit: 1g
     labels:

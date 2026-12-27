@@ -20,7 +20,7 @@ source = root / 'source' / 'deploy'
 owner = 't3-release-acceptance'
 network = 'zfrp-t3-doc_default'
 image = 'zfrp-t3-doc:local'
-port = next(v.split(':')[-1] for v in reversed((source / '.env').read_text().splitlines()) if v.startswith('ZFRP_BIND=127.0.0.1:'))
+port = (root/'port').read_text().strip()
 base = 'http://127.0.0.1:' + port + '/api/v1'
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
@@ -73,16 +73,21 @@ def create_agents():
     login()
     for role in ('frps','frpc'):
         directory = root/('agent-'+role)
-        env = directory/'.env'
-        if not directory.exists():
-            code = api('POST','/enrollments',{'node_name':'compose-'+role,'role':role,'allow_insecure':True},201)['code']
-            directory.mkdir(mode=0o700)
-            env.write_text(f'ZFRP_IMAGE={image}\nZFRP_PANEL_URL=http://panel:8080\nZFRP_ALLOW_INSECURE=true\nZFRP_ENROLL_CODE={code}\n')
-            env.chmod(0o600)
         override = directory/'override.yaml'
-        ports = "\n    ports:\n      - '127.0.0.1::12001'\n      - '127.0.0.1::12080'" if role == 'frps' else ''
-        override.write_text(f'''services:
+        if not override.exists():
+            code = api('POST','/enrollments',{'node_name':'compose-'+role,'role':role,'allow_insecure':True},201)['code']
+            directory.mkdir(mode=0o700, exist_ok=True)
+
+        ports = "\n    ports: !override\n      - '127.0.0.1::12001'\n      - '127.0.0.1::12080'" if role == 'frps' else ''
+        if not override.exists():
+            override.touch(mode=0o600)
+            override.write_text(f'''services:
   agent:
+    image: {image}
+    environment:
+      ZFRP_PANEL_URL: "http://panel:8080"
+      ZFRP_ALLOW_INSECURE: "true"
+      ZFRP_ENROLL_CODE: {json.dumps(code)}
     network_mode: !reset null
     networks:
       default:
@@ -100,10 +105,10 @@ volumes:
     labels:
       zfrp.t3.owner: {owner}
 ''')
-        args = ['docker','compose','-p','zfrp-t3-'+role,'--env-file',str(env),'-f',str(source/'compose.agent.yaml'),'-f',str(override)]
+        args = ['docker','compose','-p','zfrp-t3-'+role,'--env-file','/dev/null','-f',str(source/'docker-compose.agent.yml'),'-f',str(override)]
         cmd(*args,'up','-d','--pull','never')
         wait('compose '+role+' online',lambda: nodes().get('compose-'+role,{}).get('online'))
-        env.write_text(f'ZFRP_IMAGE={image}\nZFRP_PANEL_URL=http://panel:8080\nZFRP_ALLOW_INSECURE=true\n')
+        override.write_text('\n'.join(line for line in override.read_text().splitlines() if not line.lstrip().startswith('ZFRP_ENROLL_CODE:'))+'\n')
         cmd(*args,'up','-d','--pull','never','--force-recreate')
         wait('compose '+role+' reconnected without enrollment code',lambda: nodes().get('compose-'+role,{}).get('online'))
     code = api('POST','/enrollments',{'node_name':'script-frpc','role':'frpc','allow_insecure':True},201)['code']
@@ -207,7 +212,7 @@ def backup_and_restore():
     override=root/'restore.yaml'
     override.write_text('volumes:\n  data:\n    name: zfrp-t3-restore-data\n')
     cmd('docker','volume','create','--label',f'zfrp.t3.owner={owner}','--label','com.docker.compose.project=zfrp-t3-doc','--label','com.docker.compose.volume=data','zfrp-t3-restore-data')
-    compose=['docker','compose','-p','zfrp-t3-doc','-f',str(source/'compose.yaml'),'-f',str(root/'limits.yaml'),'-f',str(override)]
+    compose=['docker','compose','--env-file','/dev/null','-p','zfrp-t3-doc','-f',str(source/'docker-compose.yml'),'-f',str(root/'limits.yaml'),'-f',str(override)]
     cmd(*compose,'stop','panel',timeout=90)
     args=compose+['run','--rm','--no-deps','-T','-v',str(inp)+':/restore:ro','panel','restore-offline','/restore/backup.zfrpbak']
     result=subprocess.run(args,input=phrase+'\n',text=True,cwd=source,capture_output=True,timeout=180)
@@ -247,7 +252,7 @@ def uninstall_retains_data():
         volume='zfrp-t3-'+role+'_agent'
         before=identity(volume)
         directory=root/('agent-'+role)
-        args=['docker','compose','-p','zfrp-t3-'+role,'--env-file',str(directory/'.env'),'-f',str(source/'compose.agent.yaml'),'-f',str(directory/'override.yaml')]
+        args=['docker','compose','-p','zfrp-t3-'+role,'--env-file','/dev/null','-f',str(source/'docker-compose.agent.yml'),'-f',str(directory/'override.yaml')]
         cmd(*args,'down',timeout=90)
         assert identity(volume)==before
         print('PASS: compose '+role+' uninstall retained credential',flush=True)

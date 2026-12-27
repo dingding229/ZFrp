@@ -29,12 +29,13 @@ def main():
                      {'node_name': 'e2e-secure-default', 'role': 'frpc', 'expires_in_minutes': 5})
     assert default['install_command'].startswith('#') and '\n' not in default['install_command']
     assert 'curl ' not in default['install_command'] and 'wget ' not in default['install_command']
-    assert default['code'] not in default['install_command'] and default['code'] not in default['compose']
+    assert default['code'] not in default['install_command'] and default['code'] in default['compose']
     expect(admin, 'DELETE', '/enrollments/' + default['enrollment']['id'], 204)
     made = create('e2e-registered')
-    assert made['code'] not in made['install_command'] and made['code'] not in made['compose']
+    assert made['code'] not in made['install_command'] and made['code'] in made['compose']
     assert '--allow-insecure' in made['install_command'] and 'curl ' in made['install_command']
-    assert '${ZFRP_ENROLL_CODE' in made['compose']
+    assert ('ZFRP_ENROLL_CODE: "' + made['code'] + '"') in made['compose']
+    assert '${' not in made['compose']
     material = enroll(made['code'], secrets.token_bytes(32))
     first = expect(agent, 'POST', '/agent/enroll', 200, material)
     assert expect(agent, 'POST', '/agent/enroll', 200, material) == first

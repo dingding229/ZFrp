@@ -1643,7 +1643,7 @@ export interface components {
             code: string;
             /** @description 单文件安装命令，不含注册码，运行时提示输入。面板地址为 http:// 且未允许明文时，只是一行以 # 开头的说明 */
             install_command: string;
-            /** @description Docker Compose 示例，注册码从环境变量 ZFRP_ENROLL_CODE 读取 */
+            /** @description 可直接保存的 Docker Compose 示例，含面板地址和一次性注册码；请私密保存，接入后移除注册码 */
             compose: string;
         };
         AgentEnrollRequest: {

@@ -34,12 +34,15 @@ def prepare():
     cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-keyout',str(cert/'key.pem'),'-out',str(cert/'fullchain.pem'),'-subj','/CN=panel.t3.invalid','-addext','subjectAltName=DNS:panel.t3.invalid',timeout=30)
     # TLS container runs without root privileges where feasible; only this test directory is readable.
     cert.chmod(0o755); (cert/'key.pem').chmod(0o644)
-    env=flow.source/'.env'
-    lines=[line for line in env.read_text().splitlines() if not line.startswith(('ZFRP_PUBLIC_URL=','ZFRP_TRUSTED_PROXIES='))]
-    lines += ['ZFRP_PUBLIC_URL=https://panel.t3.invalid',f'ZFRP_TRUSTED_PROXIES={subnet.network_address+2}/32']
-    env.write_text('\n'.join(lines)+'\n')
-    compose=['docker','compose','-p','zfrp-t3-doc','-f',str(flow.source/'compose.yaml'),'-f',str(root/'limits.yaml')]
-    if (root/'restore.yaml').exists():compose+=['-f',str(root/'restore.yaml')]
+    settings=root/'proxy-compose.yaml'
+    settings.write_text(f'''services:
+  panel:
+    environment:
+      ZFRP_PUBLIC_URL: "https://panel.t3.invalid"
+      ZFRP_TRUSTED_PROXIES: "{subnet.network_address+2}/32"
+''')
+    compose=['docker','compose','--env-file','/dev/null','-p','zfrp-t3-doc',
+             '-f',str(flow.source/'docker-compose.yml'),'-f',str(root/'limits.yaml'),'-f',str(settings)]
     cmd(*compose,'up','-d','--no-build',timeout=90)
     cmd('docker','network','connect','--ip',str(subnet.network_address+10),'--alias','panel',net,'zfrp-t3-doc-panel-1')
     cmd('docker','network','connect','--ip',str(subnet.network_address+4),net,'zfrp-t3-script')

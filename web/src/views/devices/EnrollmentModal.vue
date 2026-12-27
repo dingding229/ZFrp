@@ -343,7 +343,7 @@ function goNextRoute() {
 
     <div v-else class="enroll-result">
       <NAlert type="warning" title="请立即复制注册码与安装命令（注册码只显示一次）">
-        为防止注册码残留于命令行历史和进程列表，单文件安装命令与 Docker Compose 示例不再包含注册码；执行安装脚本并在终端提示输入时粘贴下方注册码，关闭本窗口后将无法再次查看。
+        单文件安装命令不含注册码，运行时按提示粘贴下方注册码。Docker Compose 示例已包含注册码，请私密保存，不要分享；关闭窗口后无法再次查看。
       </NAlert>
 
       <div class="cmd-block">
@@ -408,10 +408,11 @@ function goNextRoute() {
 
         <div class="cmd-block">
           <div class="cmd-header">
-            <span class="cmd-label">Docker Compose 示例（需在 .env 填入 ZFRP_ENROLL_CODE）</span>
+            <span class="cmd-label">Docker Compose 示例（已填入面板地址和注册码）</span>
             <CopyButton :text="result.compose" label="复制 Compose" />
           </div>
           <pre class="cmd-pre mono">{{ result.compose }}</pre>
+          <p>保存为 docker-compose.agent.yml，权限设为 600。接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，保留数据卷。</p>
         </div>
       </template>
 
