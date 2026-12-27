@@ -43,6 +43,10 @@ const SAMPLE_COMPOSE = [
 const SAMPLE_INSTALL_CMD =
   'curl -fsSL https://panel.example.com/install.sh | sh -s -- --panel https://panel.example.com'
 
+const SAMPLE_CODE = 'enroll_test_code_0123456789abcdef0123456789abcdef'
+const LONG_CODE = `enroll_very_long_code_${'a1b2c3d4e5f6g7h8'.repeat(12)}`
+const LONG_COMPOSE = SAMPLE_COMPOSE.replace(SAMPLE_CODE, LONG_CODE)
+
 function json(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -53,6 +57,7 @@ function json(res, status, data) {
 
 function startMockServer() {
   const now = new Date().toISOString()
+  let enrollVariant = 'normal'
   const server = http.createServer((req, res) => {
     const rawPath = (req.url || '/').split('?')[0]
     const p = rawPath.startsWith('/') ? rawPath : '/'
@@ -73,12 +78,13 @@ function startMockServer() {
       })
     }
     if (p === '/api/v1/enrollments' && req.method === 'POST') {
+      const useLong = enrollVariant === 'long'
       return json(res, 201, {
-        id: 'enr_test_1',
-        code: 'enroll_test_code_0123456789abcdef0123456789abcdef',
+        id: useLong ? 'enr_test_long' : 'enr_test_1',
+        code: useLong ? LONG_CODE : SAMPLE_CODE,
         expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
         install_command: SAMPLE_INSTALL_CMD,
-        compose: SAMPLE_COMPOSE,
+        compose: useLong ? LONG_COMPOSE : SAMPLE_COMPOSE,
       })
     }
     if (p === '/api/v1/ws') {
@@ -101,12 +107,18 @@ function startMockServer() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address()
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` })
+      resolve({
+        server,
+        setVariant: (v) => {
+          enrollVariant = v
+        },
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+      })
     })
   })
 }
 
-const { server, baseUrl } = await startMockServer()
+const { server, setVariant, baseUrl } = await startMockServer()
 const browser = await chromium.launch({ headless: true })
 
 if (screenshotDir) {
@@ -207,6 +219,11 @@ try {
       assert.equal(metrics.prePaddingLeft, '12px')
       assert.equal(metrics.headerPaddingLeft, '12px')
       assert.equal(metrics.stepCount, 3)
+      assert.deepEqual(metrics.stepTexts, [
+        '保存为 docker-compose.agent.yml，权限设为 600',
+        '启动：docker compose -f docker-compose.agent.yml up -d',
+        '设备上线后，删除 ZFRP_ENROLL_CODE 一行，再次执行上面的启动命令（会自动重建容器）；保留 ./agent-data 目录',
+      ])
       assert.ok(metrics.codeCount >= 5)
 
       // 3) Check axe-core color-contrast & serious/critical inside modal (excluding Naive UI NCard header role="heading" without aria-level)
@@ -245,6 +262,43 @@ try {
       await ctx.close()
       console.log(`✓ ${theme} @ ${vp.name}px verified`)
     }
+  }
+
+  // 超长注册码用例：验证 360px / 1440px 不撑破弹窗且复制内容一致
+  setVariant('long')
+  for (const vp of [
+    { name: '1440', width: 1440, height: 900 },
+    { name: '360', width: 360, height: 780 },
+  ]) {
+    const ctx = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      permissions: ['clipboard-read', 'clipboard-write'],
+    })
+    const page = await ctx.newPage()
+    await page.goto(`${baseUrl}/devices`, { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /创建注册码/ }).first().click()
+    await page.getByPlaceholder('例如：香港公网机 / 公司 NAS').fill('long-code-node')
+    await page.getByRole('button', { name: '生成注册码与安装命令' }).click()
+    await page.getByText('Docker Compose 示例（已填入面板地址和注册码）').waitFor({
+      state: 'visible',
+      timeout: 8000,
+    })
+    await page.getByRole('button', { name: '复制 Compose' }).click()
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), LONG_COMPOSE)
+    const overflow = await page.evaluate(() => {
+      const modal = document.querySelector('.n-modal[role="dialog"]')
+      const pre = document.querySelector('.cmd-pre--compose')
+      return {
+        modalOverflow: modal ? modal.scrollWidth - modal.clientWidth : 999,
+        preHorizontalOverflow: pre ? pre.scrollWidth - pre.clientWidth : 999,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }
+    })
+    assert.ok(overflow.modalOverflow <= 1, `long code @${vp.name}: modal overflow ${JSON.stringify(overflow)}`)
+    assert.ok(overflow.preHorizontalOverflow <= 1, `long code @${vp.name}: pre overflow ${JSON.stringify(overflow)}`)
+    assert.ok(overflow.docOverflow <= 1, `long code @${vp.name}: doc overflow ${JSON.stringify(overflow)}`)
+    await ctx.close()
+    console.log(`✓ long enrollment code @ ${vp.name}px verified`)
   }
   console.log('ALL_ENROLL_COMPOSE_TESTS_PASSED')
 } finally {
