@@ -7,6 +7,7 @@ import { api, createTimeoutSignal, getFieldErrors, isApiError, unwrap } from '@/
 import { ErrorAlert } from '@/components'
 import { useSessionStore } from '@/stores/session'
 import { useThemeStore } from '@/stores/theme'
+import { adminPasswordLengthMessage, adminPasswordPlaceholder, isAdminPasswordLengthValid } from '@/utils/adminPassword'
 
 const router = useRouter()
 const session = useSessionStore()
@@ -36,7 +37,11 @@ const rules: FormRules = {
   ],
   password: [
     { required: true, message: '请输入密码', trigger: ['blur', 'input'] },
-    { min: 10, max: 128, message: '密码长度需在 10 到 128 个字符之间', trigger: ['blur', 'input'] },
+    {
+      validator: (_rule, value: string) => isAdminPasswordLengthValid(value),
+      message: adminPasswordLengthMessage,
+      trigger: ['blur', 'input'],
+    },
   ],
   confirm_password: [
     { required: true, message: '请再次输入密码', trigger: ['blur', 'input'] },
@@ -194,7 +199,7 @@ onMounted(() => {
                 v-model:value="form.password"
                 type="password"
                 show-password-on="click"
-                placeholder="至少 10 位字符"
+                :placeholder="adminPasswordPlaceholder"
                 :input-props="{ id: 'setup-password', autocomplete: 'new-password' }"
                 :disabled="submitting || !!loadError"
               />

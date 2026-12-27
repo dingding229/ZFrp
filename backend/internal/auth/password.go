@@ -20,8 +20,8 @@ const passwordPrefix = "$argon2id$v=19$m=65536,t=3,p=1$"
 var raw64 = base64.RawStdEncoding.Strict()
 
 func validPassword(field, value string) error {
-	if n := utf8.RuneCountInString(value); n < 10 || n > 128 {
-		return fieldError(field, "密码长度须为 10–128 字符")
+	if n := utf8.RuneCountInString(value); n < 8 || n > 128 {
+		return fieldError(field, "密码长度须为 8–128 字符")
 	}
 	return nil
 }
