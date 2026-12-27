@@ -370,7 +370,7 @@ smoke() {
   wait_healthy
   id=$(panel_id)
   addr=$(docker port "$id" 8080/tcp) # 取自本任务的容器，不会测到别人的面板
-  [[ $addr == 127.0.0.1:* ]] || fail "面板没有只绑定本机：$addr"
+  [[ $addr == 127.0.0.1:* ]] || fail "测试面板没有只绑定本机：$addr"
   expect /healthz 200 ok
   expect /readyz 200 ready
   expect / 200 '<div id="app">'
@@ -396,6 +396,8 @@ down() {
   remove_owned container "$prefix-panel-init-1"
   remove_owned container "$prefix-guard"
   remove_owned container "$prefix-migrate-tool"
+  remove_owned container "$prefix-ip-browser"
+  remove_owned network "$prefix-ip-net"
   remove_owned network "${prefix}_default"
   remove_owned volume "${prefix}_agent"
   remove_owned volume "${prefix}_data"
@@ -791,6 +793,20 @@ main() {
         --provenance=false --output "type=oci,dest=$src/platforms.tar" -f "$src/deploy/Dockerfile" "$src"
       timeout 120 python3 "$src/deploy/test/verify-image.py" "$src/platforms.tar"
       rm -f -- "$src/platforms.tar"
+      unlock_build
+      ;;
+    ip-smoke-hub)
+      for name in "$prefix-panel-1" "$prefix-panel-init-1" "$prefix-agent-1" "$prefix-ip-browser"; do
+        ! docker container inspect "$name" >/dev/null 2>&1 || fail "测试容器已存在：$name"
+      done
+      ! docker network inspect "$prefix-ip-net" >/dev/null 2>&1 || fail '测试网络已存在'
+      ! docker volume inspect "${prefix}_agent" >/dev/null 2>&1 || fail '测试设备卷已存在'
+      assign_port
+      timeout 120 docker pull dingding229/zfrp:latest
+      timeout 180 docker pull mcr.microsoft.com/playwright:v1.53.2-noble
+      lock_build
+      work=$(mktemp -d "$dir/ip-smoke.XXXXXX")
+      timeout 300 bash "$src/deploy/test/ip-smoke.sh" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$work"
       unlock_build
       ;;
     install-smoke | install-smoke-hub)
