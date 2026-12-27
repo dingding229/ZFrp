@@ -72,7 +72,7 @@ func (m *Module) tunnelView(t tunnelRow, c instance.Instance, s frps.Server) (tu
 	if st != "error" {
 		msg = ""
 	}
-	return tunnelView{fields: t.fields, HeaderNames: t.Secrets.headerNames(), ID: t.ID, FrpcID: t.FrpcID, FrpsID: t.FrpsID, NodeID: c.NodeID, FrpcName: c.Name, FrpsName: s.Name, NodeName: c.NodeName, Type: t.Type, SecretsSet: t.Secrets.names(), AccessAddresses: accessAddresses(t, s), Status: st, StatusError: msg, Sync: synchronization(c.Sync), CreatedAt: store.FromMillis(t.CreatedAt), UpdatedAt: store.FromMillis(t.UpdatedAt)}, nil
+	return tunnelView{fields: t.fields, HeaderNames: t.Secrets.headerNames(), ID: t.ID, FrpcID: t.FrpcID, FrpsID: t.FrpsID, NodeID: c.NodeID, FrpcName: c.Name, FrpsName: s.Name, NodeName: c.NodeName, Type: t.Type, SecretsSet: t.Secrets.names(), AccessAddresses: accessAddresses(t, s), Status: st, StatusError: msg, Sync: c.Sync, CreatedAt: store.FromMillis(t.CreatedAt), UpdatedAt: store.FromMillis(t.UpdatedAt)}, nil
 }
 func (m *Module) showTunnel(w http.ResponseWriter, r *http.Request, t tunnelRow, status int) error {
 	ctx := r.Context()
@@ -345,7 +345,7 @@ func (m *Module) batchTunnels(w http.ResponseWriter, r *http.Request) error {
 	}{successes, failures})
 }
 func getVisitorView(v visitorRow, c instance.Instance) visitorView {
-	return visitorView{visitorFields: v.visitorFields, ID: v.ID, FrpcID: v.FrpcID, NodeID: c.NodeID, NodeName: c.NodeName, TunnelID: v.TunnelID, TunnelName: v.TunnelName, Type: v.Type, Sync: synchronization(c.Sync), CreatedAt: store.FromMillis(v.CreatedAt), UpdatedAt: store.FromMillis(v.UpdatedAt)}
+	return visitorView{visitorFields: v.visitorFields, ID: v.ID, FrpcID: v.FrpcID, NodeID: c.NodeID, NodeName: c.NodeName, TunnelID: v.TunnelID, TunnelName: v.TunnelName, Type: v.Type, Sync: c.Sync, CreatedAt: store.FromMillis(v.CreatedAt), UpdatedAt: store.FromMillis(v.UpdatedAt)}
 }
 func (m *Module) showVisitor(w http.ResponseWriter, r *http.Request, v visitorRow, status int) error {
 	c, err := m.Instances.Get(r.Context(), v.FrpcID)
