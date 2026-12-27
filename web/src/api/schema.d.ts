@@ -1444,6 +1444,16 @@ export interface components {
             latest_revision: number;
             applied_revision: number;
             error?: string;
+            /**
+             * @description 仅在 applying 且收到当前命令的进度时返回
+             * @enum {string}
+             */
+            stage?: "downloading" | "verifying" | "switching" | "checking";
+            /**
+             * Format: date-time
+             * @description 面板记录进入当前步骤的时间；仅随 stage 返回
+             */
+            stage_at?: string;
         };
         SetupStatus: {
             initialized: boolean;

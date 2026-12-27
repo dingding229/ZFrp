@@ -2017,6 +2017,14 @@ components:
         latest_revision: {type: integer}
         applied_revision: {type: integer}
         error: {type: string}
+        stage:
+          type: string
+          enum: [downloading, verifying, switching, checking]
+          description: 仅在 applying 且收到当前命令的进度时返回
+        stage_at:
+          type: string
+          format: date-time
+          description: 面板记录进入当前步骤的时间；仅随 stage 返回
     # ---------- 登录与安全 ----------
     SetupStatus:
       type: object
