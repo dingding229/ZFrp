@@ -411,8 +411,23 @@ function goNextRoute() {
             <span class="cmd-label">Docker Compose 示例（已填入面板地址和注册码）</span>
             <CopyButton :text="result.compose" label="复制 Compose" />
           </div>
-          <pre class="cmd-pre mono">{{ result.compose }}</pre>
-          <p>保存为 docker-compose.agent.yml，权限设为 600。接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，保留 ./agent-data 目录。</p>
+          <pre class="cmd-pre cmd-pre--compose mono">{{ result.compose }}</pre>
+          <div class="cmd-hint">
+            <ol class="cmd-steps">
+              <li>
+                保存为 <code class="cmd-code">docker-compose.agent.yml</code>，权限设为
+                <code class="cmd-code">600</code>
+              </li>
+              <li>
+                启动：<code class="cmd-code">docker compose -f docker-compose.agent.yml up -d</code>
+              </li>
+              <li>
+                设备上线后，删除 <code class="cmd-code">ZFRP_ENROLL_CODE</code>
+                一行，再次执行上面的启动命令（会自动重建容器）；保留
+                <code class="cmd-code">./agent-data</code> 目录
+              </li>
+            </ol>
+          </div>
         </div>
       </template>
 
@@ -502,7 +517,7 @@ function goNextRoute() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--zfrp-border);
   background-color: var(--zfrp-surface);
 }
@@ -521,9 +536,42 @@ function goNextRoute() {
   font-size: 12.5px;
   line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   max-height: 180px;
   overflow-y: auto;
+}
+
+.cmd-pre--compose {
+  max-height: 360px;
+}
+
+.cmd-hint {
+  padding: 10px 12px;
+  border-top: 1px solid var(--zfrp-border);
+  background-color: var(--zfrp-surface);
+  color: var(--zfrp-text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.cmd-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cmd-code {
+  font-family: var(--zfrp-font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--zfrp-border);
+  background-color: var(--zfrp-surface-muted);
+  color: var(--zfrp-text);
+  overflow-wrap: anywhere;
 }
 
 .next-tip {
