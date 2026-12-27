@@ -93,10 +93,12 @@ until (( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) >= 2621440 )); do
   echo 'Waiting for 2.5 GiB available memory...'
   sleep 30 & child=$!; wait "$child" || true; child=''
 done
-setsid bash -c 'sleep 1800; kill -TERM "$1"' _ "$$" >/dev/null 2>&1 &
+watchdog_seconds=1800
+[[ $E2E_SUITE != browser-g3 ]] || watchdog_seconds=10800
+setsid bash -c 'sleep "$2"; kill -TERM "$1"' _ "$$" "$watchdog_seconds" >/dev/null 2>&1 &
 watchdog=$!
 [[ -f $artifact/COMPLETE && $(cat "$artifact/COMPLETE") == "$commit" ]] || { echo 'Commit artifacts are missing' >&2; exit 1; }
-if [[ -f $artifact/IMAGE_ONLY && $E2E_SUITE != browser-a11y39 ]]; then
+if [[ -f $artifact/IMAGE_ONLY && $E2E_SUITE != browser-a11y39 && $E2E_SUITE != browser-g3 ]]; then
   echo 'Image-only artifact cannot run binary or other suites' >&2; exit 1
 fi
 [[ $(timeout 10s docker image inspect -f '{{ index .Config.Labels "zfrp.t2.owner" }}' "$E2E_IMAGE") == "$commit" ]] || { echo 'Image owner mismatch' >&2; exit 1; }
@@ -198,12 +200,12 @@ if [[ $E2E_SUITE == lifecycle || $E2E_SUITE == traffic || $E2E_SUITE == cross ||
     -e E2E_SUITE="$E2E_SUITE" golang:1.27-alpine sh /src/tests/e2e/phase1/binary-suite.sh
   exit 0
 fi
-if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 || $E2E_SUITE == browser-upgrade-ui ]]; then
+if [[ $E2E_SUITE == browser-g3 || $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-phase2 || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 || $E2E_SUITE == browser-upgrade-ui ]]; then
   export E2E_WORK="$src/browser-work"
   mkdir -m 700 "$E2E_WORK"
   export E2E_PASSWORD="Browser-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')!"
   export E2E_FULL=0 E2E_OPERATIONS=0 E2E_OFFLINE=0 E2E_CONTROLS=0 E2E_DELETES=0 E2E_MATRIX=0 E2E_STATUS_REAL=0
-  if [[ $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 ]]; then
+  if [[ $E2E_SUITE == browser-g3 || $E2E_SUITE == browser-full || $E2E_SUITE == browser-ops || $E2E_SUITE == browser-offline || $E2E_SUITE == browser-controls || $E2E_SUITE == browser-deletes || $E2E_SUITE == browser-matrix || $E2E_SUITE == browser-status-real || $E2E_SUITE == browser-import || $E2E_SUITE == browser-monitor || $E2E_SUITE == browser-final || $E2E_SUITE == browser-a11y39 ]]; then
     E2E_FULL=1
     if [[ $E2E_SUITE == browser-ops ]]; then E2E_OPERATIONS=1; fi
     if [[ $E2E_SUITE == browser-offline ]]; then E2E_OFFLINE=1; fi
@@ -214,6 +216,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
     B=(docker compose -f agents.compose.yml -f traffic.compose.yml -f browser/compose.yml)
     if [[ $E2E_SUITE == browser-final ]]; then B+=(-f browser-final.compose.yml); fi
     if [[ $E2E_SUITE == browser-a11y39 ]]; then B+=(-f browser-a11y39.compose.yml); fi
+    if [[ $E2E_SUITE == browser-g3 ]]; then B+=(-f g3-browser.compose.yml); fi
   else
     B=(docker compose -f compose.yml -f browser/compose.yml)
   fi
@@ -221,6 +224,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
   [[ $E2E_SUITE != browser-phase2 && $E2E_SUITE != browser-upgrade-ui ]] || widths=(1440 768 360)
   [[ $E2E_SUITE != browser-import ]] || widths=(1440)
   [[ $E2E_SUITE != browser-monitor && $E2E_SUITE != browser-final && $E2E_SUITE != browser-a11y39 ]] || widths=(1440 768 360)
+  if [[ $E2E_SUITE == browser-g3 ]]; then widths=(1440); fi
   browser_width_failures=0
   for E2E_WIDTH in "${widths[@]}"; do
     export E2E_WIDTH
@@ -243,7 +247,7 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         grep -Eq '^E2E_CODE_FRPC1=[A-Za-z0-9]+$' "$E2E_WORK/ui-codes.env" || { echo 'Invalid code file' >&2; exit 1; }
       set -a; . "$E2E_WORK/ui-codes.env"; set +a
       run_bounded 90s "${B[@]}" up -d frps1 frpc1 target
-      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 || $E2E_SUITE == browser-a11y39 ]]; then
+      if [[ $E2E_OFFLINE == 1 || $E2E_STATUS_REAL == 1 || $E2E_SUITE == browser-a11y39 || $E2E_SUITE == browser-g3 ]]; then
         agent=$(timeout 10s "${B[@]}" ps -q frpc1)
         server=$(timeout 10s "${B[@]}" ps -q frps1)
         [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$server") == "$COMPOSE_PROJECT_NAME" ]]
@@ -252,11 +256,19 @@ if [[ $E2E_SUITE == browser || $E2E_SUITE == browser-full || $E2E_SUITE == brows
         [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$agent") == "$COMPOSE_PROJECT_NAME" ]]
         [[ $(timeout 10s docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network") == "$COMPOSE_PROJECT_NAME" ]]
         deadline=$((SECONDS + 900))
+        [[ $E2E_SUITE != browser-g3 ]] || deadline=$((SECONDS + 10200))
         while [[ $(timeout 10s docker inspect -f '{{.State.Running}}' "$id") == true ]]; do
           ((SECONDS < deadline)) || { echo 'Browser offline suite timed out' >&2; exit 124; }
-          for name in offline1 online1 offline2 process-check process-check2 status-pause status-resume status-busy-server status-busy-tunnel; do
+          for name in offline1 online1 offline2 process-check process-check2 status-pause status-resume status-busy-server status-busy-tunnel g3-seed g3-pause-server g3-resume-server; do
             if [[ -f $E2E_WORK/$name.request && ! -f $E2E_WORK/$name.ack ]]; then
               case "$name" in
+                g3-seed)
+                  [[ $E2E_SUITE == browser-g3 ]] || exit 2
+                  target=$(timeout 10s "${B[@]}" ps -q target)
+                  [[ $(timeout 10s docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$target") == "$COMPOSE_PROJECT_NAME" ]]
+                  run_bounded 30s docker exec "$target" python /tests/g3-seed.py ;;
+                g3-pause-server) [[ $E2E_SUITE == browser-g3 ]] || exit 2; run_bounded 20s docker pause "$server" ;;
+                g3-resume-server) [[ $E2E_SUITE == browser-g3 ]] || exit 2; run_bounded 20s docker unpause "$server" ;;
                 offline*) run_bounded 30s docker network disconnect "$network" "$agent" ;;
                 online*) run_bounded 30s docker network connect "$network" "$agent" ;;
                 process-check*) timeout 10s docker exec "$agent" pidof frpc >/dev/null ;;
