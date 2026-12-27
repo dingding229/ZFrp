@@ -2029,7 +2029,7 @@ components:
       properties:
         setup_token: {type: string}
         username: {type: string, minLength: 1, maxLength: 64}
-        password: {type: string, minLength: 10, maxLength: 128}
+        password: {type: string, minLength: 8, maxLength: 128, description: 8–128 个 Unicode 码点}
     LoginRequest:
       type: object
       required: [username, password]
@@ -2049,7 +2049,7 @@ components:
       required: [current_password, new_password]
       properties:
         current_password: {type: string}
-        new_password: {type: string, minLength: 10, maxLength: 128}
+        new_password: {type: string, minLength: 8, maxLength: 128, description: 8–128 个 Unicode 码点}
     PasswordConfirm:
       type: object
       required: [password]
