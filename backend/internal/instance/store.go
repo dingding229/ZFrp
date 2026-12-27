@@ -148,12 +148,12 @@ func (m *Module) Get(ctx context.Context, id string) (Instance, error) {
 		return Instance{}, err
 	}
 	r.NodeName = n.Name
-	return r.Instance, nil
+	return m.withStage(r), nil
 }
 
 func (m *Module) Lookup(ctx context.Context, q store.Querier, id string) (Instance, error) {
 	r, err := getRow(ctx, q, id)
-	return r.Instance, err
+	return m.withStage(r), err
 }
 
 func (m *Module) List(ctx context.Context) ([]Instance, error) {
@@ -171,7 +171,7 @@ func (m *Module) List(ctx context.Context) ([]Instance, error) {
 	}
 	out := make([]Instance, len(rows))
 	for i, r := range rows {
-		out[i] = r.Instance
+		out[i] = m.withStage(r)
 		out[i].NodeName = names[r.NodeID]
 	}
 	return out, nil

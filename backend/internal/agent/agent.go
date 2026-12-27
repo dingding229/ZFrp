@@ -28,6 +28,11 @@ import (
 
 // Run 运行 agent 直到 ctx 取消。
 func Run(ctx context.Context, cfg config.Agent, log *slog.Logger) error {
+	unlock, err := lockAgentDir(ctx, cfg.StateDir, log)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	dir, err := state.Open(cfg.StateDir)
 	if err != nil {
 		return err

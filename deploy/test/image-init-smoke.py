@@ -14,6 +14,7 @@ import urllib.request
 src, prefix, owner, port, image, work = sys.argv[1:]
 root = Path(work)
 hub = 'dingding229/zfrp:1.0.0'
+previous = 'dingding229/zfrp:1.0.1'
 network = prefix + '-image-net'
 panel = prefix + '-panel-1'
 legacy_data = prefix + '-legacy-data'
@@ -223,7 +224,7 @@ def agent(role, enrollment, legacy=False, user=None):
         original.write_text(enrollment['compose'])
         # Run the actual example with test overlays (no host networking or
         # fixed production container name; inject the local candidate image).
-        override['image'] = image
+        override['image'] = previous if role == 'frpc' else image
         state_overlay = write(name, spec)
         reset = root/'reset-host-network.yaml'
         reset.write_text('services:\n  agent:\n    network_mode: !reset null\n')
@@ -249,6 +250,28 @@ def devices():
             path.write_text(path.read_text().replace('"'+hub+'"', '"'+image+'"'))
             bring(cmd, name)
             assert wait('legacy agent reconnect', lambda: online(role))['id'] == before
+        elif role == 'frpc':
+            path = root/'frpc.yaml'
+            state_dir = root/'frpc-data'
+            identity = (state_dir/'identity.json').read_bytes()
+            assert not (state_dir/'.agent.lock').exists()
+            run(*cmd, 'down')
+            path.write_text(path.read_text().replace('"'+previous+'"', '"'+image+'"'))
+            bring(cmd, name)
+            assert wait('1.0.1 agent reconnect', lambda: online(role))['id'] == before
+            assert (state_dir/'identity.json').read_bytes() == identity
+            assert (state_dir/'.agent.lock').is_file()
+            for operation in ('restart', 'down/up'):
+                if operation == 'restart':
+                    run(*cmd, 'restart', 'agent')
+                    healthy(name)
+                else:
+                    run(*cmd, 'down')
+                    bring(cmd, name)
+                assert wait('agent '+operation, lambda: online(role))['id'] == before
+                assert (state_dir/'identity.json').read_bytes() == identity
+            assert_dir(state_dir)
+            print('PASS: 1.0.1 agent upgrade, restart and down/up preserve its identity with flock', flush=True)
         else:
             assert_dir(root/(role+'-data'))
         privileges(name, 'agent '+role)

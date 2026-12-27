@@ -810,6 +810,7 @@ main() {
       done
       assign_port
       timeout 120 docker pull dingding229/zfrp:1.0.0
+      timeout 120 docker pull dingding229/zfrp:1.0.1
       lock_build
       work=$(mktemp -d "$dir/image-init-smoke.XXXXXX")
       timeout 720 python3 "$src/deploy/test/image-init-smoke.py" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$image" "$work"

@@ -133,12 +133,15 @@ type Module struct {
 
 	mu     sync.Mutex
 	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
+
+	stageMu sync.RWMutex
+	stages  map[string]applyStage
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}}
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}, stages: map[string]applyStage{}}
 	d.Gateway.Handle(protocol.TypeResult, m.onResult)
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)

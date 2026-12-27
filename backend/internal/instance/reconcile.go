@@ -30,6 +30,9 @@ type change struct {
 	revisions       []revisionChange
 	events          []nodeEvent
 	committedEvents []node.Event
+	stageID         string
+	stage           applyStage
+	removedID       string
 }
 
 type revisionChange struct {
@@ -55,6 +58,14 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 }
 
 func (m *Module) publishChanges(ctx context.Context, c *change) {
+	if c.removedID != "" {
+		m.stageMu.Lock()
+		delete(m.stages, c.removedID)
+		m.stageMu.Unlock()
+	}
+	if c.stageID != "" && m.rememberStage(c.stageID, c.stage) && len(c.revisions) == 0 {
+		m.Bus.Publish(events.InstanceChanged, c.stageID, nil)
+	}
 	for _, r := range c.revisions {
 		m.publishRevision(r.id, r.rev, r.status)
 	}
@@ -91,6 +102,7 @@ func (m *Module) setRevision(ctx context.Context, tx store.Querier, c *change, r
 
 func (m *Module) onConnect(ctx context.Context, nodeID string, h protocol.Hello) error {
 	defer m.poke()
+	m.clearStagesOnConnect(nodeID)
 	return m.reconcile(ctx, nodeID, h.Instances, true, fromHello)
 }
 
@@ -302,16 +314,6 @@ func (m *Module) byCommand(ctx context.Context, q store.Querier, nodeID, command
 	return rows[0], true, nil
 }
 
-func (m *Module) onProgress(ctx context.Context, nodeID string, e protocol.Envelope) error {
-	return m.update(ctx, func(tx *sql.Tx, c *change) error {
-		r, ok, err := m.byCommand(ctx, tx, nodeID, e.ReplyTo)
-		if err != nil || !ok || r.last.CommandID != e.ReplyTo {
-			return err
-		}
-		return m.setRevision(ctx, tx, c, r, revApplying, "", "")
-	})
-}
-
 // onResult 处理命令的最终结果。结果可能重复到达，每一步都可重复执行。
 func (m *Module) onResult(ctx context.Context, nodeID string, e protocol.Envelope) error {
 	return m.update(ctx, func(tx *sql.Tx, c *change) error {
@@ -339,6 +341,7 @@ func (m *Module) onResult(ctx context.Context, nodeID string, e protocol.Envelop
 // removeResult 处理移除结果。失败后清空命令 ID，节点下次连接或管理员再次删除时重试。
 func (m *Module) removeResult(ctx context.Context, tx store.Querier, c *change, r row, e protocol.Envelope) error {
 	if e.Error == nil {
+		c.removedID = r.ID
 		return deleteRow(ctx, tx, r.ID)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE instances SET remove_command_id = '', last_error = ? WHERE id = ?`, "移除失败："+e.Error.Message, r.ID); err != nil {
