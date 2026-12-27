@@ -1,0 +1,24 @@
+services:
+  frpc1:
+    image: python:3.13-alpine
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        apk add --no-cache curl >/dev/null
+        curl -fsS --max-time 15 http://panel:8080/api/v1/agent/install.sh > /work/install.sh
+        printf '%s\n' "$${ZFRP_ENROLL_CODE}" > /work/enroll-code
+        chmod 600 /work/enroll-code
+        DESTDIR=/work/install timeout 40 sh /work/install.sh --panel http://panel:8080 --allow-insecure --code-file /work/enroll-code
+        rm -f /work/enroll-code
+        set -a; . /work/install/etc/zfrp-agent/agent.env; set +a
+        export ZFRP_AGENT_DIR=/work/installed-agent
+        exec /work/install/usr/local/bin/zfrp agent
+    environment:
+      ZFRP_ENROLL_CODE: '${E2E_CODE_FRPC1:-}'
+    volumes:
+      - ${E2E_WORK:?}:/work
+    networks: [isolated, egress]
+    cpus: 0.3
+    mem_limit: 256m
+networks:
+  egress: {}

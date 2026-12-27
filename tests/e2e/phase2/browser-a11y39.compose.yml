@@ -1,0 +1,21 @@
+services:
+  panel:
+    cpus: 0.20
+    mem_limit: 192m
+  frps1:
+    cpus: 0.10
+    mem_limit: 96m
+  frpc1:
+    cpus: 0.10
+    mem_limit: 96m
+  target:
+    cpus: 0.05
+    mem_limit: 48m
+  browser:
+    cpus: 0.30
+    mem_limit: 560m
+    command:
+      - |
+        cp -R /tests/browser ./browser
+        npm install --no-save --no-audit --no-fund @playwright/test@1.53.2 @axe-core/playwright@4.10.2
+        ./node_modules/.bin/playwright test browser/bootstrap.spec.mjs --workers=1 --reporter=line

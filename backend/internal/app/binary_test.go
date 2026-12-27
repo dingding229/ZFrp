@@ -670,6 +670,17 @@ func TestE2EStage3Logs(t *testing.T) {
 	s.setupAccount()
 	oldToken, newToken := rand.Text(), rand.Text()
 	v := s.provision(oldToken, false)
+	// Reopen the existing logs so golib's existing-file path uses O_APPEND.
+	// Every synthetic write below also verifies the actual frozen writer's fd.
+	v.server.stop(t)
+	v.device.stop(t)
+	s.online(v.side.NodeID, false)
+	s.online(v.client.NodeID, false)
+	v.server = s.launchAgent(v.frpsDir, "")
+	v.device = s.launchAgent(v.frpcDir, "")
+	s.online(v.side.NodeID, true)
+	s.online(v.client.NodeID, true)
+	s.traffic(v.trafficURL)
 	frpsLogs := filepath.Join(v.frpsDir, "instances", v.frpsID, "logs", "frp.log")
 	frpcLogs := filepath.Join(v.frpcDir, "instances", v.frpcID, "logs", "frp.log")
 	adminBytes, err := os.ReadFile(filepath.Join(v.frpsDir, "instances", v.frpsID, "admin-password"))
@@ -698,11 +709,11 @@ func TestE2EStage3Logs(t *testing.T) {
 	getLogs(v.frpsID, "frps started")
 	appendLogs := func(path, marker, token string) {
 		t.Helper()
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
-		mustW3(t, err)
-		_, err = fmt.Fprintf(f, "2026-01-08 01:02:03.004 [I] %s %s\n", marker, token)
-		mustW3(t, err)
-		mustW3(t, f.Close())
+		agent := v.server
+		if path == frpcLogs {
+			agent = v.device
+		}
+		appendLogW3(t, agent, path, marker, token)
 	}
 	live := func(id string) *websocket.Conn {
 		t.Helper()
@@ -746,7 +757,9 @@ func TestE2EStage3Logs(t *testing.T) {
 	v.device.stop(t)
 	s.online(v.client.NodeID, false)
 	mustW3(t, os.Rename(frpcLogs, filepath.Join(filepath.Dir(frpcLogs), "frp.20260108-010203.log")))
+	mustW3(t, os.WriteFile(frpcLogs, nil, 0600))
 	device := s.launchAgent(v.frpcDir, "")
+	v.device = device
 	s.online(v.client.NodeID, true)
 	s.expectWS(clientWS, "subscribed", "logs:"+v.frpcID, "")
 	s.traffic(v.trafficURL)
