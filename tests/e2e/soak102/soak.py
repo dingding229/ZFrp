@@ -185,13 +185,28 @@ def churn(api, server_id, db, seq, kind):
                     if 'returned 404' in str(e): return True
                     raise
             wait('remove acknowledged', absent, 180)
+            def remove_done():
+                rows = query_commands(db, iid)
+                return rows if any(t == 'instance.remove' and status == 'succeeded' for t, status in rows) else None
+            rows = wait('remove command result recorded', remove_done, 30)
+            types = [t for t, _ in rows]
+            if 'instance.apply' not in types or types.index('instance.apply') > types.index('instance.remove'):
+                raise RuntimeError('remove command order incorrect')
         else:
             wait('replacement synced', lambda: sync(api, iid)['status'] == 'synced', 240)
-            rows = query_commands(db, iid)
+            def settled():
+                found = query_commands(db, iid)
+                return found if found and all(status not in ('pending', 'sent') for _, status in found) else None
+            rows = wait('command terminal states', settled, 30)
             if kind == 'stop':
                 row = api.api('GET', '/instances/' + iid)
                 if row['desired_state'] != 'stopped' or row['state'] != 'stopped': raise RuntimeError('stop intent lost')
-                if not any(t == 'instance.control' and s == 'succeeded' for t, s in rows): raise RuntimeError('stop result missing')
+                control = next((i for i, (t, status) in enumerate(rows) if t == 'instance.control' and status == 'succeeded'), None)
+                applied = [i for i, (t, status) in enumerate(rows) if t == 'instance.apply' and status == 'succeeded']
+                if control is None or len(applied) < 2 or not applied[0] < control < applied[-1]:
+                    raise RuntimeError('stop command result or apply-control-apply order incorrect')
+            elif len([1 for t, status in rows if t == 'instance.apply' and status == 'succeeded']) < 1 or not any(t == 'instance.apply' and status == 'expired' for t, status in rows):
+                raise RuntimeError('replacement command outcomes missing')
             api.api('DELETE', '/frpc/' + iid, expected=202)
             def gone():
                 try: api.api('GET', '/instances/' + iid); return False
@@ -200,7 +215,7 @@ def churn(api, server_id, db, seq, kind):
                     raise
             wait('cleanup removal', gone, 180)
         api.api('DELETE', '/nodes/' + nid, expected=204)
-        with lock: state['operations'].append({'kind': kind, 'at': time.time(), 'ok': True})
+        with lock: state['operations'].append({'kind': kind, 'at': time.time(), 'ok': True, 'commands': rows})
         completed = True
     finally:
         if completed:
@@ -265,6 +280,8 @@ def synthetic_upgrade_barrier(api, server_id, db, panel):
 def lock_handoff(first, second, node_id, api):
     def has_frpc(name):
         return 'frpc' in docker('top', name, check=False)
+    if docker('inspect', '-f', '{{.State.Running}}', second) != 'true':
+        docker('start', second); time.sleep(3)
     if not has_frpc(first) or has_frpc(second): raise RuntimeError('two-agent initial lock ownership wrong')
     docker('stop', '-t', '8', first, timeout=30)
     wait('waiting agent acquired lock', lambda: has_frpc(second), 120)
@@ -275,7 +292,6 @@ def lock_handoff(first, second, node_id, api):
     if has_frpc(first) or not has_frpc(second): raise RuntimeError('two agents active after restart')
     docker('stop', '-t', '8', second, timeout=30)
     wait('original agent reacquired lock', lambda: has_frpc(first), 120)
-    docker('start', second); time.sleep(5)
     if has_frpc(second) or not has_frpc(first): raise RuntimeError('lock failed to transfer back')
     if not node_online(api, node_id): raise RuntimeError('lock owner did not reconnect')
     with lock: state['lock_checks'].append({'at': time.time(), 'standby_owner_fd': n})
@@ -390,7 +406,9 @@ def main():
         state['growth'] = {'rss': growth(state['samples'], 'rss_bytes', 8 * 1024 * 1024), 'fds': growth(state['samples'], 'fds', 5)}
         state['metrics_unavailable'] = ['live_heap_bytes', 'goroutines', 'stage_specific_heap']
         state['panel_log_sqlite_busy'] = sum(1 for line in docker('logs', panel, timeout=120).lower().splitlines() if 'sqlite_busy' in line or 'database is locked' in line)
-        state['unverified'] = ['stage-specific heap reclamation']
+        state['unverified'] = ['stage-specific heap reclamation', 'continuous subsecond lock overlap']
+        fds = [x['standby_owner_fd'] for x in state['lock_checks']]
+        state['lock_fd'] = {'checks': len(fds), 'first': fds[0] if fds else None, 'last': fds[-1] if fds else None, 'pass': len(fds) >= 2 and fds[-1] - fds[0] <= 5}
         state['formal_health_events'] = [x for x in state['health_events'] if x['at'] >= state['formal_start']]
         instances = api.api('GET', '/instances')['items']
         state['applying_at_end'] = sum(1 for x in instances if x['sync']['status'] == 'applying')
@@ -405,7 +423,7 @@ def main():
         stop.set()
         if event_process is not None: event_process.terminate()
         # Preserve failed fixtures for diagnosis; do not tear down another task.
-        if output.exists() and not state['probe_errors'] and not state['health_errors'] and not state.get('formal_health_events') and not state['panel_log_sqlite_busy'] and not state['applying_at_end'] and not state['open_commands_at_end'] and all(x.get('valid') and x.get('pass') for x in state['growth'].values()):
+        if output.exists() and not state['probe_errors'] and not state['health_errors'] and not state.get('formal_health_events') and not state['panel_log_sqlite_busy'] and not state['applying_at_end'] and not state['open_commands_at_end'] and state['lock_fd']['pass'] and all(x.get('valid') and x.get('pass') for x in state['growth'].values()):
             for name in reversed(containers[:]): remove_container(name)
             for name in reversed(volumes[:]): remove_volume(name)
             if owned('network', net): docker('network', 'rm', net)
