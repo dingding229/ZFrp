@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 
 const require = createRequire(process.env.PW_DIR ? path.join(process.env.PW_DIR, 'package.json') : import.meta.url)
-const { chromium, expect } = require('playwright/test')
+const { chromium, expect } = require('@playwright/test')
 const AxeBuilder = require('@axe-core/playwright').default
 const dist = path.resolve(process.env.DIST_DIR || 'web/dist')
 const screenshots = process.env.SCREENSHOT_DIR
