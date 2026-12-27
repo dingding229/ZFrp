@@ -402,6 +402,10 @@ down() {
   remove_owned volume "${prefix}_agent"
   remove_owned volume "${prefix}_data"
   remove_owned volume "$prefix-migration"
+  for suffix in frps frpc legacy target blocked-server blocked-agent; do remove_owned container "$prefix-$suffix"; done
+  remove_owned network "$prefix-image-net"
+  remove_owned volume "$prefix-legacy-data"
+  remove_owned volume "$prefix-legacy-agent"
 }
 
 clean() {
@@ -793,6 +797,22 @@ main() {
         --provenance=false --output "type=oci,dest=$src/platforms.tar" -f "$src/deploy/Dockerfile" "$src"
       timeout 120 python3 "$src/deploy/test/verify-image.py" "$src/platforms.tar"
       rm -f -- "$src/platforms.tar"
+      unlock_build
+      ;;
+    image-init-smoke)
+      require_own image "$image"
+      for name in panel-1 panel-init-1 frps frpc legacy target blocked-server blocked-agent; do
+        ! docker container inspect "$prefix-$name" >/dev/null 2>&1 || fail "测试容器已存在：$name"
+      done
+      ! docker network inspect "$prefix-image-net" >/dev/null 2>&1 || fail '测试网络已存在'
+      for name in legacy-data legacy-agent; do
+        ! docker volume inspect "$prefix-$name" >/dev/null 2>&1 || fail "测试数据卷已存在：$name"
+      done
+      assign_port
+      timeout 120 docker pull dingding229/zfrp:1.0.0
+      lock_build
+      work=$(mktemp -d "$dir/image-init-smoke.XXXXXX")
+      timeout 720 python3 "$src/deploy/test/image-init-smoke.py" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$image" "$work"
       unlock_build
       ;;
     ip-smoke-hub)

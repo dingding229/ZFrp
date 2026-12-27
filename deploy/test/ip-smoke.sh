@@ -41,6 +41,7 @@ docker logs "$prefix-panel-1" 2>&1 | sed -n 's/.*请使用此一次性初始化�
 cat > agent.test.yaml <<YAML
 services:
   agent:
+    container_name: $prefix-agent-1
     cpus: 0.35
     mem_limit: 512m
     labels:

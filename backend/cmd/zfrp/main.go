@@ -49,6 +49,8 @@ func main() {
 		err = runOfflineRestore(ctx, os.Args[2:])
 	case "agent":
 		err = runAgent(ctx)
+	case "healthcheck":
+		err = containerHealth(ctx)
 	case "version":
 		fmt.Printf("zfrp %s (%s)，frp 基准版本 %s\n", version.Version, version.Commit, version.BaselineFRP)
 	case "help", "-h", "--help":
