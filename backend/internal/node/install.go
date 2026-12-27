@@ -86,61 +86,22 @@ func composeImage(v string) string {
 }
 
 func composeExample(panel, code string, allowInsecure bool) string {
-	insecure := ""
+	insecure := "\n      # ZFRP_ALLOW_INSECURE: \"true\""
 	if isPlain(panel) && allowInsecure {
 		insecure = "\n      ZFRP_ALLOW_INSECURE: \"true\""
 	}
-	return `# 保存为 docker-compose.agent.yml，并设为 600，不要提交包含注册码的文件。
-# 接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，保留 ./agent-data。
-name: zfrp-agent
+	return `# 保存为 docker-compose.agent.yml，权限设为 600；接入后删除注册码并重建容器。
 services:
   agent:
-    image: &zfrp-image ` + yamlQuote(composeImage(version.Version)) + `
-    depends_on:
-      agent-init:
-        condition: service_completed_successfully
-    command: [agent]
+    image: ` + yamlQuote(composeImage(version.Version)) + `
+    container_name: zfrp-agent
     restart: unless-stopped
-    stop_grace_period: 45s
     network_mode: host
-    user: "10001:10001"
-    read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    # 只检查已持久化的接入凭证；实时在线状态以面板为准。
-    healthcheck:
-      test: [CMD, test, -s, /var/lib/zfrp-agent/identity.json]
-      interval: 30s
-      timeout: 5s
-      start_period: 30s
-      retries: 3
+    command: [agent]
     environment:
       ZFRP_PANEL_URL: ` + yamlQuote(panel) + `
       ZFRP_ENROLL_CODE: ` + yamlQuote(code) + insecure + `
     volumes: ["./agent-data:/var/lib/zfrp-agent"]
-
-  agent-init:
-    image: *zfrp-image
-    user: "0:0"
-    network_mode: none
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN]
-    security_opt: ["no-new-privileges:true"]
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        fail() { echo "数据目录初始化失败：$$*" >&2; exit 1; }
-        metadata=$$(stat -c '%u:%g:%a' /data)
-        case "$$metadata" in
-          10001:10001:700) exit 0 ;;
-          10001:10001:*) fail "请将目录权限设为 0700；未修改数据。" ;;
-        esac
-        entries=$$(find /data -mindepth 1 -maxdepth 1 -print -quit) || fail "无法读取目录；未修改数据。"
-        [ -z "$$entries" ] || fail "目录非空且属主不是 10001:10001；未修改数据。"
-        chown 0:0 /data && chmod 0700 /data && chown 10001:10001 /data
-    volumes: ["./agent-data:/data"]
 `
 }
 

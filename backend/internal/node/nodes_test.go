@@ -171,16 +171,16 @@ func TestInstallCommand(t *testing.T) {
 		}
 	}
 	create("a", false)
-	if !strings.HasPrefix(out.InstallCommand, "#") || strings.Contains(out.InstallCommand, "\n") || strings.Contains(out.Compose, "INSECURE") {
+	if !strings.HasPrefix(out.InstallCommand, "#") || strings.Contains(out.InstallCommand, "\n") || strings.Contains(out.Compose, "\n      ZFRP_ALLOW_INSECURE:") {
 		t.Fatalf("未允许时不应生成明文命令: %s", out.InstallCommand)
 	}
 	create("b", true)
-	if !strings.Contains(out.InstallCommand, "--panel '"+p.URL+"'") || !strings.HasSuffix(out.InstallCommand, "--allow-insecure") || !strings.Contains(out.Compose, "ZFRP_ALLOW_INSECURE") {
+	if !strings.Contains(out.InstallCommand, "--panel '"+p.URL+"'") || !strings.HasSuffix(out.InstallCommand, "--allow-insecure") || !strings.Contains(out.Compose, "\n      ZFRP_ALLOW_INSECURE:") {
 		t.Fatal(out.InstallCommand)
 	}
 	p.Settings.Set(settings.Settings{PublicURL: "https://x.example/a'$b/"})
 	create("c", true) // HTTPS 地址不受影响
-	if !strings.HasSuffix(out.InstallCommand, `--enroll --panel 'https://x.example/a'\''$b'`) || strings.Contains(out.InstallCommand+out.Compose, "nsecure") || strings.Contains(out.Compose, "INSECURE") {
+	if !strings.HasSuffix(out.InstallCommand, `--enroll --panel 'https://x.example/a'\''$b'`) || strings.Contains(out.InstallCommand+out.Compose, "nsecure") || strings.Contains(out.Compose, "\n      ZFRP_ALLOW_INSECURE:") {
 		t.Fatal(out.InstallCommand)
 	}
 	if !strings.Contains(out.Compose, `ZFRP_PANEL_URL: "https://x.example/a'$$b"`) || strings.Contains(out.Compose, "${") {

@@ -10,7 +10,7 @@ panel_file=$work/panel/docker-compose.yml
 agent_file=$work/agent/docker-compose.agent.yml
 cp "$src/deploy/docker-compose.yml" "$panel_file"
 export ZFRP_TEST_OWNER=$owner ZFRP_TEST_PORT=$port ZFRP_TEST_IMAGE=${old:-$image}
-export ZFRP_TEST_AGENT_IMAGE=${old:-$image}
+export ZFRP_TEST_AGENT_IMAGE=${old:-$image} ZFRP_TEST_AGENT_NAME=$prefix-agent-1
 export ZFRP_PANEL_URL=http://127.0.0.1:$port
 
 # 两份发布文件可单独解析，不依赖宿主的环境变量或 .env。
@@ -33,6 +33,7 @@ fi
 cat > agent.test.yaml <<'YAML'
 services:
   agent:
+    container_name: ${ZFRP_TEST_AGENT_NAME:?}
     image: ${ZFRP_TEST_AGENT_IMAGE:?}
     cpus: 0.5
     mem_limit: 768m
