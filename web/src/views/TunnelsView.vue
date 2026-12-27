@@ -18,6 +18,7 @@ import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
+import { useMissingSyncNodeOnline } from '@/composables/useMissingSyncNodeOnline'
 import {
   ConfirmDialog,
   CopyButton,
@@ -58,6 +59,7 @@ const VisitorFormModal = defineRetryableAsyncComponent(
 
 type Frpc = Schemas['Frpc']
 type Frps = Schemas['Frps']
+type NodeItem = Schemas['Node']
 type TunnelStatus = Schemas['TunnelStatus']
 type Visitor = Schemas['Visitor']
 
@@ -93,10 +95,14 @@ const filters = reactive({
 
 const frpsList = ref<Frps[]>([])
 const frpcList = ref<Frpc[]>([])
+const nodes = ref<NodeItem[]>([])
+
+const nodeOnlineMap = computed(() => new Map(nodes.value.map((node) => [node.id, node.online])))
 
 const visitorsLoading = ref(false)
 const visitorsError = ref<unknown>(null)
 const visitors = ref<Visitor[]>([])
+
 
 const checkedIds = ref<Array<string | number>>([])
 const batchLoading = ref(false)
@@ -137,6 +143,15 @@ const cachedSelectedTunnel = ref<Tunnel | null>(null)
 
 const selectedTunnel = computed(
   () => tunnels.value.find((t) => t.id === selectedTunnelId.value) ?? cachedSelectedTunnel.value,
+)
+
+const getNodeOnline = useMissingSyncNodeOnline(
+  () => nodeOnlineMap.value,
+  () => {
+    const rows = [...tunnels.value, ...visitors.value]
+    const current = detailOpen.value ? selectedTunnel.value : null
+    return (current ? [...rows, current] : rows).map((item) => ({ nodeId: item.node_id, sync: item.sync }))
+  },
 )
 
 const frpsFilterOptions = computed<SelectOption[]>(() => [
@@ -242,13 +257,15 @@ async function loadTunnels() {
 async function loadRefs() {
   const attempt = refsRes.begin()
   if (attempt.token < 0) return
-  const [frpsOut, frpcOut] = await Promise.allSettled([
+  const [frpsOut, frpcOut, nodesOut] = await Promise.allSettled([
     unwrap(api.GET('/frps')),
     unwrap(api.GET('/frpc')),
+    unwrap(api.GET('/nodes', { params: { query: { page: 1, page_size: 100 } } })),
   ])
   if (!attempt.isCurrent()) return
   if (frpsOut.status === 'fulfilled') frpsList.value = frpsOut.value.items
   if (frpcOut.status === 'fulfilled') frpcList.value = frpcOut.value.items
+  if (nodesOut.status === 'fulfilled') nodes.value = nodesOut.value.items
   if (frpsOut.status === 'fulfilled' && frpcOut.status === 'fulfilled') {
     attempt.markSucceeded()
   } else {
@@ -555,11 +572,12 @@ const tunnelColumns = computed<DataTableColumns<Tunnel>>(() => [
     title: '运行与下发状态',
     key: 'status',
     minWidth: 210,
-    render: (row) =>
-      h('div', { class: 'cell-stack' }, [
+    render: (row) => {
+      const nodeOnline = getNodeOnline(row.node_id)
+      return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'tunnel', value: row.status }),
-          h(StatusBadge, { kind: 'sync', value: row.sync.status }),
+          h(StatusBadge, { kind: 'sync', sync: row.sync, nodeOnline }),
         ]),
         row.status === 'error' && row.status_error
           ? h('span', { class: 'cell-error-text' }, row.status_error)
@@ -567,8 +585,13 @@ const tunnelColumns = computed<DataTableColumns<Tunnel>>(() => [
             ? h('span', { class: 'cell-error-text' }, row.sync.error)
             : row.sync.status === 'pending' && row.sync.error
               ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.sync.error}`)
-              : h('span', { class: 'cell-sub mono' }, `修订 #${row.sync.applied_revision}/${row.sync.latest_revision}`),
-      ]),
+              : h(
+                  'span',
+                  { class: 'cell-sub mono' },
+                  `修订 #${row.sync.applied_revision}/${row.sync.latest_revision}`,
+                ),
+      ])
+    },
   },
   {
     title: '今日流量',
@@ -682,15 +705,17 @@ const visitorColumns = computed<DataTableColumns<Visitor>>(() => [
     title: '下发状态',
     key: 'sync',
     minWidth: 170,
-    render: (row) =>
-      h('div', { class: 'cell-stack' }, [
-        h(StatusBadge, { kind: 'sync', value: row.sync.status }),
+    render: (row) => {
+      const nodeOnline = getNodeOnline(row.node_id)
+      return h('div', { class: 'cell-stack' }, [
+        h(StatusBadge, { kind: 'sync', sync: row.sync, nodeOnline }),
         row.sync.status === 'failed' && row.sync.error
           ? h('span', { class: 'cell-error-text' }, row.sync.error)
           : row.sync.status === 'pending' && row.sync.error
             ? h('span', { class: 'cell-wait-text' }, `等待原因：${row.sync.error}`)
             : null,
-      ]),
+      ])
+    },
   },
   {
     title: '操作',
@@ -976,7 +1001,11 @@ onUnmounted(() => {
                 </div>
                 <div class="cell-badges">
                   <StatusBadge kind="tunnel" :value="item.status" />
-                  <StatusBadge kind="sync" :value="item.sync.status" />
+                  <StatusBadge
+                    kind="sync"
+                    :sync="item.sync"
+                    :node-online="getNodeOnline(item.node_id)"
+                  />
                 </div>
               </div>
 
@@ -1099,7 +1128,11 @@ onUnmounted(() => {
                   </div>
                   <span class="cell-sub">{{ item.node_name }} → {{ item.tunnel_name }}</span>
                 </div>
-                <StatusBadge kind="sync" :value="item.sync.status" />
+                <StatusBadge
+                  kind="sync"
+                  :sync="item.sync"
+                  :node-online="getNodeOnline(item.node_id)"
+                />
               </div>
               <dl class="mobile-dl">
                 <div class="mobile-dl-row">
@@ -1163,6 +1196,8 @@ onUnmounted(() => {
       v-model:show="detailOpen"
       :tunnel="selectedTunnel"
       :visitors="visitors"
+      :node-online="selectedTunnel ? getNodeOnline(selectedTunnel.node_id) : null"
+      :get-node-online="getNodeOnline"
       @edit="openEditTunnel"
       @create-visitor="openCreateVisitor"
       @refresh="loadAll"

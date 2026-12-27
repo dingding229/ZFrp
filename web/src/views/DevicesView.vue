@@ -29,6 +29,7 @@ import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, getErrorMessage, unwrap, type Schemas } from '@/api/client'
 import { useRealtimeSubscription } from '@/api/realtime'
+import { useMissingSyncNodeOnline } from '@/composables/useMissingSyncNodeOnline'
 import {
   ConfirmDialog,
   EmptyState,
@@ -214,12 +215,22 @@ const nodeMap = computed(() => {
   for (const n of nodes.value) m.set(n.id, n)
   return m
 })
+const nodeOnlineMap = computed(() => new Map(nodes.value.map((node) => [node.id, node.online])))
 
 const selectedNode = computed(
   () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? cachedSelectedNode.value,
 )
 const selectedFrpc = computed(
   () => frpcList.value.find((c) => c.id === selectedFrpcId.value) ?? cachedSelectedFrpc.value,
+)
+
+const getSyncNodeOnline = useMissingSyncNodeOnline(
+  () => nodeOnlineMap.value,
+  () => {
+    const rows = frpcList.value
+    const current = frpcDetailOpen.value ? selectedFrpc.value : null
+    return (current ? [...rows, current] : rows).map((item) => ({ nodeId: item.node_id, sync: item.instance.sync }))
+  },
 )
 
 const roleFilterOptions: SelectOption[] = [
@@ -915,7 +926,11 @@ const frpcColumns = computed<DataTableColumns<Frpc>>(() => [
       return h('div', { class: 'cell-stack' }, [
         h('div', { class: 'cell-badges' }, [
           h(StatusBadge, { kind: 'instance', value: row.instance.state }),
-          h(StatusBadge, { kind: 'sync', value: row.instance.sync.status }),
+          h(StatusBadge, {
+            kind: 'sync',
+            sync: row.instance.sync,
+            nodeOnline: getSyncNodeOnline(row.node_id),
+          }),
           row.instance.deleting
             ? h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '等待节点移除')
             : null,
@@ -1504,7 +1519,11 @@ onUnmounted(() => {
                 </div>
                 <div class="cell-badges">
                   <StatusBadge kind="instance" :value="item.instance.state" />
-                  <StatusBadge kind="sync" :value="item.instance.sync.status" />
+                  <StatusBadge
+                    kind="sync"
+                    :sync="item.instance.sync"
+                    :node-online="getSyncNodeOnline(item.node_id)"
+                  />
                   <NTag v-if="item.instance.deleting" size="small" type="warning" :bordered="false">
                     等待节点移除
                   </NTag>
@@ -1861,7 +1880,7 @@ onUnmounted(() => {
       v-model:show="frpcDetailOpen"
       :frpc="selectedFrpc"
       :node-name="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).name : ''"
-      :node-online="selectedFrpc ? getFrpcNodeInfo(selectedFrpc).online : null"
+      :node-online="selectedFrpc ? getSyncNodeOnline(selectedFrpc.node_id) : null"
       @refresh="loadAll"
     />
 

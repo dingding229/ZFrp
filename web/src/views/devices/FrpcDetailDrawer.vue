@@ -12,13 +12,15 @@ import {
   NTag,
   useMessage,
 } from 'naive-ui'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, unwrap, type Schemas } from '@/api/client'
-import { CopyButton, EmptyState, ErrorAlert, StatusBadge } from '@/components'
+import { CopyButton, EmptyState, ErrorAlert, StatusBadge, SyncApplyNotice } from '@/components'
 import { useConfirm } from '@/composables/useConfirm'
+import { useLiveNow } from '@/composables/useLiveNow'
 import { useViewport } from '@/composables/useViewport'
 import { formatDateTime } from '@/utils/format'
+import { getSyncDetailInfo } from '@/utils/syncStatus'
 import { formatDeletingWait } from './instanceMeta'
 
 type Frpc = Schemas['Frpc']
@@ -58,20 +60,20 @@ let revisionsSeq = 0
 let configSeq = 0
 
 const drawerWidth = computed(() => (isMobile.value ? '100%' : 560))
-const nowTick = ref(Date.now())
-let waitTicker: ReturnType<typeof setInterval> | null = null
-
-onMounted(() => {
-  waitTicker = setInterval(() => {
-    nowTick.value = Date.now()
-  }, 30000)
-})
-
-onUnmounted(() => {
-  if (waitTicker !== null) {
-    clearInterval(waitTicker)
-    waitTicker = null
+const nowTick = useLiveNow(() => {
+  if (!props.show || !props.frpc) return null
+  const ins = props.frpc.instance
+  const sync = ins.sync
+  if (
+    props.nodeOnline === true &&
+    sync.status === 'applying' &&
+    sync.stage === 'downloading' &&
+    sync.stage_at
+  ) {
+    return 1000
   }
+  if (ins.deleting) return 30000
+  return null
 })
 
 async function handleRetryDelete() {
@@ -104,7 +106,10 @@ const syncHelpText = computed(() => {
     case 'pending':
       return '配置已保存并排队下发，若设备当前离线，将在重连面板后自动下发。'
     case 'applying':
-      return '设备正在校验并加载配置，请稍候。'
+      return getSyncDetailInfo(ins.sync, {
+        nodeOnline: props.nodeOnline,
+        nowMs: nowTick.value,
+      }).summaryText
     case 'failed':
       if (ins.sync.applied_revision === 0) {
         return '首次配置下发失败，当前尚无已生效修订。请核对失败原因并修复后点击「重新下发」。'
@@ -291,7 +296,11 @@ function goTunnels() {
             <div class="status-item">
               <span class="status-label">配置下发</span>
               <div class="status-val">
-                <StatusBadge kind="sync" :value="frpc.instance.sync.status" />
+                <StatusBadge
+                  kind="sync"
+                  :sync="frpc.instance.sync"
+                  :node-online="nodeOnline"
+                />
                 <span class="mono muted">
                   已生效 #{{ frpc.instance.sync.applied_revision }} / 最新 #{{
                     frpc.instance.sync.latest_revision
@@ -300,6 +309,15 @@ function goTunnels() {
               </div>
             </div>
           </div>
+
+          <SyncApplyNotice
+            v-if="frpc.instance.sync.status === 'applying' && !frpc.instance.deleting"
+            :sync="frpc.instance.sync"
+            :node-online="nodeOnline"
+            :now-ms="nowTick"
+            :redeploying="actionLoading"
+            @redeploy="handleRedeploy"
+          />
 
           <NAlert
             v-if="frpc.instance.deleting"
