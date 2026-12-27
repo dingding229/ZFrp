@@ -59,11 +59,9 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 
 func (m *Module) publishChanges(ctx context.Context, c *change) {
 	if c.removedID != "" {
-		m.stageMu.Lock()
-		delete(m.stages, c.removedID)
-		m.stageMu.Unlock()
+		m.forgetRemovedStage(c.removedID)
 	}
-	if c.stageID != "" && m.rememberStage(c.stageID, c.stage) && len(c.revisions) == 0 {
+	if c.stageID != "" && m.rememberStage(ctx, c.stageID, c.stage) && len(c.revisions) == 0 {
 		m.Bus.Publish(events.InstanceChanged, c.stageID, nil)
 	}
 	for _, r := range c.revisions {
@@ -123,6 +121,11 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 		}
 		known := make(map[string]row, len(rows))
 		for _, r := range rows {
+			if from == fromHello {
+				if err := m.replaceApplyOnReconnect(ctx, tx, c, &r); err != nil {
+					return err
+				}
+			}
 			known[r.ID] = r
 		}
 		for _, rep := range reports {
@@ -152,6 +155,31 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 		}
 		return forgetOrphans(ctx, tx, nodeID, reports)
 	})
+}
+
+// replaceApplyOnReconnect keeps the latest explicit redeploy request, but stops
+// replaying its superseded apply (which contains the old download URL). The
+// gateway has not started sending commands for this connection yet. While a
+// connection stays up, the old apply is still allowed to finish normally.
+func (m *Module) replaceApplyOnReconnect(ctx context.Context, tx *sql.Tx, c *change, r *row) error {
+	if r.Deleting || !r.requested || r.reason != reasonRedeploy || !r.last.open() || r.last.CommandID == "" {
+		return nil
+	}
+	const msg = "重连后按重新下发请求生成新修订"
+	res, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = ?, finished_at = ?
+		WHERE id = ? AND node_id = ? AND type = ? AND status IN ('pending', 'sent')`,
+		protocol.ErrSuperseded, msg, store.Millis(time.Now()), r.last.CommandID, r.NodeID, protocol.TypeInstanceApply)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if err := m.setRevision(ctx, tx, c, *r, revSuperseded, protocol.ErrSuperseded, msg); err != nil {
+		return err
+	}
+	r.last.Status = revSuperseded
+	return nil
 }
 
 // missing 处理 agent 上没有的实例。
@@ -267,7 +295,7 @@ func (r row) outdated(rep protocol.InstanceReport, from origin) bool {
 // alignDesired 在期望状态不一致、且没有命令在途时补发启停命令。限制频率，避免 agent 无法执行时反复下发。
 func (m *Module) alignDesired(ctx context.Context, tx store.Querier, r row, rep protocol.InstanceReport) error {
 	if rep.AppliedRevision == 0 || rep.DesiredState == r.DesiredState || r.last.open() || r.control != "" ||
-		(r.requested && r.reason == reasonResync) { // 未结束的命令或即将进行的下发会带上期望状态
+		(r.requested && (r.reason == reasonResync || r.reason == reasonRedeploy)) { // 未结束的命令或即将进行的下发会带上期望状态
 		return nil
 	}
 	m.mu.Lock()

@@ -24,6 +24,12 @@ import (
 )
 
 func TestE2EApplyStagesAndAgentLock(t *testing.T) {
+	for _, mode := range []string{"failure", "queued_then_restart", "queued_without_restart"} {
+		t.Run(mode, func(t *testing.T) { testApplyStagesAndAgentLock(t, mode) })
+	}
+}
+
+func testApplyStagesAndAgentLock(t *testing.T, mode string) {
 	bin := os.Getenv("ZFRP_E2E_BINARY")
 	if bin == "" {
 		t.Skip("设置 ZFRP_E2E_BINARY 运行进程级联调")
@@ -42,10 +48,13 @@ func TestE2EApplyStagesAndAgentLock(t *testing.T) {
 	releaseSlow := make(chan struct{})
 	var releaseOnce sync.Once
 	goodStarted := make(chan struct{})
+	oldRetried := make(chan struct{})
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/slow/"):
-			slowHits.Add(1)
+			if slowHits.Add(1) == 2 {
+				close(oldRetried)
+			}
 			select {
 			case <-releaseSlow:
 				http.Error(w, "模拟下载失败", http.StatusServiceUnavailable)
@@ -54,8 +63,10 @@ func TestE2EApplyStagesAndAgentLock(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/good/"):
 			if goodHits.Add(1) == 1 {
 				close(goodStarted)
-				<-r.Context().Done() // make the restart happen while this attempt is still downloading
-				return
+				if mode == "failure" {
+					<-r.Context().Done() // interrupt the replacement download in the failure scenario
+					return
+				}
 			}
 			http.ServeContent(w, r, asset.FileName, time.Time{}, bytes.NewReader(archive))
 		default:
@@ -115,25 +126,52 @@ func TestE2EApplyStagesAndAgentLock(t *testing.T) {
 			break
 		}
 	}
-	releaseOnce.Do(func() { close(releaseSlow) })
-	frptest.Eventually(t, "下载失败后不返回 stage 或 stage_at", func() bool {
-		s := getSync()
-		return s["status"] == "failed" && s["stage"] == nil && s["stage_at"] == nil
-	})
-	attempts := slowHits.Load()
+	if mode == "failure" {
+		releaseOnce.Do(func() { close(releaseSlow) })
+		frptest.Eventually(t, "下载失败后不返回 stage 或 stage_at", func() bool {
+			s := getSync()
+			return s["status"] == "failed" && s["stage"] == nil && s["stage_at"] == nil
+		})
+	}
 	b.call("PATCH", "/settings", obj{"frp_download_mirror": mirror.URL + "/good"}, 200)
 	b.call("POST", "/instances/"+iid+"/redeploy", obj{}, 202)
+	if mode != "failure" {
+		select {
+		case <-goodStarted:
+			t.Fatal("旧下载还没结束，未重启却已开始使用新地址")
+		case <-time.After(800 * time.Millisecond):
+		}
+		if s := getSync(); s["status"] != "applying" || s["stage"] != "downloading" {
+			t.Fatalf("旧下载仍未结束，应继续显示 downloading：%+v", s)
+		}
+	}
+	if mode == "queued_without_restart" {
+		releaseOnce.Do(func() { close(releaseSlow) }) // represent old download failure/timeout
+	} else {
+		if mode == "failure" {
+			select {
+			case <-goodStarted:
+			case <-time.After(20 * time.Second):
+				t.Fatal("重新下发未访问新镜像")
+			}
+		}
+		side.stop(syscall.SIGTERM)
+		side = b.agent(b.serverDir, "http://"+b.addr, "")
+		defer side.stop(syscall.SIGTERM)
+	}
 	select {
+	case <-oldRetried:
+		t.Fatal("重新下发后启动时又访问了旧镜像")
 	case <-goodStarted:
 	case <-time.After(20 * time.Second):
 		t.Fatal("重新下发未访问新镜像")
 	}
-	side.stop(syscall.SIGTERM)
-	side = b.agent(b.serverDir, "http://"+b.addr, "")
-	defer side.stop(syscall.SIGTERM)
 	b.synced(iid)
-	if slowHits.Load() != attempts || goodHits.Load() < 2 {
-		t.Fatalf("重启后未重试新镜像：slow %d → %d，good %d", attempts, slowHits.Load(), goodHits.Load())
+	if slowHits.Load() != 1 {
+		t.Fatalf("改镜像前缀后仍然访问旧地址：%d 次", slowHits.Load())
+	}
+	if mode != "failure" {
+		return
 	}
 	t.Log("真实 API/WS 显示下载，失败清除步骤；改前缀重新下发并重启 agent 后只使用新地址")
 

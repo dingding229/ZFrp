@@ -2,7 +2,6 @@ package agent
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"syscall"
 )
@@ -32,8 +31,6 @@ func tryAgentFlock(f *os.File) error {
 			continue
 		case errors.Is(err, syscall.EWOULDBLOCK):
 			return errAgentLockBusy
-		case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.ENOLCK):
-			return fmt.Errorf("%w: %v", errNoFlock, err)
 		default:
 			return err
 		}

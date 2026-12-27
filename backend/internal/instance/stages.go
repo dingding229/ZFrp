@@ -73,9 +73,14 @@ func (m *Module) onProgress(ctx context.Context, nodeID string, e protocol.Envel
 	})
 }
 
-func (m *Module) rememberStage(id string, next applyStage) bool {
+func (m *Module) rememberStage(ctx context.Context, id string, next applyStage) bool {
 	m.stageMu.Lock()
 	defer m.stageMu.Unlock()
+	// A disconnect or credential revocation may have already invalidated this
+	// callback after its SQL transaction committed. Do not restore a cleared entry.
+	if ctx.Err() != nil {
+		return false
+	}
 	old := m.stages[id]
 	if old.revision > next.revision || (old.commandID == next.commandID && stageRank(old.stage) >= stageRank(next.stage)) {
 		return false
@@ -105,6 +110,12 @@ func (m *Module) forgetStage(id string, revision int64) {
 	if m.stages[id].revision <= revision {
 		delete(m.stages, id)
 	}
+}
+
+func (m *Module) forgetRemovedStage(id string) {
+	m.stageMu.Lock()
+	defer m.stageMu.Unlock()
+	delete(m.stages, id)
 }
 
 func (m *Module) withStage(r row) Instance {

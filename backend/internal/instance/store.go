@@ -216,7 +216,8 @@ func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID,
 		return nil
 	}
 	res, err := q.ExecContext(ctx, `UPDATE instances SET
-		deploy_reason = CASE WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
+		deploy_reason = CASE WHEN ?3 = ?1 THEN ?1
+			WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
 		deploy_requested_at = COALESCE(deploy_requested_at, ?4), deploy_note = '', deploy_failed = 0,
 		deploy_request = deploy_request + 1
 		WHERE id = ?5 AND deleting_at IS NULL`, reasonRedeploy, reasonResync, reason, store.Millis(time.Now()), instanceID)

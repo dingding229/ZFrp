@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -52,12 +53,21 @@ func TestAgentLockBusyThenAcquire(t *testing.T) {
 	unlock()
 }
 
-func TestAgentLockUnsupported(t *testing.T) {
-	var buf bytes.Buffer
-	unlock, err := acquireAgentLock(t.Context(), filepath.Join(t.TempDir(), ".agent.lock"), slog.New(slog.NewTextHandler(&buf, nil)), time.Second,
-		func(*os.File) error { return errNoFlock })
-	if err != nil || unlock == nil || !strings.Contains(buf.String(), "level=WARN") {
-		t.Fatalf("unsupported flock: %v, log=%q", err, buf.String())
+func TestAgentLockFlockErrorsAllowStartup(t *testing.T) {
+	for _, code := range []syscall.Errno{
+		syscall.EOPNOTSUPP, syscall.ENOSYS, syscall.ENOLCK,
+		syscall.EINVAL, syscall.EPERM, syscall.EACCES, syscall.EIO,
+	} {
+		t.Run(fmt.Sprintf("errno-%d", code), func(t *testing.T) {
+			var buf bytes.Buffer
+			tries := 0
+			unlock, err := acquireAgentLock(t.Context(), filepath.Join(t.TempDir(), ".agent.lock"), slog.New(slog.NewTextHandler(&buf, nil)), time.Second,
+				func(*os.File) error { tries++; return code })
+			if err != nil || unlock == nil || tries != 1 || !strings.Contains(buf.String(), "level=WARN") ||
+				!strings.Contains(buf.String(), "无法防止重复运行，请确认没有旧容器") || !strings.Contains(buf.String(), code.Error()) {
+				t.Fatalf("flock error %v: err=%v, tries=%d, log=%q", code, err, tries, buf.String())
+			}
+			unlock()
+		})
 	}
-	unlock()
 }

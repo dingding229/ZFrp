@@ -46,13 +46,12 @@ func acquireAgentLock(ctx context.Context, path string, log *slog.Logger, wait t
 			// Closing the descriptor releases flock. Never unlink the lock file:
 			// a waiter could be holding a descriptor to the old inode.
 			return func() { _ = f.Close() }, nil
-		case errors.Is(err, errNoFlock):
-			_ = f.Close()
-			log.Warn("状态目录所在文件系统不支持 flock，无法防止多个 agent 同时使用该目录", "error", err)
-			return func() {}, nil
 		case !errors.Is(err, errAgentLockBusy):
+			// Some NAS/FUSE filesystems return errors other than ENOTSUP even
+			// when the state directory otherwise works. Preserve startup there.
 			_ = f.Close()
-			return nil, fmt.Errorf("锁定 agent 数据目录: %w", err)
+			log.Warn("无法使用 flock 锁定状态目录；继续启动，但无法防止重复运行，请确认没有旧容器", "error", err)
+			return func() {}, nil
 		}
 		select {
 		case <-ctx.Done():
