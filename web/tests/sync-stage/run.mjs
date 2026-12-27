@@ -29,11 +29,13 @@ const browser = await chromium.launch()
 
 async function fixture(context, nodeInList) {
   let online = true
+  const createdAt = now()
+  const timestamps = { created_at: createdAt, updated_at: createdAt }
   const sync = { status: 'applying', stage: 'downloading', stage_at: now(), applied_revision: 2, latest_revision: 3 }
   const node = () => ({ id: 'node-1', name: '测试设备', role: 'hybrid', online, credential_status: 'active', capabilities: [], last_seen_at: now() })
-  const instance = (kind) => ({ id: kind, name: `测试 ${kind}`, kind, node_id: 'node-1', node_name: node().name, state: 'running', desired_state: 'running', version: '0.62.0', sync, deleting: false })
-  const frps = () => ({ id: 'frps', node_id: 'node-1', name: '测试 frps', public_host: 'example.com', bind_port: 7000, allow_ports: [], options: {}, instance: instance('frps'), frpc_count: 1, tunnel_count: 1 })
-  const frpc = () => ({ id: 'frpc', node_id: 'node-1', name: '测试 frpc', frps_id: 'frps', frps_name: frps().name, options: {}, instance: instance('frpc') })
+  const instance = (kind) => ({ id: kind, name: `测试 ${kind}`, kind, node_id: 'node-1', node_name: node().name, state: online ? 'running' : 'unknown', desired_state: 'running', version: '0.62.0', desired_version: '0.62.0', sync, deleting: false })
+  const frps = () => ({ id: 'frps', node_id: 'node-1', name: '测试 frps', public_host: 'example.com', bind_addr: '0.0.0.0', bind_port: 7000, subdomain_host: '', allow_ports: [], options: {}, instance: instance('frps'), frpc_count: 1, tunnel_count: 1, ...timestamps })
+  const frpc = () => ({ id: 'frpc', node_id: 'node-1', name: '测试 frpc', frps_id: 'frps', frps_name: frps().name, transport_protocol: 'tcp', tunnel_count: 1, options: {}, instance: instance('frpc'), ...timestamps })
   const tunnel = () => ({ id: 'tunnel', name: '测试隧道', type: 'stcp', enabled: true, status: online ? 'waiting' : 'offline', node_id: 'node-1', node_name: node().name, frpc_id: 'frpc', frpc_name: frpc().name, frps_id: 'frps', frps_name: frps().name, local_ip: '127.0.0.1', local_port: 80, access_addresses: [], secrets_set: [], updated_at: now(), sync })
   const visitor = () => ({ id: 'visitor', name: '测试访问端', tunnel_id: 'tunnel', tunnel_name: tunnel().name, node_id: 'node-1', node_name: node().name, bind_addr: '127.0.0.1', bind_port: 6000, enabled: true, sync })
   const endpoints = {
