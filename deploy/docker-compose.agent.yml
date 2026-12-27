@@ -1,3 +1,5 @@
+name: zfrp-agent
+
 services:
   agent:
     image: dingding229/zfrp:latest

@@ -139,7 +139,41 @@ agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本�
 
 ## 升级和回退
 
-已用旧长模板并绑定 `./data` / `./agent-data` 的，可继续使用旧文件，也可停机后换成精简文件。新文件要留在同一目录、保留原数据；若原来用了自定义 `user`，换文件时也需保留该设置。
+### 从旧长模板换成精简模板
+
+旧长模板可继续使用。若要换成精简模板，请先备份数据和旧 Compose 文件；以下命令在原安装目录执行，适用于已绑定 `./data` 或 `./agent-data` 的安装。**必须先用旧文件执行 `down`（不要加 `-v`），并确认成功，再下载新文件。** 新旧项目名或容器名可能不同，直接覆盖后执行 `up` 不会自动停掉旧容器：旧面板可能继续占用端口，**两个 host 网络的 agent 不会因端口冲突而自动互斥，可能同时使用同一份凭证和数据目录。**
+
+面板：
+
+```sh
+docker compose down &&
+  curl -fL https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.yml -o docker-compose.yml.new &&
+  mv docker-compose.yml.new docker-compose.yml
+```
+
+确认前一步成功后，如需保留 HTTPS 代理、自定义端口、`user` 等配置，先编辑新文件，再运行：
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+设备：先用旧文件停机，再下载替换；如果已接入，沿用旧面板地址及 HTTP 设置，注册码留空：
+
+```sh
+docker compose -f docker-compose.agent.yml down &&
+  curl -fL https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.agent.yml -o docker-compose.agent.yml.new &&
+  mv docker-compose.agent.yml.new docker-compose.agent.yml
+```
+
+确认前一步成功后，编辑新设备文件，再运行：
+
+```sh
+docker compose -f docker-compose.agent.yml pull && docker compose -f docker-compose.agent.yml up -d
+```
+
+若设备用了自定义 `user` 或其他设置，也应在启动前抄到新文件。同一目录若使用面板生成的设备示例，两份 Compose 文件可能同属一个项目，出现孤儿容器提示时**不要用 `--remove-orphans`**；建议把示例放在单独的设备目录，或明确设置不同的项目名。
+
+### 日常升级与回退
 
 1. **面板升级前**：在「备份恢复」创建手动加密备份，下载并独立保存口令；停机备份整份 `./data`、Compose 配置和能启动的旧镜像。使用 `latest` 时运行 `docker compose pull && docker compose up -d`。固定版本时先改 `image`，再执行同一命令。不要换数据目录。
 2. 新版启动时若需要迁移已有数据库，会先生成 `pre_migration` 备份；备份失败就不会迁移。它由原主密钥保护，不能代替可移机的手动备份。升级后确认面板健康、能登录、设备在线。
