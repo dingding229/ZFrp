@@ -51,7 +51,9 @@ func main() {
 
 func start(args []string) error {
 	if os.Geteuid() != uid || os.Getegid() != uid {
-		return errors.New("镜像必须以 10001:10001 运行")
+		// An explicit Docker user override predates this entrypoint. Do not
+		// take ownership or change that user's runtime security policy.
+		return syscall.Exec(app, append([]string{app}, args...), os.Environ())
 	}
 	var caps [2]capData
 	if err := capabilities(syscall.SYS_CAPGET, &caps); err != nil {
@@ -100,9 +102,6 @@ func prepare(dir string, caps [2]capData) error {
 	}
 	if st.Uid == uid && st.Gid == uid {
 		return nil
-	}
-	if st.Uid != 0 || st.Mode&0022 != 0 {
-		return errors.New("不是安全的 root 属主目录；请先备份并核对目录权限，未修改数据")
 	}
 	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {

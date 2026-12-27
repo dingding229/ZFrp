@@ -110,17 +110,72 @@ def persistence(cmd, label):
     print('PASS: ' + label + ' restart and down/up preserved login', flush=True)
 
 
-def slim_panel(name, mount, tag=image, listen=8080, legacy=False):
+def slim_panel(name, mount, tag=image, listen=8080, legacy=False, user=None):
     service = {'image': tag, 'container_name': panel, 'restart': 'unless-stopped',
                'ports': [f'127.0.0.1:{port}:{listen}'], 'volumes': [mount+':/data'],
                'environment': {'ZFRP_LISTEN': f':{listen}'}, 'cpus': 0.5, 'mem_limit': '768m',
                'labels': {'zfrp.owner': owner}, 'networks': {'default': {'aliases': ['panel']}}}
+    if user is not None:
+        service['user'] = f'{user}:{user}'
+        service['healthcheck'] = {'test': ['CMD', 'wget', '-qO', '/dev/null', f'http://127.0.0.1:{listen}/readyz'], 'interval': '2s'}
     spec = {'services': {'panel': service}, 'networks': {'default': {'external': True, 'name': network}}}
     if legacy:
         spec['volumes'] = {mount: {'external': True}}
         service.update({'cap_drop': ['ALL'], 'read_only': True, 'security_opt': ['no-new-privileges:true'],
                         'healthcheck': {'test': ['CMD', 'wget', '-qO', '/dev/null', f'http://127.0.0.1:{listen}/readyz'], 'interval': '2s'}})
     return compose(write(name, spec))
+
+
+def make_dir(path, owner_id, mode):
+    path.mkdir()
+    os.chown(path, owner_id, owner_id)
+    path.chmod(mode)
+
+
+def assert_user(path, container, user):
+    st = path.stat()
+    assert (st.st_uid, st.st_gid, st.st_mode & 0o7777) == (user, user, 0o700)
+    status = docker('exec', container, 'cat', '/proc/1/status')
+    for key in ('Uid', 'Gid'):
+        assert re.search(r'^'+key+r':\s*(.*?)\s*$', status, re.M)[1].split() == [str(user)]*4
+
+
+def custom_panels():
+    for user in (0, 1000):
+        directory = root/f'panel-user-{user}'
+        make_dir(directory, user, 0o700)
+        config = f'panel-user-{user}.yaml'
+        cmd = slim_panel(config, './'+directory.name, tag=hub, user=user)
+        bring(cmd)
+        init_account()
+        run(*cmd, 'down')
+        cmd = slim_panel(config, './'+directory.name, user=user)
+        bring(cmd)
+        login()
+        assert_user(directory, panel, user)
+        run(*cmd, 'down')
+        print(f'PASS: panel retained data and explicit user {user}:{user}', flush=True)
+
+
+def custom_agents():
+    for user in (0, 1000):
+        directory = root/'legacy-data'
+        make_dir(directory, user, 0o700)
+        node_name = f'agent-user-{user}'
+        cmd, name = agent('legacy', enroll(node_name), legacy=True, user=user)
+        bring(cmd, name)
+        before = wait(node_name+' online on 1.0.0', lambda: online(node_name))['id']
+        assert_user(directory, name, user)
+        identity = (directory/'identity.json').read_bytes()
+        path = root/'legacy.yaml'
+        path.write_text(path.read_text().replace('"'+hub+'"', '"'+image+'"'))
+        bring(cmd, name)
+        assert wait(node_name+' still online after image upgrade', lambda: online(node_name))['id'] == before
+        assert (directory/'identity.json').read_bytes() == identity
+        assert_user(directory, name, user)
+        run(*cmd, 'down')
+        directory.rename(root/f'legacy-user-{user}-data')
+        print(f'PASS: agent retained identity and explicit user {user}:{user}', flush=True)
 
 
 def reject_wrong_owner(role, mount):
@@ -145,11 +200,11 @@ def enroll(role):
                                         'allow_insecure': True}, 201)
 
 
-def agent(role, enrollment, legacy=False):
+def agent(role, enrollment, legacy=False, user=None):
     container = prefix+'-'+role
     name = role+'.yaml'
     env = {'ZFRP_PANEL_URL': 'http://panel:8080', 'ZFRP_ENROLL_CODE': enrollment['code'], 'ZFRP_ALLOW_INSECURE': 'true'}
-    state = legacy_agent if legacy else './'+role+'-data'
+    state = legacy_agent if legacy and user is None else './'+role+'-data'
     override = {'container_name': container, 'environment': env, 'volumes': [state+':/var/lib/zfrp-agent'],
                 'networks': {'default': {'aliases': [role]}}, 'cpus': 0.4, 'mem_limit': '512m', 'labels': {'zfrp.owner': owner}}
     spec = {'services': {'agent': override}, 'networks': {'default': {'external': True, 'name': network}}}
@@ -157,7 +212,10 @@ def agent(role, enrollment, legacy=False):
         override.update({'image': hub, 'command': ['agent'], 'user': '10001:10001', 'cap_drop': ['ALL'],
                          'read_only': True, 'security_opt': ['no-new-privileges:true'],
                          'healthcheck': {'test': ['CMD', 'test', '-s', '/var/lib/zfrp-agent/identity.json'], 'interval': '2s'}})
-        spec['volumes'] = {legacy_agent: {'external': True}}
+        if user is None:
+            spec['volumes'] = {legacy_agent: {'external': True}}
+        else:
+            override['user'] = f'{user}:{user}'
     elif role == 'frps':
         override.update({'image': image, 'command': ['agent'], 'restart': 'unless-stopped'})
     else:
@@ -179,6 +237,7 @@ def online(role):
 
 def devices():
     commands = {}
+    make_dir(root/'frps-data', 1000, 0o775)
     for role in ('frps', 'frpc', 'legacy'):
         cmd, name = agent(role, enroll(role), legacy=(role == 'legacy'))
         bring(cmd, name)
@@ -232,6 +291,15 @@ def main():
     persistence(fresh, 'slim fresh with custom listen')
     run(*fresh, 'down')
 
+    normal_user = root/'ordinary-user-data'
+    make_dir(normal_user, 1000, 0o775)
+    user_panel = slim_panel('ordinary-user.yaml', './'+normal_user.name)
+    bring(user_panel)
+    assert_dir(normal_user)
+    privileges(panel, 'slim accepting an empty directory owned by UID 1000')
+    run(*user_panel, 'down')
+    custom_panels()
+
     old_file = root/'docker-compose.yml'
     old_file.write_bytes((Path(src)/'deploy/docker-compose.yml').read_bytes())
     override = root/'long-override.yaml'
@@ -283,6 +351,7 @@ networks:
     login()
     persistence(named, 'old named volume and hardening kept')
     devices()
+    custom_agents()
     run(*named, 'down')
     print('PASS: image compatibility matrix', flush=True)
 
