@@ -7,8 +7,8 @@ services:
     depends_on:
       panel-init:
         condition: service_completed_successfully
-    # 保留环回绑定；公网访问只经 HTTPS 代理。
-    ports: ["127.0.0.1:8080:8080"]
+    # 默认可用服务器 IP 访问；只用本机或已配置 HTTPS 代理时，改为 "127.0.0.1:8080:8080"。
+    ports: ["8080:8080"]
     # 配置 HTTPS 代理时取消下面三行的注释。
     # environment:
     #   ZFRP_PUBLIC_URL: "https://panel.example.com"  # 浏览器访问的公开地址。

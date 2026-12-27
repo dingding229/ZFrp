@@ -53,6 +53,7 @@ YAML
   trap - EXIT
   flock -u 8; flock -u 9
   compose up -d --no-build --pull never
+  [[ $(timeout 10 docker port "$project-panel-1" 8080/tcp) == "127.0.0.1:$port" ]]
   compose ps
   # Setup token and credentials stay exclusively on the remote host.
   for _ in $(seq 1 60); do
