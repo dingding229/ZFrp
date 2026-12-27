@@ -412,7 +412,7 @@ function goNextRoute() {
             <CopyButton :text="result.compose" label="复制 Compose" />
           </div>
           <pre class="cmd-pre mono">{{ result.compose }}</pre>
-          <p>保存为 docker-compose.agent.yml，权限设为 600。接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，保留数据卷。</p>
+          <p>保存为 docker-compose.agent.yml，权限设为 600。接入成功后删除 ZFRP_ENROLL_CODE 并重建容器，保留 ./agent-data 目录。</p>
         </div>
       </template>
 

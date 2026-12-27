@@ -2,7 +2,7 @@
 # 由 steps.sh 在归属和资源名已核对后调用。只向本任务的面板发送请求。
 set -euo pipefail
 src=$1 prefix=$2 owner=$3 port=$4 image=$5 old=${6:-}
-work=$src/install-smoke
+work=$7 mode=$8
 umask 077
 mkdir -p "$work/panel" "$work/agent"
 cd "$work"
@@ -18,24 +18,53 @@ for file in "$panel_file" "$src/deploy/docker-compose.agent.yml"; do
   if grep -qF '${' "$file"; then echo '发布文件不应包含变量占位' >&2; exit 1; fi
   docker compose --env-file /dev/null -f "$file" config --quiet
 done
-# 模拟从空目录安装，只编辑单文件中的 image；测试覆盖在目录外提供独立的端口、限额与归属标签。
-sed -i "s|^    image: .*|    image: $ZFRP_TEST_IMAGE|" "$panel_file"
-[ "$(docker compose --env-file /dev/null -f "$panel_file" config --images)" = "$ZFRP_TEST_IMAGE" ]
+# 发行镜像用原文件；本地构建的镜像通过单独的测试叠加文件注入。
+panel_files=(-f "$panel_file" -f "$src/deploy/test/compose.test.yaml")
+if [ "$mode" != install-smoke-hub ]; then
+  cat > panel.image.yaml <<'YAML'
+services:
+  panel:
+    image: ${ZFRP_TEST_IMAGE:?}
+  panel-init:
+    image: ${ZFRP_TEST_IMAGE:?}
+YAML
+  panel_files+=(-f "$work/panel.image.yaml")
+fi
 cat > agent.test.yaml <<'YAML'
 services:
   agent:
     image: ${ZFRP_TEST_AGENT_IMAGE:?}
-    cpus: 0.75
-    mem_limit: 1g
+    cpus: 0.5
+    mem_limit: 768m
     labels:
       zfrp.owner: ${ZFRP_TEST_OWNER:?}
-volumes:
-  agent:
+  agent-init:
+    image: ${ZFRP_TEST_AGENT_IMAGE:?}
+    cpus: 0.25
+    mem_limit: 128m
     labels:
       zfrp.owner: ${ZFRP_TEST_OWNER:?}
 YAML
-panel() { docker compose --env-file /dev/null -p "$prefix" -f "$panel_file" -f "$src/deploy/test/compose.test.yaml" "$@"; }
+panel() { docker compose --env-file /dev/null -p "$prefix" "${panel_files[@]}" "$@"; }
 agent() { docker compose --env-file /dev/null -p "$prefix" -f "$agent_file" -f "$work/agent.test.yaml" "$@"; }
+assert_mode() { [ "$(stat -c '%u:%g:%a' "$1")" = 10001:10001:700 ]; }
+verify_guard() {
+  mkdir "$work/guard"
+  printf 'unchanged\n' > "$work/guard/marker"
+  before=$(stat -c '%u:%g:%a' "$work/guard")
+  cat > "$work/guard.yaml" <<YAML
+services:
+  panel-init:
+    volumes: !override ["$work/guard:/data"]
+YAML
+  if output=$(panel -f "$work/guard.yaml" run --rm -T --no-deps --name "$prefix-guard" panel-init 2>&1); then
+    echo '初始化器不应接管属主错误的非空目录' >&2; return 1
+  fi
+  grep -qF '目录非空且属主不是' <<<"$output"
+  [ "$(stat -c '%u:%g:%a' "$work/guard")" = "$before" ]
+  [ "$(cat "$work/guard/marker")" = unchanged ]
+  echo '非空目录报错且内容和权限不变：通过'
+}
 api() { curl -fsS --max-time 8 "$@"; }
 ready() {
   local service=$1
@@ -51,13 +80,49 @@ admin_password=$(openssl rand -hex 16)
 login() {
   api -c cookies -H 'Content-Type: application/json' -d "{\"username\":\"install-smoke\",\"password\":\"$admin_password\"}" "$base/auth/login" >/dev/null
 }
+verify_guard
 panel up -d --no-build --pull never panel
 ready panel
+assert_mode "$work/panel/data"
 ZFRP_SETUP_TOKEN=$(docker logs "$prefix-panel-1" 2>&1 | sed -n 's/.*请使用此一次性初始化码创建管理员： *//p' | tail -n 1)
 [ -n "$ZFRP_SETUP_TOKEN" ]
 api -H 'Content-Type: application/json' -d "{\"setup_token\":\"$ZFRP_SETUP_TOKEN\",\"username\":\"install-smoke\",\"password\":\"$admin_password\"}" "$base/auth/setup" >/dev/null
 login
 echo 'Compose 单文件启动、空卷健康和用日志初始化码建立管理员：通过'
+
+if [ "$mode" = install-smoke-hub ]; then
+  panel restart panel
+  ready panel
+  login
+  panel down
+  panel up -d --no-build --pull never panel
+  ready panel
+  login
+  assert_mode "$work/panel/data"
+  echo '发布镜像启动后 restart 和 down/up 保留数据：通过'
+
+  # 以已初始化的数据模拟旧命名卷，再执行安装指南的只读复制步骤。
+  panel down
+  legacy_volume=$(docker volume create --label "zfrp.owner=$owner" "$prefix-migration")
+  migrate_tool() {
+    docker run --rm --name "$prefix-migrate-tool" --label "zfrp.owner=$owner" --cpus 0.5 --memory 256m \
+      --network none --read-only --user 0:0 --entrypoint /bin/sh "$@"
+  }
+  migrate_tool --mount "type=bind,source=$work/panel/data,target=/old,readonly" \
+    --mount "type=volume,source=$legacy_volume,target=/new" "$image" -ec 'cp -a /old/. /new/'
+  mv "$work/panel/data" "$work/panel/data-before-migration"
+  mkdir -m 0700 "$work/panel/data.migrating"
+  migrate_tool --mount "type=volume,source=$legacy_volume,target=/old,readonly" \
+    --mount "type=bind,source=$work/panel/data.migrating,target=/new" "$image" \
+    -ec 'test -s /old/zfrp.db; test -s /old/secret.key; cp -a /old/. /new/; chmod 0700 /new; chown 10001:10001 /new'
+  mv "$work/panel/data.migrating" "$work/panel/data"
+  assert_mode "$work/panel/data"
+  diff -rq "$work/panel/data-before-migration" "$work/panel/data"
+  panel up -d --no-build --pull never panel
+  ready panel
+  login
+  echo '保留旧命名卷、复制全部数据并在新目录登录：通过'
+fi
 
 verify_install() {
   # 用面板实际提供的 shell 和 Linux 程序安装到隔离的目录，不注册宿主服务。
@@ -79,20 +144,21 @@ verify_install() {
 
 # 从空卷接入真正的节点；移除注册码并重建后须用原节点凭证上线。
 enrollment=$(api -b cookies -H 'Content-Type: application/json' -d '{"node_name":"o5-compose","role":"frpc","allow_insecure":true}' "$base/enrollments")
-if [ -z "$old" ]; then
+if [ -z "$old" ] && [ "$mode" != install-smoke-hub ]; then
   field compose <<<"$enrollment" > "$agent_file"
   if grep -qF '${' "$agent_file"; then echo '面板返回的 Compose 不应依赖变量占位' >&2; exit 1; fi
 else
-  # 旧版面板的示例依赖 .env；旧镜像升级场景仍使用正式模板，并直接写入测试地址和注册码。
+  # 用正式发布模板验证已发布镜像；旧版面板示例尚未包含新的绑定目录。
   code=$(field code <<<"$enrollment")
   sed -e "s|^      ZFRP_PANEL_URL: .*|      ZFRP_PANEL_URL: \"$ZFRP_PANEL_URL\"|" \
       -e "s|^      ZFRP_ENROLL_CODE: .*|      ZFRP_ENROLL_CODE: \"$code\"|" \
-      -e 's|^      ZFRP_ALLOW_INSECURE: .*|      ZFRP_ALLOW_INSECURE: "true"|' \
+      -e 's|^      # ZFRP_ALLOW_INSECURE: .*|      ZFRP_ALLOW_INSECURE: "true"|' \
       "$src/deploy/docker-compose.agent.yml" > "$agent_file"
 fi
 unset enrollment code
 agent up -d --no-build --pull never agent
 ready agent
+assert_mode "$work/agent/agent-data"
 node_online() {
   for _ in $(seq 25); do
     nodes=$(api -b cookies "$base/nodes")

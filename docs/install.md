@@ -6,24 +6,24 @@ ZFrp 有两部分：**面板**管理配置；**设备程序（agent）**运行 f
 
 ## 安装面板
 
-在 Linux 主机上准备 Docker（建议 28 或更新，避免旧版环回端口发布行为）和 Docker Compose v2。新建一个空目录，下载配置文件，无需克隆源码：
+在装有 Docker 和 Docker Compose v2 的 Linux 主机上，建目录并下载文件，本机安装不用填写任何配置：
 
 ```sh
-curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/v1.0.0/deploy/docker-compose.yml
-chmod 600 docker-compose.yml
-```
-
-直接编辑 `docker-compose.yml`，不需要 `.env`。镜像默认固定为 `dingding229/zfrp:1.0.0`，Docker 会按主机选择 amd64 或 arm64。只在本机试用时可保留默认配置；需要 HTTPS 代理时，按文件里的注释和下节填写。文件可能包含初始化码，请保留 `600` 权限，不要提交到公开仓库。
-
-```sh
+mkdir -p zfrp && cd zfrp
+curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.yml
 docker compose up -d
+docker compose logs --tail 50 panel
 ```
+
+默认镜像为 `dingding229/zfrp:latest`，Docker 会选择 amd64 或 arm64；想固定版本，在文件里将 `image` 改为对应标签（例如 `dingding229/zfrp:1.0.0`）。面板数据在 Compose 文件旁的 `./data`，**旧版命名卷安装请先看[迁移说明](#从旧版命名卷迁移)**，不要直接用新文件启动。
 
 ### 初始化管理员
 
 运行 `docker compose ps` 检查状态，执行 `docker compose logs --tail 50 panel` 查看初始化码。面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开；如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填初始化码，创建管理员账号并妥善保存密码。创建或修改管理员密码时，长度须为 8–128 个字符（按 Unicode 码点计，不按字节计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并将 `docker-compose.yml` 的权限设为 `600`；初始化后可删掉该行。
 
-不要使用 `sudo` 直接修改数据库。面板默认以 UID/GID `10001:10001` 运行，Docker 会从镜像为新命名卷初始化权限。数据卷中的 `zfrp.db`（数据库）、`secret.key`（主密钥）和 `backups/` 都很重要。使用空绑定目录代替命名卷时，请先将目录设为 `10001:10001` 所有、权限 `0700`，不要用 `chmod 777`。
+面板以 `10001:10001` 运行。首次启动时，一次性初始化服务只调整空目录 `./data` 本身的属主与 `0700` 权限；如果目录非空且属主不符，它会报错并退出，不会改动数据。`./data` 包含数据库 `zfrp.db`、主密钥 `secret.key` 及备份；不要把目录权限放宽，也不要手工改数据库。
+
+高级选项可在 `environment` 中加入 `ZFRP_LOG_LEVEL`（默认 `info`）；通常不必设置 `ZFRP_SETUP_TOKEN`，留空时会生成随机初始化码并写入日志。
 
 ## 通过 HTTPS 远程访问
 
@@ -35,7 +35,7 @@ docker compose up -d
 docker network inspect zfrp_default --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}'
 ```
 
-在 `docker-compose.yml` 的 `environment` 中填写，把占位值替换为命令输出的**实际** IPv4 网关地址，不要保留尖括号：
+在 `docker-compose.yml` 中取消 `environment` 及两个 HTTPS 配置项的注释并填写，把占位值替换为命令输出的**实际** IPv4 网关地址，不要保留尖括号：
 
 ```yaml
 ZFRP_PUBLIC_URL: "https://panel.example.com"
@@ -115,10 +115,10 @@ sudo sh install.sh --panel https://panel.example.com --enroll --code-file /path/
 
 ### 方式二：Docker Compose
 
-把面板生成的 Compose 示例保存为 `docker-compose.agent.yml`，示例已经填好面板地址和一次性注册码。也可以下载模板，并直接把面板地址和注册码写入该文件的 `ZFRP_PANEL_URL`、`ZFRP_ENROLL_CODE` 两项：
+把面板生成的 Compose 示例保存为 `docker-compose.agent.yml`，示例已经填好面板地址和一次性注册码。已发布的 1.0.0 面板仍生成旧版命名卷示例；如需绑定目录，可下载下方模板，直接填入 `ZFRP_PANEL_URL` 和 `ZFRP_ENROLL_CODE`，无需更换镜像：
 
 ```sh
-curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/v1.0.0/deploy/docker-compose.agent.yml
+curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.agent.yml
 ```
 
 面板地址留空时，agent 会在日志中提示必须设置有效的 `ZFRP_PANEL_URL`，不会连接示例地址。设为 `600`，不要提交包含注册码的文件，然后启动设备程序：
@@ -128,38 +128,56 @@ chmod 600 docker-compose.agent.yml
 docker compose -f docker-compose.agent.yml up -d
 ```
 
-面板显示在线后，编辑文件删除 `ZFRP_ENROLL_CODE`，再执行 `docker compose -f docker-compose.agent.yml up -d --force-recreate`，清除容器配置中的注册码。不要删除 `agent` 命名卷。容器健康检查只检查本地身份文件；**设备是否在线以面板为准**。
+面板显示在线后，编辑文件删除 `ZFRP_ENROLL_CODE`，再执行 `docker compose -f docker-compose.agent.yml up -d --force-recreate`，清除容器配置中的注册码。不要删除 `./agent-data` 目录；它与面板的 `./data` 相互独立。容器健康检查只检查本地身份文件；**设备是否在线以面板为准**。
 
-agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。Compose 默认去掉全部 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先备份并停机，保留卷，把其文件的所有者迁移到 `10001:10001`，再启动新版；若自定义挂载目录也同样设置权限。
+agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。Compose 默认去掉全部 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先备份并停机，核对 `./agent-data` 的权限与数据，不要让新容器误用空目录。
 
 ## 升级和回退
 
-1. **面板升级前**：在「备份恢复」创建手动加密备份，下载到主机以外，独立保存口令。还应停机完整备份原数据卷、保存 `docker-compose.yml` 和可启动的旧镜像。编辑文件里的 `image` 版本号，执行 `docker compose pull`，再运行 `docker compose up -d`。若使用 `latest` 则不必改标签，但仍需主动拉取并重建容器。若从源码构建，可用新本地标签保留旧镜像，按下文构建后修改 `image` 并重启。不要改项目名或换数据卷。
-2. 新版启动时若需要迁移已有数据库，会先自动生成 `pre_migration` 备份；备份失败则不会继续迁移。该备份用同一主密钥保护，只适合原部署，不代替可移机的手动备份。升级后查看 `docker compose logs panel`、`docker compose ps`，确认能登录、设备在线并检查备份列表。
-3. **回退面板**：旧镜像遇到它不认识的数据库迁移会拒绝启动；不要删迁移记录或仅替换数据库而忽略密钥。先停新版，保留当前完整数据卷用于排查，将升级前完整卷恢复到单独的卷，再用旧镜像与原配置挂载该卷启动。回退会丢失升级后新增的数据；新接入或换过凭证的设备可能要重新接入。
-4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到 `/var/lib/private/zfrp-agent` 并创建兼容链接，235 由安装脚本停服迁移，更旧版本须先升级 systemd。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式修改 `docker-compose.agent.yml` 中的镜像版本号，先 `docker compose -f docker-compose.agent.yml pull`，再 `docker compose -f docker-compose.agent.yml up -d`，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
+1. **面板升级前**：在「备份恢复」创建手动加密备份，下载并独立保存口令；停机备份整份 `./data`、Compose 配置和能启动的旧镜像。使用 `latest` 时运行 `docker compose pull && docker compose up -d`。固定版本时先改 `image`，再执行同一命令。不要换数据目录。
+2. 新版启动时若需要迁移已有数据库，会先生成 `pre_migration` 备份；备份失败就不会迁移。它由原主密钥保护，不能代替可移机的手动备份。升级后确认面板健康、能登录、设备在线。
+3. **回退面板**：旧镜像不认识新数据库迁移时会拒绝启动。先停新版，将当前 `./data` 整体挪到备用位置，再将升级前的数据库和主密钥连同其余数据一起恢复到 `./data`，改回旧镜像启动。不要删除迁移记录或只替换数据库。回退会丢失升级后的新增数据，部分设备可能需要重新接入。
+4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到私有目录，235 由安装脚本停服迁移，更旧版本须先升级 systemd。Compose 方式运行 `docker compose -f docker-compose.agent.yml pull && docker compose -f docker-compose.agent.yml up -d`，保留 `./agent-data`。两种方式都会短暂中断隧道；Compose 本身不比较版本，不要直接降级。
+
+## 从旧版命名卷迁移
+
+**不要直接替换旧文件再启动**：新文件默认用绑定目录，直接启动会像新装一样看不到旧数据。可以继续用旧 Compose 文件（保留 `data`/`agent` 命名卷挂载，仅按需改镜像），或停机后复制原卷。下面以面板为例：先备份，保留旧文件，在旧项目上执行 `docker compose down`，**不要加 `-v`**。在新 Compose 文件所在目录执行：
+
+```sh
+# 如旧项目改过名称，将 zfrp_data 换成实际的旧卷名。
+docker volume inspect zfrp_data >/dev/null
+mkdir -m 700 data.migrating
+
+docker run --rm --network none --read-only --user 0:0 --entrypoint /bin/sh \
+  --mount type=volume,source=zfrp_data,target=/old,readonly \
+  --mount "type=bind,source=$PWD/data.migrating,target=/new" \
+  dingding229/zfrp:latest -ec 'test -s /old/zfrp.db; test -s /old/secret.key; cp -a /old/. /new/; chmod 0700 /new; chown 10001:10001 /new'
+```
+
+确认复制命令成功且当前目录没有 `./data`（如果已经误启动过，先停面板并将该目录另存），再执行 `mv data.migrating data` 和 `docker compose up -d`。确认管理员能登录、设备仍在线后，再决定如何归档旧卷；迁移过程不修改旧卷。旧 Compose agent 也可停机复制，卷通常为 `zfrp-agent_agent`，目标换成 `agent-data.migrating` 并最终改名为 `agent-data`，复制前检查 `/old/identity.json` 而不是数据库和主密钥。
 
 ## 备份、恢复与忘记密码
 
-- 正常备份用面板的「备份恢复」，把可移机的归档和口令分开保管并定期试恢复。若复制原始数据卷文件，请先用 `docker compose stop panel` 让 SQLite 停止写入，再完整复制数据卷（包含主密钥）；不要只复制一个正在写入的数据库文件。
+- 正常备份用面板的「备份恢复」，把可移机的归档和口令分开保管并定期试恢复。若备份 `./data` 文件，请先用 `docker compose stop panel` 让 SQLite 停止写入，再完整复制 `./data`（包含主密钥）；不要只复制一个正在写入的数据库文件。
 - 面板仍可登录时可在「备份恢复」上传、预览、确认恢复。恢复会退回备份时的账号密码和两步验证设置；检查恢复点之后接入的设备及配置。
 - **离线恢复**：先停面板；用能读取该备份版本的镜像。下例的归档须可由容器内的 UID `10001` 读取，口令文件只留在宿主机并设为 `0600`；改为自己的绝对路径。
 
   ```sh
   docker compose stop panel
+  docker compose run --rm --no-deps -T panel-init
   docker compose run --rm --no-deps -T \
     -v /path/to/restore-input:/restore:ro panel \
     restore-offline /restore/backup.zfrpbak < /path/to/private-passphrase.txt
-  docker compose up -d --no-build
+  docker compose up -d
   ```
 
-  若使用本机自动备份，原主密钥必须存在，将归档路径换成 `/data/backups/<文件名>`，将输入重定向改为 `< /dev/null`。如果要回退旧镜像，优先用升级前完整卷恢复，而不是让旧镜像打开新数据库。
-- 忘了两步验证器但还记得密码：登录时使用一条未使用的恢复码（它不能重置密码）。忘了管理员密码：初始化码不能重置已初始化的账号，目前也没有独立的密码重置命令。可离线恢复到仍知道旧密码且可解密的备份。如果没有这样的备份，先保留完整旧卷，使用**新卷**重新初始化；原配置不会自动迁移，设备需要重新接入。不要手工改 SQLite 密码字段。
+  若使用本机自动备份，原主密钥必须存在，将归档路径换成 `/data/backups/<文件名>`，将输入重定向改为 `< /dev/null`。如果要回退旧镜像，优先用升级前的完整 `./data` 恢复，而不是让旧镜像打开新数据库。
+- 忘了两步验证器但还记得密码：登录时使用一条未使用的恢复码（它不能重置密码）。忘了管理员密码：初始化码不能重置已初始化的账号，目前也没有独立的密码重置命令。可离线恢复到仍知道旧密码且可解密的备份。如果没有这样的备份，先停机并另存完整旧 `./data`，再用新目录重新初始化；原配置不会自动迁移，设备需要重新接入。不要手工改 SQLite 密码字段。
 
 ## 卸载
 
-- 面板：`docker compose down` 保留数据，重新 `up` 可以恢复。只有确认已备份且不再需要数据时，才用 `docker compose down -v` 删除本项目数据卷。
-- Compose agent：`docker compose -f docker-compose.agent.yml down` 保留凭证和配置；只有确定不再需要时才加 `-v`。
+- 面板：`docker compose down` 保留数据，重新 `up` 可以恢复。只有确认已备份且不再需要数据时，才在停机后删除本项目的 `./data` 目录。
+- Compose agent：`docker compose -f docker-compose.agent.yml down` 保留凭证和配置；先备份，确认不再需要后才删除 `./agent-data`。
 - 脚本安装的 agent：用可信来源下载的 `install.sh` 执行 `sudo sh install.sh --uninstall`，默认保留凭证与配置；`sudo sh install.sh --uninstall --purge` 也删除设备数据。永久下线时按面板提示先处理关联实例，并撤销不再使用的凭证。
 
 ## 常见问题
@@ -168,7 +186,7 @@ agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本�
 - **页面可打开但设备不在线？** 检查设备是否能访问面板的 HTTPS 地址、证书是否可信、代理是否放行 `/api/v1/agent/ws`，以及注册码是否已过期。不要为了绕过证书错误而关闭校验。
 - **安装提示下载失败、跳转或校验不符？** 使用面板最终的 HTTPS 地址（不要经过登录跳转），再检查代理和下载完整性；不要跳过 SHA-256 校验。
 - **安装提示端口占用或权限不足？** 核对宿主机已有监听、容器是否使用 host 网络，以及 frps 是否试图使用低位端口。更换端口或使用 systemd 安装。
-- **启动后一直不健康？** 先看相应服务日志，再检查数据卷权限、磁盘空间、反向代理地址与可信来源设置。不确定数据是否还要用时，不要删除数据卷。
+- **启动后一直不健康？** 先看相应服务日志，再检查数据目录权限、磁盘空间、反向代理地址与可信来源设置。不确定数据是否还要用时，不要删除数据目录。
 
 ## 备选：从源码构建
 
@@ -184,4 +202,4 @@ docker build -f deploy/Dockerfile -t zfrp:local .
 
 在 GitHub 仓库设置中配置 Actions 变量 `DOCKERHUB_USERNAME`（Docker Hub 命名空间）和 Actions 密钥 `DOCKERHUB_TOKEN`（对 `zfrp` 有推送权限的令牌）。不要将令牌写入仓库。镜像相关改动的 PR 只构建，不登录 Docker Hub；合并或推送到 `main` 不发布镜像。
 
-发新版前，同步更新面板、设备 Compose 文件和安装文档中的镜像版本号及下载链接。发布时，由维护者在已进入 `main` 的提交上创建并推送严格的 `vX.Y.Z` 正式标签，例如 `v1.0.0`。流程推送 `X.Y.Z`，验证镜像摘要、两种平台与 amd64 启动；仅当该标签是仓库最高的正式版本时才更新 `latest`。请勿重用或移动已发布的标签。需要重新发布已有标签时，运行 `gh workflow run docker-publish.yml --ref v1.0.0`；不支持从分支或预发布标签手动运行，也不会用旧版本覆盖 `latest`。
+发布时，由维护者在已进入 `main` 的提交上创建并推送严格的 `vX.Y.Z` 正式标签，例如 `v1.0.0`。流程推送 `X.Y.Z`，验证镜像摘要、两种平台与 amd64 启动；仅当该标签是仓库最高的正式版本时才更新 `latest`。请勿重用或移动已发布的标签。需要重新发布已有标签时，运行 `gh workflow run docker-publish.yml --ref v1.0.0`；不支持从分支或预发布标签手动运行，也不会用旧版本覆盖 `latest`。

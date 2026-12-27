@@ -25,16 +25,20 @@ services:
     image: zfrp-t3-doc:local
     ports: !override
       - "127.0.0.1:$port:8080"
+    volumes: !override ["$dir/panel-data:/data"]
     cpus: 0.5
     mem_limit: 512m
     labels:
       zfrp.t3.owner: $owner
-networks:
-  default:
+  panel-init:
+    image: zfrp-t3-doc:local
+    volumes: !override ["$dir/panel-data:/data"]
+    cpus: 0.25
+    mem_limit: 128m
     labels:
       zfrp.t3.owner: $owner
-volumes:
-  data:
+networks:
+  default:
     labels:
       zfrp.t3.owner: $owner
 YAML
@@ -184,7 +188,7 @@ status)
   ;;
 clean)
   check_dir; cd "$dir/source/deploy"
-  for name in zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target zfrp-t3-proxy zfrp-t3-browser zfrp-t3-unit; do
+  for name in zfrp-t3-frps-agent-init-1 zfrp-t3-frpc-agent-init-1 zfrp-t3-frps-agent-1 zfrp-t3-frpc-agent-1 zfrp-t3-script zfrp-t3-target zfrp-t3-proxy zfrp-t3-browser zfrp-t3-unit; do
     if timeout 10 docker container inspect "$name" >/dev/null 2>&1; then
       [[ $(timeout 10 docker inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo "Container owner mismatch" >&2; exit 1; }
       timeout 45 docker rm -f "$name" >/dev/null
@@ -200,7 +204,7 @@ clean)
     done
   done
   compose down -v --remove-orphans
-  for name in zfrp-t3-frps_agent zfrp-t3-frpc_agent zfrp-t3-script-data zfrp-t3-restore-data; do
+  for name in zfrp-t3-script-data; do
     if timeout 10 docker volume inspect "$name" >/dev/null 2>&1; then
       [[ $(timeout 10 docker volume inspect -f '{{index .Labels "zfrp.t3.owner"}}' "$name") == "$owner" ]] || { echo "Volume owner mismatch" >&2; exit 1; }
       timeout 30 docker volume rm "$name" >/dev/null
@@ -215,6 +219,6 @@ clean)
     [[ $(timeout 10 docker image inspect -f '{{index .Config.Labels "zfrp.t3.owner"}}' "$image") == "$owner" ]] || { echo "Image owner mismatch" >&2; exit 1; }
     timeout 30 docker image rm "$image" >/dev/null
   fi
-  cd /; rm -rf -- "$dir"
+  cd /; rm -rf --one-file-system -- "$dir"
   ;;
 esac
