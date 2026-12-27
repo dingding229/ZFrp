@@ -76,8 +76,54 @@ async function fixture(context, nodeInList) {
   }
 }
 
+async function checkMissingNodeRefresh() {
+  const context = await browser.newContext({ viewport: { width: 360, height: 780 } })
+  const advance = await fixture(context, false)
+  const page = await context.newPage()
+  const lookups = []
+  const failedRequests = []
+  page.on('requestfailed', (request) => {
+    if (request.url().endsWith('/api/v1/nodes/node-1')) failedRequests.push(request.failure()?.errorText)
+  })
+  await page.route('**/api/v1/nodes/node-1', async (route) => {
+    const response = await new Promise((resolve) => lookups.push(resolve))
+    await route.fulfill(response)
+  })
+  try {
+    await page.goto(`${baseUrl}/devices?tab=frpc`)
+    await expect.poll(() => lookups.length).toBe(1)
+    // 每次都等待页面收到新列表，确保不是上游事件防抖替代了查节点去重。
+    for (const [stage, label] of [
+      ['verifying', '正在校验'],
+      ['switching', '正在切换'],
+      ['checking', '正在检查'],
+      ['downloading', '下发中'],
+    ]) {
+      await advance(stage, false, 130)
+      await expect(page.getByText(label, { exact: true })).toBeVisible()
+      assert.equal(lookups.length, 1, '刷新期间不能重发同一节点查询')
+      assert.deepEqual(failedRequests, [], '刷新期间不能取消在途查询')
+    }
+    // 先返回旧的在线结果，再让补查失败，验证旧缓存确实曾生效，随后被失效。
+    lookups[0]({ json: { id: 'node-1', online: true } })
+    await expect(page.getByText('正在下载 frp', { exact: true })).toBeVisible()
+    await expect.poll(() => lookups.length).toBe(2)
+    lookups[1]({ status: 503, json: { error: { code: 'unavailable', message: 'test lookup failure' } } })
+    await expect(page.getByText('下发中', { exact: true })).toBeVisible()
+    await expect(page.getByText('正在下载 frp', { exact: true })).toHaveCount(0)
+    assert.equal(lookups.length, 2, '在途多次刷新只补查一次')
+    assert.deepEqual(failedRequests, [])
+    console.log('✓ missing node refresh coalesces in-flight requests and drops stale cache on HTTP failure')
+  } finally {
+    // 即使断言失败，也释放仍被测试故意挂起的请求。
+    for (const resolve of lookups) resolve({ status: 503, json: {} })
+    await context.close()
+  }
+}
+
 try {
   if (screenshots) await fs.mkdir(screenshots, { recursive: true })
+  await checkMissingNodeRefresh()
   for (const theme of ['light', 'dark']) {
     for (const [width, height] of [[1440, 900], [768, 1024], [360, 780]]) {
       const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme })
