@@ -320,7 +320,7 @@ remove_builder() {
 # ---------- 面板 ----------
 
 compose() {
-  ZFRP_TEST_IMAGE=$image ZFRP_TEST_PORT=$(cat "$dir/port") ZFRP_TEST_OWNER=$ident \
+  ZFRP_TEST_IMAGE=$image ZFRP_TEST_PORT=$(cat "$dir/port") ZFRP_TEST_OWNER=$ident ZFRP_TEST_PANEL_NAME=$prefix-panel-1 \
     docker compose -p "$prefix" -f "$dir/panel/docker-compose.yml" -f "$dir/panel/compose.test.yaml" -f "$dir/panel/image.test.yaml" "$@"
 }
 
@@ -339,7 +339,7 @@ assign_port() { # 保留已分配的；否则选一个没有被监听、也没�
 
 panel_id() {
   local id got
-  id=$(compose ps -aq panel)
+  id=$(compose ps -aq zfrp)
   [ -n "$id" ] || fail "面板没有启动，请先执行 up"
   got=$(inspect_owned container "$id") && [ "${got#* }" = "$ident" ] || fail "面板容器不属于本任务"
   echo "$id"
@@ -815,18 +815,22 @@ main() {
       timeout 720 python3 "$src/deploy/test/image-init-smoke.py" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$image" "$work"
       unlock_build
       ;;
-    ip-smoke-hub)
+    ip-smoke | ip-smoke-hub)
       for name in "$prefix-panel-1" "$prefix-panel-init-1" "$prefix-agent-1" "$prefix-ip-browser"; do
         ! docker container inspect "$name" >/dev/null 2>&1 || fail "测试容器已存在：$name"
       done
       ! docker network inspect "$prefix-ip-net" >/dev/null 2>&1 || fail '测试网络已存在'
-      ! docker volume inspect "${prefix}_agent" >/dev/null 2>&1 || fail '测试设备卷已存在'
       assign_port
-      timeout 120 docker pull dingding229/zfrp:latest
+      if [ "$step" = ip-smoke-hub ]; then
+        image=dingding229/zfrp:latest
+        timeout 120 docker pull "$image"
+      else
+        require_own image "$image"
+      fi
       timeout 180 docker pull mcr.microsoft.com/playwright:v1.53.2-noble
       lock_build
       work=$(mktemp -d "$dir/ip-smoke.XXXXXX")
-      timeout 300 bash "$src/deploy/test/ip-smoke.sh" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$work"
+      timeout 300 bash "$src/deploy/test/ip-smoke.sh" "$src" "$prefix" "$ident" "$(cat "$dir/port")" "$work" "$image"
       unlock_build
       ;;
     install-smoke | install-smoke-hub)
@@ -883,9 +887,7 @@ main() {
       cp "$src/deploy/docker-compose.yml" "$src/deploy/test/compose.test.yaml" "$dir/panel/"
       cat > "$dir/panel/image.test.yaml" <<'YAML'
 services:
-  panel:
-    image: ${ZFRP_TEST_IMAGE:?}
-  panel-init:
+  zfrp:
     image: ${ZFRP_TEST_IMAGE:?}
 YAML
       require_own container "$prefix-panel-init-1"

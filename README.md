@@ -16,10 +16,10 @@ ZFrp 是 frp 内网穿透的可视化管理面板，适合用一个管理员账�
 mkdir -p zfrp && cd zfrp
 curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.yml
 docker compose up -d
-docker compose logs --tail 50 panel
+docker compose logs --tail 50 zfrp
 ```
 
-本机安装无需填写配置，数据保存在 `./data`。默认使用 `dingding229/zfrp:latest`；需要固定版本可改 `image`，例如 `dingding229/zfrp:1.0.0`。旧版命名卷安装请先看[迁移说明](docs/install.md#从旧版命名卷迁移)，不要直接替换配置文件。
+本机安装无需填写配置，数据保存在 `./data`。默认使用 `dingding229/zfrp:latest`；需要固定版本可改 `image`，例如 `dingding229/zfrp:1.0.1`，精简模板需要 1.0.1 或更高版本。旧版命名卷安装请先看[迁移说明](docs/install.md#从旧版命名卷迁移)，不要直接替换配置文件。
 
 打开 `http://服务器IP:8080`，尽快使用日志中的初始化码设置管理员账号。云服务器需在安全组放行 TCP 8080，并尽量限制来源 IP；Docker 发布端口可能绕过 ufw 等主机防火墙。如需从源码构建，见[安装指南](docs/install.md#备选从源码构建)。长期远程访问按[安装指南](docs/install.md#通过-https-远程访问)配置 HTTPS；设备通过 HTTP 接入需显式允许明文。
 

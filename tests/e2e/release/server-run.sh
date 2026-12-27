@@ -21,7 +21,8 @@ install)
   printf '%s\n' "$port" > "$dir/port"
   cat > "$dir/limits.yaml" <<YAML
 services:
-  panel:
+  zfrp:
+    container_name: $project-panel-1
     image: zfrp-t3-doc:local
     ports: !override
       - "127.0.0.1:$port:8080"
@@ -30,13 +31,9 @@ services:
     mem_limit: 512m
     labels:
       zfrp.t3.owner: $owner
-  panel-init:
-    image: zfrp-t3-doc:local
-    volumes: !override ["$dir/panel-data:/data"]
-    cpus: 0.25
-    mem_limit: 128m
-    labels:
-      zfrp.t3.owner: $owner
+    networks:
+      default:
+        aliases: [panel]
 networks:
   default:
     labels:
@@ -58,7 +55,7 @@ YAML
   # Setup token and credentials stay exclusively on the remote host.
   for _ in $(seq 1 60); do
     if curl -fsS --max-time 3 "http://127.0.0.1:$port/" > "$dir/index.html"; then
-      compose logs --tail 50 panel > "$dir/panel.log"
+      compose logs --tail 50 zfrp > "$dir/panel.log"
       echo 'PASS: documented install served the home page'; exit 0
     fi
     sleep 1

@@ -10,6 +10,7 @@ panel_file=$work/panel/docker-compose.yml
 agent_file=$work/agent/docker-compose.agent.yml
 cp "$src/deploy/docker-compose.yml" "$panel_file"
 export ZFRP_TEST_OWNER=$owner ZFRP_TEST_PORT=$port ZFRP_TEST_IMAGE=${old:-$image}
+export ZFRP_TEST_PANEL_NAME=$prefix-panel-1
 export ZFRP_TEST_AGENT_IMAGE=${old:-$image} ZFRP_TEST_AGENT_NAME=$prefix-agent-1
 export ZFRP_PANEL_URL=http://127.0.0.1:$port
 
@@ -23,12 +24,18 @@ panel_files=(-f "$panel_file" -f "$src/deploy/test/compose.test.yaml")
 if [ "$mode" != install-smoke-hub ]; then
   cat > panel.image.yaml <<'YAML'
 services:
-  panel:
-    image: ${ZFRP_TEST_IMAGE:?}
-  panel-init:
+  zfrp:
     image: ${ZFRP_TEST_IMAGE:?}
 YAML
   panel_files+=(-f "$work/panel.image.yaml")
+  if [ -n "$old" ]; then
+    # 旧面板镜像也不带健康检查。
+    cat >> panel.image.yaml <<'YAML'
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, "http://127.0.0.1:8080/readyz"]
+      interval: 2s
+YAML
+  fi
 fi
 cat > agent.test.yaml <<'YAML'
 services:
@@ -39,27 +46,21 @@ services:
     mem_limit: 768m
     labels:
       zfrp.owner: ${ZFRP_TEST_OWNER:?}
-  agent-init:
-    image: ${ZFRP_TEST_AGENT_IMAGE:?}
-    cpus: 0.25
-    mem_limit: 128m
-    labels:
-      zfrp.owner: ${ZFRP_TEST_OWNER:?}
 YAML
 panel() { docker compose --env-file /dev/null -p "$prefix" "${panel_files[@]}" "$@"; }
 agent() { docker compose --env-file /dev/null -p "$prefix" -f "$agent_file" -f "$work/agent.test.yaml" "$@"; }
 assert_mode() { [ "$(stat -c '%u:%g:%a' "$1")" = 10001:10001:700 ]; }
 verify_guard() {
-  mkdir "$work/guard"
+  mkdir -m 0755 "$work/guard"
   printf 'unchanged\n' > "$work/guard/marker"
   before=$(stat -c '%u:%g:%a' "$work/guard")
   cat > "$work/guard.yaml" <<YAML
 services:
-  panel-init:
+  zfrp:
     volumes: !override ["$work/guard:/data"]
 YAML
-  if output=$(panel -f "$work/guard.yaml" run --rm -T --no-deps --name "$prefix-guard" panel-init 2>&1); then
-    echo '初始化器不应接管属主错误的非空目录' >&2; return 1
+  if output=$(panel -f "$work/guard.yaml" run --rm -T --no-deps --name "$prefix-guard" zfrp 2>&1); then
+    echo '镜像不应接管属主错误的非空目录' >&2; return 1
   fi
   grep -qF '目录非空且属主不是' <<<"$output"
   [ "$(stat -c '%u:%g:%a' "$work/guard")" = "$before" ]
@@ -81,26 +82,31 @@ admin_password=$(openssl rand -hex 16)
 login() {
   api -c cookies -H 'Content-Type: application/json' -d "{\"username\":\"install-smoke\",\"password\":\"$admin_password\"}" "$base/auth/login" >/dev/null
 }
-verify_guard
-panel up -d --no-build --pull never panel
+if [ -z "$old" ]; then
+  verify_guard
+else
+  # 旧版基线镜像没有内置初始化器；给它预置专用的旧目录。
+  install -d -o 10001 -g 10001 -m 0700 "$work/panel/data" "$work/agent/agent-data"
+fi
+panel up -d --no-build --pull never zfrp
 ready panel
 assert_mode "$work/panel/data"
 ZFRP_SETUP_TOKEN=$(docker logs "$prefix-panel-1" 2>&1 | sed -n 's/.*请使用此一次性初始化码创建管理员： *//p' | tail -n 1)
 [ -n "$ZFRP_SETUP_TOKEN" ]
 api -H 'Content-Type: application/json' -d "{\"setup_token\":\"$ZFRP_SETUP_TOKEN\",\"username\":\"install-smoke\",\"password\":\"$admin_password\"}" "$base/auth/setup" >/dev/null
 login
-echo 'Compose 单文件启动、空卷健康和用日志初始化码建立管理员：通过'
+echo 'Compose 单文件启动、空目录健康和用日志初始化码建立管理员：通过'
 
-if [ "$mode" = install-smoke-hub ]; then
-  panel restart panel
+if [ -z "$old" ]; then
+  panel restart zfrp
   ready panel
   login
   panel down
-  panel up -d --no-build --pull never panel
+  panel up -d --no-build --pull never zfrp
   ready panel
   login
   assert_mode "$work/panel/data"
-  echo '发布镜像启动后 restart 和 down/up 保留数据：通过'
+  echo '面板 restart 和 down/up 保留数据：通过'
 
   # 以已初始化的数据模拟旧命名卷，再执行安装指南的只读复制步骤。
   panel down
@@ -119,7 +125,7 @@ if [ "$mode" = install-smoke-hub ]; then
   mv "$work/panel/data.migrating" "$work/panel/data"
   assert_mode "$work/panel/data"
   diff -rq "$work/panel/data-before-migration" "$work/panel/data"
-  panel up -d --no-build --pull never panel
+  panel up -d --no-build --pull never zfrp
   ready panel
   login
   echo '保留旧命名卷、复制全部数据并在新目录登录：通过'
@@ -145,16 +151,18 @@ verify_install() {
 
 # 从空卷接入真正的节点；移除注册码并重建后须用原节点凭证上线。
 enrollment=$(api -b cookies -H 'Content-Type: application/json' -d '{"node_name":"o5-compose","role":"frpc","allow_insecure":true}' "$base/enrollments")
-if [ -z "$old" ] && [ "$mode" != install-smoke-hub ]; then
-  field compose <<<"$enrollment" > "$agent_file"
-  if grep -qF '${' "$agent_file"; then echo '面板返回的 Compose 不应依赖变量占位' >&2; exit 1; fi
-else
-  # 用正式发布模板验证已发布镜像；旧版面板示例尚未包含新的绑定目录。
-  code=$(field code <<<"$enrollment")
-  sed -e "s|^      ZFRP_PANEL_URL: .*|      ZFRP_PANEL_URL: \"$ZFRP_PANEL_URL\"|" \
-      -e "s|^      ZFRP_ENROLL_CODE: .*|      ZFRP_ENROLL_CODE: \"$code\"|" \
-      -e 's|^      # ZFRP_ALLOW_INSECURE: .*|      ZFRP_ALLOW_INSECURE: "true"|' \
-      "$src/deploy/docker-compose.agent.yml" > "$agent_file"
+code=$(field code <<<"$enrollment")
+sed -e "s|^      ZFRP_PANEL_URL: .*|      ZFRP_PANEL_URL: \"$ZFRP_PANEL_URL\"|" \
+    -e "s|^      ZFRP_ENROLL_CODE: .*|      ZFRP_ENROLL_CODE: \"$code\"|" \
+    -e 's|^      # ZFRP_ALLOW_INSECURE: .*|      ZFRP_ALLOW_INSECURE: "true"|' \
+    "$src/deploy/docker-compose.agent.yml" > "$agent_file"
+if [ -n "$old" ]; then
+  # 旧设备镜像不带健康检查，随后升面板时继续复用已接入的旧 agent。
+  cat >> "$agent_file" <<'YAML'
+    healthcheck:
+      test: [CMD, test, -s, /var/lib/zfrp-agent/identity.json]
+      interval: 2s
+YAML
 fi
 unset enrollment code
 agent up -d --no-build --pull never agent
@@ -176,17 +184,17 @@ sed -i '/^      ZFRP_ENROLL_CODE:/d' "$agent_file"
 agent up -d --no-deps --no-build --pull never --force-recreate agent
 ready agent
 [ "$(node_online)" = "$node" ] && [ "$(identity_sha)" = "$identity" ]
-echo 'Compose 空卷接入和移除注册码后重建：通过'
+echo 'Compose 空目录接入和移除注册码后重建：通过'
 [ -n "$old" ] || verify_install
 
 if [ -n "$old" ]; then
   export ZFRP_TEST_IMAGE=$image
-  panel up -d --no-deps --no-build --pull never panel
+  panel up -d --no-deps --no-build --pull never zfrp
   ready panel
   login
   verify_install
   [ "$(node_online)" = "$node" ]
-  panel logs --no-color panel | grep -E '"migrations_applied":[1-9]'
+  panel logs --no-color zfrp | grep -E '"migrations_applied":[1-9]'
   backup_ready() {
     api -b cookies "$base/backups" | python3 -c 'import json,sys; sys.exit(not any(b["trigger"] == "pre_migration" and b["status"] == "succeeded" for b in json.load(sys.stdin)["items"]))'
   }
@@ -194,9 +202,9 @@ if [ -n "$old" ]; then
   backup_ready
   echo '升级后管理员、节点凭证、迁移前自动备份：通过'
   export ZFRP_TEST_IMAGE=$old
-  panel up -d --no-deps --no-build --pull never panel
+  panel up -d --no-deps --no-build --pull never zfrp
   for _ in $(seq 10); do
-    if panel logs --no-color panel | grep -q '数据库包含未知迁移'; then
+    if panel logs --no-color zfrp | grep -q '数据库包含未知迁移'; then
       echo '旧镜像拒绝启动已迁移的数据库：通过'
       exit 0
     fi

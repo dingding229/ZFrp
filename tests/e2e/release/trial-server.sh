@@ -24,20 +24,14 @@ port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); pr
 
 cat > "$dir/limits.yaml" <<YAML
 services:
-  panel:
+  zfrp:
+    container_name: zfrp-trial-panel-1
     image: zfrp-trial:local
     ports: !override
       - "127.0.0.1:$port:8080"
     volumes: !override ["$dir/panel-data:/data"]
     cpus: 0.5
     mem_limit: 512m
-    labels:
-      zfrp.trial.owner: $owner
-  panel-init:
-    image: zfrp-trial:local
-    volumes: !override ["$dir/panel-data:/data"]
-    cpus: 0.25
-    mem_limit: 128m
     labels:
       zfrp.trial.owner: $owner
 networks:

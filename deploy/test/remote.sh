@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image image-platforms install-smoke install-smoke-hub image-init-smoke ip-smoke-hub up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-quick o6-short o6-soak o6-status o6-wait o6-report o6-stop"
+steps="init claim gen fmt backend web api check image image-platforms install-smoke install-smoke-hub image-init-smoke ip-smoke ip-smoke-hub up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-quick o6-short o6-soak o6-status o6-wait o6-report o6-stop"
 
 usage() {
   cat >&2 <<EOF
@@ -25,6 +25,7 @@ usage() {
   install-smoke-hub 使用已发布镜像验证安装、持久化和命名卷迁移
   install-smoke 验证面板和 agent 安装；设 ZFRP_TEST_BASELINE=<旧提交> 可验证升级
   image-init-smoke 验证发布镜像升级兼容、容器能力和真实 frp 隧道
+  ip-smoke 使用本地测试镜像验证内网 IP 访问
   ip-smoke-hub 用已发布镜像及 Chromium 验证内网 IP 访问
   up       启动面板，端口自动分配，只绑定服务器的 127.0.0.1
   smoke    冒烟测试：健康检查、首页、501、重启后重复迁移

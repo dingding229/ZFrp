@@ -36,7 +36,7 @@ def prepare():
     cert.chmod(0o755); (cert/'key.pem').chmod(0o644)
     settings=root/'proxy-compose.yaml'
     settings.write_text(f'''services:
-  panel:
+  zfrp:
     environment:
       ZFRP_PUBLIC_URL: "https://panel.t3.invalid"
       ZFRP_TRUSTED_PROXIES: "{subnet.network_address+2}/32"

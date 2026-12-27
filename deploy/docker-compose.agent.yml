@@ -1,57 +1,15 @@
-# 填写面板地址和一次性注册码；接入后移除注册码并重建容器，保留 ./agent-data。
 name: zfrp-agent
 
 services:
   agent:
-    image: &zfrp-image dingding229/zfrp:latest
-    depends_on:
-      agent-init:
-        condition: service_completed_successfully
-    command: [agent]
+    image: dingding229/zfrp:latest
+    container_name: zfrp-agent
     restart: unless-stopped
-    stop_grace_period: 45s
-    # frps 需要直接监听公网端口，frpc 需要访问本机服务，因此使用宿主机网络。
     network_mode: host
-    # 默认不授予低位端口能力。需要时使用 systemd 安装，见 docs/install.md。
-    user: "10001:10001"
-    read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    # 只检查已持久化的接入凭证；实时在线状态以面板为准。
-    healthcheck:
-      test: [CMD, test, -s, /var/lib/zfrp-agent/identity.json]
-      interval: 30s
-      timeout: 5s
-      start_period: 30s
-      retries: 3
+    command: agent
     environment:
-      # 必填；留空时 agent 会明确报错，不会连接任何预设地址。
       ZFRP_PANEL_URL: ""
-      # 首次接入必填；已有持久化凭证时留空。
       ZFRP_ENROLL_CODE: ""
-      # 仅当面板没有 HTTPS 时设为 true，凭证会明文传输。
       # ZFRP_ALLOW_INSECURE: "true"
-    volumes: ["./agent-data:/var/lib/zfrp-agent"]
-
-  agent-init:
-    image: *zfrp-image
-    user: "0:0"
-    network_mode: none
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN]
-    security_opt: ["no-new-privileges:true"]
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        fail() { echo "数据目录初始化失败：$$*" >&2; exit 1; }
-        metadata=$$(stat -c '%u:%g:%a' /data)
-        case "$$metadata" in
-          10001:10001:700) exit 0 ;;
-          10001:10001:*) fail "请将目录权限设为 0700；未修改数据。" ;;
-        esac
-        entries=$$(find /data -mindepth 1 -maxdepth 1 -print -quit) || fail "无法读取目录；未修改数据。"
-        [ -z "$$entries" ] || fail "目录非空且属主不是 10001:10001；未修改数据。"
-        chown 0:0 /data && chmod 0700 /data && chown 10001:10001 /data
-    volumes: ["./agent-data:/data"]
+    volumes:
+      - ./agent-data:/var/lib/zfrp-agent

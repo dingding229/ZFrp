@@ -301,7 +301,7 @@ def main():
     custom_panels()
 
     old_file = root/'docker-compose.yml'
-    old_file.write_bytes((Path(src)/'deploy/docker-compose.yml').read_bytes())
+    old_file.write_bytes((Path(src)/'deploy/test/fixtures/panel-legacy-bind.yml').read_bytes())
     override = root/'long-override.yaml'
     long = compose(old_file, override)
     def set_long(tag):

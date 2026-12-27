@@ -12,18 +12,18 @@ HTTP 会明文传输密码和设备凭证；长期公网使用请配置 HTTPS。
 mkdir -p zfrp && cd zfrp
 curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.yml
 docker compose up -d
-docker compose logs --tail 50 panel
+docker compose logs --tail 50 zfrp
 ```
 
-默认镜像为 `dingding229/zfrp:latest`，Docker 会选择 amd64 或 arm64；想固定版本，在文件里将 `image` 改为对应标签（例如 `dingding229/zfrp:1.0.0`）。面板数据在 Compose 文件旁的 `./data`，**旧版命名卷安装请先看[迁移说明](#从旧版命名卷迁移)**，不要直接用新文件启动。
+默认镜像为 `dingding229/zfrp:latest`，Docker 会选择 amd64 或 arm64；想固定版本，在文件里将 `image` 改为对应标签（例如 `dingding229/zfrp:1.0.1`，精简模板需要 1.0.1 或更高版本）。面板数据在 Compose 文件旁的 `./data`，**旧版命名卷安装请先看[迁移说明](#从旧版命名卷迁移)**，不要直接用新文件启动。
 
 ### 初始化管理员
 
-打开 `http://服务器IP:8080`，尽快用 `docker compose logs --tail 50 panel` 输出的初始化码创建管理员。密码须为 8–128 个字符（按 Unicode 码点计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，配置文件权限设为 `600`，初始化后可移除该项。
+打开 `http://服务器IP:8080`，尽快用 `docker compose logs --tail 50 zfrp` 输出的初始化码创建管理员。密码须为 8–128 个字符（按 Unicode 码点计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，配置文件权限设为 `600`，初始化后可移除该项。
 
 默认发布 TCP 8080。云服务器请在安全组放行该端口，并尽量限制为管理员或设备的来源 IP；Docker 发布的端口可能绕过 ufw 等主机防火墙。只需本机访问时，将 `ports` 改成 `127.0.0.1:8080:8080`。
 
-面板以 `10001:10001` 运行。首次启动时，一次性初始化服务只调整空目录 `./data` 本身的属主与 `0700` 权限；如果目录非空且属主不符，它会报错并退出，不会改动数据。`./data` 包含数据库 `zfrp.db`、主密钥 `secret.key` 及备份；不要把目录权限放宽，也不要手工改数据库。
+面板以 `10001:10001` 运行。启动时镜像只为需要接管的可读空目录设置 `10001:10001` 和 `0700`；非空且属主不符会报错，不改动数据。`./data` 包含数据库 `zfrp.db`、主密钥 `secret.key` 及备份；不要把目录权限放宽，也不要手工改数据库。
 
 高级选项可在 `environment` 中加入 `ZFRP_LOG_LEVEL`（默认 `info`）；通常不必设置 `ZFRP_SETUP_TOKEN`，留空时会生成随机初始化码并写入日志。
 
@@ -37,14 +37,15 @@ docker compose logs --tail 50 panel
 docker network inspect zfrp_default --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}'
 ```
 
-在 `docker-compose.yml` 中取消 `environment` 及两个 HTTPS 配置项的注释并填写，把占位值替换为命令输出的**实际** IPv4 网关地址，不要保留尖括号：
+在 `docker-compose.yml` 的 `services.zfrp` 下加入以下配置；把可信代理替换成实际网关地址：
 
 ```yaml
-ZFRP_PUBLIC_URL: "https://panel.example.com"
-ZFRP_TRUSTED_PROXIES: "<实际的网桥网关 IPv4>/32"
+    environment:
+      ZFRP_PUBLIC_URL: "https://panel.example.com"
+      ZFRP_TRUSTED_PROXIES: "<实际的网桥网关 IPv4>/32"
 ```
 
-若使用 IPv6，填 `<实际 IPv6>/128`；多个地址用逗号分隔。改了 Compose 项目名，查询时用实际网络名。重建网络后应重新查询。若代理本身也在容器里，给它与面板配置专用共享网络，代理上游改用 `panel:8080`，并信任代理在该网络中的固定地址，不能填代理容器自身的环回地址。不要信任 `0.0.0.0/0`、`::/0` 或有不可信容器的共享网段。
+若使用 IPv6，填 `<实际 IPv6>/128`；多个地址用逗号分隔。改了 Compose 项目名，查询时用实际网络名。重建网络后应重新查询。若代理本身也在容器里，给它与面板配置专用共享网络，代理上游改用 `zfrp:8080`，并信任代理在该网络中的固定地址，不能填代理容器自身的环回地址。不要信任 `0.0.0.0/0`、`::/0` 或有不可信容器的共享网段。
 
 **Nginx 方案**：将 `map` 和 `limit_req_zone` 放在 `http` 层，`server` 中填写自己的证书路径。示例代理是公网流量进入面板的第一跳，因此直接覆盖客户端提供的转发头。
 
@@ -117,7 +118,7 @@ sudo sh install.sh --panel https://panel.example.com --enroll --code-file /path/
 
 ### 方式二：Docker Compose
 
-把面板生成的 Compose 示例保存为 `docker-compose.agent.yml`，示例已经填好面板地址和一次性注册码。已发布的 1.0.0 面板仍生成旧版命名卷示例；如需绑定目录，可下载下方模板，直接填入 `ZFRP_PANEL_URL` 和 `ZFRP_ENROLL_CODE`，无需更换镜像：
+把面板生成的 Compose 示例保存为 `docker-compose.agent.yml`，示例已经填好面板地址和一次性注册码。也可以下载模板，直接填入 `ZFRP_PANEL_URL` 和 `ZFRP_ENROLL_CODE`：
 
 ```sh
 curl -fLO https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.agent.yml
@@ -134,14 +135,61 @@ docker compose -f docker-compose.agent.yml up -d
 
 设备通过 `http://服务器IP:8080` 接入时，在生成注册码的页面勾选「允许通过 HTTP 传输注册码和凭证」；手工填写 Compose 时，将 `ZFRP_ALLOW_INSECURE` 设为 `"true"`，脚本方式使用 `--allow-insecure`。只在可信网络内启用。
 
-agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。Compose 默认去掉全部 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先备份并停机，核对 `./agent-data` 的权限与数据，不要让新容器误用空目录。
+agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本地服务，frps 直接占用宿主机端口，不用再写 `ports:`。端口与宿主进程共享，不要与已有服务冲突；此方式不依赖 Docker Desktop 的 host 网络兼容性。设备主进程默认不保留 capability，在通常的 Linux 配置下不能绑定低位端口（如 80、443）；请用高位端口或改用 systemd 方式，不要为此直接以特权容器运行。若从旧版 root agent 容器升级，先停机并备份；旧 root 创建的数据须按下文处理。
 
 ## 升级和回退
+
+### 从旧长模板换成精简模板
+
+旧长模板可继续使用。若要换成精简模板，请先备份数据和旧 Compose 文件；以下命令在原安装目录执行，适用于已绑定 `./data` 或 `./agent-data` 的安装。**必须先用旧文件执行 `down`（不要加 `-v`），并确认成功，再下载新文件。** 新旧项目名或容器名可能不同，直接覆盖后执行 `up` 不会自动停掉旧容器：旧面板可能继续占用端口，**两个 host 网络的 agent 不会因端口冲突而自动互斥，可能同时使用同一份凭证和数据目录。**
+
+面板：
+
+```sh
+docker compose down &&
+  curl -fL https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.yml -o docker-compose.yml.new &&
+  mv docker-compose.yml.new docker-compose.yml
+```
+
+确认前一步成功后，如需保留 HTTPS 代理、自定义端口、`user` 等配置，先编辑新文件，再运行：
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+设备：先用旧文件停机，再下载替换；如果已接入，沿用旧面板地址及 HTTP 设置，注册码留空：
+
+```sh
+docker compose -f docker-compose.agent.yml down &&
+  curl -fL https://raw.githubusercontent.com/dingding229/ZFrp/main/deploy/docker-compose.agent.yml -o docker-compose.agent.yml.new &&
+  mv docker-compose.agent.yml.new docker-compose.agent.yml
+```
+
+确认前一步成功后，编辑新设备文件，再运行：
+
+```sh
+docker compose -f docker-compose.agent.yml pull && docker compose -f docker-compose.agent.yml up -d
+```
+
+若设备用了自定义 `user` 或其他设置，也应在启动前抄到新文件。同一目录若使用面板生成的设备示例，两份 Compose 文件可能同属一个项目，出现孤儿容器提示时**不要用 `--remove-orphans`**；建议把示例放在单独的设备目录，或明确设置不同的项目名。
+
+### 日常升级与回退
 
 1. **面板升级前**：在「备份恢复」创建手动加密备份，下载并独立保存口令；停机备份整份 `./data`、Compose 配置和能启动的旧镜像。使用 `latest` 时运行 `docker compose pull && docker compose up -d`。固定版本时先改 `image`，再执行同一命令。不要换数据目录。
 2. 新版启动时若需要迁移已有数据库，会先生成 `pre_migration` 备份；备份失败就不会迁移。它由原主密钥保护，不能代替可移机的手动备份。升级后确认面板健康、能登录、设备在线。
 3. **回退面板**：旧镜像不认识新数据库迁移时会拒绝启动。先停新版，将当前 `./data` 整体挪到备用位置，再将升级前的数据库和主密钥连同其余数据一起恢复到 `./data`，改回旧镜像启动。不要删除迁移记录或只替换数据库。回退会丢失升级后的新增数据，部分设备可能需要重新接入。
 4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到私有目录，235 由安装脚本停服迁移，更旧版本须先升级 systemd。Compose 方式运行 `docker compose -f docker-compose.agent.yml pull && docker compose -f docker-compose.agent.yml up -d`，保留 `./agent-data`。两种方式都会短暂中断隧道；Compose 本身不比较版本，不要直接降级。
+
+## 可选：容器加固
+
+确认默认用户的面板已启动、数据目录权限正确后，可在 `services.zfrp` 下加入以下配置（设备是 `services.agent`）。`cap_drop: [ALL]` 会禁用空目录自动初始化，不要在首次启动前加入，除非已准备好 `10001:10001` 的数据目录。
+
+```yaml
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+```
 
 ## 从旧版命名卷迁移
 
@@ -158,19 +206,18 @@ docker run --rm --network none --read-only --user 0:0 --entrypoint /bin/sh \
   dingding229/zfrp:latest -ec 'test -s /old/zfrp.db; test -s /old/secret.key; cp -a /old/. /new/; chmod 0700 /new; chown 10001:10001 /new'
 ```
 
-确认复制命令成功且当前目录没有 `./data`（如果已经误启动过，先停面板并将该目录另存），再执行 `mv data.migrating data` 和 `docker compose up -d`。确认管理员能登录、设备仍在线后，再决定如何归档旧卷；迁移过程不修改旧卷。旧 Compose agent 也可停机复制，卷通常为 `zfrp-agent_agent`，目标换成 `agent-data.migrating` 并最终改名为 `agent-data`，复制前检查 `/old/identity.json` 而不是数据库和主密钥。
+确认复制命令成功且当前目录没有 `./data`（如果已经误启动过，先停面板并将该目录另存），再执行 `mv data.migrating data` 和 `docker compose up -d`。确认管理员能登录、设备仍在线后，再决定如何归档旧卷；迁移过程不修改旧卷。旧 Compose agent 也可停机复制，卷通常为 `zfrp-agent_agent`，目标换成 `agent-data.migrating` 并最终改名为 `agent-data`，复制前检查 `/old/identity.json` 而不是数据库和主密钥。旧 root 容器留下的文件若仍由 root 所有，先停机备份，再仅在确认属于 ZFrp 的数据目录内将旧文件和目录的属主改为 `10001:10001`；镜像不会递归修改已有数据。
 
 ## 备份、恢复与忘记密码
 
-- 正常备份用面板的「备份恢复」，把可移机的归档和口令分开保管并定期试恢复。若备份 `./data` 文件，请先用 `docker compose stop panel` 让 SQLite 停止写入，再完整复制 `./data`（包含主密钥）；不要只复制一个正在写入的数据库文件。
+- 正常备份用面板的「备份恢复」，把可移机的归档和口令分开保管并定期试恢复。若备份 `./data` 文件，请先用 `docker compose stop zfrp` 让 SQLite 停止写入，再完整复制 `./data`（包含主密钥）；不要只复制一个正在写入的数据库文件。
 - 面板仍可登录时可在「备份恢复」上传、预览、确认恢复。恢复会退回备份时的账号密码和两步验证设置；检查恢复点之后接入的设备及配置。
 - **离线恢复**：先停面板；用能读取该备份版本的镜像。下例的归档须可由容器内的 UID `10001` 读取，口令文件只留在宿主机并设为 `0600`；改为自己的绝对路径。
 
   ```sh
-  docker compose stop panel
-  docker compose run --rm --no-deps -T panel-init
+  docker compose stop zfrp
   docker compose run --rm --no-deps -T \
-    -v /path/to/restore-input:/restore:ro panel \
+    -v /path/to/restore-input:/restore:ro zfrp \
     restore-offline /restore/backup.zfrpbak < /path/to/private-passphrase.txt
   docker compose up -d
   ```
@@ -206,4 +253,4 @@ docker build -f deploy/Dockerfile -t zfrp:local .
 
 在 GitHub 仓库设置中配置 Actions 变量 `DOCKERHUB_USERNAME`（Docker Hub 命名空间）和 Actions 密钥 `DOCKERHUB_TOKEN`（对 `zfrp` 有推送权限的令牌）。不要将令牌写入仓库。镜像相关改动的 PR 只构建，不登录 Docker Hub；合并或推送到 `main` 不发布镜像。
 
-发布时，由维护者在已进入 `main` 的提交上创建并推送严格的 `vX.Y.Z` 正式标签，例如 `v1.0.0`。流程推送 `X.Y.Z`，验证镜像摘要、两种平台与 amd64 启动；仅当该标签是仓库最高的正式版本时才更新 `latest`。请勿重用或移动已发布的标签。需要重新发布已有标签时，运行 `gh workflow run docker-publish.yml --ref v1.0.0`；不支持从分支或预发布标签手动运行，也不会用旧版本覆盖 `latest`。
+发布时，由维护者在已进入 `main` 的提交上创建并推送严格的 `vX.Y.Z` 正式标签，例如 `v1.0.1`。流程推送 `X.Y.Z`，验证镜像摘要、两种平台与 amd64 启动；仅当该标签是仓库最高的正式版本时才更新 `latest`。请勿重用或移动已发布的标签。需要重新发布已有标签时，运行 `gh workflow run docker-publish.yml --ref v1.0.1`；不支持从分支或预发布标签手动运行，也不会用旧版本覆盖 `latest`。
