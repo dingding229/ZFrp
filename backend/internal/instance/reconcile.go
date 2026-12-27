@@ -30,6 +30,9 @@ type change struct {
 	revisions       []revisionChange
 	events          []nodeEvent
 	committedEvents []node.Event
+	stageID         string
+	stage           applyStage
+	removedID       string
 }
 
 type revisionChange struct {
@@ -55,6 +58,12 @@ func (m *Module) update(ctx context.Context, fn func(tx *sql.Tx, c *change) erro
 }
 
 func (m *Module) publishChanges(ctx context.Context, c *change) {
+	if c.removedID != "" {
+		m.forgetRemovedStage(c.removedID)
+	}
+	if c.stageID != "" && m.rememberStage(ctx, c.stageID, c.stage) && len(c.revisions) == 0 {
+		m.Bus.Publish(events.InstanceChanged, c.stageID, nil)
+	}
 	for _, r := range c.revisions {
 		m.publishRevision(r.id, r.rev, r.status)
 	}
@@ -91,6 +100,7 @@ func (m *Module) setRevision(ctx context.Context, tx store.Querier, c *change, r
 
 func (m *Module) onConnect(ctx context.Context, nodeID string, h protocol.Hello) error {
 	defer m.poke()
+	m.clearStagesOnConnect(nodeID)
 	return m.reconcile(ctx, nodeID, h.Instances, true, fromHello)
 }
 
@@ -111,6 +121,11 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 		}
 		known := make(map[string]row, len(rows))
 		for _, r := range rows {
+			if from == fromHello {
+				if err := m.replaceApplyOnReconnect(ctx, tx, c, &r); err != nil {
+					return err
+				}
+			}
 			known[r.ID] = r
 		}
 		for _, rep := range reports {
@@ -140,6 +155,36 @@ func (m *Module) reconcile(ctx context.Context, nodeID string, reports []protoco
 		}
 		return forgetOrphans(ctx, tx, nodeID, reports)
 	})
+}
+
+// replaceApplyOnReconnect keeps the latest explicit redeploy request, but stops
+// replaying its superseded apply (which contains the old download URL). The
+// gateway has not started sending commands for this connection yet. While a
+// connection stays up, the old apply is still allowed to finish normally.
+func (m *Module) replaceApplyOnReconnect(ctx context.Context, tx *sql.Tx, c *change, r *row) error {
+	if r.Deleting || !r.requested || r.reason != reasonRedeploy || !r.last.open() || r.last.CommandID == "" {
+		return nil
+	}
+	// A later restart, for example, must act on this apply, not on the
+	// previously installed configuration or a new apply queued after it.
+	if barrier, err := node.HasLaterApplyBarrier(ctx, tx, r.NodeID, r.ID, r.last.CommandID); err != nil || barrier {
+		return err
+	}
+	const msg = "重连后按重新下发请求生成新修订"
+	res, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = ?, finished_at = ?
+		WHERE id = ? AND node_id = ? AND type = ? AND status IN ('pending', 'sent')`,
+		protocol.ErrSuperseded, msg, store.Millis(time.Now()), r.last.CommandID, r.NodeID, protocol.TypeInstanceApply)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if err := m.setRevision(ctx, tx, c, *r, revSuperseded, protocol.ErrSuperseded, msg); err != nil {
+		return err
+	}
+	r.last.Status = revSuperseded
+	return nil
 }
 
 // missing 处理 agent 上没有的实例。
@@ -255,7 +300,7 @@ func (r row) outdated(rep protocol.InstanceReport, from origin) bool {
 // alignDesired 在期望状态不一致、且没有命令在途时补发启停命令。限制频率，避免 agent 无法执行时反复下发。
 func (m *Module) alignDesired(ctx context.Context, tx store.Querier, r row, rep protocol.InstanceReport) error {
 	if rep.AppliedRevision == 0 || rep.DesiredState == r.DesiredState || r.last.open() || r.control != "" ||
-		(r.requested && r.reason == reasonResync) { // 未结束的命令或即将进行的下发会带上期望状态
+		(r.requested && (r.reason == reasonResync || r.reason == reasonRedeploy)) { // 未结束的命令或即将进行的下发会带上期望状态
 		return nil
 	}
 	m.mu.Lock()
@@ -302,16 +347,6 @@ func (m *Module) byCommand(ctx context.Context, q store.Querier, nodeID, command
 	return rows[0], true, nil
 }
 
-func (m *Module) onProgress(ctx context.Context, nodeID string, e protocol.Envelope) error {
-	return m.update(ctx, func(tx *sql.Tx, c *change) error {
-		r, ok, err := m.byCommand(ctx, tx, nodeID, e.ReplyTo)
-		if err != nil || !ok || r.last.CommandID != e.ReplyTo {
-			return err
-		}
-		return m.setRevision(ctx, tx, c, r, revApplying, "", "")
-	})
-}
-
 // onResult 处理命令的最终结果。结果可能重复到达，每一步都可重复执行。
 func (m *Module) onResult(ctx context.Context, nodeID string, e protocol.Envelope) error {
 	return m.update(ctx, func(tx *sql.Tx, c *change) error {
@@ -339,6 +374,7 @@ func (m *Module) onResult(ctx context.Context, nodeID string, e protocol.Envelop
 // removeResult 处理移除结果。失败后清空命令 ID，节点下次连接或管理员再次删除时重试。
 func (m *Module) removeResult(ctx context.Context, tx store.Querier, c *change, r row, e protocol.Envelope) error {
 	if e.Error == nil {
+		c.removedID = r.ID
 		return deleteRow(ctx, tx, r.ID)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE instances SET remove_command_id = '', last_error = ? WHERE id = ?`, "移除失败："+e.Error.Message, r.ID); err != nil {

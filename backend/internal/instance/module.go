@@ -38,10 +38,12 @@ type Instance struct {
 // Sync 与 openapi 中的 Sync 对应。已登记但尚未分配修订的改动也算 pending，
 // 因此判断是否生效应看 Status，不要自行比较修订号。
 type Sync struct {
-	Status          string `json:"status"` // synced、pending、applying、failed
-	LatestRevision  int64  `json:"latest_revision"`
-	AppliedRevision int64  `json:"applied_revision"`
-	Error           string `json:"error,omitempty"`
+	Status          string     `json:"status"` // synced、pending、applying、failed
+	LatestRevision  int64      `json:"latest_revision"`
+	AppliedRevision int64      `json:"applied_revision"`
+	Error           string     `json:"error,omitempty"`
+	Stage           string     `json:"stage,omitempty"`
+	StageAt         *time.Time `json:"stage_at,omitempty"`
 }
 
 type NewInstance struct {
@@ -131,12 +133,15 @@ type Module struct {
 
 	mu     sync.Mutex
 	nudged map[string]time.Time // 各实例最近一次纠正期望状态的时间
+
+	stageMu sync.RWMutex
+	stages  map[string]applyStage
 }
 
 var _ Service = (*Module)(nil)
 
 func New(d Deps) *Module {
-	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}}
+	m := &Module{Deps: d, renderers: map[protocol.Kind]Renderer{}, wake: make(chan struct{}, 1), nudged: map[string]time.Time{}, stages: map[string]applyStage{}}
 	d.Gateway.Handle(protocol.TypeResult, m.onResult)
 	d.Gateway.Handle(protocol.TypeProgress, m.onProgress)
 	d.Gateway.Handle(protocol.TypeInstanceStatus, m.onStatus)

@@ -148,12 +148,12 @@ func (m *Module) Get(ctx context.Context, id string) (Instance, error) {
 		return Instance{}, err
 	}
 	r.NodeName = n.Name
-	return r.Instance, nil
+	return m.withStage(r), nil
 }
 
 func (m *Module) Lookup(ctx context.Context, q store.Querier, id string) (Instance, error) {
 	r, err := getRow(ctx, q, id)
-	return r.Instance, err
+	return m.withStage(r), err
 }
 
 func (m *Module) List(ctx context.Context) ([]Instance, error) {
@@ -171,7 +171,7 @@ func (m *Module) List(ctx context.Context) ([]Instance, error) {
 	}
 	out := make([]Instance, len(rows))
 	for i, r := range rows {
-		out[i] = r.Instance
+		out[i] = m.withStage(r)
 		out[i].NodeName = names[r.NodeID]
 	}
 	return out, nil
@@ -216,7 +216,8 @@ func (m *Module) RequestDeploy(ctx context.Context, q store.Querier, instanceID,
 		return nil
 	}
 	res, err := q.ExecContext(ctx, `UPDATE instances SET
-		deploy_reason = CASE WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
+		deploy_reason = CASE WHEN ?3 = ?1 THEN ?1
+			WHEN deploy_requested_at IS NOT NULL AND deploy_reason IN (?1, ?2) THEN deploy_reason ELSE ?3 END,
 		deploy_requested_at = COALESCE(deploy_requested_at, ?4), deploy_note = '', deploy_failed = 0,
 		deploy_request = deploy_request + 1
 		WHERE id = ?5 AND deleting_at IS NULL`, reasonRedeploy, reasonResync, reason, store.Millis(time.Now()), instanceID)

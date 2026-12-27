@@ -89,6 +89,7 @@ func (m *Module) handleDetach(w http.ResponseWriter, r *http.Request) error {
 	}
 	after()
 	for _, i := range gone {
+		m.forgetRemovedStage(i.ID)
 		m.Bus.Publish(events.InstanceChanged, i.ID, nil)
 	}
 	m.Bus.Publish(events.NodeChanged, nodeID, nil)

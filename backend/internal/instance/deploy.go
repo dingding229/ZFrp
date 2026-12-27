@@ -323,6 +323,11 @@ func (m *Module) supersede(ctx context.Context, tx store.Querier, r row) error {
 }
 
 func (m *Module) publishRevision(instanceID string, rev int64, status string) {
+	if status != revApplying && status != revPending {
+		m.forgetStage(instanceID, rev)
+	} else if status == revPending {
+		m.forgetStage(instanceID, rev-1)
+	}
 	m.Bus.Publish(events.RevisionChanged, instanceID, map[string]any{"revision": rev, "status": status})
 	m.Bus.Publish(events.InstanceChanged, instanceID, nil)
 }

@@ -393,6 +393,10 @@ type binaryRelay struct {
 }
 
 func newBinaryRelay(t *testing.T, address string) *binaryRelay {
+	return newObservedBinaryRelay(t, address, nil)
+}
+
+func newObservedBinaryRelay(t *testing.T, address string, observe func(fromAgent bool, e protocol.Envelope)) *binaryRelay {
 	r := &binaryRelay{active: map[*websocket.Conn]context.CancelFunc{}}
 	target, _ := url.Parse(address)
 	httpProxy := httputil.NewSingleHostReverseProxy(target)
@@ -435,13 +439,23 @@ func newBinaryRelay(t *testing.T, address string) *binaryRelay {
 		r.active[down] = cancel
 		r.mu.Unlock()
 		defer func() { r.mu.Lock(); delete(r.active, down); r.mu.Unlock() }()
+		read := func(fromAgent bool, data []byte) {
+			if observe != nil {
+				if e, err := protocol.ParseEnvelope(data); err == nil {
+					observe(fromAgent, e)
+				}
+			}
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			defer cancel()
-			relayFrames(ctx, up, down, nil)
+			relayFrames(ctx, up, down, func(_ context.Context, raw []byte) { read(false, raw) })
 		}()
-		relayFrames(ctx, down, up, r.pause)
+		relayFrames(ctx, down, up, func(ctx context.Context, raw []byte) {
+			read(true, raw)
+			r.pause(ctx, raw)
+		})
 		cancel()
 		<-done
 	}))
