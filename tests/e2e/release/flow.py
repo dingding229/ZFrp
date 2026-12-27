@@ -65,6 +65,11 @@ def login():
 def nodes():
     return {n['name']:n for n in api('GET','/nodes?page=1&page_size=100')['items']}
 
+def agent_data(role):
+    assert role in ('frps', 'frpc')
+    return root/('agent-'+role)/'data'
+
+
 def create_agents():
     # The long-lived containers total 0.62 CPU and 832 MiB including target.
     limits = root/'limits.yaml'
@@ -92,18 +97,22 @@ def create_agents():
     networks:
       default:
         aliases: [t3-{role}]
+    volumes: !override ["{agent_data(role)}:/var/lib/zfrp-agent"]
     cpus: 0.12
     mem_limit: 192m
     labels:
       zfrp.t3.owner: {owner}{ports}
+  agent-init:
+    image: {image}
+    volumes: !override ["{agent_data(role)}:/data"]
+    cpus: 0.15
+    mem_limit: 96m
+    labels:
+      zfrp.t3.owner: {owner}
 networks:
   default:
     external: true
     name: {network}
-volumes:
-  agent:
-    labels:
-      zfrp.t3.owner: {owner}
 ''')
         args = ['docker','compose','-p','zfrp-t3-'+role,'--env-file','/dev/null','-f',str(source/'docker-compose.agent.yml'),'-f',str(override)]
         cmd(*args,'up','-d','--pull','never')
@@ -210,14 +219,21 @@ def backup_and_restore():
     phrasefile=root/'backup-passphrase'; phrasefile.write_text(phrase); phrasefile.chmod(0o600)
     print('PASS: downloaded encrypted backup',flush=True)
     override=root/'restore.yaml'
-    override.write_text('volumes:\n  data:\n    name: zfrp-t3-restore-data\n')
-    cmd('docker','volume','create','--label',f'zfrp.t3.owner={owner}','--label','com.docker.compose.project=zfrp-t3-doc','--label','com.docker.compose.volume=data','zfrp-t3-restore-data')
+    restored=root/'restored-data'
+    assert not restored.exists()
+    override.write_text(f'''services:
+  panel:
+    volumes: !override ["{restored}:/data"]
+  panel-init:
+    volumes: !override ["{restored}:/data"]
+''')
     compose=['docker','compose','--env-file','/dev/null','-p','zfrp-t3-doc','-f',str(source/'docker-compose.yml'),'-f',str(root/'limits.yaml'),'-f',str(override)]
     cmd(*compose,'stop','panel',timeout=90)
+    cmd(*compose,'run','--rm','--no-deps','-T','panel-init',timeout=90)
     args=compose+['run','--rm','--no-deps','-T','-v',str(inp)+':/restore:ro','panel','restore-offline','/restore/backup.zfrpbak']
     result=subprocess.run(args,input=phrase+'\n',text=True,cwd=source,capture_output=True,timeout=180)
     if result.returncode: raise RuntimeError(f'offline restore failed: {result.stderr[-1000:]}')
-    print('PASS: offline restore into a fresh data volume',flush=True)
+    print('PASS: offline restore into a fresh bind directory',flush=True)
     cmd(*compose,'up','-d','--no-build',timeout=90)
     def restored_login():
         try: return api('POST','/auth/login',{'username':'release-admin','password':password,'totp_code':recovery[1]})
@@ -229,11 +245,11 @@ def backup_and_restore():
     wait('restored tunnels carry traffic',lambda: tcp(p[12001]) and web(p[12080]))
     api('POST','/auth/totp/disable',{'password':password,'code':recovery[2]},204)
     print('PASS: two-factor disabled after recovery test',flush=True)
-    # Normal panel down must keep the replacement data volume.
+    # Normal panel down must keep the replacement bind directory.
     for name in ('zfrp-t3-frps-agent-1','zfrp-t3-frpc-agent-1','zfrp-t3-script','zfrp-t3-target'):
         cmd('docker','network','disconnect',network,name)
     cmd(*compose,'down',timeout=90)
-    assert cmd('docker','volume','inspect','-f','{{index .Labels "zfrp.t3.owner"}}','zfrp-t3-restore-data')==owner
+    assert (restored/'zfrp.db').is_file() and (restored/'secret.key').is_file()
     cmd(*compose,'up','-d','--no-build',timeout=90)
     for name, alias in (('zfrp-t3-frps-agent-1','t3-frps'),('zfrp-t3-frpc-agent-1','t3-frpc'),('zfrp-t3-script','t3-script'),('zfrp-t3-target','t3-target')):
         cmd('docker','network','connect','--alias',alias,network,name)
@@ -249,12 +265,12 @@ def uninstall_retains_data():
         mount=cmd('docker','volume','inspect','-f','{{.Mountpoint}}',volume)
         return hashlib.sha256((Path(mount)/'identity.json').read_bytes()).digest()
     for role in ('frps','frpc'):
-        volume='zfrp-t3-'+role+'_agent'
-        before=identity(volume)
+        credential=agent_data(role)/'identity.json'
+        before=hashlib.sha256(credential.read_bytes()).digest()
         directory=root/('agent-'+role)
         args=['docker','compose','-p','zfrp-t3-'+role,'--env-file','/dev/null','-f',str(source/'docker-compose.agent.yml'),'-f',str(directory/'override.yaml')]
         cmd(*args,'down',timeout=90)
-        assert identity(volume)==before
+        assert hashlib.sha256(credential.read_bytes()).digest()==before
         print('PASS: compose '+role+' uninstall retained credential',flush=True)
     before=identity('zfrp-t3-script-data')
     cmd('docker','exec','zfrp-t3-script','sh','/tmp/install.sh','--uninstall')

@@ -73,9 +73,8 @@ def operations():
 
 def endpoint(path): return re.sub(r'\{[^}]+\}','nonexistent',path)
 
-def identity(volume):
-    mount=flow.cmd('docker','volume','inspect','-f','{{.Mountpoint}}',volume)
-    return json.loads((Path(mount)/'identity.json').read_text())
+def identity(role):
+    return json.loads((flow.agent_data(role)/'identity.json').read_text())
 
 def handshake(path,headers):
     key=base64.b64encode(os.urandom(16)).decode()
@@ -112,7 +111,7 @@ def matrix():
     status,h,_=request('GET','/auth/me')
     for k in ('Content-Security-Policy','X-Frame-Options','X-Content-Type-Options','Referrer-Policy','Cache-Control'):
         print(k+': '+str(h.get(k)))
-    ident=identity('zfrp-t3-frps_agent')
+    ident=identity('frps')
     bearer='Bearer '+ident['node_id']+'.'+ident['secret']
     totals={'operations':0,'admin':0,'writes':0,'device_denied':0,'anonymous_denied':0,'origin_denied':0,'cross_denied':0,'same_denied':0}
     print('\n## OpenAPI 接口清单：访问控制及跨站')
@@ -191,13 +190,13 @@ def enroll_expired():
     if status!=401: raise RuntimeError('unexpected expired enrollment status')
 
 def credentials():
-    login(); ident=identity('zfrp-t3-frps_agent')
+    login(); ident=identity('frps')
     old='Bearer '+ident['node_id']+'.'+ident['secret']
     if handshake('/agent/ws',{'Authorization':old})!=101:raise RuntimeError('baseline credential not valid')
     status,_,_=request('POST','/nodes/'+ident['node_id']+'/credential/rotate',{})
     print('\n## 凭证轮换与吊销\n轮换请求:',status,flush=True)
     if status!=202:raise RuntimeError('rotate failed')
-    new=flow.wait('rotated credential persisted',lambda: (v if (v:=identity('zfrp-t3-frps_agent'))['secret']!=ident['secret'] else None),180)
+    new=flow.wait('rotated credential persisted',lambda: (v if (v:=identity('frps'))['secret']!=ident['secret'] else None),180)
     fresh='Bearer '+new['node_id']+'.'+new['secret']
     old_status=handshake('/agent/ws',{'Authorization':old});fresh_status=handshake('/agent/ws',{'Authorization':fresh})
     print('轮换后旧凭证、新凭证握手:',old_status,fresh_status,flush=True)
@@ -211,7 +210,7 @@ def credentials():
     if (old_status,fresh_status,revoked_status)!=(401,101,401):raise RuntimeError('credential statuses did not match')
 
 def revoked():
-    ident=identity('zfrp-t3-frps_agent');bearer='Bearer '+ident['node_id']+'.'+ident['secret']
+    ident=identity('frps');bearer='Bearer '+ident['node_id']+'.'+ident['secret']
     ws=handshake('/agent/ws',{'Authorization':bearer})
     print('吊销凭证设备握手:',ws,flush=True)
     if ws==101: print('HIGH: revoked credential accepted',file=sys.stderr,flush=True);sys.exit(42)
@@ -313,7 +312,7 @@ def cross_device():
 
 def input_regression():
     login()
-    ident=identity('zfrp-t3-frpc_agent')
+    ident=identity('frpc')
     node=ident['node_id']
     marker='<img src=x onerror=window.__t3x=1>'
     remark='quote " test \\ markup <b>plain</b>\nsecond line'
@@ -334,7 +333,7 @@ def input_regression():
     if domain not in (200,422):raise RuntimeError('unexpected domain status')
     frpcs=json.loads(request('GET','/frpc?page=1&page_size=100')[2])['items']
     victim=next(v for v in frpcs if v['node_id']==node);instance=victim['id']
-    mount=Path(flow.cmd('docker','volume','inspect','-f','{{.Mountpoint}}','zfrp-t3-frpc_agent'))
+    mount=flow.agent_data('frpc')
     config=mount/'instances'/instance/'current'/'config.json'
     before=json.loads(config.read_text())
     tcp_id=info['tunnels'][0]
@@ -373,8 +372,8 @@ def browser_input():
             # Pause only the fixture frpc log writer to avoid overwriting the appended fixture.
             flow.cmd('docker','exec','zfrp-t3-frpc-agent-1','sh','-c','kill -STOP $(pidof frpc)')
             try:
-                ident=identity('zfrp-t3-frpc_agent')
-                current=Path(flow.cmd('docker','volume','inspect','-f','{{.Mountpoint}}','zfrp-t3-frpc_agent'))
+                ident=identity('frpc')
+                current=flow.agent_data('frpc')
                 instance=(root/'input-instance').read_text()
                 with (current/'instances'/instance/'logs'/'frp.log').open('a') as f:
                     f.write('2026-12-01 00:00:00.000 [I] [test:1] t3-log-fixture <b>text</b> "quote"\ncontinuation t3-log-fixture\n')
@@ -390,10 +389,10 @@ def browser_input():
 
 def secrets_regression():
     use_saved_session()
-    ident=identity('zfrp-t3-frpc_agent')
+    ident=identity('frpc')
     nodes=json.loads(request('GET','/frpc?page=1&page_size=100')[2])['items']
     instance=next(x for x in nodes if x['node_id']==ident['node_id'])['id']
-    volume=Path(flow.cmd('docker','volume','inspect','-f','{{.Mountpoint}}','zfrp-t3-frpc_agent'))
+    volume=flow.agent_data('frpc')
     frp_token=(volume/'instances'/instance/'current'/'token').read_text().strip()
     enrollment=json.loads((root/'expiry-private.json').read_text())['code']
     markers={'admin_password':password,'incorrect_password':'incorrect-test-password','device_secret':ident['secret'],'frp_token':frp_token,'enrollment_code':enrollment}

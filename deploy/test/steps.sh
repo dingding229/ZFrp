@@ -321,7 +321,7 @@ remove_builder() {
 
 compose() {
   ZFRP_TEST_IMAGE=$image ZFRP_TEST_PORT=$(cat "$dir/port") ZFRP_TEST_OWNER=$ident \
-    docker compose -p "$prefix" -f "$dir/panel/docker-compose.yml" -f "$dir/panel/compose.test.yaml" "$@"
+    docker compose -p "$prefix" -f "$dir/panel/docker-compose.yml" -f "$dir/panel/compose.test.yaml" -f "$dir/panel/image.test.yaml" "$@"
 }
 
 assign_port() { # 保留已分配的；否则选一个没有被监听、也没有分给其他任务的
@@ -385,16 +385,21 @@ smoke() {
   wait_healthy
   runs=$(docker logs "$id" 2>&1 | grep -o '"migrations_applied":[0-9]*' | cut -d: -f2 | xargs)
   echo "各次启动执行的迁移数：$runs"
-  # 首次的数量取决于是否从空数据开始（先执行 down 即可），重启后必须为 0。
+  # 首次的数量取决于是否从空数据开始，重启后必须为 0。
   [[ $runs =~ ^[0-9]+(\ 0)+$ ]] || fail "重启后不应再次执行迁移"
 }
 
 down() {
   remove_owned container "$prefix-agent-1"
   remove_owned container "$prefix-panel-1"
+  remove_owned container "$prefix-agent-init-1"
+  remove_owned container "$prefix-panel-init-1"
+  remove_owned container "$prefix-guard"
+  remove_owned container "$prefix-migrate-tool"
   remove_owned network "${prefix}_default"
   remove_owned volume "${prefix}_agent"
   remove_owned volume "${prefix}_data"
+  remove_owned volume "$prefix-migration"
 }
 
 clean() {
@@ -788,8 +793,14 @@ main() {
       rm -f -- "$src/platforms.tar"
       unlock_build
       ;;
-    install-smoke)
-      require_own image "$image"
+    install-smoke | install-smoke-hub)
+      if [ "$step" = install-smoke-hub ]; then
+        # 只拉取公共发行镜像，不重打标签、不删除共享镜像。
+        image=dingding229/zfrp:latest
+        timeout 120 docker pull "$image"
+      else
+        require_own image "$image"
+      fi
       old="$prefix:old"
       if [ -f "$src/deploy/test/o5-baseline.tar" ]; then
         require_own image "$old"
@@ -808,17 +819,21 @@ main() {
       require_own network "${prefix}_default"
       require_own volume "${prefix}_data"
       require_own container "$prefix-agent-1"
+      require_own container "$prefix-panel-init-1"
+      require_own container "$prefix-agent-init-1"
       require_own volume "${prefix}_agent"
+      require_own volume "$prefix-migration"
       assign_port
       # 复用当前任务的资源名，但不能覆盖已有的测试数据。
-      for name in "$prefix-panel-1" "$prefix-agent-1"; do
+      for name in "$prefix-panel-1" "$prefix-agent-1" "$prefix-panel-init-1" "$prefix-agent-init-1" "$prefix-guard" "$prefix-migrate-tool"; do
         ! docker container inspect "$name" >/dev/null 2>&1 || fail "请先清理本任务已有的容器：$name"
       done
-      for name in "${prefix}_data" "${prefix}_agent"; do
+      for name in "${prefix}_data" "${prefix}_agent" "$prefix-migration"; do
         ! docker volume inspect "$name" >/dev/null 2>&1 || fail "请先清理本任务已有的数据卷：$name"
       done
-      timeout 240 bash "$src/deploy/test/install-smoke.sh" "$src" "$prefix" "$ident" \
-        "$(cat "$dir/port")" "$image" "$old"
+      work=$(mktemp -d "$dir/install-smoke.XXXXXX")
+      timeout 360 bash "$src/deploy/test/install-smoke.sh" "$src" "$prefix" "$ident" \
+        "$(cat "$dir/port")" "$image" "$old" "$work" "$step"
       ;;
     up)
       require_own container "$prefix-panel-1"
@@ -826,9 +841,18 @@ main() {
       require_own volume "${prefix}_data"
       require_own image "$image"
       assign_port
-      remove_tree panel # 与源码分开存放，之后的同步不影响运行中的面板
-      mkdir "$dir/panel"
+      # 配置和绑定目录独立于源码快照；down 保留数据，只有 clean 删除。
+      [ ! -L "$dir/panel" ] || fail "面板目录不应是符号链接"
+      mkdir -p "$dir/panel"
       cp "$src/deploy/docker-compose.yml" "$src/deploy/test/compose.test.yaml" "$dir/panel/"
+      cat > "$dir/panel/image.test.yaml" <<'YAML'
+services:
+  panel:
+    image: ${ZFRP_TEST_IMAGE:?}
+  panel-init:
+    image: ${ZFRP_TEST_IMAGE:?}
+YAML
+      require_own container "$prefix-panel-init-1"
       compose up -d --no-build
       wait_healthy
       echo "面板地址（仅服务器本机）：$(docker port "$(panel_id)" 8080/tcp)"

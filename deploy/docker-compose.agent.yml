@@ -1,10 +1,12 @@
-# 节点：填写面板地址及面板提供的一次性注册码，再执行 docker compose -f docker-compose.agent.yml up -d。
-# 本文件含注册码时请设为 600，不要提交；接入成功后移除注册码并重建容器，保留数据卷。
+# 填写面板地址和一次性注册码；接入后移除注册码并重建容器，保留 ./agent-data。
 name: zfrp-agent
 
 services:
   agent:
-    image: dingding229/zfrp:1.0.0
+    image: &zfrp-image dingding229/zfrp:latest
+    depends_on:
+      agent-init:
+        condition: service_completed_successfully
     command: [agent]
     restart: unless-stopped
     stop_grace_period: 45s
@@ -29,11 +31,27 @@ services:
       # 首次接入必填；已有持久化凭证时留空。
       ZFRP_ENROLL_CODE: ""
       # 仅当面板没有 HTTPS 时设为 true，凭证会明文传输。
-      ZFRP_ALLOW_INSECURE: "false"
-      ZFRP_LOG_LEVEL: "info"
-    volumes:
-      # 含节点凭证、frp 配置与各版本 frp 程序。
-      - agent:/var/lib/zfrp-agent
+      # ZFRP_ALLOW_INSECURE: "true"
+    volumes: ["./agent-data:/var/lib/zfrp-agent"]
 
-volumes:
-  agent:
+  agent-init:
+    image: *zfrp-image
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        fail() { echo "数据目录初始化失败：$$*" >&2; exit 1; }
+        metadata=$$(stat -c '%u:%g:%a' /data)
+        case "$$metadata" in
+          10001:10001:700) exit 0 ;;
+          10001:10001:*) fail "请将目录权限设为 0700；未修改数据。" ;;
+        esac
+        entries=$$(find /data -mindepth 1 -maxdepth 1 -print -quit) || fail "无法读取目录；未修改数据。"
+        [ -z "$$entries" ] || fail "目录非空且属主不是 10001:10001；未修改数据。"
+        chown 0:0 /data && chmod 0700 /data && chown 10001:10001 /data
+    volumes: ["./agent-data:/data"]

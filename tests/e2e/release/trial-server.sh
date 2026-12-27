@@ -6,7 +6,7 @@ dir=$root/trial
 owner=t3-trial-acceptance
 builder=zfrp-trial-builder
 [[ ! -e $dir ]] || { echo 'Trial directory already exists; refusing to overwrite' >&2; exit 1; }
-for object in 'container zfrp-trial-panel-1' 'network zfrp-trial_default' 'volume zfrp-trial_data' 'image zfrp-trial:local'; do
+for object in 'container zfrp-trial-panel-1' 'container zfrp-trial-panel-init-1' 'network zfrp-trial_default' 'volume zfrp-trial_data' 'image zfrp-trial:local'; do
   read -r type name <<< "$object"
   if timeout 10 docker "$type" inspect "$name" >/dev/null 2>&1; then echo "Trial resource already exists: $type" >&2; exit 1; fi
 done
@@ -28,16 +28,20 @@ services:
     image: zfrp-trial:local
     ports: !override
       - "127.0.0.1:$port:8080"
+    volumes: !override ["$dir/panel-data:/data"]
     cpus: 0.5
     mem_limit: 512m
     labels:
       zfrp.trial.owner: $owner
-networks:
-  default:
+  panel-init:
+    image: zfrp-trial:local
+    volumes: !override ["$dir/panel-data:/data"]
+    cpus: 0.25
+    mem_limit: 128m
     labels:
       zfrp.trial.owner: $owner
-volumes:
-  data:
+networks:
+  default:
     labels:
       zfrp.trial.owner: $owner
 YAML

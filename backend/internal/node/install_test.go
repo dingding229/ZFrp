@@ -8,8 +8,8 @@ import (
 func TestComposeImage(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ version, image string }{
-		{"1.0.0", "dingding229/zfrp:1.0.0"},
-		{"2.10.24", "dingding229/zfrp:2.10.24"},
+		{"1.0.0", "dingding229/zfrp:latest"},
+		{"2.10.24", "dingding229/zfrp:latest"},
 		{"dev", "zfrp:local"},
 		{"0.0.0-pr", "zfrp:local"},
 		{"1.0.0-rc.1", "zfrp:local"},

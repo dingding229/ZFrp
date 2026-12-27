@@ -6,7 +6,7 @@ set -euo pipefail
 { # 整体读入后再执行，运行期间更新脚本文件不会影响本次调用
 
 cd "$(dirname "$0")/../.."
-steps="init claim gen fmt backend web api check image image-platforms install-smoke up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-quick o6-short o6-soak o6-status o6-wait o6-report o6-stop"
+steps="init claim gen fmt backend web api check image image-platforms install-smoke install-smoke-hub up smoke logs down clean selftest o6-fmt o6-build o6-profile o6-scale o6-quick o6-short o6-soak o6-status o6-wait o6-report o6-stop"
 
 usage() {
   cat >&2 <<EOF
@@ -22,11 +22,12 @@ usage() {
   check    api、backend、web 全部执行，后两者并行
   image    构建镜像
   image-platforms 构建并检查 amd64/arm64 OCI 镜像，不运行异构架构
+  install-smoke-hub 使用已发布镜像验证安装、持久化和命名卷迁移
   install-smoke 验证面板和 agent 安装；设 ZFRP_TEST_BASELINE=<旧提交> 可验证升级
   up       启动面板，端口自动分配，只绑定服务器的 127.0.0.1
   smoke    冒烟测试：健康检查、首页、501、重启后重复迁移
   logs     查看面板日志
-  down     停止面板与测试设备并删除测试数据
+  down     停止面板与测试设备，保留绑定目录中的数据
   clean    删除本任务在服务器上的全部内容
   selftest 检查清理的边界：不会影响名称相近的其他任务
   o6-fmt / o6-build   服务器格式化 / 构建规模测试专用程序

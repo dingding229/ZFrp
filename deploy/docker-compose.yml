@@ -1,28 +1,22 @@
-# 面板：直接编辑本文件，然后执行 docker compose up -d。无需 .env。
+# 执行 docker compose up -d，无需填写配置。
 name: zfrp
 
 services:
   panel:
-    # 推荐固定正式版本，升级时先改镜像标签。
-    image: dingding229/zfrp:1.0.0
-    ports:
-      # 可改中间的宿主机端口，但请保留 127.0.0.1，不要绑定公网；远程访问使用 HTTPS 代理。
-      - "127.0.0.1:8080:8080"
-    environment:
-      ZFRP_LOG_LEVEL: "info"
-      # 使用 HTTPS 代理时，填写浏览器实际访问的地址，例如 https://panel.example.com；本机直连可留空。
-      ZFRP_PUBLIC_URL: ""
-      # 与 HTTPS 公开地址一起填写：仅信任面板实际看到的代理地址，IPv4 用 /32、IPv6 用 /128。
-      # 宿主机代理通常填写 zfrp_default 网络的网关而非 127.0.0.1；容器代理填写其地址或专用网段。
-      # 不要填写 0.0.0.0/0 或 ::/0；网络重建后重新核对，详见 docs/install.md。
-      ZFRP_TRUSTED_PROXIES: ""
-      # 首次使用：留空会生成随机初始化码并写入日志；自填时用至少 16 个随机字符。
-      ZFRP_SETUP_TOKEN: ""
+    image: &zfrp-image dingding229/zfrp:latest
+    depends_on:
+      panel-init:
+        condition: service_completed_successfully
+    # 保留环回绑定；公网访问只经 HTTPS 代理。
+    ports: ["127.0.0.1:8080:8080"]
+    # 配置 HTTPS 代理时取消下面三行的注释。
+    # environment:
+    #   ZFRP_PUBLIC_URL: "https://panel.example.com"  # 浏览器访问的公开地址。
+    #   ZFRP_TRUSTED_PROXIES: ""  # 填面板实际看到的可信代理 CIDR，见安装指南。
     command: [server]
     restart: unless-stopped
     stop_grace_period: 30s
-    volumes:
-      - data:/data
+    volumes: ["./data:/data"]
     read_only: true
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777"]
     cap_drop: [ALL]
@@ -35,6 +29,24 @@ services:
       start_interval: 1s
       retries: 3
 
-volumes:
-  # 含数据库与主密钥 secret.key，两者缺一不可。
-  data:
+  panel-init:
+    image: *zfrp-image
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        fail() { echo "数据目录初始化失败：$$*" >&2; exit 1; }
+        metadata=$$(stat -c '%u:%g:%a' /data)
+        case "$$metadata" in
+          10001:10001:700) exit 0 ;;
+          10001:10001:*) fail "请将目录权限设为 0700；未修改数据。" ;;
+        esac
+        entries=$$(find /data -mindepth 1 -maxdepth 1 -print -quit) || fail "无法读取目录；未修改数据。"
+        [ -z "$$entries" ] || fail "目录非空且属主不是 10001:10001；未修改数据。"
+        chown 0:0 /data && chmod 0700 /data && chown 10001:10001 /data
+    volumes: ["./data:/data"]
