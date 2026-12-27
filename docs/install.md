@@ -2,21 +2,39 @@
 
 ZFrp 有两部分：**面板**管理配置；**设备程序（agent）**运行 frps 或 frpc。面板建议在一台长期运行的 Linux 主机上安装。面板镜像支持 Linux amd64/arm64，安装脚本可下载 Linux amd64、arm64、ARMv6/v7 的 agent。ARMv6/v7 只提供单文件 agent，不提供 ARM 32 位面板镜像。
 
-**项目尚未正式发布，也没有已发布镜像。** 以下 `zfrp:local`、`zfrp:new` 均为本地镜像标签示例，不是可从镜像仓库拉取的地址。正式发布前，不要把面板直接以 HTTP 暴露到公网；即使使用 HTTPS，也建议限制面板的访问范围。
+不要把面板直接以 HTTP 暴露到公网。远程访问请配置 HTTPS，也建议限制面板的访问范围。
 
 ## 安装面板
 
-1. 在 Linux 主机上准备 Docker（建议 28 或更新，避免旧版环回端口发布行为）和当前 Docker Compose v2。克隆源码，使用 `deploy/` 作为面板的工作目录。这个目录不需要已有配置或数据，但不能只复制 `compose.yaml`：构建需要上一级的完整源码。
-2. 在 `deploy/` 目录运行：
+在 Linux 主机上准备 Docker（建议 28 或更新，避免旧版环回端口发布行为）和当前 Docker Compose v2。在源码的 `deploy/` 目录使用以下任一种方式。
 
-   ```sh
-   cp .env.example .env
-   docker compose up -d --build
-   docker compose ps
-   docker compose logs --tail 50 panel
-   ```
+### 方式一：拉取 Docker Hub 镜像（推荐）
 
-3. 面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开。如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填日志中的初始化码，创建管理员账号并妥善保存密码。创建或修改管理员密码时，长度须为 8–128 个字符（按 Unicode 码点计，不按字节计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并把 `.env` 权限收紧；初始化后可删掉该行。
+复制配置模板 `cp .env.example .env`，将 `.env` 中的 `ZFRP_IMAGE` 改为：
+
+```dotenv
+ZFRP_IMAGE=dingding229/zfrp:1.0.0
+```
+
+固定版本便于计划升级与回退；若希望跟随正式版本，使用 `dingding229/zfrp:latest`，更新时仍需主动拉取并重建容器。Docker 会为 amd64 和 arm64 主机选择对应架构。
+
+```sh
+docker compose pull panel
+docker compose up -d --no-build
+```
+
+### 方式二：从源码构建
+
+保留完整源码，不能只复制 `compose.yaml`。复制 `.env.example` 为 `.env`，使用默认本地镜像 `zfrp:local`：
+
+```sh
+cp .env.example .env
+docker compose up -d --build
+```
+
+### 初始化管理员
+
+运行 `docker compose ps` 检查状态，执行 `docker compose logs --tail 50 panel` 查看初始化码。面板在 `http://127.0.0.1:8080` 等待初始化。从同机浏览器打开；如没有同机浏览器，可在可信网络上使用 SSH 转发（示例 `ssh -N -L 8080:127.0.0.1:8080 operator@host.example.com`），再从自己的浏览器打开同一地址。首次进入时填初始化码，创建管理员账号并妥善保存密码。创建或修改管理员密码时，长度须为 8–128 个字符（按 Unicode 码点计，不按字节计）。若自行设置 `ZFRP_SETUP_TOKEN`，用至少 16 字符的随机值，并把 `.env` 权限收紧；初始化后可删掉该行。
 
 不要使用 `sudo` 直接修改数据库。面板默认以 UID/GID `10001:10001` 运行，Docker 会从镜像为新命名卷初始化权限。数据卷中的 `zfrp.db`（数据库）、`secret.key`（主密钥）和 `backups/` 都很重要。使用空绑定目录代替命名卷时，请先将目录设为 `10001:10001` 所有、权限 `0700`，不要用 `chmod 777`。
 
@@ -110,17 +128,20 @@ sudo sh install.sh --panel https://panel.example.com --enroll --code-file /path/
 
 ### 方式二：Docker Compose
 
-在设备上从对应源码执行 `docker build -f deploy/Dockerfile -t zfrp:local .`（或从自己可信的构建主机传入同架构镜像）。然后在一个空目录放置 `deploy/compose.agent.yaml`，或使用面板提供的 Compose 示例。创建私有 `.env` 文件，写入自己的面板地址和注册码：
+在设备的一个空目录放置 `deploy/compose.agent.yaml`，或使用面板提供的 Compose 示例。创建私有 `.env` 文件，写入自己的面板地址和注册码：
 
 ```dotenv
-ZFRP_IMAGE=zfrp:local
+ZFRP_IMAGE=dingding229/zfrp:1.0.0
 ZFRP_PANEL_URL=https://panel.example.com
 ZFRP_ENROLL_CODE=<一次性注册码>
 ```
 
 ```sh
+docker compose -f compose.agent.yaml pull agent
 docker compose -f compose.agent.yaml up -d --pull never
 ```
+
+也可以从源码执行 `docker build -f deploy/Dockerfile -t zfrp:local .`，然后将 `ZFRP_IMAGE` 改回 `zfrp:local`，跳过 `pull`。
 
 面板显示在线后，从 `.env` 删除注册码，并加 `--force-recreate` 再执行一次上面的 `up`，从容器配置中去掉注册码。不要删除 `agent` 命名卷。容器健康检查只确认本地已有凭证，**设备是否在线以面板为准**。
 
@@ -128,10 +149,10 @@ agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本�
 
 ## 升级和回退
 
-1. **面板升级前**：在「备份恢复」创建手动加密备份，下载到主机以外，独立保存口令。还应停机完整备份原数据卷、保存 `.env` 和可启动的旧镜像。为了保留旧镜像，用新标签构建新版（例如在 `.env` 将 `ZFRP_IMAGE` 改为 `zfrp:new`），再运行 `docker compose up -d --build`。不要改项目名或换数据卷。
+1. **面板升级前**：在「备份恢复」创建手动加密备份，下载到主机以外，独立保存口令。还应停机完整备份原数据卷、保存 `.env` 和可启动的旧镜像。若使用 Docker Hub，将 `.env` 中的 `ZFRP_IMAGE` 改为新的固定版本（使用 `latest` 时无需修改），执行 `docker compose pull panel` 和 `docker compose up -d --no-build`。若从源码构建，用新本地标签（例如 `zfrp:new`）保留旧镜像，再运行 `docker compose up -d --build`。不要改项目名或换数据卷。
 2. 新版启动时若需要迁移已有数据库，会先自动生成 `pre_migration` 备份；备份失败则不会继续迁移。该备份用同一主密钥保护，只适合原部署，不代替可移机的手动备份。升级后查看 `docker compose logs panel`、`docker compose ps`，确认能登录、设备在线并检查备份列表。
 3. **回退面板**：旧镜像遇到它不认识的数据库迁移会拒绝启动；不要删迁移记录或仅替换数据库而忽略密钥。先停新版，保留当前完整数据卷用于排查，将升级前完整卷恢复到单独的卷，再用旧镜像与原配置挂载该卷启动。回退会丢失升级后新增的数据；新接入或换过凭证的设备可能要重新接入。
-4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到 `/var/lib/private/zfrp-agent` 并创建兼容链接，235 由安装脚本停服迁移，更旧版本须先升级 systemd。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式重新构建或换镜像标签后重建容器，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
+4. **升级 agent**：脚本方式用相同 `--panel` 重新运行脚本，不加 `--enroll`，保留凭证；从旧 root 服务升级时，[systemd 236 起会自动迁移](https://github.com/systemd/systemd/blob/v236/src/core/execute.c#L2082-L2114)到 `/var/lib/private/zfrp-agent` 并创建兼容链接，235 由安装脚本停服迁移，更旧版本须先升级 systemd。正式版本按 SemVer 比较，拒绝降级或无法比较的版本；未标记的源码构建叫 `dev`，不能覆盖正式版本。Compose 方式拉取新镜像（或重新构建）后重建容器，保留卷；Compose 本身不比较版本，不要直接用旧 agent 覆盖已更新的卷。两种方式都会短暂中断隧道。
 
 ## 备份、恢复与忘记密码
 
@@ -163,3 +184,9 @@ agent 使用 Linux **host 网络**：frpc 可以访问设备的 `127.0.0.1` 本�
 - **安装提示下载失败、跳转或校验不符？** 使用面板最终的 HTTPS 地址（不要经过登录跳转），再检查代理和下载完整性；不要跳过 SHA-256 校验。
 - **安装提示端口占用或权限不足？** 核对宿主机已有监听、容器是否使用 host 网络，以及 frps 是否试图使用低位端口。更换端口或使用 systemd 安装。
 - **启动后一直不健康？** 先看相应服务日志，再检查数据卷权限、磁盘空间、反向代理地址与可信来源设置。不确定数据是否还要用时，不要删除数据卷。
+
+## 维护者：发布 Docker Hub 镜像
+
+在 GitHub 仓库设置中配置 Actions 变量 `DOCKERHUB_USERNAME`（Docker Hub 命名空间）和 Actions 密钥 `DOCKERHUB_TOKEN`（对 `zfrp` 有推送权限的令牌）。不要将令牌写入仓库。镜像相关改动的 PR 只构建，不登录 Docker Hub；合并或推送到 `main` 不发布镜像。
+
+发布时，由维护者在已进入 `main` 的提交上创建并推送严格的 `vX.Y.Z` 正式标签，例如 `v1.0.0`。流程推送 `X.Y.Z`，验证镜像摘要、两种平台与 amd64 启动；仅当该标签是仓库最高的正式版本时才更新 `latest`。请勿重用或移动已发布的标签。需要重新发布已有标签时，运行 `gh workflow run docker-publish.yml --ref v1.0.0`；不支持从分支或预发布标签手动运行，也不会用旧版本覆盖 `latest`。
