@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/dingding229/ZFrp/backend/internal/agent/frpbin/frptest"
+	"github.com/dingding229/ZFrp/backend/internal/agent/protocol"
 )
 
 func TestE2EApplyStagesAndAgentLock(t *testing.T) {
@@ -29,11 +30,8 @@ func TestE2EApplyStagesAndAgentLock(t *testing.T) {
 	}
 }
 
-func testApplyStagesAndAgentLock(t *testing.T, mode string) {
-	bin := os.Getenv("ZFRP_E2E_BINARY")
-	if bin == "" {
-		t.Skip("设置 ZFRP_E2E_BINARY 运行进程级联调")
-	}
+func readApplyFixture(t *testing.T) (protocol.Asset, []byte) {
+	t.Helper()
 	asset := frptest.Asset(t)
 	res, err := http.Get(asset.URL)
 	if err != nil {
@@ -44,10 +42,20 @@ func testApplyStagesAndAgentLock(t *testing.T, mode string) {
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("读取本地 frp 测试镜像: %v / %d", err, res.StatusCode)
 	}
+	return asset, archive
+}
+
+func testApplyStagesAndAgentLock(t *testing.T, mode string) {
+	bin := os.Getenv("ZFRP_E2E_BINARY")
+	if bin == "" {
+		t.Skip("设置 ZFRP_E2E_BINARY 运行进程级联调")
+	}
+	asset, archive := readApplyFixture(t)
 	var slowHits, goodHits atomic.Int32
 	releaseSlow := make(chan struct{})
 	var releaseOnce sync.Once
 	goodStarted := make(chan struct{})
+	newAttempts := make(chan int32, 8)
 	oldRetried := make(chan struct{})
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -61,12 +69,18 @@ func testApplyStagesAndAgentLock(t *testing.T, mode string) {
 			case <-r.Context().Done():
 			}
 		case strings.HasPrefix(r.URL.Path, "/good/"):
-			if goodHits.Add(1) == 1 {
+			attempt := goodHits.Add(1)
+			if attempt == 1 {
 				close(goodStarted)
-				if mode == "failure" {
-					<-r.Context().Done() // interrupt the replacement download in the failure scenario
-					return
-				}
+			}
+			if mode == "queued_then_restart" && attempt <= 2 {
+				newAttempts <- attempt
+				<-r.Context().Done() // allow two forced reconnects while the replacement is in flight
+				return
+			}
+			if mode == "failure" && attempt == 1 {
+				<-r.Context().Done() // interrupt the replacement download in the failure scenario
+				return
 			}
 			http.ServeContent(w, r, asset.FileName, time.Time{}, bytes.NewReader(archive))
 		default:
@@ -126,6 +140,7 @@ func testApplyStagesAndAgentLock(t *testing.T, mode string) {
 			break
 		}
 	}
+	oldRevision := getSync()["latest_revision"].(float64)
 	if mode == "failure" {
 		releaseOnce.Do(func() { close(releaseSlow) })
 		frptest.Eventually(t, "下载失败后不返回 stage 或 stage_at", func() bool {
@@ -166,7 +181,28 @@ func testApplyStagesAndAgentLock(t *testing.T, mode string) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("重新下发未访问新镜像")
 	}
+	if mode == "queued_then_restart" {
+		for i := int32(1); i <= 2; i++ {
+			select {
+			case got := <-newAttempts:
+				if got != i {
+					t.Fatalf("新地址请求次序：%d, want %d", got, i)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("重连后未重试同一新修订")
+			}
+			if got := getSync()["latest_revision"]; got != oldRevision+1 {
+				t.Fatalf("重复重连生成额外修订：%v", got)
+			}
+			side.stop(syscall.SIGTERM)
+			side = b.agent(b.serverDir, "http://"+b.addr, "")
+			defer side.stop(syscall.SIGTERM)
+		}
+	}
 	b.synced(iid)
+	if got := getSync()["latest_revision"]; got != oldRevision+1 {
+		t.Fatalf("应该只生成一次重新下发修订：%v", got)
+	}
 	if slowHits.Load() != 1 {
 		t.Fatalf("改镜像前缀后仍然访问旧地址：%d 次", slowHits.Load())
 	}

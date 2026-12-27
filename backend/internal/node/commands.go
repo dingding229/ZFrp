@@ -96,6 +96,36 @@ type batch struct {
 	more       bool // 还有可以发送的
 }
 
+// applyBarrier is shared by normal command merging and reconnect-time apply
+// replacement. Any other command scoped to the instance targets its prior apply.
+func (c command) applyBarrier() bool { return c.instance != "" && c.typ != protocol.TypeInstanceApply }
+
+func (c command) expired(now time.Time) bool { return !now.Before(c.expiresAt) }
+
+// HasLaterApplyBarrier 检查尚未结束、未过期的同实例屏障。调用方须用同一个写事务检查并决定是否替换旧 apply。
+func HasLaterApplyBarrier(ctx context.Context, q store.Querier, nodeID, instanceID, applyID string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT type, expires_at FROM node_commands
+		WHERE node_id = ? AND instance_id = ? AND status IN ('pending', 'sent')
+		AND rowid > (SELECT rowid FROM node_commands WHERE id = ?)`, nodeID, instanceID, applyID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	now := time.Now()
+	for rows.Next() {
+		c := command{instance: instanceID}
+		var expires int64
+		if err := rows.Scan(&c.typ, &expires); err != nil {
+			return false, err
+		}
+		c.expiresAt = store.FromMillis(expires)
+		if c.applyBarrier() && !c.expired(now) {
+			return true, rows.Close()
+		}
+	}
+	return false, rows.Err()
+}
+
 // takeCommands 取出本次连接尚未发送的命令，按创建顺序返回，并标记为 sent。事务只读写调度字段，不碰命令内容。
 //
 // 某实例的 upgrade 结束之前，其后的 apply 须等待；一旦某条命令在等待，同一实例更晚的命令也不得越过它，
@@ -121,20 +151,20 @@ func (m *Module) takeCommands(ctx context.Context, nodeID string, sent func(cmdI
 				return err
 			}
 			c.expiresAt = store.FromMillis(expires)
-			if !now.Before(c.expiresAt) { // 不会再发送，也就不再是屏障
+			if c.expired(now) { // 不会再发送，也就不再是屏障
 				b.expired = append(b.expired, c.id)
 				continue
 			}
 			open = append(open, c)
 			switch {
 			case c.instance == "":
-			case c.typ == protocol.TypeInstanceApply:
+			case c.applyBarrier():
+				delete(replaceable, c.instance)
+			default:
 				if prev, ok := replaceable[c.instance]; ok {
 					superseded[prev] = true
 				}
 				replaceable[c.instance] = c.id
-			default:
-				delete(replaceable, c.instance)
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {

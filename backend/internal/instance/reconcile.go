@@ -165,6 +165,11 @@ func (m *Module) replaceApplyOnReconnect(ctx context.Context, tx *sql.Tx, c *cha
 	if r.Deleting || !r.requested || r.reason != reasonRedeploy || !r.last.open() || r.last.CommandID == "" {
 		return nil
 	}
+	// A later restart, for example, must act on this apply, not on the
+	// previously installed configuration or a new apply queued after it.
+	if barrier, err := node.HasLaterApplyBarrier(ctx, tx, r.NodeID, r.ID, r.last.CommandID); err != nil || barrier {
+		return err
+	}
 	const msg = "重连后按重新下发请求生成新修订"
 	res, err := tx.ExecContext(ctx, `UPDATE node_commands SET status = 'expired', error_code = ?, error_message = ?, finished_at = ?
 		WHERE id = ? AND node_id = ? AND type = ? AND status IN ('pending', 'sent')`,

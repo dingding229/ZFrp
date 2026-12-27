@@ -167,3 +167,60 @@ func TestRedeployRequestTakesPrecedenceOverResync(t *testing.T) {
 		t.Fatalf("explicit redeploy was not kept: reason=%q, requested=%v, err=%v", r.reason, r.requested, err)
 	}
 }
+
+func TestReconnectRespectsApplyBarriers(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, status, instanceID, nodeID string
+		before, expired, keeps                 bool
+	}{
+		{"control", "instance.control", "pending", "i", "n", false, false, true},
+		{"sent remove", "instance.remove", "sent", "i", "n", false, false, true},
+		{"upgrade", "instance.upgrade", "pending", "i", "n", false, false, true},
+		{"control before apply", "instance.control", "sent", "i", "n", true, false, false},
+		{"finished control", "instance.control", "succeeded", "i", "n", false, false, false},
+		{"expired control", "instance.control", "sent", "i", "n", false, true, false},
+		{"other instance", "instance.control", "pending", "j", "n", false, false, false},
+		{"other node", "instance.control", "pending", "i", "other", false, false, false},
+		{"later apply", "instance.apply", "sent", "i", "n", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := upgradeStore(t)
+			m.execUpgradeTest(t, "INSERT INTO nodes(id,name,role,created_at,updated_at) VALUES('other','other','hybrid',0,0)")
+			m.seedUpgradeRevision(t, 2, "0.72.1", "apply", revApplying, "inflight", content{Seq: 2})
+			m.execUpgradeTest(t, "UPDATE instances SET latest_revision=2,deploy_requested_at=1,deploy_reason=? WHERE id='i'", reasonRedeploy)
+			addBarrier := func() {
+				expires := time.Now().Add(time.Hour).UnixMilli()
+				if tc.expired {
+					expires = 1
+				}
+				m.execUpgradeTest(t, `INSERT INTO node_commands(id,node_id,instance_id,type,payload_enc,status,created_at,expires_at)
+					VALUES('candidate',?,?,?,X'32',?,0,?)`, tc.nodeID, tc.instanceID, tc.kind, tc.status, expires)
+			}
+			if tc.before {
+				addBarrier()
+			}
+			m.execUpgradeTest(t, `INSERT INTO node_commands(id,node_id,instance_id,type,payload_enc,status,created_at,expires_at)
+				VALUES('inflight','n','i','instance.apply',X'32','sent',0,?)`, time.Now().Add(time.Hour).UnixMilli())
+			if !tc.before {
+				addBarrier()
+			}
+			if err := m.update(t.Context(), func(tx *sql.Tx, c *change) error {
+				r, err := getRow(t.Context(), tx, "i")
+				if err != nil {
+					return err
+				}
+				return m.replaceApplyOnReconnect(t.Context(), tx, c, &r)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := getRow(t.Context(), m.DB, "i")
+			want := revSuperseded
+			if tc.keeps {
+				want = revApplying
+			}
+			if err != nil || r.last.Status != want || !r.requested {
+				t.Fatalf("revision=%s, requested=%v, want %s: %v", r.last.Status, r.requested, want, err)
+			}
+		})
+	}
+}
