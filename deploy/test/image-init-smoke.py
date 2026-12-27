@@ -126,6 +126,7 @@ def slim_panel(name, mount, tag=image, listen=8080, legacy=False):
 def reject_wrong_owner(role, mount):
     directory = root/('blocked-'+role)
     directory.mkdir(mode=0o755)
+    directory.chmod(0o755)  # make contents enumerable despite the harness umask
     marker = directory/'.keep'
     marker.write_bytes(b'keep this byte for byte\n')
     before = directory.stat()
@@ -164,10 +165,11 @@ def agent(role, enrollment, legacy=False):
         original.write_text(enrollment['compose'])
         # Run the actual example with test overlays (no host networking or
         # fixed production container name; inject the local candidate image).
-        override.update({'image': image, 'network_mode': None})
+        override['image'] = image
         state_overlay = write(name, spec)
-        state_overlay.write_text(state_overlay.read_text().replace('"network_mode": null', '"network_mode": !reset null'))
-        return compose(original, state_overlay, project=prefix+'-'+role), container
+        reset = root/'reset-host-network.yaml'
+        reset.write_text('services:\n  agent:\n    network_mode: !reset null\n')
+        return compose(original, reset, state_overlay, project=prefix+'-'+role), container
     return compose(write(name, spec), project=prefix+'-'+role), container
 
 
