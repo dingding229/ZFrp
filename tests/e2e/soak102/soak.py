@@ -36,6 +36,30 @@ def command(*args, timeout=45, check=True):
 def docker(*args, **kw): return command('docker', *args, **kw)
 
 
+class ReportGate:
+    """Only a durably published complete report authorizes cleanup."""
+    def __init__(self):
+        self.published = False
+
+    def publish(self, output, data):
+        temporary = output.with_name('.' + output.name + '.' + RUN + '.tmp')
+        with temporary.open('x', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, output)
+        descriptor = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        self.published = True
+
+    def cleanup_if_published(self, callback):
+        if self.published:
+            callback()
+
+
 def save_registry():
     if WORK is None: return
     data = {'run': RUN, 'containers': containers, 'volumes': sorted(volumes), 'network': network_id}
@@ -434,6 +458,7 @@ def main():
     WORK = work
     save_registry()
     output = work / 'result.json'
+    report_gate = ReportGate()
     panel = PREFIX + '-panel'
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -577,7 +602,7 @@ def main():
         state['execution_status'] = 'failed' if bad else 'passed'
         state['coverage_status'] = 'partial_expected_metrics_unavailable'
         state['duration_requested'] = args.duration
-        output.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        report_gate.publish(output, state)
     except Exception as e:
         (work / 'failure.json').write_text(json.dumps({'error': str(e), 'state': state, 'registry': {'containers': containers, 'volumes': sorted(volumes), 'network': network_id}}, ensure_ascii=False, indent=2))
         raise
@@ -585,7 +610,7 @@ def main():
         stop.set()
         if event_process is not None: event_process.terminate()
         # Preserve failed fixtures for diagnosis; do not tear down another task.
-        if output.exists() and state.get('execution_status') == 'passed':
+        def cleanup():
             receipt = {'run': RUN, 'containers': dict(containers), 'volumes': sorted(volumes), 'network': network_id, 'removed': []}
             try:
                 for name in list(containers): container_id(name)
@@ -607,7 +632,8 @@ def main():
                 (work / 'cleanup.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
                 raise
             (work / 'cleanup.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
-
+        if state.get('execution_status') == 'passed':
+            report_gate.cleanup_if_published(cleanup)
 
 
 if __name__ == '__main__':
