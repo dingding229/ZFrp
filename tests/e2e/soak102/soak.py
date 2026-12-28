@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
 """Isolated real-image soak. Run on test host only; no credentials in output."""
-import argparse, http.cookiejar, json, os, re, secrets, socket, sqlite3, subprocess, threading, time, urllib.error, urllib.request
+import argparse, http.cookiejar, json, math, os, re, secrets, socket, sqlite3, subprocess, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 IMAGE = 'dingding229/zfrp@sha256:9682c795d0a1e9d554419a0180d1a48d3d90b34f3ea319eb0f5ffb05427a845b'
-PREFIX = 'zfrp-t3-s102'
-OWNER = 'zfrp-t3-s102-v1'
+RUN = os.environ.get('ZFRP_SOAK_RUN', '')
+if not re.fullmatch(r'[0-9a-f]{32}', RUN): raise SystemExit('missing or invalid unique run token')
+PREFIX = 'zfrp-t3-s102-' + RUN
+OWNER = RUN
 HERE = Path(__file__).resolve().parent
 stop = threading.Event()
 lock = threading.Lock()
-state = {'probes': 0, 'probe_errors': [], 'operations': [], 'health_errors': [], 'samples': [], 'lock_checks': [], 'api_errors': [], 'health_events': []}
-containers, volumes = [], []
+state = {'probes': 0, 'probe_errors': [], 'operations': [], 'health_errors': [], 'samples': [], 'lock_checks': [], 'api_errors': [], 'health_events': [], 'evidence_errors': [], 'resource_receipts': []}
+containers, volumes = {}, set()
+network_id = None
+WORK = None
 event_process = None
+probe_started = threading.Event()
+probe_finished = threading.Event()
+health_ready = threading.Event()
+health_finished = threading.Event()
+health_ending = threading.Event()
+handoff_active = threading.Event()
+expected_offline = set()
 
 
 def command(*args, timeout=45, check=True):
@@ -25,31 +36,95 @@ def command(*args, timeout=45, check=True):
 def docker(*args, **kw): return command('docker', *args, **kw)
 
 
+def save_registry():
+    if WORK is None: return
+    data = {'run': RUN, 'containers': containers, 'volumes': sorted(volumes), 'network': network_id}
+    temporary = WORK / 'registry.tmp'
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    temporary.replace(WORK / 'registry.json')
+
+
+def inspect(kind, identity):
+    raw = docker(kind, 'inspect', identity, check=False)
+    if not raw: raise RuntimeError(f'{kind} missing: {identity}')
+    return json.loads(raw)[0]
+
+
+def verify_volume(name):
+    if name not in volumes: raise RuntimeError('unregistered volume')
+    v = inspect('volume', name)
+    if v['Name'] != name or (v.get('Labels') or {}).get('zfrp.owner') != OWNER:
+        raise RuntimeError('volume identity or owner mismatch')
+    return v
+
+
 def create_volume(name):
-    if docker('volume', 'inspect', name, check=False): raise RuntimeError('owned volume name already exists: ' + name)
-    docker('volume', 'create', '--label', 'zfrp.owner=' + OWNER, name)
-    volumes.append(name)
+    if docker('volume', 'inspect', name, check=False): raise RuntimeError('volume name already exists: ' + name)
+    actual = docker('volume', 'create', '--label', 'zfrp.owner=' + OWNER, name)
+    if actual != name: raise RuntimeError('unexpected volume name')
+    volumes.add(name)
+    save_registry()
+    verify_volume(name)
+    state['resource_receipts'].append({'action': 'created', 'kind': 'volume', 'id': name})
 
 
-def owned(kind, name):
-    template = '{{index .Config.Labels "zfrp.owner"}}' if kind == 'container' else '{{index .Labels "zfrp.owner"}}'
-    return docker(kind, 'inspect', '-f', template, name, check=False) == OWNER
+def container_id(name):
+    cid = containers.get(name)
+    if not cid: raise RuntimeError('unregistered container: ' + name)
+    v = inspect('container', cid)
+    if v['Id'] != cid or (v['Config'].get('Labels') or {}).get('zfrp.owner') != OWNER:
+        raise RuntimeError('container identity or owner mismatch')
+    return cid
+
+
+def verify_network():
+    if not network_id: raise RuntimeError('unregistered network')
+    n = inspect('network', network_id)
+    if n['Id'] != network_id or (n.get('Labels') or {}).get('zfrp.owner') != OWNER:
+        raise RuntimeError('network identity or owner mismatch')
+    return network_id
 
 
 def remove_container(name):
-    if owned('container', name): docker('rm', '-f', name)
-    if name in containers: containers.remove(name)
+    cid = container_id(name)
+    docker('rm', '-f', cid)
+    if docker('container', 'inspect', cid, check=False): raise RuntimeError('container removal unconfirmed')
+    state['resource_receipts'].append({'action': 'removed', 'kind': 'container', 'id': cid})
+    del containers[name]
+    save_registry()
 
 
 def remove_volume(name):
-    if owned('volume', name): docker('volume', 'rm', name)
-    if name in volumes: volumes.remove(name)
+    verify_volume(name)
+    docker('volume', 'rm', name)
+    if docker('volume', 'inspect', name, check=False): raise RuntimeError('volume removal unconfirmed')
+    state['resource_receipts'].append({'action': 'removed', 'kind': 'volume', 'id': name})
+    volumes.remove(name)
+    save_registry()
 
 
 def start(name, image, *args, cmd=()):
     if docker('container', 'inspect', name, check=False): raise RuntimeError('container name already exists: ' + name)
-    docker('run', '-d', '--name', name, '--label', 'zfrp.owner=' + OWNER, '--network', PREFIX + '-net', *args, image, *cmd)
-    containers.append(name)
+    verify_network()
+    for arg in args:
+        if isinstance(arg, str) and ':/var/lib/zfrp-agent' in arg: verify_volume(arg.split(':', 1)[0])
+        if isinstance(arg, str) and arg.endswith(':/data'): verify_volume(arg.split(':', 1)[0])
+    cid = docker('run', '-d', '--name', name, '--label', 'zfrp.owner=' + OWNER, '--network', network_id, *args, image, *cmd)
+    if not re.fullmatch(r'[0-9a-f]{64}', cid): raise RuntimeError('invalid new container ID')
+    containers[name] = cid
+    save_registry()
+    container_id(name)
+    state['resource_receipts'].append({'action': 'created', 'kind': 'container', 'id': cid})
+    info = inspect('container', cid)
+    for mount in info.get('Mounts', []):
+        if mount.get('Type') == 'volume':
+            v = verify_volume(mount['Name'])
+            if Path(mount['Source']).resolve() != Path(v['Mountpoint']).resolve():
+                raise RuntimeError('container volume mount changed')
+
+
+def cdocker(action, name, *args, **kw):
+    return docker(action, container_id(name), *args, **kw)
 
 
 def wait(label, predicate, seconds=180):
@@ -75,10 +150,10 @@ class Client:
         return json.loads(payload) if payload else None
 
 
-def healthy(name): return docker('inspect', '-f', '{{.State.Health.Status}}', name, check=False) == 'healthy'
+def healthy(name): return docker('inspect', '-f', '{{.State.Health.Status}}', container_id(name), check=False) == 'healthy'
 def node_online(api, node_id): return api.api('GET', '/nodes/' + node_id)['online']
 def sync(api, iid): return api.api('GET', '/instances/' + iid)['sync']
-def mirror(path): return docker('exec', PREFIX + '-target', 'wget', '-qO-', '-T', '8', 'http://mirror:8080/' + path)
+def mirror(path): return cdocker('exec', PREFIX + '-target', 'wget', '-qO-', '-T', '8', 'http://mirror:8080/' + path)
 def mirror_counts(): return json.loads(mirror('counts'))
 
 
@@ -87,7 +162,7 @@ def make_agent(api, name, role, volume=None):
     volume = volume or PREFIX + '-' + name + '-data'
     create_volume(volume)
     cname = PREFIX + '-' + name
-    start(cname, IMAGE, '--network-alias', name, '--cpus', '0.18', '--memory', '256m', '--memory-swap', '256m',
+    start(cname, IMAGE, '--network-alias', name, '--cpus', '0.08', '--memory', '112m', '--memory-swap', '112m',
           '--log-driver', 'json-file', '--log-opt', 'max-size=10m', '--log-opt', 'max-file=2',
           '-e', 'ZFRP_PANEL_URL=http://panel:8080', '-e', 'ZFRP_ALLOW_INSECURE=true', '-e', 'ZFRP_ENROLL_CODE=' + enrollment['code'],
           '-v', volume + ':/var/lib/zfrp-agent', cmd=('agent',))
@@ -99,57 +174,84 @@ def make_agent(api, name, role, volume=None):
     return cname, node['id'], volume
 
 
+def verify_db(db):
+    mount = Path(verify_volume(PREFIX + '-panel-data')['Mountpoint']).resolve()
+    if Path(db).resolve() != mount / 'zfrp.db': raise RuntimeError('database volume mount changed')
+
+
 def query_commands(db, iid):
+    verify_db(db)
     with sqlite3.connect('file:' + str(db) + '?mode=ro', uri=True, timeout=5) as conn:
         return conn.execute('SELECT type,status FROM node_commands WHERE instance_id=? ORDER BY rowid', (iid,)).fetchall()
 
 
-def snapshot(api, panel, panel_dir, stable):
-    pid = int(docker('inspect', '-f', '{{.State.Pid}}', panel))
+def snapshot(api, panel, panel_dir, stable, node_ids):
+    pid = int(docker('inspect', '-f', '{{.State.Pid}}', container_id(panel)))
     status = Path(f'/proc/{pid}/status').read_text()
     rss = int(re.search(r'^VmRSS:\s+(\d+)', status, re.M)[1]) * 1024
     fds = len(list(Path(f'/proc/{pid}/fd').iterdir()))
     errors = []
     for name in stable:
-        val = json.loads(docker('inspect', name))[0]
+        val = json.loads(docker('inspect', container_id(name)))[0]
         health = val['State'].get('Health', {}).get('Status', 'missing')
         if health != 'healthy' or val['RestartCount'] != 0 or val['State']['OOMKilled']:
             errors.append({'name': name, 'health': health, 'restarts': val['RestartCount'], 'oom': val['State']['OOMKilled']})
     db = panel_dir / 'zfrp.db'
+    verify_db(db)
+    with lock: before_transitions = set(expected_offline)
+    listed = api.api('GET', '/nodes?page_size=100')
+    if listed['total'] != len(listed['items']): raise RuntimeError('node sample is incomplete')
+    nodes = {entry['id']: {'name': entry['name'], 'online': entry['online']} for entry in listed['items']}
+    with lock: transitions = before_transitions | set(expected_offline)
+    expected_transition = handoff_active.is_set()
+    online = {name: nodes.get(nid, {}).get('online') for name, nid in node_ids.items()}
+    unexpected = [entry['name'] for nid, entry in nodes.items() if not entry['online'] and nid not in transitions and not (nid == node_ids['lock'] and expected_transition)]
+    if not online['frps'] or not online['frpc'] or (not online['lock'] and not expected_transition) or unexpected:
+        errors.append({'offline_nodes': online, 'unexpected': unexpected, 'handoff': expected_transition})
     with lock:
         state['health_errors'].extend(errors)
         state['samples'].append({'at': time.time(), 'rss_bytes': rss, 'fds': fds,
-                                 'db_bytes': db.stat().st_size, 'wal_bytes': (Path(str(db) + '-wal').stat().st_size if Path(str(db) + '-wal').exists() else 0)})
+                                 'nodes_online': online, 'all_nodes': nodes, 'expected_offline': sorted(transitions), 'handoff_active': expected_transition, 'monotonic': time.monotonic(), 'db_bytes': db.stat().st_size, 'wal_bytes': (Path(str(db) + '-wal').stat().st_size if Path(str(db) + '-wal').exists() else 0)})
 
 
-def health_events():
+def health_events(target_id):
     global event_process
-    process = subprocess.Popen(['docker', 'events', '--format', '{{json .}}', '--filter', 'type=container',
-                                '--filter', 'label=zfrp.owner=' + OWNER], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    event_process = process
     try:
+        process = subprocess.Popen(['docker', 'events', '--format', '{{json .}}', '--filter', 'type=container',
+                                    '--filter', 'label=zfrp.owner=' + OWNER], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        event_process = process
         for line in process.stdout:
-            if stop.is_set(): break
-            try:
-                event = json.loads(line)
-                if event.get('Action', '').startswith('health_status: unhealthy'):
-                    with lock: state['health_events'].append({'at': time.time(), 'name': event['Actor']['Attributes'].get('name')})
-            except (ValueError, KeyError):
-                with lock: state['health_errors'].append({'events': 'malformed event'})
+            event = json.loads(line)
+            action = event.get('Action', '')
+            if event.get('Actor', {}).get('ID') == target_id and action.startswith('exec_start'):
+                health_ready.set()
+            if action.startswith('health_status: unhealthy'):
+                with lock: state['health_events'].append({'at': time.time(), 'name': event['Actor']['Attributes'].get('name')})
+        if not health_ending.is_set(): raise RuntimeError('docker events exited unexpectedly')
+    except Exception as e:
+        with lock: state['evidence_errors'].append('health event observer: ' + str(e))
+        stop.set()
     finally:
-        process.terminate()
+        health_finished.set()
 
 
 def probes():
-    while not stop.is_set():
-        try:
-            result = subprocess.run(['docker', 'exec', PREFIX + '-target', 'node', '/probe.cjs'], capture_output=True, text=True, timeout=12)
+    probe_started.set()
+    try:
+        while not stop.is_set():
+            result = subprocess.run(['docker', 'exec', container_id(PREFIX + '-target'), 'node', '/probe.cjs'], capture_output=True, text=True, timeout=12)
             with lock:
                 state['probes'] += 1
                 if result.returncode: state['probe_errors'].append(result.stderr[-300:])
-        except Exception as e:
-            with lock: state['probe_errors'].append(type(e).__name__)
-        stop.wait(3)
+            if result.returncode: stop.set(); break
+            stop.wait(3)
+    except Exception as e:
+        with lock: state['evidence_errors'].append('probe thread: ' + str(e))
+        stop.set()
+    finally:
+        if not stop.is_set():
+            with lock: state['evidence_errors'].append('probe thread exited unexpectedly')
+        probe_finished.set()
 
 
 def churn(api, server_id, db, seq, kind):
@@ -168,8 +270,12 @@ def churn(api, server_id, db, seq, kind):
         api.api('POST', '/instances/' + iid + '/redeploy', {}, 202)
         if kind == 'remove': api.api('DELETE', '/frpc/' + iid, expected=202)
         old = mirror_counts()
-        docker('restart', cname, timeout=70)
-        wait('agent reconnect', lambda: node_online(api, nid), 120)
+        with lock: expected_offline.add(nid)
+        try:
+            cdocker('restart', cname, timeout=70)
+            wait('agent reconnect', lambda: node_online(api, nid), 120)
+        finally:
+            with lock: expected_offline.discard(nid)
         if kind in ('stop', 'remove'):
             wait('old apply replayed across barrier', lambda: mirror_counts()['slow'] > old['slow'], 90)
             before_release = mirror_counts()
@@ -219,8 +325,11 @@ def churn(api, server_id, db, seq, kind):
         completed = True
     finally:
         if completed:
-            remove_container(cname)
-            remove_volume(vol)
+            with lock:
+                if stop.is_set() or state['evidence_errors'] or probe_finished.is_set() or event_process is None or event_process.poll() is not None:
+                    raise RuntimeError('observation lost; retaining churn resources')
+                remove_container(cname)
+                remove_volume(vol)
 
 
 def synthetic_upgrade_barrier(api, server_id, db, panel):
@@ -237,7 +346,9 @@ def synthetic_upgrade_barrier(api, server_id, db, panel):
         api.api('POST', '/instances/' + iid + '/control', {'action': 'stop'}, 202)
         api.api('PATCH', '/settings', {'frp_download_mirror': 'http://mirror:8080/good'})
         api.api('POST', '/instances/' + iid + '/redeploy', {}, 202)
-        docker('stop', '-t', '8', cname, timeout=30); docker('stop', '-t', '8', panel, timeout=30)
+        docker('stop', '-t', '8', container_id(cname), timeout=30); docker('stop', '-t', '8', container_id(panel), timeout=30)
+        verify_db(db)
+        if docker('inspect', '-f', '{{.State.Running}}', container_id(panel)) != 'false': raise RuntimeError('panel must be stopped before database changes')
         with sqlite3.connect(db) as conn:
             q = conn.execute("SELECT id FROM node_commands WHERE instance_id=? AND type='instance.control' AND status IN ('pending','sent') ORDER BY rowid DESC LIMIT 1", (iid,)).fetchone()
             if not q: raise RuntimeError('synthetic control command missing')
@@ -246,21 +357,24 @@ def synthetic_upgrade_barrier(api, server_id, db, panel):
             conn.execute("UPDATE node_commands SET type='instance.upgrade' WHERE id=?", (control_id,)); conn.commit()
             if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok': raise RuntimeError('synthetic database integrity failed')
         old_counts = mirror_counts()
-        docker('start', panel); wait('synthetic panel restarted', lambda: healthy(panel), 120)
-        docker('start', cname); wait('synthetic old apply retried', lambda: mirror_counts()['slow'] > old_counts['slow'], 120)
+        cdocker('start', panel); wait('synthetic panel restarted', lambda: healthy(panel), 120)
+        cdocker('start', cname); wait('synthetic old apply retried', lambda: mirror_counts()['slow'] > old_counts['slow'], 120)
+        verify_db(db)
         with sqlite3.connect('file:' + str(db) + '?mode=ro', uri=True) as conn:
             current = conn.execute('SELECT latest_revision,deploy_reason FROM instances WHERE id=?', (iid,)).fetchone()
             revision = conn.execute('SELECT status FROM config_revisions WHERE instance_id=? AND revision=?', (iid, old[0])).fetchone()
             if current != old or not revision or revision[0] not in ('pending', 'applying'):
                 raise RuntimeError('upgrade barrier failed to preserve old apply')
         # Restore the valid command type before allowing the artificial payload to execute.
-        docker('stop', '-t', '8', cname, timeout=30); docker('stop', '-t', '8', panel, timeout=30)
+        docker('stop', '-t', '8', container_id(cname), timeout=30); docker('stop', '-t', '8', container_id(panel), timeout=30)
+        verify_db(db)
+        if docker('inspect', '-f', '{{.State.Running}}', container_id(panel)) != 'false': raise RuntimeError('panel must be stopped before database changes')
         with sqlite3.connect(db) as conn:
             conn.execute("UPDATE node_commands SET type='instance.control' WHERE id=?", (control_id,)); conn.commit()
             if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok': raise RuntimeError('restored database integrity failed')
         old_counts = mirror_counts()
-        docker('start', panel); wait('restored panel healthy', lambda: healthy(panel), 120)
-        docker('start', cname); wait('valid old apply retried', lambda: mirror_counts()['slow'] > old_counts['slow'], 120)
+        cdocker('start', panel); wait('restored panel healthy', lambda: healthy(panel), 120)
+        cdocker('start', cname); wait('valid old apply retried', lambda: mirror_counts()['slow'] > old_counts['slow'], 120)
         mirror('release'); wait('synthetic cleanup synced', lambda: sync(api, iid)['status'] == 'synced', 240)
         api.api('DELETE', '/frpc/' + iid, expected=202)
         def gone():
@@ -279,18 +393,18 @@ def synthetic_upgrade_barrier(api, server_id, db, panel):
 
 def lock_handoff(first, second, node_id, api):
     def has_frpc(name):
-        return 'frpc' in docker('top', name, check=False)
-    if docker('inspect', '-f', '{{.State.Running}}', second) != 'true':
-        docker('start', second); time.sleep(3)
+        return 'frpc' in docker('top', container_id(name), check=False)
+    if docker('inspect', '-f', '{{.State.Running}}', container_id(second)) != 'true':
+        cdocker('start', second); time.sleep(3)
     if not has_frpc(first) or has_frpc(second): raise RuntimeError('two-agent initial lock ownership wrong')
-    docker('stop', '-t', '8', first, timeout=30)
+    docker('stop', '-t', '8', container_id(first), timeout=30)
     wait('waiting agent acquired lock', lambda: has_frpc(second), 120)
     if has_frpc(first): raise RuntimeError('stopped agent still has frpc')
-    pid = int(docker('inspect', '-f', '{{.State.Pid}}', second))
+    pid = int(docker('inspect', '-f', '{{.State.Pid}}', container_id(second)))
     n = len(list(Path(f'/proc/{pid}/fd').iterdir()))
-    docker('start', first); time.sleep(5)
+    cdocker('start', first); time.sleep(5)
     if has_frpc(first) or not has_frpc(second): raise RuntimeError('two agents active after restart')
-    docker('stop', '-t', '8', second, timeout=30)
+    docker('stop', '-t', '8', container_id(second), timeout=30)
     wait('original agent reacquired lock', lambda: has_frpc(first), 120)
     if has_frpc(second) or not has_frpc(first): raise RuntimeError('lock failed to transfer back')
     if not node_online(api, node_id): raise RuntimeError('lock owner did not reconnect')
@@ -298,7 +412,8 @@ def lock_handoff(first, second, node_id, api):
 
 
 def growth(samples, key, tolerance):
-    rows = samples[60:]
+    cutoff = state['formal_monotonic'] + 3600
+    rows = [row for row in samples if row['monotonic'] >= cutoff]
     if len(rows) < 172: return {'valid': False}
     n = len(rows) // 6
     first = sorted(x[key] for x in rows[:n])[n // 2]
@@ -313,8 +428,11 @@ def main():
     parser.add_argument('--preflight', type=int, default=180)
     args = parser.parse_args()
     work = Path(args.work).resolve()
-    if args.duration != 14400 or args.preflight < 180: raise RuntimeError('formal duration must be four hours and preflight at least three minutes')
-    if not work.is_dir() or (work / '.owner').read_text().strip() != OWNER: raise RuntimeError('invalid task directory')
+    if args.duration not in (1200, 14400) or args.preflight < 180: raise RuntimeError('duration must be 20 minutes or four hours; preflight at least three minutes')
+    if not work.is_dir() or work.name != PREFIX or (work / '.owner').read_text().strip() != OWNER: raise RuntimeError('invalid task directory')
+    global WORK
+    WORK = work
+    save_registry()
     output = work / 'result.json'
     panel = PREFIX + '-panel'
     with socket.socket() as listener:
@@ -323,20 +441,33 @@ def main():
     net = PREFIX + '-net'
     create_volume(PREFIX + '-panel-data')
     if docker('network', 'inspect', net, check=False): raise RuntimeError('network already exists')
-    docker('network', 'create', '--label', 'zfrp.owner=' + OWNER, net)
+    global network_id
+    network_id = docker('network', 'create', '--label', 'zfrp.owner=' + OWNER, net)
+    save_registry()
+    verify_network()
+    state['resource_receipts'].append({'action': 'created', 'kind': 'network', 'id': network_id})
     try:
-        start(panel, IMAGE, '--network-alias', 'panel', '--cpus', '0.45', '--memory', '640m', '--memory-swap', '640m',
+        selftest = PREFIX + '-probe-selftest'
+        start(selftest, 'node:24-alpine', '--cpus', '0.08', '--memory', '64m', '--memory-swap', '64m',
+              '-v', str(HERE) + ':/tests:ro', cmd=('node', '--test', '--test-reporter=tap', '/tests/probe.test.cjs'))
+        code = docker('wait', container_id(selftest), timeout=60)
+        output_text = docker('logs', container_id(selftest))
+        (work / 'probe-negative.log').write_text(output_text)
+        if code != '0' or '# pass 5' not in output_text: raise RuntimeError('probe negative self-tests failed')
+        state['probe_negative_selftest'] = {'exit': int(code), 'passed': 5}
+        remove_container(selftest)
+        start(panel, IMAGE, '--network-alias', 'panel', '--cpus', '0.20', '--memory', '256m', '--memory-swap', '256m',
               '--log-driver', 'json-file', '--log-opt', 'max-size=50m', '--log-opt', 'max-file=3',
               '-p', f'127.0.0.1:{port}:8080', '-v', PREFIX + '-panel-data:/data', cmd=('server',))
         wait('panel healthy', lambda: healthy(panel), 120)
-        port = int(docker('port', panel, '8080/tcp').rsplit(':', 1)[1])
+        port = int(docker('port', container_id(panel), '8080/tcp').rsplit(':', 1)[1])
         api = Client(port)
-        token = re.search(r'请使用此一次性初始化码创建管理员：\s*(\S+)', docker('logs', panel))[1]
+        token = re.search(r'请使用此一次性初始化码创建管理员：\s*(\S+)', docker('logs', container_id(panel)))[1]
         password = secrets.token_hex(16)
         api.api('POST', '/auth/setup', {'setup_token': token, 'username': 'soak-admin', 'password': password}, 201)
-        start(PREFIX + '-target', 'node:24-alpine', '--network-alias', 'target', '--cpus', '0.1', '--memory', '128m',
+        start(PREFIX + '-target', 'node:24-alpine', '--network-alias', 'target', '--cpus', '0.04', '--memory', '64m', '--memory-swap', '64m',
               '-v', str(HERE / 'target.cjs') + ':/target.cjs:ro', '-v', str(HERE / 'probe.cjs') + ':/probe.cjs:ro', cmd=('node', '/target.cjs'))
-        start(PREFIX + '-mirror', 'node:24-alpine', '--network-alias', 'mirror', '--cpus', '0.1', '--memory', '128m',
+        start(PREFIX + '-mirror', 'node:24-alpine', '--network-alias', 'mirror', '--cpus', '0.04', '--memory', '64m', '--memory-swap', '64m',
               '-v', str(HERE / 'mirror.cjs') + ':/mirror.cjs:ro', cmd=('node', '/mirror.cjs'))
         frps, sid, _ = make_agent(api, 'frps', 'frps')
         frpc, cid, _ = make_agent(api, 'frpc', 'frpc')
@@ -344,27 +475,32 @@ def main():
                                        'bind_port': 17000, 'vhost_http_port': 12080, 'frp_version': '0.72.1'}, 201)
         cli = api.api('POST', '/frpc', {'node_id': cid, 'frps_id': srv['id'], 'name': 'soak-frpc', 'frp_version': '0.72.1'}, 201)
         for item in (srv, cli): wait('base revision synced', lambda item=item: sync(api, item['id'])['status'] == 'synced', 240)
-        target_ip = docker('inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', PREFIX + '-target')
+        target_ip = docker('inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', container_id(PREFIX + '-target'))
         api.api('POST', '/tunnels', {'frpc_id': cli['id'], 'name': 'soak-tcp', 'type': 'tcp', 'local_ip': target_ip,
                                      'local_port': 9001, 'remote_port': 12001}, 201)
         api.api('POST', '/tunnels', {'frpc_id': cli['id'], 'name': 'soak-http', 'type': 'http', 'local_ip': target_ip,
                                      'local_port': 9003, 'custom_domains': ['soak.test']}, 201)
-        wait('both baseline tunnels', lambda: subprocess.run(['docker', 'exec', PREFIX + '-target', 'node', '/probe.cjs'], capture_output=True, timeout=12).returncode == 0, 180)
+        wait('both baseline tunnels', lambda: subprocess.run(['docker', 'exec', container_id(PREFIX + '-target'), 'node', '/probe.cjs'], capture_output=True, timeout=12).returncode == 0, 180)
         lock_first, lock_id, lock_volume = make_agent(api, 'lock', 'frpc')
         lock_instance = api.api('POST', '/frpc', {'node_id': lock_id, 'frps_id': srv['id'], 'name': 'soak-lock', 'frp_version': '0.72.1'}, 201)
         wait('lock instance synced', lambda: sync(api, lock_instance['id'])['status'] == 'synced', 240)
         lock_second = PREFIX + '-lock-contender'
-        start(lock_second, IMAGE, '--cpus', '0.18', '--memory', '256m', '--memory-swap', '256m',
+        start(lock_second, IMAGE, '--cpus', '0.08', '--memory', '112m', '--memory-swap', '112m',
               '-e', 'ZFRP_PANEL_URL=http://panel:8080', '-e', 'ZFRP_ALLOW_INSECURE=true',
               '-v', lock_volume + ':/var/lib/zfrp-agent', cmd=('agent',))
         time.sleep(5)
         lock_handoff(lock_first, lock_second, lock_id, api)
-        panel_dir = Path(docker('volume', 'inspect', '-f', '{{.Mountpoint}}', PREFIX + '-panel-data'))
+        panel_dir = Path(verify_volume(PREFIX + '-panel-data')['Mountpoint'])
         db = panel_dir / 'zfrp.db'
         synthetic_upgrade_barrier(api, srv['id'], db, panel)
         print('PASS synthetic upgrade barrier outside formal window', flush=True)
-        event_thread = threading.Thread(target=health_events, daemon=True); event_thread.start()
+        event_thread = threading.Thread(target=health_events, args=(container_id(PREFIX + '-target'),), daemon=True); event_thread.start()
+        for _ in range(10):
+            cdocker('exec', PREFIX + '-target', 'true')
+            if health_ready.wait(1): break
+        if not health_ready.is_set(): raise RuntimeError('health event observer handshake failed')
         worker = threading.Thread(target=probes, daemon=True); worker.start()
+        if not probe_started.wait(5): raise RuntimeError('probe worker did not start')
         before = time.monotonic()
         for i, kind in enumerate(('replace', 'stop', 'remove')):
             churn(api, srv['id'], db, i, kind); print('PASS preflight ' + kind, flush=True)
@@ -376,12 +512,13 @@ def main():
             state['probes'] = 0; state['operations'] = []; state['probe_errors'] = []; state['lock_checks'] = []
         # Formal timing begins only after successful preflight. This process holds no build lock.
         begin = time.monotonic(); end = begin + args.duration
-        state['formal_start'] = time.time(); print('START formal four hours', flush=True)
+        state['formal_start'] = time.time(); state['formal_monotonic'] = begin; print(f'START formal {args.duration} seconds', flush=True)
+        node_ids = {'frps': sid, 'frpc': cid, 'lock': lock_id}
         def sampler():
             next_sample = begin
             while not stop.is_set():
                 try:
-                    snapshot(api, panel, panel_dir, [panel, frps, frpc])
+                    snapshot(api, panel, panel_dir, [panel, frps, frpc], node_ids)
                     (work / 'progress.json').write_text(json.dumps({'elapsed': time.monotonic() - begin, 'operations': len(state['operations']), 'samples': len(state['samples'])}))
                 except Exception as e:
                     with lock: state['health_errors'].append({'sampler': str(e)})
@@ -394,39 +531,89 @@ def main():
         while time.monotonic() < end and not stop.is_set():
             now = time.monotonic()
             if now >= next_lock:
-                lock_handoff(lock_first, lock_second, lock_id, api); next_lock = time.monotonic() + 600
+                handoff_active.set()
+                try: lock_handoff(lock_first, lock_second, lock_id, api)
+                finally: handoff_active.clear()
+                next_lock = time.monotonic() + 600
             if now >= next_cycle and end - now > 300:
                 churn(api, srv['id'], db, i + 1000, ('replace', 'stop', 'remove')[i % 3]); i += 1
                 next_cycle = time.monotonic() + 120
             stop.wait(1)
         if stop.is_set(): raise RuntimeError('sampling interrupted')
-        snapshot(api, panel, panel_dir, [panel, frps, frpc])
-        stop.set(); worker.join(timeout=20); sampler_thread.join(timeout=20)
+        snapshot(api, panel, panel_dir, [panel, frps, frpc], node_ids)
+        stop.set(); worker.join(timeout=25); sampler_thread.join(timeout=25)
+        health_ending.set()
+        if event_process is not None: event_process.terminate()
+        event_thread.join(timeout=25)
+        if not probe_finished.is_set() or worker.is_alive() or sampler_thread.is_alive() or not health_finished.is_set() or event_thread.is_alive():
+            state['evidence_errors'].append('worker or observer did not exit cleanly')
+        try:
+            event_exit = event_process.wait(timeout=10) if event_process is not None else None
+        except subprocess.TimeoutExpired:
+            event_exit = None
+            state['evidence_errors'].append('health event observer process did not exit')
+        if event_exit not in (0, -15, 143): state['evidence_errors'].append('health event observer exit status unexpected')
+        state['observer_lifecycle'] = {'probe_started': probe_started.is_set(), 'probe_finished': probe_finished.is_set(), 'health_ready': health_ready.is_set(), 'health_finished': health_finished.is_set(), 'health_exit_status': event_exit, 'health_stop_intentional': health_ending.is_set()}
         state['formal_seconds'] = time.monotonic() - begin
-        state['growth'] = {'rss': growth(state['samples'], 'rss_bytes', 8 * 1024 * 1024), 'fds': growth(state['samples'], 'fds', 5)}
+        state['growth'] = {'rss': growth(state['samples'], 'rss_bytes', 8 * 1024 * 1024), 'fds': growth(state['samples'], 'fds', 5)} if args.duration == 14400 else {'status': 'not evaluated in 20-minute run'}
         state['metrics_unavailable'] = ['live_heap_bytes', 'goroutines', 'stage_specific_heap']
-        state['panel_log_sqlite_busy'] = sum(1 for line in docker('logs', panel, timeout=120).lower().splitlines() if 'sqlite_busy' in line or 'database is locked' in line)
+        state['evidence_quality'] = 'complete' if not state['evidence_errors'] else 'lost'
+        state['panel_log_sqlite_busy'] = sum(1 for line in docker('logs', container_id(panel), timeout=120).lower().splitlines() if 'sqlite_busy' in line or 'database is locked' in line)
         state['unverified'] = ['stage-specific heap reclamation', 'continuous subsecond lock overlap']
         fds = [x['standby_owner_fd'] for x in state['lock_checks']]
         state['lock_fd'] = {'checks': len(fds), 'first': fds[0] if fds else None, 'last': fds[-1] if fds else None, 'pass': len(fds) >= 2 and fds[-1] - fds[0] <= 5}
         state['formal_health_events'] = [x for x in state['health_events'] if x['at'] >= state['formal_start']]
         instances = api.api('GET', '/instances')['items']
         state['applying_at_end'] = sum(1 for x in instances if x['sync']['status'] == 'applying')
+        verify_db(db)
         with sqlite3.connect('file:' + str(db) + '?mode=ro', uri=True) as conn:
             state['open_commands_at_end'] = conn.execute("SELECT COUNT(*) FROM node_commands WHERE status IN ('pending','sent')").fetchone()[0]
-        state['verdict'] = 'incomplete'
+        min_probes = args.duration // 15
+        min_samples = math.ceil((args.duration // 60 + 1) * 0.95)
+        counts = {k: sum(1 for x in state['operations'] if x['kind'] == k) for k in ('replace', 'stop', 'remove')}
+        state['counts'] = counts
+        bad = state['probe_errors'] or state['health_errors'] or state['formal_health_events'] or state['evidence_errors'] or state['panel_log_sqlite_busy'] or state['applying_at_end'] or state['open_commands_at_end'] or state['probes'] < min_probes or len(state['samples']) < min_samples or not all(counts.values()) or not state['lock_fd']['pass']
+        if args.duration == 14400: bad = bad or not all(x.get('valid') and x.get('pass') for x in state['growth'].values())
+        state['execution_status'] = 'failed' if bad else 'passed'
+        state['coverage_status'] = 'partial_expected_metrics_unavailable'
+        state['duration_requested'] = args.duration
         output.write_text(json.dumps(state, ensure_ascii=False, indent=2))
     except Exception as e:
-        (work / 'failure.json').write_text(json.dumps({'error': str(e), 'state': state}, ensure_ascii=False, indent=2))
+        (work / 'failure.json').write_text(json.dumps({'error': str(e), 'state': state, 'registry': {'containers': containers, 'volumes': sorted(volumes), 'network': network_id}}, ensure_ascii=False, indent=2))
         raise
     finally:
         stop.set()
         if event_process is not None: event_process.terminate()
         # Preserve failed fixtures for diagnosis; do not tear down another task.
-        if output.exists() and not state['probe_errors'] and not state['health_errors'] and not state.get('formal_health_events') and not state['panel_log_sqlite_busy'] and not state['applying_at_end'] and not state['open_commands_at_end'] and state['lock_fd']['pass'] and all(x.get('valid') and x.get('pass') for x in state['growth'].values()):
-            for name in reversed(containers[:]): remove_container(name)
-            for name in reversed(volumes[:]): remove_volume(name)
-            if owned('network', net): docker('network', 'rm', net)
+        if output.exists() and state.get('execution_status') == 'passed':
+            receipt = {'run': RUN, 'containers': dict(containers), 'volumes': sorted(volumes), 'network': network_id, 'removed': []}
+            try:
+                for name in list(containers): container_id(name)
+                for name in list(volumes): verify_volume(name)
+                verify_network()
+                for name in reversed(list(containers)):
+                    cid = containers[name]; remove_container(name)
+                    if docker('container', 'inspect', cid, check=False): raise RuntimeError('container removal unconfirmed')
+                    receipt['removed'].append(cid)
+                for name in list(volumes):
+                    remove_volume(name)
+                    if docker('volume', 'inspect', name, check=False): raise RuntimeError('volume removal unconfirmed')
+                    receipt['removed'].append(name)
+                nid = verify_network(); docker('network', 'rm', nid)
+                if docker('network', 'inspect', nid, check=False): raise RuntimeError('network removal unconfirmed')
+                receipt['removed'].append(nid); receipt['status'] = 'complete'
+            except Exception as e:
+                receipt['status'] = 'failed'; receipt['error'] = str(e)
+                (work / 'cleanup.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
+                raise
+            (work / 'cleanup.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
 
 
-if __name__ == '__main__': main()
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as e:
+        if WORK is not None and not (WORK / 'failure.json').exists():
+            (WORK / 'failure.json').write_text(json.dumps({'error': str(e), 'state': state, 'registry': {'containers': containers, 'volumes': sorted(volumes), 'network': network_id}}, ensure_ascii=False, indent=2))
+        raise
